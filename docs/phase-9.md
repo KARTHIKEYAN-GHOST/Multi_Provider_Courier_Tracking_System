@@ -278,6 +278,8 @@ commits it lists them, fast-forwards this checkout, runs the contract and adapte
 - If deploying fails (Docker or the network), it tries again at the next look.
 - `AUTO_UPDATE_INTERVAL_S`, `AUTO_UPDATE_CHECK`, `AUTO_UPDATE_DEPLOY` and
   `AUTO_UPDATE_BRANCH` change the interval, the checks, the deploy command and the branch.
+  `AUTO_UPDATE_FETCH_TIMEOUT_S` (default 120) is the longest a look at GitHub may take: a
+  connection that stalls is given up and tried again at the next look.
   `infrastructure/auto-update.sh --once` looks once and exits (for cron or a systemd timer).
 - With `sudo docker`, `sudo` asks for the password again when its grace period is over,
   so an unattended device needs Docker usable without `sudo`.

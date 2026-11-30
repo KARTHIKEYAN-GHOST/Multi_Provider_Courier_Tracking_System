@@ -1,6 +1,6 @@
 # Whole-system test (live, with Claude)
 
-The whole system was run from top to bottom three times (2026-11-27, twice, and 2026-11-30) on this machine: the real Engine,
+The whole system was run from top to bottom four times (2026-11-27, twice, and 2026-11-30, twice) on this machine: the real Engine,
 real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service
 with Claude (`claude-code`, `claude-opus-5-5`) pushing to GitHub, and the automatic update
 pulling, checking and deploying. Nothing was simulated.
@@ -237,6 +237,56 @@ service, 59 end-to-end. The end-to-end test of rate-limited couriers (calls at l
 apart) failed once while the live test stack and the AI service ran on the same machine; it
 passed three times on its own and in the next full run.
 
+# Fourth run: only the test couriers ship
+
+On 2026-11-30 the hand-written courier adapters were removed (`719e46e`: DHL, Delhivery,
+Safexpress, ABT, Balaji Roadlines, The Professional Couriers, and what remained of Demo
+Express and Demo Secure); migration 0021 removes their rows, and the demo-site adapter is back
+at 0.2.0. Only `dummy` and `demosite` ship. The agent's example adapter, shown when it writes
+a new one, is now `demosite` (it was Delhivery or Balaji).
+
+The stack was started with the committed test-stack script (`infrastructure/test-stack/`,
+docs/manual-test.md): database `courier_systest4`, prefix `systest4.`, ports 18180/18181
+(Engine), 18188 (human interface), 18190 (demo site), next to the owner's own manual stack.
+The fresh database held only `demosite` and `dummy`.
+
+## Results
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Existing adapters (dummy, demo site, "not found"): raw answer and formatted events stored | passed |
+| 2 | The adapter breaks (three redesigned pages, `SCHEMA_DRIFT`); the AI repairs it | passed, `a80198c` (0.2.1) |
+| 3 | No adapter (Demo Express, inserted into the database); the AI builds it | passed, first try, `12115c1` |
+| 4 | No adapter and a login (Demo Secure; the organization's login stored through the API) | passed, first try, `0ef89ac` |
+| 5 | One-time code and CAPTCHA answered by a person | passed (answered once each, accepted) |
+
+- Every waiting request completed by itself after its deploy; refreshing a request for a
+  courier being built is refused (409).
+- Demo Secure: the lookup used the organization's login (`access_scope org:...`); a wrong
+  stored password gives `AUTH_INVALID` (not retried, no repair), the right one data. The
+  password is in no commit, file, log, working folder, raw page, sample, audit row or task;
+  audited: `credential.set` (user), `credential.agent_use` (AI, once), `credential.resolve`.
+- The organization user is refused the challenge list (403); each answer was fetched once
+  and audited.
+- All four commits passed every GitHub check (8 of 8).
+
+## Problems found, and what was done
+
+1. **A stalled connection to GitHub stopped the automatic update for good.** One `git fetch`
+   connected and then hung for 12 minutes; the loop waited on it, so the repair and Demo
+   Express were not deployed. The fetch now gives up after `AUTO_UPDATE_FETCH_TIMEOUT_S`
+   (default 120 s) and is tried at the next look. Later in the run GitHub was unreachable
+   once more and the loop carried on by itself.
+2. **Two test stacks could not run side by side**: the script's ports were fixed.
+   `TEST_STACK_PORT_OFFSET` moves them.
+
+## The automated suites after the fourth run
+
+922 tests pass on the code with the AI's three commits: 99 contract, 205 Engine, 378 adapter,
+31 human interface, 156 AI repair service, 53 end-to-end. (Before them, on the removal
+commit: 884. Fewer than after the third run because the removed adapters' tests went with
+them; the Engine tests use a test courier that needs a key in place of DHL.)
+
 ## Not covered by these runs
 
 - The Docker parts (`make deploy`, `make worker-tokens`, the containers) are run by the
@@ -249,7 +299,7 @@ passed three times on its own and in the next full run.
 
 ## Repeating it
 
-The scenarios and the commands are in [phase-12.md](phase-12.md) ("Step by step"). On the
+Step by step, with the commands: [manual-test.md](manual-test.md). On the
 demo site: `DEMO-OK-*`, `DEMO-TRANSIT-*` (work), `DEMO-OTP-*`, `DEMO-CAPTCHA-*` (a person
 answers; the code is at `http://127.0.0.1:8090/inbox?number=...`), `DEMO-NEWLAYOUT-*` (the
 redesigned page; read once an AI repair taught the adapter), `DEMO-SCRAMBLED-*` (unreadable by

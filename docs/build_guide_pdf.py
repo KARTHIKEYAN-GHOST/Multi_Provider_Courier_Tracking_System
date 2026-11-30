@@ -787,11 +787,16 @@ B("The password of Demo Secure is in no commit, file, AI log or table; the looku
 H2("Third run: everything the AI built removed again")
 P("On 2026-11-30 Demo Express, Demo Secure and the demo-site repair were removed from main once more. With the fixes of the second run in place, every task succeeded on its first try: Claude repaired the demo-site adapter (4 minutes), built Demo Express and Demo Secure (5 minutes each); each was pushed, pulled and deployed by itself and every waiting request returned its data. The adapter Claude wrote for Demo Secure reports a refused login as AUTH_INVALID by itself, the rule added after the second run. The one-time code and the CAPTCHA were each answered once by the admin and accepted. No person did anything else.")
 
+H2("Fourth run: only the test couriers ship")
+P("Later on 2026-11-30 the hand-written courier adapters were removed (DHL, Delhivery, Safexpress, ABT, Balaji Roadlines, The Professional Couriers; migration 0021 removes their rows) together with the rest of Demo Express and Demo Secure; only dummy and demosite ship, and demosite is the example the agent follows when it writes a new adapter. The run used the committed test-stack script (docs/manual-test.md) next to the owner's own stack. Claude repaired demosite (a80198c) and built Demo Express (12115c1) and Demo Secure (0ef89ac), each on the first try; every waiting request completed after its deploy, a wrong stored password gave AUTH_INVALID, the password leaked nowhere, the owner answered the one-time code and the CAPTCHA once each, and all commits passed GitHub's checks.")
+B("A stalled connection to GitHub had stopped the automatic update for good (one fetch hung for 12 minutes); the fetch now gives up after AUTO_UPDATE_FETCH_TIMEOUT_S (120 s) and is tried again.",
+  "The test-stack script can run a second stack beside another one (TEST_STACK_PORT_OFFSET).")
+
 # ---------------------------------------------------------------- 20
 H1("20. Current state, open points and what comes next")
 H2("Verified")
-B("1025 automated tests pass: 99 contract, 210 Engine, 466 adapter, 31 human-interface, 160 AI repair service, 59 end-to-end.",
-  "The whole system ran live with Claude three times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
+B("922 automated tests pass: 99 contract, 205 Engine, 378 adapter, 31 human-interface, 156 AI repair service, 53 end-to-end.",
+  "The whole system ran live with Claude four times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
   "The real Engine binary and real worker process work together through real PostgreSQL and RabbitMQ, including crash, hang, restart and duplicate scenarios.",
   "The worker runs correctly with the restricted RabbitMQ account.")
 H2("Not yet verified")

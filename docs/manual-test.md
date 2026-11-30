@@ -22,7 +22,10 @@ added before it has an adapter and the agent writes it.
    scripts skip such a line).
 2. `make up-deps` (PostgreSQL, RabbitMQ, Redis) and `make setup`.
 3. Do not run `make auto-update` or the Docker AI service at the same time.
-4. A database of an earlier manual run that applied migrations which no longer exist
+4. Another stack (another `TEST_STACK_NAME`) can run at the same time with
+   `export TEST_STACK_PORT_OFFSET=100` in every terminal: its ports become 18180, 18181,
+   18188 and 18190 (use 18190 in the courier addresses below).
+5. A database of an earlier manual run that applied migrations which no longer exist
    (0021/0022 of Demo Express and Demo Secure) cannot be migrated any more. Use a new name in
    every terminal, for example `export TEST_STACK_NAME=manual2` (database `courier_manual2`).
 

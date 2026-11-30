@@ -10,11 +10,12 @@
 #   sql "SELECT ..."         a query against this stack's database
 #   secure_login right|wrong stores the organization's Demo Secure login through the API
 #
-# Keys and secrets are read from run/<name>/ and never printed.
+# Keys and secrets are read from run/<name>/ and never printed. TEST_STACK_NAME and
+# TEST_STACK_PORT_OFFSET choose the stack, as for stack.sh.
 
 _TS_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 _TS_RUN=$_TS_HERE/run/${TEST_STACK_NAME:-manual}
-E=http://127.0.0.1:18080/v1
+E=http://127.0.0.1:$((18080 + ${TEST_STACK_PORT_OFFSET:-0}))/v1
 DB="$(grep -E '^DATABASE_URL=' "$_TS_HERE/../../.env" | cut -d= -f2- | sed 's|/[^/]*$||')/courier_${TEST_STACK_NAME:-manual}"
 
 _ts_key() { cat "$_TS_RUN/$1.key"; }

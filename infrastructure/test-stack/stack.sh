@@ -15,7 +15,8 @@
 #   stack.sh stop      stop everything this stack started (the database is kept)
 #   stack.sh admin ... the Engine's admin commands against this stack's database
 #
-# TEST_STACK_NAME=other makes a second, independent stack (database courier_other, ...).
+# TEST_STACK_NAME=other makes a second, independent stack (database courier_other, ...);
+# TEST_STACK_PORT_OFFSET=100 moves its ports (18180, 18181, 18188, 18190) so both can run.
 # Every process it starts carries TEST_STACK=<name>-<part> in its environment; stop and
 # deploy only ever stop processes with that mark.
 set -euo pipefail
@@ -25,7 +26,9 @@ NAME=${TEST_STACK_NAME:-manual}
 RUN=$HERE/run/$NAME
 LOGS=$HERE/logs/$NAME
 mkdir -p "$RUN" "$LOGS"
-ENGINE_PORT=18080 INTERNAL_PORT=18081 SITE_PORT=18090 UI_PORT=18088
+OFFSET=${TEST_STACK_PORT_OFFSET:-0}
+ENGINE_PORT=$((18080 + OFFSET)) INTERNAL_PORT=$((18081 + OFFSET))
+SITE_PORT=$((18090 + OFFSET)) UI_PORT=$((18088 + OFFSET))
 SITE=http://127.0.0.1:$SITE_PORT
 
 # This stack's own secrets, made once and kept in run/<name>/secrets (never printed).
@@ -169,5 +172,5 @@ case ${1:-} in
         for part in ai worker engine ui site; do stop_part $part; done
         echo "stopped; the database courier_$NAME is kept" ;;
     admin) shift; admin "$@" ;;
-    *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,/^[^#]/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac

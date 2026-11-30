@@ -11,6 +11,8 @@
 # Settings (environment):
 #   AUTO_UPDATE_BRANCH      branch to follow                    (default: main)
 #   AUTO_UPDATE_INTERVAL_S  seconds between looks at GitHub     (default: 120)
+#   AUTO_UPDATE_FETCH_TIMEOUT_S  longest a look at GitHub may take (default: 120); a
+#                           connection that stalls is given up and tried again next time
 #   AUTO_UPDATE_CHECK       command that must succeed before deploying; empty = none
 #                           (default: make test-contracts test-adapters)
 #   AUTO_UPDATE_DEPLOY      command that puts the new code into service
@@ -21,6 +23,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 BRANCH=${AUTO_UPDATE_BRANCH:-main}
 INTERVAL=${AUTO_UPDATE_INTERVAL_S:-120}
+FETCH_TIMEOUT=${AUTO_UPDATE_FETCH_TIMEOUT_S:-120}
 CHECK=${AUTO_UPDATE_CHECK-make test-contracts test-adapters}
 DEPLOY=${AUTO_UPDATE_DEPLOY-make deploy}
 
@@ -34,7 +37,7 @@ update_once() {
         say "this checkout is not on '$BRANCH'; nothing is updated"
         return 1
     fi
-    if ! git fetch --quiet origin "$BRANCH" 2>/dev/null; then
+    if ! timeout "$FETCH_TIMEOUT" git fetch --quiet origin "$BRANCH" 2>/dev/null; then
         say "GitHub could not be reached; trying again later"
         return 1
     fi
