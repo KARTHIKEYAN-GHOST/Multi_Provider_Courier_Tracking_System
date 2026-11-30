@@ -215,6 +215,7 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let failed = Finish::Failed {
         reason: "tests did not pass".into(),
+        login_refused: false,
     };
     assert!(repairs::finish(&pool, task.id, &failed).await.unwrap());
     drift(&pool, "DUMMY-B", "0.1.0", 3).await;
@@ -604,41 +605,185 @@ async fn not_found_for_shipments_found_before_opens_a_repair(pool: PgPool) {
     assert_eq!(class, "NOT_FOUND");
 }
 
+fn test_store() -> courier_engine::services::credentials::PgSecretStore {
+    courier_engine::services::credentials::PgSecretStore::new(
+        courier_engine::services::crypto::MasterKey::from_hex(&"5a".repeat(32), 1).unwrap(),
+    )
+}
+
+async fn store_login(pool: &PgPool, password: &str) -> Uuid {
+    courier_engine::services::credentials::set_credential(
+        pool,
+        &test_store(),
+        "dummy",
+        "t",
+        json!({ "password": password }).as_object().unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn refused(pool: &PgPool, credential: Uuid) -> bool {
+    sqlx::query_scalar("SELECT refused_at IS NOT NULL FROM provider_credentials WHERE id = $1")
+        .bind(credential)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_login_refused_after_it_worked_opens_a_repair_but_a_wrong_login_does_not(pool: PgPool) {
+async fn a_refused_login_is_never_a_repair_and_stops_lookups_until_a_new_login(pool: PgPool) {
     // The dummy courier is told to need a login for this test.
     sqlx::query("UPDATE providers SET requires_credential = true WHERE code = 'dummy'")
         .execute(&pool)
         .await
         .unwrap();
-    let store = courier_engine::services::credentials::PgSecretStore::new(
-        courier_engine::services::crypto::MasterKey::from_hex(&"5a".repeat(32), 1).unwrap(),
-    );
-    courier_engine::services::credentials::set_credential(
-        &pool,
-        &store,
-        "dummy",
-        "t",
-        json!({ "password": "pw" }).as_object().unwrap(),
-    )
-    .await
-    .unwrap();
-
-    // Refused from the start: the login is wrong; repairing the adapter would not help.
-    for i in 0..3 {
-        let job = new_job(&pool, &format!("DUMMY-AUTH-{i}")).await;
-        report(&pool, job, "FAILURE", Some("AUTH_INVALID")).await;
-    }
-    assert_eq!(samples(&pool).await, 0);
+    let first = store_login(&pool, "pw").await;
 
     // It worked once ...
     let job = new_job(&pool, "DUMMY-AUTH-OK").await;
     report(&pool, job, "SUCCESS", None).await;
-    // ... and is refused now for three shipments: the site's login has changed.
-    for i in 0..3 {
-        let job = new_job(&pool, &format!("DUMMY-AUTH-LATER-{i}")).await;
-        report(&pool, job, "FAILURE", Some("AUTH_INVALID")).await;
+    // ... and is refused now: a wrong or changed password, not a broken adapter.
+    let job = new_job(&pool, "DUMMY-AUTH-0").await;
+    report(&pool, job, "FAILURE", Some("AUTH_INVALID")).await;
+    assert_eq!(samples(&pool).await, 0);
+    assert!(tasks(&pool).await.is_empty());
+    assert!(refused(&pool, first).await);
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'credential.refused'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
+
+    // The login is not tried again: new lookups and refreshes are refused with a clear answer.
+    let (_, key) = user(&pool, "b@example.com").await;
+    let reply = track(&app(&pool), &key, "DUMMY-AUTH-1").await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(
+        reply.body["error"]["code"], "login_refused",
+        "{:?}",
+        reply.body
+    );
+    // Polling leaves the courier alone too.
+    sqlx::query("UPDATE shipments SET next_poll_at = now() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let jobs_before: i64 = sqlx::query_scalar("SELECT count(*) FROM tracking_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    poll_due(&pool, 100).await.unwrap();
+    let jobs_after: i64 = sqlx::query_scalar("SELECT count(*) FROM tracking_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs_before, jobs_after);
+
+    // A new login replaces the refused one, and lookups go on.
+    let second = store_login(&pool, "pw2").await;
+    assert!(!refused(&pool, second).await);
+    let reply = track(&app(&pool), &key, "DUMMY-AUTH-2").await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_login_stored_after_the_lookup_was_sent_is_not_marked_refused(pool: PgPool) {
+    sqlx::query("UPDATE providers SET requires_credential = true WHERE code = 'dummy'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store_login(&pool, "old").await;
+    let job = new_job(&pool, "DUMMY-AUTH-RACE").await;
+    // The user fixes the password while the lookup with the old one is under way.
+    sqlx::query("UPDATE job_attempts SET dispatched_at = now() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fixed = store_login(&pool, "new").await;
+    report(&pool, job, "FAILURE", Some("AUTH_INVALID")).await;
+    assert!(!refused(&pool, fixed).await);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_adapter_gets_at_most_three_repairs_a_day(pool: PgPool) {
+    // Three repairs today already (each published a new version that broke again).
+    for version in ["0.0.7", "0.0.8", "0.0.9"] {
+        sqlx::query(
+            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status, finished_at)
+             VALUES ($1, 'repair', 'dummy', $2, 'published', now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
-    assert_eq!(samples(&pool).await, 3);
-    assert_eq!(tasks(&pool).await.len(), 1);
+    drift(&pool, "DUMMY-CAP", "0.1.0", 3).await;
+    assert_eq!(samples(&pool).await, 3, "the answers are still kept");
+    assert_eq!(tasks(&pool).await.len(), 3, "but no fourth repair opens");
+
+    // A day later the adapter may be repaired again.
+    sqlx::query("UPDATE repair_tasks SET created_at = now() - interval '25 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    drift(&pool, "DUMMY-CAP-LATER", "0.1.0", 1).await;
+    assert_eq!(tasks(&pool).await.len(), 4);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn not_found_for_old_or_finished_shipments_is_no_fault_of_the_adapter(pool: PgPool) {
+    // Couriers delete shipments that ended or went quiet long ago.
+    for (i, change) in [
+        // Delivered.
+        "UPDATE tracking_events e SET normalized_status = 'DELIVERED' FROM shipments s
+          WHERE s.id = e.shipment_id AND s.tracking_number = $1",
+        // Quiet for 40 days.
+        "UPDATE tracking_events e SET occurred_at = now() - interval '40 days' FROM shipments s
+          WHERE s.id = e.shipment_id AND s.tracking_number = $1",
+        // Returned to the sender.
+        "UPDATE tracking_events e SET normalized_status = 'RETURNED' FROM shipments s
+          WHERE s.id = e.shipment_id AND s.tracking_number = $1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let number = format!("DUMMY-OLD-{i}");
+        let job = new_job(&pool, &number).await;
+        report(&pool, job, "SUCCESS", None).await;
+        sqlx::query(*change)
+            .bind(&number)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The next lookup of the same shipment says "not found".
+        let next = Uuid::now_v7();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tracking_jobs (id, shipment_id, adapter_id, trigger, status, attempt,
+                                        max_attempts, correlation_id, queue_deadline_at)
+             SELECT $1, j.shipment_id, j.adapter_id, j.trigger, 'QUEUED', 1, j.max_attempts, $1,
+                    now() + interval '10 minutes'
+               FROM tracking_jobs j WHERE j.id = $2",
+        )
+        .bind(next)
+        .bind(job)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO job_attempts (id, job_id, attempt, dispatched_at) VALUES ($2, $1, 1, now())",
+        )
+        .bind(next)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        report(&pool, next, "NOT_FOUND", None).await;
+    }
+    assert_eq!(samples(&pool).await, 0);
+    assert!(tasks(&pool).await.is_empty());
 }

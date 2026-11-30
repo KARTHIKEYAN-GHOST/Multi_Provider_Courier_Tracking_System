@@ -25,6 +25,13 @@ pub const FAILURE_THRESHOLD: i64 = 3;
 pub const WINDOW_HOURS: i32 = 24;
 /// After a repair attempt failed, the same adapter is not tried again for this long.
 pub const RETRY_AFTER_HOURS: i32 = 6;
+/// At most this many repair tasks per adapter in 24 hours. A courier that changes its pages
+/// again and again, or answers garbage, must not keep the agent busy for ever; an operator can
+/// still ask for a repair (`admin request-repair`).
+pub const MAX_REPAIRS_PER_DAY: i64 = 3;
+/// "Not found" for a shipment shown before points at a broken adapter only while the shipment
+/// is current: couriers delete old shipments, which is not a fault.
+pub const FOUND_BEFORE_DAYS: i32 = 30;
 /// A claimed task whose service went silent is handed out again after this long.
 pub const CLAIM_TIMEOUT_HOURS: i32 = 2;
 /// Samples kept per adapter, and handed to the repair service with a task.
@@ -38,9 +45,12 @@ const MAX_SAMPLE: usize = 100_000;
 /// task when such answers have piled up for different shipments. Called for accepted results
 /// only. An answer points at a broken adapter when
 ///   - the adapter could not read it (PARSE_ERROR, SCHEMA_DRIFT);
-///   - the login was refused (AUTH_INVALID) although the same login worked since it was
-///     stored: the site's way of logging in probably changed (Phase 12);
-///   - the courier said "not found" for a shipment it showed before (Phase 12).
+///   - the courier said "not found" for a shipment it showed before, that is not finished and
+///     had news in the last `FOUND_BEFORE_DAYS` days (Phase 12).
+///
+/// Never for answers the adapter understood: a refused login (AUTH_INVALID, the user's to fix,
+/// see `credentials::mark_refused`), a wrong one-time code or CAPTCHA (a new challenge), a
+/// block, a rate limit or a server error of the courier.
 pub async fn record_failure(
     conn: &mut PgConnection,
     provider_id: Uuid,
@@ -57,18 +67,6 @@ pub async fn record_failure(
             ) =>
         {
             (class_name(error.class), error.message.clone())
-        }
-        (JobOutcome::Failure, Some(error))
-            if error.class == ErrorClass::AuthInvalid
-                && login_worked_before(&mut *conn, p.job_id).await? =>
-        {
-            (
-                class_name(error.class),
-                format!(
-                    "the login was refused although it worked before: {}",
-                    error.message
-                ),
-            )
         }
         (JobOutcome::NotFound, _) if found_before(&mut *conn, p.job_id).await? => (
             "NOT_FOUND".to_string(),
@@ -121,6 +119,9 @@ pub async fn record_failure(
                        t.status IN ('pending', 'running')
                     OR (t.status = 'published' AND t.adapter_version = $3)
                     OR (t.status = 'failed' AND t.finished_at > now() - make_interval(hours => $6))))
+            AND (SELECT count(*) FROM repair_tasks t
+                  WHERE t.adapter_key = $2 AND t.kind = 'repair'
+                    AND t.created_at > now() - interval '24 hours') < $7
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
@@ -130,6 +131,7 @@ pub async fn record_failure(
     .bind(FAILURE_THRESHOLD)
     .bind(WINDOW_HOURS)
     .bind(RETRY_AFTER_HOURS)
+    .bind(MAX_REPAIRS_PER_DAY)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(task_id) = opened {
@@ -230,9 +232,23 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Finish {
-    Published { commit_sha: String, summary: String },
-    Failed { reason: String },
+    Published {
+        commit_sha: String,
+        summary: String,
+    },
+    Failed {
+        reason: String,
+        /// The agent found that the courier refuses the stored login (Phase 12). The login is
+        /// marked refused; a courier being built waits for a new login instead of spending its
+        /// tries, and storing one starts the build again.
+        #[serde(default)]
+        login_refused: bool,
+    },
 }
+
+/// What a courier whose build stopped on a refused login shows to its users.
+pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; store a new \
+     login for it and the adapter is built again by itself";
 
 /// Closes a running task. Returns false when there is no such running task.
 pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, sqlx::Error> {
@@ -246,13 +262,13 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
             Some(clip(summary, 2000)),
             None,
         ),
-        Finish::Failed { reason } => ("failed", None, None, Some(clip(reason, 2000))),
+        Finish::Failed { reason, .. } => ("failed", None, None, Some(clip(reason, 2000))),
     };
     let mut tx = pool.begin().await?;
-    let adapter_key: Option<String> = sqlx::query_scalar(
+    let task: Option<(String, String)> = sqlx::query_as(
         "UPDATE repair_tasks SET status = $2, commit_sha = $3, summary = $4, failure_reason = $5,
                                  finished_at = now(), updated_at = now()
-          WHERE id = $1 AND status = 'running' RETURNING adapter_key",
+          WHERE id = $1 AND status = 'running' RETURNING adapter_key, kind",
     )
     .bind(id)
     .bind(status)
@@ -261,9 +277,16 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
     .bind(&reason)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(adapter_key) = adapter_key else {
+    let Some((adapter_key, kind)) = task else {
         return Ok(false);
     };
+    if let Finish::Failed {
+        login_refused: true,
+        ..
+    } = outcome
+    {
+        login_refused_by_courier(&mut tx, id, &adapter_key, &kind).await?;
+    }
     audit(
         &mut tx,
         Audit {
@@ -283,39 +306,87 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
     Ok(true)
 }
 
-/// The class as it is written in messages, e.g. `SCHEMA_DRIFT`.
-/// Whether a lookup of this job's courier, with the login this job uses, succeeded after the
-/// login was stored.
-async fn login_worked_before(conn: &mut PgConnection, job_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM tracking_jobs j
-               JOIN shipments s ON s.id = j.shipment_id
-               JOIN provider_credentials c
-                    ON c.provider_id = s.provider_id AND c.revoked_at IS NULL
-                   AND c.organization_id IS NOT DISTINCT FROM
-                       (CASE WHEN s.access_scope LIKE 'org:%' THEN substr(s.access_scope, 5)::uuid END)
-               JOIN shipments s0 ON s0.provider_id = s.provider_id AND s0.access_scope = s.access_scope
-               JOIN tracking_jobs j0 ON j0.shipment_id = s0.id
-              WHERE j.id = $1 AND j0.outcome = 'SUCCESS' AND j0.completed_at > c.created_at)",
+/// The agent reported that the courier refuses the login it was given for task `id`: that
+/// login (the one its `credential.agent_use` audit names) is marked refused, and a courier
+/// being built stops as 'failed' with `waiting_for_login` until a new login is stored
+/// (`credentials::set_credential_for` starts the build again).
+async fn login_refused_by_courier(
+    conn: &mut PgConnection,
+    id: Uuid,
+    adapter_key: &str,
+    kind: &str,
+) -> Result<(), sqlx::Error> {
+    let used: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT l.credential_id, l.provider_id FROM audit_log l
+          WHERE l.action = 'credential.agent_use' AND l.outcome = 'allowed'
+            AND l.details->>'repair_task_id' = $1::text AND l.credential_id IS NOT NULL
+          ORDER BY l.occurred_at DESC LIMIT 1",
     )
-    .bind(job_id)
-    .fetch_one(conn)
-    .await
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((credential_id, provider_id)) = used else {
+        // The agent had no login: nothing to mark. A build without a login it needs is the
+        // case of `blocked_reason`, not of a refused login.
+        tracing::warn!(task_id = %id, "the agent reported a refused login, but it used none");
+        return Ok(());
+    };
+    let marked = sqlx::query(
+        "UPDATE provider_credentials SET refused_at = now(),
+                refused_reason = 'refused while the AI was building or repairing the adapter'
+          WHERE id = $1 AND revoked_at IS NULL AND refused_at IS NULL",
+    )
+    .bind(credential_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if marked > 0 {
+        audit(
+            &mut *conn,
+            Audit {
+                actor_type: "engine",
+                action: "credential.refused",
+                allowed: true,
+                provider_id,
+                credential_id: Some(credential_id),
+                details: Some(json!({ "repair_task_id": id })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+    }
+    if kind == "new_provider" {
+        sqlx::query(
+            "UPDATE providers SET status = 'failed', waiting_for_login = true, build_failure = $2,
+                                  updated_at = now()
+              WHERE code = $1 AND status = 'building'",
+        )
+        .bind(adapter_key)
+        .bind(LOGIN_REFUSED_BUILD_FAILURE)
+        .execute(&mut *conn)
+        .await?;
+    }
+    tracing::warn!(task_id = %id, adapter = %adapter_key, %credential_id,
+        "the courier refused the login the AI was given; waiting for a new login");
+    Ok(())
 }
 
-/// Whether the courier showed this job's shipment before (it has events).
+/// Whether the courier showed this job's shipment before (it has events), and the shipment is
+/// still current: not finished, with news in the last `FOUND_BEFORE_DAYS` days.
 async fn found_before(conn: &mut PgConnection, job_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM tracking_events e JOIN tracking_jobs j ON j.shipment_id = e.shipment_id
-                         WHERE j.id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+                         WHERE j.id = $1 AND s.terminal_at IS NULL
+                           AND s.last_event_at > now() - make_interval(days => $2)
+                           AND EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id))",
     )
     .bind(job_id)
+    .bind(FOUND_BEFORE_DAYS)
     .fetch_one(conn)
     .await
 }
 
+/// The class as it is written in messages, e.g. `SCHEMA_DRIFT`.
 fn class_name(class: ErrorClass) -> String {
     serde_json::to_value(class)
         .ok()

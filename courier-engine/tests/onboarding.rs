@@ -675,3 +675,120 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
     let reply = call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None).await;
     assert_eq!(reply.status, 204);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_stored(pool: PgPool) {
+    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let app = app_with_store(&pool);
+    let mut body = courier("Portal Courier");
+    body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
+    assert_eq!(add(&app, &key, body).await.status, 202);
+    assert_eq!(
+        track(&app, &key, "portalcourier", "PC123456").await.status,
+        201
+    );
+    let task: Uuid = sqlx::query_scalar("SELECT id FROM repair_tasks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
+    let post = |path: String, body: Option<Value>| {
+        let internal = internal.clone();
+        async move { call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), body).await }
+    };
+    assert_eq!(
+        post("/internal/v1/repairs/claim".into(), None).await.status,
+        200
+    );
+    assert_eq!(
+        post(format!("/internal/v1/repairs/{task}/login"), None)
+            .await
+            .status,
+        200
+    );
+
+    // The agent finds that the courier refuses the login.
+    let reply = post(
+        format!("/internal/v1/repairs/{task}/result"),
+        Some(
+            json!({ "status": "failed", "reason": "the courier says the password is wrong",
+                     "login_refused": true }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let (state, waiting, failure): (String, bool, String) = sqlx::query_as(
+        "SELECT status, waiting_for_login, build_failure FROM providers WHERE code = 'portalcourier'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), waiting), ("failed", true));
+    assert!(failure.contains("store a new login"));
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provider_credentials WHERE refused_at IS NOT NULL AND revoked_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refused, 1);
+    // No tries are spent while it waits, and users are told what to do.
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(tasks(&pool, "portalcourier").await.len(), 1);
+    let reply = track(&app, &key, "portalcourier", "PC654321").await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.body["error"]["code"], "login_refused");
+
+    // A new login: the courier is built again, and the AI is told a login exists.
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&key),
+        Some(json!({ "login": { "email": "ops@acme.example.com", "password": "a-new-password" } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert_eq!(status(&pool, "portalcourier").await, "building");
+    let all = tasks(&pool, "portalcourier").await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        (all[1].1.as_str(), &all[1].2["login"]),
+        ("pending", &json!(true))
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_refused_login_is_never_given_to_the_agent(pool: PgPool) {
+    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let mut body = courier("Portal Courier");
+    body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
+    assert_eq!(add(&app_with_store(&pool), &key, body).await.status, 202);
+    sqlx::query("UPDATE provider_credentials SET refused_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
+    let claimed = call(
+        &internal,
+        Method::POST,
+        "/internal/v1/repairs/claim",
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    let task = claimed.body["id"].as_str().unwrap().to_string();
+    let reply = call(
+        &internal,
+        Method::POST,
+        &format!("/internal/v1/repairs/{task}/login"),
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 204);
+}

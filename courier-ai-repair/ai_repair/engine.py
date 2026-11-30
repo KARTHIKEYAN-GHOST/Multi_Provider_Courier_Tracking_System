@@ -102,8 +102,11 @@ class EngineClient:
     def published(self, task_id: str, commit_sha: str, summary: str) -> None:
         self._finish(task_id, {"status": "published", "commit_sha": commit_sha, "summary": summary})
 
-    def failed(self, task_id: str, reason: str) -> None:
-        self._finish(task_id, {"status": "failed", "reason": reason[:2000]})
+    def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
+        body: dict[str, Any] = {"status": "failed", "reason": reason[:2000]}
+        if login_refused:
+            body["login_refused"] = True
+        self._finish(task_id, body)
 
     def _finish(self, task_id: str, body: dict[str, Any]) -> None:
         response = self._post(f"/internal/v1/repairs/{task_id}/result", body)

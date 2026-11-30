@@ -551,9 +551,13 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         }
         AdminCommand::ListCredentials => {
             for c in credentials::list_credentials(pool).await? {
-                let state = match c.revoked_at {
-                    Some(at) => format!("revoked {}", at.format("%Y-%m-%d")),
-                    None => "in use".to_string(),
+                let state = match (c.revoked_at, c.refused_at) {
+                    (Some(at), _) => format!("revoked {}", at.format("%Y-%m-%d")),
+                    (None, Some(at)) => format!(
+                        "REFUSED by the courier {} (store a new login)",
+                        at.format("%Y-%m-%d %H:%M")
+                    ),
+                    (None, None) => "in use".to_string(),
                 };
                 println!(
                     "{}  {:<12} {:<24} key v{}  created {}  {}",

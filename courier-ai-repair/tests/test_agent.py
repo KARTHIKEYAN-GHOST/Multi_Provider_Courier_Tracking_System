@@ -602,3 +602,42 @@ def test_the_agent_is_told_that_a_refused_login_is_auth_invalid() -> None:
     assert "AuthInvalid when the provider refuses the stored login" in prompts._RULES
     assert "never SchemaDrift" in LOGIN_NOTE
     assert "made-up wrong password" in LOGIN_NOTE
+
+
+def test_the_agent_stops_when_the_courier_refuses_the_stored_login(tmp_path: Path) -> None:
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"<p class=error>Wrong password for {EMAIL}</p>")
+
+    tools = login_toolbox(tmp_path, server)
+    # Not before the login was really sent: a guess is not a refusal.
+    with pytest.raises(BadAction, match="not used yet"):
+        run(tools, act("login_refused", evidence="probably wrong"))
+    model = ScriptedModel([
+        act("http", method="post", url="https://api.acme.example/login",
+            form={"email": "{{login.email}}", "password": "{{login.password}}"}),
+        act("login_refused", evidence=f"the page says: Wrong password for {EMAIL}"),
+    ])  # fmt: skip
+    Agent(model, "system", max_steps=5).run("task", tools)
+    assert tools.login_refused == "the page says: Wrong password for {{login.email}}"
+
+
+def test_without_a_login_nothing_can_be_refused(tmp_path: Path) -> None:
+    tools = toolbox(tmp_path, lambda request: httpx.Response(200))
+    with pytest.raises(BadAction, match="no login is stored"):
+        run(tools, act("login_refused", evidence="x"))
+    assert tools.login_refused is None
+
+
+def test_the_agent_is_told_which_pages_are_not_a_broken_adapter() -> None:
+    # A rate limit, a block or a maintenance page reported as SCHEMA_DRIFT would send a working
+    # adapter to be repaired; a wrong one-time code is a new question for the human.
+    from ai_repair import prompts
+    from ai_repair.agent.tools import DESCRIPTION, LOGIN_NOTE
+
+    for rule in ("RateLimited", "Blocked", "ProviderServerError", "AuthExpired",
+                 "The previous answer was not accepted."):  # fmt: skip
+        assert rule in prompts._RULES
+    assert "login_refused" in DESCRIPTION
+    assert "Never use it for a wrong one-time code" in LOGIN_NOTE
+    repair = prompts.repair("demosite", {}, {}, [], {"demo.example"})
+    assert "AUTH_INVALID" not in repair

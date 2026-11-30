@@ -41,6 +41,10 @@ pub struct DispatchTarget {
     /// The credential this lookup uses: the platform's own login (no organization) as read,
     /// or, after [`scoped`], the login of the organization the shipment belongs to.
     pub credential_id: Option<Uuid>,
+    /// The courier refused that login (AUTH_INVALID). Trying it again would only be refused
+    /// again, and repeated failed sign-ins can lock the account, so the provider waits for a
+    /// new login (migration 0024).
+    pub credential_refused: bool,
     /// A repair of the adapter is waiting or under way. Its lookups would fail one by one,
     /// so no new lookup is started until the repair has ended (see `REPAIR_PAUSE_HOURS`).
     pub under_repair: bool,
@@ -55,7 +59,15 @@ impl DispatchTarget {
         if self.requires_credential && self.credential_id.is_none() {
             return Some("no credential is stored for this provider");
         }
+        if self.login_refused() {
+            return Some("the courier refused the stored login; a new one must be stored");
+        }
         None
+    }
+
+    /// Whether the login this lookup would use was refused by the courier.
+    pub fn login_refused(&self) -> bool {
+        self.requires_credential && self.credential_id.is_some() && self.credential_refused
     }
 }
 
@@ -105,14 +117,16 @@ pub async fn scoped(
         .fetch_one(&mut *conn)
         .await?;
     if let Some(organization) = scope_organization(&scope) {
-        target.credential_id = sqlx::query_scalar(
-            "SELECT id FROM provider_credentials
+        let own: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, refused_at IS NOT NULL FROM provider_credentials
               WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL",
         )
         .bind(target.provider_id)
         .bind(organization)
         .fetch_optional(conn)
         .await?;
+        target.credential_id = own.map(|(id, _)| id);
+        target.credential_refused = own.is_some_and(|(_, refused)| refused);
     }
     Ok(target)
 }
@@ -124,6 +138,8 @@ pub struct ProviderState {
     pub status: String,
     pub enabled: bool,
     pub build_failure: Option<String>,
+    /// Its build stopped because the courier refused the stored login (migration 0024).
+    pub waiting_for_login: bool,
 }
 
 pub async fn state_by_code(
@@ -131,7 +147,7 @@ pub async fn state_by_code(
     code: &str,
 ) -> Result<Option<ProviderState>, sqlx::Error> {
     sqlx::query_as::<_, ProviderState>(
-        "SELECT id, status, enabled, build_failure FROM providers WHERE code = $1",
+        "SELECT id, status, enabled, build_failure, waiting_for_login FROM providers WHERE code = $1",
     )
     .bind(code)
     .fetch_optional(conn)
@@ -149,7 +165,7 @@ macro_rules! dispatch_target_select {
         "SELECT p.id AS provider_id, p.code AS provider_code, a.id AS adapter_id, a.key AS adapter_key,
                 p.timeout_ms, p.queue_wait_max_ms, p.max_attempts, p.tracking_method,
                 p.scraping_authorized, p.requires_credential, p.min_dispatch_interval_ms,
-                c.id AS credential_id,
+                c.id AS credential_id, c.refused_at IS NOT NULL AS credential_refused,
                 EXISTS (SELECT 1 FROM repair_tasks t
                         WHERE t.adapter_key = a.key AND t.kind = 'repair'
                           AND t.status IN ('pending', 'running')

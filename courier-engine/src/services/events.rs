@@ -318,6 +318,13 @@ async fn on_result(
     if closed.is_some() {
         super::repairs::record_failure(conn, provider_id, p).await?;
     }
+    // A refused login is the user's to fix, not the adapter's: it is marked, and lookups with
+    // it stop until a new one is stored.
+    if let (true, JobOutcome::Failure, Some(error)) = (closed.is_some(), p.outcome, &p.error)
+        && error.class == ErrorClass::AuthInvalid
+    {
+        super::credentials::mark_refused(conn, p.job_id, p.attempt, &error.message).await?;
+    }
     Ok(Handled::Processed)
 }
 

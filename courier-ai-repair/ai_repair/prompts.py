@@ -42,6 +42,13 @@ value in it cannot be read, AuthInvalid when the provider refuses the stored log
 sign-in form comes back with an error, or the sign-in answers 401/403). A refused login is never \
 SchemaDrift: that would send a working adapter to be repaired when only the password is wrong. \
 Never invent events and never guess a date.
+- Pages that are not about the shipment get their own exception, never SchemaDrift or ParseError \
+(those send the adapter to be repaired): "too many requests" or HTTP 429 -> RateLimited; access \
+denied, a bot or firewall block page -> Blocked; maintenance, "try again later" or an error page \
+of the courier -> ProviderServerError; a signed-in session that ended -> AuthExpired. A one-time \
+code or CAPTCHA page that says the previous answer was wrong is a new question for the human: \
+raise otp_required / captcha_required again with "The previous answer was not accepted." in the \
+prompt, as courier-adapters/adapters/demosite/adapter.py does; never an error and never a guess.
 - raw_status: use adapters.india.status_code(text) unless the adapter already does otherwise.
 - Raise the adapter's `version` (0.1.0 -> 0.1.1) when you change existing code.
 - Test only behaviour you are sure of from the task and the reference code. A wrong test is \
@@ -78,10 +85,9 @@ def repair(
     """``failures``: (fixture file name, error class, error message, scrubbed answer)."""
     parts = [
         f'Task: repair the adapter "{key}". Lookups fail: the adapter can no longer read the '
-        "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), or its login is refused although the same "
-        "login worked before (AUTH_INVALID), or it reports shipments as not found that it found "
-        "before (NOT_FOUND). The provider probably changed its pages, its answers or its way of "
-        "logging in. Change the adapter so that it handles the recorded answers below correctly, "
+        "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), or it reports current shipments as not "
+        "found that it found before (NOT_FOUND). The provider probably changed its pages or its "
+        "answers. Change the adapter so that it handles the recorded answers below correctly, "
         "and keep what it already did right.",
         f"Approved hosts: {', '.join(sorted(hosts)) or '(none)'}",
         "The adapter's files (you may replace these):\n\n" + _files(files),
@@ -108,8 +114,9 @@ def repair(
         )
     parts.append(
         "If a recorded answer is not a tracking answer at all (an error page, a maintenance notice, a "
-        "block page), do not pretend it has events: make the adapter report it with the fitting "
-        "exception, and test that."
+        "block page, a rate limit, a refused login, a one-time code or CAPTCHA page), do not pretend "
+        "it has events: make the adapter report it with the fitting exception from the rules, and "
+        "test that."
     )
     return "\n\n".join(parts)
 

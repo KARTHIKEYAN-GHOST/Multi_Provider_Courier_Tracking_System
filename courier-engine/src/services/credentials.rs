@@ -252,7 +252,9 @@ pub async fn set_credential(
 }
 
 /// Stores a credential for a provider: an organization's own login (`organization` set), or
-/// the platform's. Replaces (revokes) the one of the same owner in use. Returns the new ID.
+/// the platform's. Replaces (revokes) the one of the same owner in use, a refused one too, so
+/// lookups with it go on. A courier whose build waited for a new login is built again.
+/// Returns the new ID.
 pub async fn set_credential_for(
     pool: &PgPool,
     store: &impl SecretStore,
@@ -306,7 +308,12 @@ pub async fn set_credential_for(
         },
     )
     .await?;
+    let resumed = super::onboarding::resume_after_login(&mut tx, provider_id).await?;
     tx.commit().await?;
+    if resumed && let Err(error) = super::onboarding::open_build_tasks(pool).await {
+        // The background loop opens it within a minute anyway.
+        tracing::warn!(%error, "could not open the build task right away");
+    }
     Ok(credential_id)
 }
 
@@ -345,6 +352,58 @@ pub async fn revoke_credential(
     Ok(revoked.is_some())
 }
 
+/// Marks the login a lookup used as refused, after the courier answered AUTH_INVALID: a wrong
+/// or changed password is not a broken adapter, so nothing goes to the AI repair service, and
+/// the login is not tried again (repeated failed sign-ins can lock the account). Lookups that
+/// need it stop with `login_refused` until a new login is stored, which replaces this one.
+///
+/// The login is the one in use for the shipment's scope that already existed when the attempt
+/// was dispatched; one stored after that has not been tried yet and is left alone. Returns the
+/// credential marked, if any (a second AUTH_INVALID for the same login marks nothing).
+pub async fn mark_refused(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    attempt: i32,
+    reason: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let reason: String = reason.chars().take(500).collect();
+    let marked: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE provider_credentials c SET refused_at = now(), refused_reason = $3
+           FROM tracking_jobs j
+           JOIN shipments s ON s.id = j.shipment_id
+           JOIN job_attempts a ON a.job_id = j.id AND a.attempt = $2
+          WHERE j.id = $1 AND c.provider_id = s.provider_id
+            AND c.revoked_at IS NULL AND c.refused_at IS NULL
+            AND c.organization_id IS NOT DISTINCT FROM
+                (CASE WHEN s.access_scope LIKE 'org:%' THEN substr(s.access_scope, 5)::uuid END)
+            AND c.created_at <= a.dispatched_at
+         RETURNING c.id, c.provider_id",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .bind(&reason)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((credential_id, provider_id)) = marked else {
+        return Ok(None);
+    };
+    tracing::warn!(%credential_id, %job_id, "the courier refused the stored login; it waits for a new one");
+    audit(
+        conn,
+        Audit {
+            actor_type: "engine",
+            action: "credential.refused",
+            allowed: true,
+            provider_id: Some(provider_id),
+            credential_id: Some(credential_id),
+            details: Some(json!({ "job_id": job_id, "attempt": attempt })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    Ok(Some(credential_id))
+}
+
 /// The login the AI repair service may use while it builds or repairs an adapter: only for a
 /// task that is running, and audited each time. The service fills it into the agent's
 /// requests and never shows it to the model (Phase 12). The platform's login is preferred,
@@ -362,6 +421,7 @@ pub async fn login_for_repair(
            JOIN providers p ON p.id = COALESCE((SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
                                                (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
            JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
+                                       AND c.refused_at IS NULL
           WHERE t.id = $1 AND t.status = 'running'
           ORDER BY (c.organization_id IS NULL) DESC,
                    (c.organization_id IS NOT DISTINCT FROM p.added_by_organization) DESC,
@@ -400,11 +460,14 @@ pub struct CredentialSummary {
     pub key_version: i32,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The courier refused this login (wrong or changed password).
+    pub refused_at: Option<DateTime<Utc>>,
 }
 
 pub async fn list_credentials(pool: &PgPool) -> Result<Vec<CredentialSummary>, sqlx::Error> {
     sqlx::query_as::<_, CredentialSummary>(
-        "SELECT c.id, p.code AS provider_code, c.label, c.key_version, c.created_at, c.revoked_at
+        "SELECT c.id, p.code AS provider_code, c.label, c.key_version, c.created_at, c.revoked_at,
+                c.refused_at
          FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
          ORDER BY p.code, c.created_at DESC",
     )

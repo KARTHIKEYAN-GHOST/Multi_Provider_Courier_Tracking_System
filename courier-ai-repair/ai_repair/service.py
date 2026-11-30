@@ -48,7 +48,14 @@ _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_su
 
 
 class TaskFailed(Exception):
-    """The task cannot be completed. The text is reported to the Engine and holds no secret."""
+    """The task cannot be completed. The text is reported to the Engine and holds no secret.
+
+    ``login_refused``: the courier refuses the stored login. The Engine then marks the login
+    refused and, for a new courier, waits for a new login instead of trying again."""
+
+    def __init__(self, reason: str, *, login_refused: bool = False) -> None:
+        super().__init__(reason)
+        self.login_refused = login_refused
 
 
 @dataclass(frozen=True)
@@ -184,6 +191,11 @@ class Repairer:
         finally:
             self._used = agent.used
             tools.close()
+        if tools.login_refused is not None:
+            log.warning("login_refused", adapter=key, steps=agent.steps)
+            raise TaskFailed(
+                f"the courier refused the stored login: {tools.login_refused}", login_refused=True
+            )
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
         return summary, [*accepted, *tools.fixtures.values()]
 

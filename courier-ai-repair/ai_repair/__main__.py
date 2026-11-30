@@ -42,7 +42,7 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
         raise
     except TaskFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
-        engine.failed(task.id, str(error))
+        engine.failed(task.id, str(error), login_refused=error.login_refused)
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
         log.error("task_crashed", task=task.id, error=type(error).__name__)

@@ -41,6 +41,11 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     assert all(r.headers["authorization"] == f"Bearer {TOKEN}" for r in seen)
     assert json.loads(seen[1].content) == {"status": "published", "commit_sha": "abc", "summary": "fixed"}
     assert len(json.loads(seen[2].content)["reason"]) == 2000
+    assert "login_refused" not in json.loads(seen[2].content)
+    engine.failed("t1", "the courier refused the stored login", login_refused=True)
+    assert json.loads(seen[3].content) == {
+        "status": "failed", "reason": "the courier refused the stored login", "login_refused": True,
+    }  # fmt: skip
 
 
 def test_no_task_a_refusal_and_an_outage() -> None:
@@ -215,7 +220,7 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
                 id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task_id: str, reason: str) -> None:
+        def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
             self.reported.append((task_id, reason))
 
         def login(self, task_id: str) -> None:
@@ -242,3 +247,32 @@ def test_the_sandbox_also_works_where_the_kernel_refuses_a_new_proc(tmp_path: Pa
     listing = sandbox.run(["/usr/bin/ls", "/proc"], repo=tmp_path, cwd=tmp_path, timeout_s=20)
     assert not listing.ok or listing.output.strip() == ""
     assert sandbox.run(["/usr/bin/true"], repo=tmp_path, cwd=tmp_path, timeout_s=20).ok
+
+
+def test_a_refused_login_is_reported_as_such() -> None:
+    from ai_repair.__main__ import run_once
+    from ai_repair.engine import Task
+    from ai_repair.service import TaskFailed
+
+    class Engine:
+        def __init__(self) -> None:
+            self.reported: list[tuple[str, bool]] = []
+
+        def claim(self) -> Task:
+            return Task(
+                id="t1", kind="new_provider", adapter_key="acme", adapter_version=None, attempts=1, request={}
+            )
+
+        def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
+            self.reported.append((reason, login_refused))
+
+        def login(self, task_id: str) -> dict[str, str]:
+            return {"password": "pw"}
+
+    class Refused:
+        def process(self, task: Task, *, login: object = None) -> None:
+            raise TaskFailed("the courier refused the stored login: wrong password", login_refused=True)
+
+    engine = Engine()
+    run_once(engine, Refused())  # type: ignore[arg-type]
+    assert engine.reported == [("the courier refused the stored login: wrong password", True)]

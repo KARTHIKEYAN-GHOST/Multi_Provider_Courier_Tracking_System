@@ -35,6 +35,8 @@ pub enum DispatchError {
     ShipmentArchived,
     #[error("provider is not available")]
     ProviderUnavailable,
+    #[error("the courier refused the stored login")]
+    LoginRefused,
     #[error("the provider's adapter is being repaired")]
     UnderRepair,
     #[error("the provider's adapter is being built")]
@@ -102,6 +104,9 @@ async fn try_create(
                 tx.commit().await?;
                 Ok(subscribed)
             }
+            Some(p) if p.enabled && p.status == "failed" && p.waiting_for_login => {
+                Err(DispatchError::LoginRefused)
+            }
             Some(p) if p.enabled && p.status == "failed" => Err(DispatchError::AdapterBuildFailed),
             // A disabled courier is not shown to users: as unknown as one that never existed.
             _ => Err(DispatchError::UnknownProvider),
@@ -117,6 +122,7 @@ async fn try_create(
         } else {
             None
         },
+        credential_refused: scope == "public" && target.credential_refused,
         ..target
     };
     let shipment =
@@ -124,7 +130,11 @@ async fn try_create(
     let target = db::providers::scoped(&mut tx, target, shipment.id).await?;
     if let Some(reason) = target.blocked_reason() {
         tracing::warn!(provider = %target.provider_code, reason, "tracking request refused");
-        return Err(DispatchError::ProviderUnavailable);
+        return Err(if target.login_refused() {
+            DispatchError::LoginRefused
+        } else {
+            DispatchError::ProviderUnavailable
+        });
     }
 
     // 2. Subscription: create, or find the caller's existing one.
@@ -244,21 +254,27 @@ pub async fn refresh(
     }
     let Some(target) = db::providers::dispatch_target_by_id(&mut tx, owned.provider_id).await?
     else {
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM providers WHERE id = $1 AND enabled")
-                .bind(owned.provider_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        return Err(match status.as_deref() {
-            Some("building") => DispatchError::AdapterBeingBuilt,
-            Some("failed") => DispatchError::AdapterBuildFailed,
+        let status: Option<(String, bool)> = sqlx::query_as(
+            "SELECT status, waiting_for_login FROM providers WHERE id = $1 AND enabled",
+        )
+        .bind(owned.provider_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        return Err(match status.as_ref().map(|(s, w)| (s.as_str(), *w)) {
+            Some(("failed", true)) => DispatchError::LoginRefused,
+            Some(("building", _)) => DispatchError::AdapterBeingBuilt,
+            Some(("failed", _)) => DispatchError::AdapterBuildFailed,
             _ => DispatchError::ProviderUnavailable,
         });
     };
     let target = db::providers::scoped(&mut tx, target, owned.shipment_id).await?;
     if let Some(reason) = target.blocked_reason() {
         tracing::warn!(provider = %target.provider_code, reason, "refresh refused");
-        return Err(DispatchError::ProviderUnavailable);
+        return Err(if target.login_refused() {
+            DispatchError::LoginRefused
+        } else {
+            DispatchError::ProviderUnavailable
+        });
     }
     if target.under_repair {
         return Err(DispatchError::UnderRepair);

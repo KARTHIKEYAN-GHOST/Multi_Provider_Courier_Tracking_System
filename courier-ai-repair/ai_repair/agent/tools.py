@@ -53,7 +53,10 @@ list_files   {}                                   the adapter's files and fixtur
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
-finish       {"summary": "<one sentence>"}        hand the work in; it is accepted only if the checks pass"""
+finish       {"summary": "<one sentence>"}        hand the work in; it is accepted only if the checks pass
+login_refused {"evidence": "<what the courier said>"}
+                                                  stop: the courier refuses the stored login itself (only
+                                                  after signing in with it; see the login note)"""
 
 LOGIN_NOTE = """\
 A login for this courier is stored, and you may use it to log in while you work: write
@@ -63,7 +66,12 @@ in when the request is sent, and shown as the placeholder in everything you read
 adapter's code, read the login with `secret = await ctx.credentials()` (secret["<field>"]); in
 tests and fixtures use made-up values. Also sign in once with a made-up wrong password, to see
 what a refused login looks like: the adapter raises AuthInvalid for it (never SchemaDrift), and a
-test checks that."""
+test checks that.
+If the courier refuses the stored login itself (its sign-in says the email or password is wrong,
+or the account is locked or disabled), the adapter cannot be built or checked with it: use
+login_refused with the courier's words, and stop. The user is then asked for a new login, and
+the work starts again by itself. Never use it for a wrong one-time code or CAPTCHA, a slow or
+broken page, or a login you only typed wrong yourself (check the placeholders first)."""
 
 
 class Files(Protocol):
@@ -101,6 +109,10 @@ class Toolbox:
         #: Fixtures saved by the agent: file name -> path. They are part of the work.
         self.fixtures: dict[str, str] = {}
         self.summary = ""
+        #: Set when the agent reports that the courier refuses the stored login.
+        self.login_refused: str | None = None
+        #: Whether a request was sent with the stored login filled in.
+        self._login_sent = False
 
     def close(self) -> None:
         self._http.close()
@@ -122,6 +134,8 @@ class Toolbox:
             raise BadAction(self.hide(str(error))) from None
         if action.name == "finish":
             return result, result == ""
+        if action.name == "login_refused" and self.login_refused is not None:
+            return "", True
         return self.hide(result), False
 
     # ------------------------------------------------------------------ the login
@@ -161,6 +175,7 @@ class Toolbox:
             if name not in self._login:
                 known = ", ".join(self.login_fields) or "none: no login is stored for this courier"
                 raise BadAction(f"there is no login field {name!r} (fields: {known})")
+            self._login_sent = True
             return self._login[name]
 
         return _PLACEHOLDER.sub(value, text)
@@ -328,6 +343,20 @@ class Toolbox:
     def _do_run_checks(self, action: Action) -> str:
         problem = self._verify(sorted(self.fixtures))
         return "All checks passed. Use finish to hand the work in." if problem is None else problem
+
+    def _do_login_refused(self, action: Action) -> str:
+        """The courier refuses the stored login: the work stops and the user is asked for a new
+        one. Accepted only when there is a login and it was really sent to the courier."""
+        if not self._login:
+            raise BadAction("no login is stored for this courier, so it cannot have been refused")
+        if not self._login_sent:
+            raise BadAction(
+                "the stored login was not used yet: sign in with the {{login.<field>}} placeholders "
+                "first, and use login_refused only if the courier refuses it"
+            )
+        evidence = action.text("evidence", default="", limit=500)
+        self.login_refused = self.hide(" ".join(evidence.split()))[:300] or "no details given"
+        return ""
 
     def _do_finish(self, action: Action) -> str:
         summary = action.text("summary", default="no summary given", limit=1000)

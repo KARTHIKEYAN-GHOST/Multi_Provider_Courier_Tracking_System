@@ -347,9 +347,11 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                 EXISTS (SELECT 1 FROM repair_tasks t
                          WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                            AND t.status = 'failed'
+                           AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
                            AND t.finished_at > now() - make_interval(mins => $1)) AS waiting,
                 EXISTS (SELECT 1 FROM provider_credentials c
-                         WHERE c.provider_id = p.id AND c.revoked_at IS NULL) AS login
+                         WHERE c.provider_id = p.id AND c.revoked_at IS NULL
+                           AND c.refused_at IS NULL) AS login
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
@@ -440,7 +442,7 @@ pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE providers SET status = 'building', build_failure = NULL, build_started_at = now(),
-                              updated_at = now()
+                              waiting_for_login = false, updated_at = now()
           WHERE code = $1 AND status = 'failed' RETURNING id",
     )
     .bind(code)
@@ -453,6 +455,31 @@ pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
     tx.commit().await?;
     open_build_tasks(pool).await?;
     Ok(true)
+}
+
+/// A courier whose build stopped because the courier refused its login is built again once a
+/// new login is stored: back to 'building' with a fresh round of tries. Returns whether it was
+/// waiting. The caller opens the build task after its transaction commits
+/// (`open_build_tasks`).
+pub(crate) async fn resume_after_login(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let resumed = sqlx::query(
+        "UPDATE providers SET status = 'building', waiting_for_login = false, build_failure = NULL,
+                              build_started_at = now(), updated_at = now()
+          WHERE id = $1 AND waiting_for_login AND status = 'failed'",
+    )
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if resumed {
+        requeue_waiting(conn, provider_id).await?;
+        tracing::info!(%provider_id, "a new login was stored; the adapter is built again");
+    }
+    Ok(resumed)
 }
 
 /// Shipments with a subscriber whose lookup never started are looked at again soon.
