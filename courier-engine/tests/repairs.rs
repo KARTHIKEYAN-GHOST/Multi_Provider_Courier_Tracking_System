@@ -259,7 +259,7 @@ async fn an_operator_can_ask_for_an_adapter_for_a_new_provider(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_request_that_could_harm_the_generated_files_is_refused(pool: PgPool) {
     let bad: Vec<Change> = vec![
-        Box::new(|s| s.code = "dhl".into()),
+        Box::new(|s| s.code = "dummy".into()),
         Box::new(|s| s.code = "Blue-Dart".into()),
         Box::new(|s| s.code = "../etc".into()),
         Box::new(|s| s.name = "Blue'); DROP TABLE providers; --".into()),

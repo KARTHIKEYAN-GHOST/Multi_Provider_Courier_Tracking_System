@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_repair import guard
 from ai_repair.config import Settings
 from ai_repair.engine import Sample, Task
 from ai_repair.guard import ADAPTERS, TESTS
@@ -18,18 +19,19 @@ from ai_repair.workspace import _NETWORK_TROUBLE, Workspace
 
 from .conftest import ROOT, git
 
-LR = "LR99887"
+LR = "DEMO-LR99887"
 PAGE = (
-    "<html><body><div class='msg'>Sorry, the consignment LR99887 is not in our records. "
+    "<html><body><div class='msg'>Sorry, the consignment DEMO-LR99887 is not in our records. "
     "Call 9443012345 or mail help@sbtl.co.in</div></body></html>"
 )
 SAMPLE_ID = "0193a000-0000-7000-8000-00aabbccddee"
 FIXTURE = "unreadable_00aabbccddee.html"
-ADAPTER = f"{ADAPTERS}/balaji/adapter.py"
-TEST = f"{TESTS}/test_balaji_adapter.py"
+ADAPTER = f"{ADAPTERS}/demosite/adapter.py"
+#: The file of tests added by repairs (the adapter's own test file stays as it is).
+TEST = f"{TESTS}/test_demosite_repairs.py"
 
 TEST_FILE = """\
-\"\"\"Balaji adapter: the page that says the consignment is unknown.\"\"\"
+\"\"\"Demo-site adapter: the page that says the consignment is unknown.\"\"\"
 
 from __future__ import annotations
 
@@ -38,32 +40,49 @@ from pathlib import Path
 import httpx
 import pytest
 
-from adapters.balaji import BalajiAdapter
+from adapters.demosite import DemoSiteAdapter
 from courier_adapter_sdk import SchemaDrift, ShipmentNotFound
 
 from .adapter_support import run_track
 
-PAGE = (Path(__file__).parent / "fixtures" / "balaji" / "FIXTURE").read_text()
+PAGE = (Path(__file__).parent / "fixtures" / "demosite" / "FIXTURE").read_text()
 
 
-def site(body: str) -> BalajiAdapter:
-    return BalajiAdapter(transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)))
+def site(body: str) -> DemoSiteAdapter:
+    return DemoSiteAdapter(transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)))
 
 
 async def test_the_recorded_page_means_the_consignment_is_unknown() -> None:
     with pytest.raises(EXPECTED):
-        await run_track(site(PAGE), "LR12345")
+        await run_track(site(PAGE), "DEMO-12345")
 
 
 async def test_a_page_without_history_is_still_schema_drift() -> None:
     with pytest.raises(SchemaDrift):
-        await run_track(site("<html><body><p>Welcome</p></body></html>"), "LR12345")
+        await run_track(site("<html><body><p>Welcome</p></body></html>"), "DEMO-12345")
 
 
-async def test_a_number_that_is_no_lr_number_is_not_asked() -> None:
+async def test_the_sites_own_not_found_page_still_means_not_found() -> None:
     with pytest.raises(ShipmentNotFound):
-        await run_track(site("<html></html>"), "!!")
+        await run_track(site("<html><body><p class='not-found'>No shipment</p></body></html>"), "DEMO-12345")
 """.replace("FIXTURE", FIXTURE)
+
+
+@pytest.fixture
+def source(source: Path) -> Path:
+    """The repository without the tests of earlier demo-site repairs, if the AI made any:
+    the scripted repair here writes that file from scratch."""
+    if (source / TEST).exists():
+        git(source, "rm", "--quiet", TEST)
+        git(source, "commit", "--quiet", "-m", "without earlier repair tests")
+    return source
+
+
+def versions(source: Path) -> tuple[str, str]:
+    """The adapter's version now (the AI may have raised it) and the one a repair gives it."""
+    current = guard.adapter_version((source / ADAPTER).read_text()) or ""
+    major, minor, patch = (int(part) for part in current.split("."))
+    return current, f"{major}.{minor}.{patch + 1}"
 
 
 class ScriptedModel:
@@ -97,19 +116,25 @@ def finish(summary: str = "reads the new page") -> str:
 
 def repaired_adapter(source: Path) -> str:
     code = (source / ADAPTER).read_text()
-    fixed = code.replace('version: ClassVar[str] = "0.1.0"', 'version: ClassVar[str] = "0.1.1"').replace(
-        "        events = history_events(html)\n",
-        '        if "is not in our records" in html:\n            raise ShipmentNotFound\n'
-        "        events = history_events(html)\n",
+    current, bumped = versions(source)
+    fixed = (
+        code.replace(f'version: ClassVar[str] = "{current}"', f'version: ClassVar[str] = "{bumped}"')
+        .replace(
+            "        events = parse_tracking_page(html)\n",
+            '        if "is not in our records" in html:\n            raise ShipmentNotFound\n'
+            "        events = parse_tracking_page(html)\n",
+        )
+        .replace("    SchemaDrift,\n", "    SchemaDrift,\n    ShipmentNotFound,\n", 1)
     )
-    assert fixed.count("0.1.1") == 1
+    assert f'"{bumped}"' in fixed
     assert "not in our records" in fixed
+    assert "    ShipmentNotFound,\n" in fixed
     return fixed
 
 
 def repair_task() -> Task:
-    sample = Sample(SAMPLE_ID, "0.1.0", "SCHEMA_DRIFT", f"no history table for {LR}", LR, "text/html", PAGE)
-    return Task("task-1", "repair", "balaji", "0.1.0", 1, {}, [sample])
+    sample = Sample(SAMPLE_ID, "0.2.0", "SCHEMA_DRIFT", f"no history table for {LR}", LR, "text/html", PAGE)
+    return Task("task-1", "repair", "demosite", "0.2.0", 1, {}, [sample])
 
 
 def head(remote: Path) -> str:
@@ -124,7 +149,7 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
         TEST_FILE.replace("EXPECTED", "ShipmentNotFound"),
         TEST_FILE.replace("EXPECTED", "SchemaDrift"),
     )
-    fixture = f"{TESTS}/fixtures/balaji/{FIXTURE}"
+    fixture = f"{TESTS}/fixtures/demosite/{FIXTURE}"
     model = ScriptedModel(
         [
             # breaks a rule: refused before anything is run
@@ -145,11 +170,11 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
     assert head(remote) == done.commit_sha != before
     assert git(remote, "rev-parse", "main~1") == before, "one commit on top, nothing rewritten"
     assert git(remote, "show", "--name-only", "--format=", "main").splitlines() == [ADAPTER, fixture, TEST]
-    assert 'version: ClassVar[str] = "0.1.1"' in git(remote, "show", f"main:{ADAPTER}")
+    bumped = versions(source)[1]
+    assert f'version: ClassVar[str] = "{bumped}"' in git(remote, "show", f"main:{ADAPTER}")
     message = git(remote, "log", "-1", "--format=%an <%ae>%n%B", "main")
-    assert message.startswith(
-        "courier-ai-repair <courier-ai-repair@users.noreply.github.com>\nAI repair: balaji adapter 0.1.1"
-    )
+    author = "courier-ai-repair <courier-ai-repair@users.noreply.github.com>"
+    assert message.startswith(f"{author}\nAI repair: demosite adapter {bumped}")
     assert "without human review" in message
     assert "Repair-Task: task-1" in message
 
@@ -235,7 +260,7 @@ def test_the_sandbox_holds() -> None:
     assert not Path("/var").exists()
     assert not Path("/root").exists()
     assert "ghp_secret" not in Path("/proc/self/environ").read_text()
-    assert os.environ.get("BALAJI_TOKEN") is None
+    assert os.environ.get("DEMOSITE_TOKEN") is None
     assert not Path("/sys/class/net").exists()
     with pytest.raises(OSError, match="Read-only file system"):
         Path(__file__).with_name("written_by_a_test.txt").write_text("x")
@@ -270,9 +295,9 @@ def test_tasks_that_make_no_sense_fail_before_the_model_is_asked(remote: Path, s
     for task, reason in [
         (Task("t", "repair", "../etc", None, 1, {}, sample), "not valid"),
         (Task("t", "repair", "nosuch", None, 1, {}, sample), "no adapter"),
-        (Task("t", "repair", "balaji", None, 1, {}, []), "without an answer"),
-        (Task("t", "delete_everything", "balaji", None, 1, {}, sample), "unknown kind"),
-        (Task("t", "new_provider", "dhl", None, 1, {"code": "dhl", "name": "x", "method": "api",
+        (Task("t", "repair", "demosite", None, 1, {}, []), "without an answer"),
+        (Task("t", "delete_everything", "demosite", None, 1, {}, sample), "unknown kind"),
+        (Task("t", "new_provider", "dummy", None, 1, {"code": "dummy", "name": "x", "method": "api",
                                                      "hosts": ["a.example"]}, []), "already exists"),
         (Task("t", "new_provider", "fastship", None, 1, {"code": "other", "name": "x", "method": "api",
                                                           "hosts": ["a.example"]}, []), "does not match"),
@@ -443,7 +468,7 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     )
     asked = model.asked[0][0]["content"]
     assert "Approved hosts (the only ones the adapter may contact): api.fastship.example" in asked
-    assert "adapters/delhivery/adapter.py" in asked, "an existing adapter is shown as the pattern to follow"
+    assert "adapters/demosite/adapter.py" in asked, "an existing adapter is shown as the pattern to follow"
 
 
 # ----------------------------------------------------------------- the branch moves meanwhile

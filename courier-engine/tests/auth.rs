@@ -53,7 +53,7 @@ async fn a_valid_key_is_accepted(pool: PgPool) {
         .collect();
     // Every enabled provider, in alphabetical order. (The list grows when adapters are added.)
     assert!(codes.is_sorted(), "{codes:?}");
-    for expected in ["demosite", "dhl", "dummy"] {
+    for expected in ["demosite", "dummy"] {
         assert!(
             codes.contains(&expected),
             "{expected} missing from {codes:?}"

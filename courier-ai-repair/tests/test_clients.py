@@ -18,7 +18,7 @@ API_KEY = "sk-or-v1-not-a-real-key"
 def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> None:
     seen: list[httpx.Request] = []
     task = {
-        "id": "t1", "kind": "repair", "adapter_key": "balaji", "adapter_version": "0.1.0", "attempts": 1,
+        "id": "t1", "kind": "repair", "adapter_key": "demosite", "adapter_version": "0.1.0", "attempts": 1,
         "request": {},
         "samples": [{"id": "s1", "adapter_version": "0.1.0", "error_class": "SCHEMA_DRIFT",
                      "error_message": "no table", "tracking_number": "LR1", "content_type": "text/html",
@@ -32,7 +32,7 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     engine = EngineClient("http://engine.internal:8081/", TOKEN, transport=httpx.MockTransport(handler))
     claimed = engine.claim()
     assert claimed is not None
-    assert (claimed.adapter_key, claimed.samples[0].body) == ("balaji", "<html/>")
+    assert (claimed.adapter_key, claimed.samples[0].body) == ("demosite", "<html/>")
     engine.published("t1", "abc", "fixed")
     engine.failed("t1", "x" * 5000)
     assert [r.url.path for r in seen] == [

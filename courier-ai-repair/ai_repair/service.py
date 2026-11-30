@@ -38,8 +38,10 @@ from .workspace import GitError, PushRejected, Workspace
 
 log = structlog.get_logger()
 
-#: Shown to the model when it writes a new adapter: one of each kind, plus the shared helpers.
-_REFERENCE = {"api": "delhivery", "scrape": "balaji"}
+#: Shown to the model when it writes a new adapter, with the shared helpers: the demo-site
+#: adapter, the one shipped adapter that calls a courier (HTTP, evidence, parser, tests). The
+#: rules in prompts.py say what differs for an API or a login.
+_REFERENCE = "demosite"
 #: How often the work is replayed on top of a branch that moved meanwhile, then pushed again.
 _PUSH_TRIES = 3
 _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_support.py")
@@ -242,8 +244,7 @@ class Repairer:
             ws.write(path, text)
             fixture_paths, fixture_names = [path], [Path(path).name]
             sample = (Path(path).name, prompts.as_text(text))
-        reference_key = _REFERENCE[spec.method]
-        reference = {**_adapter_files(ws, reference_key)}
+        reference = {**_adapter_files(ws, _REFERENCE)}
         for path in _SHARED:
             reference[path] = ws.read(path) or ""
         message = prompts.new_provider(

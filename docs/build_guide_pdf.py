@@ -46,8 +46,8 @@ def M(name, need, how):  # one method
 # ---------------------------------------------------------------- cover
 S += [Spacer(1, 60 * mm), Paragraph("Courier Tracking System", title), Spacer(1, 6),
       Paragraph("Project guide: what has been built, how it works, and why", sub), Spacer(1, 14),
-      Paragraph("Covers Phases 1 to 8: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>dummy, DHL and demo-site adapters, credentials, polling, retention,<br/>the OTP / CAPTCHA workflow, the human interface, tests and containers", sub),
-      Spacer(1, 30 * mm), Paragraph("State of the repository after Phase 8, 25 November 2026", sub)]
+      Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the human interface, the AI repair service and its agent, tests and containers", sub),
+      Spacer(1, 30 * mm), Paragraph("State of the repository on 30 November 2026", sub)]
 
 # ---------------------------------------------------------------- 1
 H1("1. What this project is")
@@ -404,6 +404,7 @@ T(["Setting", "Meaning"], [
 
 # ---------------------------------------------------------------- 11
 H1("11. Phase 6: credentials, real adapters, rate limiting")
+P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 20). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
 P("Phase 6 lets the system talk to real couriers. That needs three things the dummy courier never did: secrets (API keys), "
   "politeness towards the courier (rate limits) and permission (for scraping). Full details are in docs/phase-6.md.")
 H2("How a secret travels")
@@ -560,6 +561,7 @@ B("job.resume is delivered to the adapter's normal jobs queue instead of a separ
 
 # ---------------------------------------------------------------- 14
 H1("14. Indian couriers")
+P("<b>Since removed:</b> these adapters were removed on 2026-11-30 (migration 0021). The shared helpers adapters/india.py and adapters/tables.py stay: every adapter the AI writes uses them. This chapter is the record of how the adapters were built.")
 P("Between Phase 8 and Phase 9 five adapters were added; SkyKing was removed again in Phase 11, so four remain. Each was written from what the courier publishes or from what its public tracking page does. "
   "No consignment was looked up on any courier's system, so none has been tried against the real service. Full details are in docs/indian-couriers.md.")
 T(["Courier", "How it is tracked", "Needs before use"], [
@@ -795,8 +797,7 @@ B("1025 automated tests pass: 99 contract, 210 Engine, 466 adapter, 31 human-int
 H2("Not yet verified")
 B("The Docker images and the full container stack (make up, make smoke) had not been built at the time of writing; the Compose file itself validates.",
   "The GitHub Actions workflow has been written but never run.",
-  "The DHL adapter has never called the real DHL API; no real website has been scraped (that needs the site owner's permission).",
-  "The AI repair service has written one adapter (The Professional Couriers) with a free model and pushed it to GitHub; that adapter has never read a real result page.",
+  "No real courier's website or API has been used by an adapter; that needs the owner's permission and, for an API, an account.",
   "The agent has completed real tasks with Claude only against the demo courier website (chapter 19); no real courier website has been built or repaired by it yet.",
   "The Redis and human-interface containers have not been started by the author either; the tests used a Redis on the development machine and the human interface as a local process.",
   "The courier's login through placeholders has been used live only with the demo site's Demo Secure courier.",
@@ -818,6 +819,7 @@ T(["Phase", "Deliverable"], [
   ["10 (done)", "The agent: browser, HTTP client and code environment for the AI, with any model; staff answer CAPTCHAs and one-time codes; a courier is paused during its repair; container for the agent"],
   ["11 (done)", "Organizations with two roles (organization user, admin); test data straight into the database; Claude in the agent (setup token or API key); SkyKing removed"],
   ["12 (done)", "Anyone adds a courier; the AI builds its adapter by itself, may log in with the stored login through placeholders; requests wait; automatic deploy; per-organization logins; more repair triggers"],
+  ["Clean-up (done)", "Only the test couriers ship (dummy, demo site); the hand-written courier adapters removed (migration 0021); the AI builds any courier's adapter when it is needed"],
   ["13", "Metrics, circuit breaker, dead-letter tooling, chaos tests"],
   ["14", "Production images and deployment documentation"]], [16, 150])
 H2("Glossary")

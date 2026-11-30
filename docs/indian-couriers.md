@@ -1,5 +1,7 @@
 # Indian couriers: Delhivery, Safexpress, ABT, Balaji Roadlines
 
+> **Since removed:** these adapters were removed on 2026-11-30 (migration 0021). Only the test couriers (dummy, demo site) ship now; a courier is added before it has an adapter and the AI repair service writes it (docs/phase-12.md). This page is kept as the record of how they were built; the shared helpers `adapters/india.py` and `adapters/tables.py` stay, and every adapter the AI writes uses them.
+
 > **Changed in Phase 11.** The SkyKing adapter was removed (code, tests, queues, worker and,
 > with migration `0019_remove_skyking.sql`, its database rows). Four of the original five remain.
 

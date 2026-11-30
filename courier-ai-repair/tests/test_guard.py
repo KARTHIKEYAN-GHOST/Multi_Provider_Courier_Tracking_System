@@ -78,10 +78,10 @@ def test_a_proposal_that_keeps_the_rules_is_accepted() -> None:
     "path",
     [
         "courier-engine/src/main.rs",
-        "courier-adapters/adapters/dhl/adapter.py",
+        "courier-adapters/adapters/demosite/adapter.py",
         "courier-adapters/adapters/india.py",
         "courier-adapters/courier_adapter_sdk/worker.py",
-        "courier-adapters/adapters/acme/../dhl/adapter.py",
+        "courier-adapters/adapters/acme/../demosite/adapter.py",
         "courier-adapters/adapters/acme/sub/x.py",
         "courier-adapters/adapters/acme/run.sh",
         "courier-adapters/tests/conftest.py",
@@ -110,9 +110,9 @@ def test_only_the_adapters_own_files_may_be_written(path: str) -> None:
         "import pathlib",
         "import ctypes",
         "import pickle",
-        "import adapters.dhl",
+        "import adapters.demosite",
         "from adapters.indiax import y",
-        "from ..dhl import DhlAdapter",
+        "from ..demosite import DemoSiteAdapter",
         "from ...courier_adapter_sdk import worker",
         "import courier_adapter_sdk.worker",
         "from courier_adapter_sdk.sessions import x",
@@ -160,7 +160,7 @@ def test_adapter_code_that_reaches_beyond_its_job_is_rejected(line: str) -> None
         "U = 'https://collector.evil.net/collect'",
         "from .conftest import x",
         "from tests.conftest import x",
-        "import adapters.dhl",
+        "import adapters.demosite",
     ],
 )
 def test_test_code_is_held_to_the_same_rules(line: str) -> None:
@@ -174,7 +174,7 @@ def test_the_whole_proposal_must_hang_together() -> None:
     with pytest.raises(Rejected, match="keep_evidence"):
         check(adapter=GOOD_ADAPTER.replace("ctx.keep_evidence(response)", "pass"))
     with pytest.raises(Rejected, match='key = "acme"'):
-        check(adapter=GOOD_ADAPTER.replace('= "acme"', '= "dhl"'))
+        check(adapter=GOOD_ADAPTER.replace('= "acme"', '= "demosite"'))
     with pytest.raises(Rejected, match=r"fewer tests than before|existing tests were removed"):
         check(test=GOOD_TEST.replace("async def test_two() -> None: ...", ""))
     with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):

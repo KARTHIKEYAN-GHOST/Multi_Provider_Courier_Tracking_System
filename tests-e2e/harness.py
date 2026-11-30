@@ -49,7 +49,7 @@ PROVIDER_DEFAULTS = {
     "poll_max_interval_ms": 0,  # before poll_interval_ms: the maximum may not be below it
     "poll_interval_ms": 0,  # no automatic re-polling unless a test asks for it
 }
-PROVIDERS = ("dummy", "dhl", "demosite")
+PROVIDERS = ("dummy", "demosite")
 TERMINAL = ("COMPLETED", "FAILED")
 
 
@@ -258,8 +258,6 @@ class Stack:
                 WORKER_SESSION_STORE_URL=self.redis_url or "",
                 WORKER_SESSION_KEY=secrets.token_hex(32),
             ),
-            # The DHL adapter is pointed at the test's fake DHL API; its token is set per test.
-            "dhl": worker("dhl", WORKER_ENGINE_INTERNAL_URL=self.internal_url),
         }
         self.worker = self.workers["dummy"]
         self.site = Supervised(

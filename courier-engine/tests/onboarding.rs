@@ -479,12 +479,12 @@ async fn status_or_none(pool: &PgPool, code: &str) -> Option<String> {
         .unwrap()
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
     let platform = credentials::set_credential(
         &pool,
         &store(),
-        "dhl",
+        "keyed",
         "platform",
         json!({ "api_key": "platform-key" }).as_object().unwrap(),
     )
@@ -498,7 +498,7 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
     let reply = call(
         &app,
         Method::PUT,
-        "/v1/providers/dhl/login",
+        "/v1/providers/keyed/login",
         Some(&acme_key),
         Some(json!({ "login": { "api_key": PASSWORD } })),
     )
@@ -507,11 +507,11 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
 
     // The same number for both: two lookups, one with each login.
     assert_eq!(
-        track(&app, &acme_key, "dhl", "1234567890").await.status,
+        track(&app, &acme_key, "keyed", "1234567890").await.status,
         201
     );
     assert_eq!(
-        track(&app, &globex_key, "dhl", "1234567890").await.status,
+        track(&app, &globex_key, "keyed", "1234567890").await.status,
         201
     );
     assert_eq!(count(&pool, "shipments").await, 2);
@@ -541,7 +541,7 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
     );
 
     // The worker gets Acme's login for Acme's job only.
-    let token = worker_tokens::issue(&pool, "dhl", Some("t"))
+    let token = worker_tokens::issue(&pool, "keyed", Some("t"))
         .await
         .unwrap()
         .unwrap();
@@ -590,22 +590,22 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
     assert!(!list.body.to_string().contains(PASSWORD));
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn without_a_login_of_its_own_an_organization_uses_the_platforms(pool: PgPool) {
     let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
-    // DHL needs a login and nobody has stored one: refused as before.
-    assert_eq!(track(&app, &key, "dhl", "1234567890").await.status, 409);
+    // The keyed courier needs a login and nobody has stored one: refused as before.
+    assert_eq!(track(&app, &key, "keyed", "1234567890").await.status, 409);
     credentials::set_credential(
         &pool,
         &store(),
-        "dhl",
+        "keyed",
         "platform",
         json!({ "api_key": "platform-key" }).as_object().unwrap(),
     )
     .await
     .unwrap();
-    assert_eq!(track(&app, &key, "dhl", "1234567890").await.status, 201);
+    assert_eq!(track(&app, &key, "keyed", "1234567890").await.status, 201);
     let scope: String = sqlx::query_scalar("SELECT access_scope FROM shipments")
         .fetch_one(&pool)
         .await
@@ -617,7 +617,7 @@ async fn without_a_login_of_its_own_an_organization_uses_the_platforms(pool: PgP
 
 const REPAIR_TOKEN: &str = "repair-token-0123456789-0123456789-abcdef";
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool) {
     let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
     let mut body = courier("Portal Courier");
@@ -660,7 +660,7 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
     assert!(!audited.2.contains(PASSWORD));
 
     // A worker token or a user key gets nothing; neither does anyone after the task ended.
-    let worker = worker_tokens::issue(&pool, "dhl", Some("t"))
+    let worker = worker_tokens::issue(&pool, "keyed", Some("t"))
         .await
         .unwrap()
         .unwrap();

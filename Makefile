@@ -8,7 +8,7 @@ SHELL := /bin/bash
 DOCKER  ?= docker
 COMPOSE := $(DOCKER) compose --env-file .env -f infrastructure/docker-compose.yml -p courier
 
-.PHONY: check-ai check-ai-push help env setup compose-config up-deps verify-deps down destroy ps logs migrate run-engine update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-dhl up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-tokens deploy
+.PHONY: check-ai check-ai-push help env setup compose-config up-deps verify-deps down destroy ps logs migrate run-engine update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-tokens deploy
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -35,9 +35,6 @@ verify-deps: env ## Check databases, RabbitMQ vhost, users and permissions
 up: env ## Build and start the stack: PostgreSQL, RabbitMQ, Redis, Engine, dummy + demo-site workers, demo courier website, human interface
 	$(COMPOSE) up -d --build --wait
 
-up-dhl: env ## Additionally start the DHL worker (needs CREDENTIAL_MASTER_KEY and DHL_WORKER_TOKEN in .env; see docs/phase-6.md)
-	$(COMPOSE) --profile dhl up -d --build --wait
-
 up-ai: env ## Additionally start the AI repair service with its agent in a container (see docs/phase-10.md)
 	$(COMPOSE) --profile ai up -d --build --wait
 
@@ -49,7 +46,7 @@ check-ai: ## Check the running AI repair container without any model: sandbox an
 check-ai-push: ## Like check-ai, and also PUSHES one small test file to GitHub the way a finished repair does
 	$(MAKE) check-ai SELFCHECK_FLAGS=--push
 
-up-couriers: env ## Additionally start the workers for Delhivery, Safexpress, ABT, Balaji and The Professional Couriers (see docs/indian-couriers.md)
+up-couriers: env ## Additionally start the workers of the adapters the AI repair service wrote (Compose profile "couriers")
 	$(COMPOSE) --profile couriers up -d --build --wait
 
 master-key: ## Print a new random master key for CREDENTIAL_MASTER_KEY (shown once; nothing is stored)

@@ -156,7 +156,7 @@ The agent is told the field names, never the values:
 - The login never enters the sandbox, Git, the task, the logs or the model.
 
 The adapter the AI writes reads the login at run time with `await ctx.credentials()`, as
-the DHL adapter does with its key. A one-time code or CAPTCHA at login is never answered by
+the DHL adapter (since removed) did with its key. A one-time code or CAPTCHA at login is never answered by
 code: the adapter asks a person (an admin), as the demo-site adapter does.
 
 ## Which login a lookup uses

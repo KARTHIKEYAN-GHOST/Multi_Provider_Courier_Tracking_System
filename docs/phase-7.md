@@ -24,7 +24,7 @@ Policy, per provider:
 | `poll_max_interval_ms` | The interval doubles after each lookup that brought no new event, up to this value. A lookup with a new event resets it. |
 | `poll_give_up_days` | Polling stops when a shipment has shown nothing new for this many days (default 30). |
 
-Seeded: `dhl` 30 minutes, backing off to 6 hours. `dummy` and `demosite` are not polled
+Seeded then: `dhl` 30 minutes, backing off to 6 hours (removed since). `dummy` and `demosite` are not polled
 unless a policy is set: `admin set-poll-policy --provider <code> --interval-ms <n>
 [--max-interval-ms <n>] [--give-up-days <n>]` (audited; open shipments are rescheduled at once).
 
@@ -51,10 +51,10 @@ Adapters report the provider's wording; `provider_status_mappings` turns it into
 status; an unmapped wording is stored as `UNKNOWN` and does not move the shipment's status.
 
 ```
-cargo run -- admin list-unmapped-statuses [--provider dhl]     # what needs attention, most frequent first
-cargo run -- admin set-status-mapping --provider dhl --raw-status "held" --status EXCEPTION
-cargo run -- admin remove-status-mapping --provider dhl --raw-status "held"
-cargo run -- admin list-status-mappings [--provider dhl]
+cargo run -- admin list-unmapped-statuses [--provider demosite]     # what needs attention, most frequent first
+cargo run -- admin set-status-mapping --provider demosite --raw-status "held" --status EXCEPTION
+cargo run -- admin remove-status-mapping --provider demosite --raw-status "held"
+cargo run -- admin list-status-mappings [--provider demosite]
 ```
 
 A change is applied to the past as well, in one transaction: every stored event of that

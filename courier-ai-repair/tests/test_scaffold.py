@@ -29,7 +29,7 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
         {"exchange": "courier.jobs", "routing_key": "job.resume.v1.fastship"},
     ]
     assert (job["consumer"], job["durable"]) == ("adapter-worker", True)
-    assert job["arguments"] == queues["adapter.balaji.jobs"]["arguments"] | {
+    assert job["arguments"] == queues["adapter.demosite.jobs"]["arguments"] | {
         "x-dead-letter-routing-key": "adapter.fastship.jobs"
     }
     assert (dlq["consumer"], dlq["bindings"][0]["routing_key"]) == (
@@ -37,11 +37,14 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     )  # fmt: skip
 
     services = yaml.safe_load((source / paths[1]).read_text())["services"]
-    worker, model = services["adapter-fastship"], services["adapter-delhivery"]
+    worker, model = services["adapter-fastship"], services["adapter-demosite"]
     assert worker["command"] == ["-m", "adapters.fastship"]
     assert worker["profiles"] == ["couriers", "fastship"]
     assert worker["build"] == model["build"]
-    assert set(worker["environment"]) == set(model["environment"]) - {"DELHIVERY_BASE_URL", "WORKER_TOKEN"}
+    # What every worker needs, and the Engine's address for resolving the login.
+    assert set(worker["environment"]) == {
+        "WORKER_AMQP_URL", "WORKER_CONCURRENCY", "WORKER_ENGINE_INTERNAL_URL", "LOG_FORMAT",
+    }  # fmt: skip
     # The token is in a local file written by `make worker-tokens`, never in Git or .env.
     assert "WORKER_TOKEN" not in worker["environment"]
     assert worker["env_file"] == [{"path": "./worker-tokens/fastship.env", "required": False}]
@@ -77,7 +80,7 @@ def test_a_website_provider_without_a_login_gets_no_token_and_waits_for_permissi
 @pytest.mark.parametrize(
     "change",
     [
-        {"code": "dhl; DROP"},
+        {"code": "demo; DROP"},
         {"code": "../x"},
         {"code": "Fast"},
         {"name": "x'); DELETE FROM users; --"},
@@ -99,7 +102,7 @@ def test_a_request_that_does_not_fit_the_templates_is_refused(change: dict[str, 
 
 def test_an_existing_adapter_is_never_overwritten(source: Path) -> None:
     with pytest.raises(ScaffoldError, match="already exists"):
-        scaffold(source, ProviderSpec.from_request({**REQUEST, "code": "dhl"}))
+        scaffold(source, ProviderSpec.from_request({**REQUEST, "code": "demosite"}))
     assert "fastship" not in (source / "courier-contracts/topology.yaml").read_text()
 
 

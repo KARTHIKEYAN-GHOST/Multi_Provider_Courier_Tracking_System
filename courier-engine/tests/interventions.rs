@@ -394,7 +394,7 @@ async fn an_answer_requeues_the_job_and_only_its_worker_can_fetch_it(pool: PgPoo
         fetch_answer(&pool, "dummy", job_id, &id).await.as_deref(),
         Some(ANSWER)
     );
-    assert_eq!(fetch_answer(&pool, "dhl", job_id, &id).await, None);
+    assert_eq!(fetch_answer(&pool, "demosite", job_id, &id).await, None);
     assert_eq!(scalar(&pool, "SELECT count(*) FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'allowed'").await, 2);
     assert_eq!(
         text(&pool, "SELECT reason FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'denied'").await,
@@ -444,7 +444,7 @@ async fn an_answer_is_handed_out_only_for_the_session_of_its_challenge(pool: PgP
     );
     // The other checks come first: a foreign adapter learns nothing about sessions.
     assert_eq!(
-        fetch_with_session(&pool, "dhl", job_id, &id, own).await,
+        fetch_with_session(&pool, "demosite", job_id, &id, own).await,
         Err("job_belongs_to_another_adapter")
     );
     // Neither the answer nor anything secret is in the audit trail.

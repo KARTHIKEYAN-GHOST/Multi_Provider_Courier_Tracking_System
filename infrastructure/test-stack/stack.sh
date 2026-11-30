@@ -112,12 +112,10 @@ start_engine() {
 }
 
 # Every adapter of the checkout that has a row in the database gets a worker and a token.
-# The real couriers (DHL and the Indian ones) are left out: they would call real websites.
 start_workers() {
     for dir in "$REPO"/courier-adapters/adapters/*/; do
         key=$(basename "$dir")
         [ -f "$dir/__main__.py" ] || continue
-        case $key in dhl|delhivery|safexpress|abt|balaji|professional) continue ;; esac
         [ "$(psql -qtA "$DATABASE_URL" -c "SELECT count(*) FROM adapters WHERE key = '$key'")" = 1 ] || continue
         if [ ! -s "$RUN/$key.token" ]; then
             (umask 077; admin create-worker-token --adapter "$key" --name "$NAME-stack" 2>/dev/null \

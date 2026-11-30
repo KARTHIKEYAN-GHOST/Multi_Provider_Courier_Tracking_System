@@ -1,4 +1,5 @@
-"""Helpers shared by the adapters for Indian couriers: local time and status wording.
+"""Helpers for adapters of Indian couriers: local time and status wording. The AI repair
+service hands them to every adapter it writes (status_code() is what its rules ask for).
 
 Indian courier sites and APIs give times as local time (IST) without saying so, and most
 describe a status in free text. Both are untrusted input and are treated as data only.

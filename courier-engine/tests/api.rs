@@ -36,7 +36,7 @@ async fn migrations_are_a_no_op_when_applied_again(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!(seeded >= 8, "dummy, dhl, demosite and five Indian couriers");
+    assert!(seeded >= 2, "dummy and demosite");
     assert_eq!(providers, seeded, "the seeds must not be applied twice");
 }
 

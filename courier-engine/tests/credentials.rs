@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DHL_KEY: &str = "dhl-api-key-THAT-MUST-NEVER-LEAK";
+const COURIER_KEY: &str = "keyed-api-key-THAT-MUST-NEVER-LEAK";
 
 fn store() -> PgSecretStore {
     PgSecretStore::new(MasterKey::from_hex(&"5a".repeat(32), 1).unwrap())
@@ -37,11 +37,11 @@ fn internal_app(pool: &PgPool, with_store: bool) -> Router {
     api::internal::router(state)
 }
 
-/// Stores the DHL credential, creates a user and one DHL tracking request.
+/// Stores the keyed courier's credential, creates a user and one tracking request with it.
 /// Returns (credential id, job id, user key).
-async fn dhl_job(pool: &PgPool, number: &str) -> (Uuid, Uuid, String) {
+async fn keyed_job(pool: &PgPool, number: &str) -> (Uuid, Uuid, String) {
     let credential_id =
-        credentials::set_credential(pool, &store(), "dhl", "test", &secret(DHL_KEY))
+        credentials::set_credential(pool, &store(), "keyed", "test", &secret(COURIER_KEY))
             .await
             .unwrap();
     let (_, key) = common::user(pool, &format!("{number}@example.com")).await;
@@ -50,7 +50,7 @@ async fn dhl_job(pool: &PgPool, number: &str) -> (Uuid, Uuid, String) {
         Method::POST,
         "/v1/tracking-requests",
         Some(&key),
-        Some(json!({ "provider_code": "dhl", "tracking_number": number })),
+        Some(json!({ "provider_code": "keyed", "tracking_number": number })),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -114,9 +114,9 @@ async fn audit_rows(pool: &PgPool, job_id: Uuid) -> Vec<(String, Option<String>)
 
 // ----------------------------------------------------------------------------- storage
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_credential_is_stored_encrypted_and_reads_back(pool: PgPool) {
-    let id = credentials::set_credential(&pool, &store(), "dhl", "main", &secret(DHL_KEY))
+    let id = credentials::set_credential(&pool, &store(), "keyed", "main", &secret(COURIER_KEY))
         .await
         .unwrap();
 
@@ -127,30 +127,30 @@ async fn a_credential_is_stored_encrypted_and_reads_back(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(!row.contains(DHL_KEY));
-    assert!(!row.contains(&hex::encode(DHL_KEY)));
+    assert!(!row.contains(COURIER_KEY));
+    assert!(!row.contains(&hex::encode(COURIER_KEY)));
     let audit: String = sqlx::query_scalar("SELECT string_agg(a::text, ' ') FROM audit_log a")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert!(audit.contains("credential.set") && audit.contains("api_key"));
     assert!(
-        !audit.contains(DHL_KEY),
+        !audit.contains(COURIER_KEY),
         "the audit log names the fields, never the values"
     );
 
     let mut conn = pool.acquire().await.unwrap();
     let read = store().get(&mut conn, id).await.unwrap().unwrap();
-    assert_eq!(read["api_key"], DHL_KEY);
+    assert_eq!(read["api_key"], COURIER_KEY);
 
     // Another master key cannot read it.
     let other = PgSecretStore::new(MasterKey::from_hex(&"11".repeat(32), 1).unwrap());
     assert!(other.get(&mut conn, id).await.is_err());
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_ciphertext_copied_to_another_credential_row_cannot_be_read(pool: PgPool) {
-    let dhl = credentials::set_credential(&pool, &store(), "dhl", "a", &secret("dhl-secret"))
+    let keyed = credentials::set_credential(&pool, &store(), "keyed", "a", &secret("keyed-secret"))
         .await
         .unwrap();
     let dummy = credentials::set_credential(&pool, &store(), "dummy", "b", &secret("dummy-secret"))
@@ -162,24 +162,24 @@ async fn a_ciphertext_copied_to_another_credential_row_cannot_be_read(pool: PgPo
          FROM provider_credentials s WHERE t.id = $1 AND s.id = $2",
     )
     .bind(dummy)
-    .bind(dhl)
+    .bind(keyed)
     .execute(&pool)
     .await
     .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert!(store().get(&mut conn, dummy).await.is_err());
     assert_eq!(
-        store().get(&mut conn, dhl).await.unwrap().unwrap()["api_key"],
-        "dhl-secret"
+        store().get(&mut conn, keyed).await.unwrap().unwrap()["api_key"],
+        "keyed-secret"
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn storing_a_new_credential_revokes_the_previous_one(pool: PgPool) {
-    let first = credentials::set_credential(&pool, &store(), "dhl", "old", &secret("one"))
+    let first = credentials::set_credential(&pool, &store(), "keyed", "old", &secret("one"))
         .await
         .unwrap();
-    let second = credentials::set_credential(&pool, &store(), "dhl", "new", &secret("two"))
+    let second = credentials::set_credential(&pool, &store(), "keyed", "new", &secret("two"))
         .await
         .unwrap();
     let listed = credentials::list_credentials(&pool).await.unwrap();
@@ -190,14 +190,20 @@ async fn storing_a_new_credential_revokes_the_previous_one(pool: PgPool) {
     assert_eq!(state.len(), 2);
     assert!(state.contains(&(first, true)) && state.contains(&(second, false)));
 
-    assert!(credentials::revoke_credential(&pool, "dhl").await.unwrap());
     assert!(
-        !credentials::revoke_credential(&pool, "dhl").await.unwrap(),
+        credentials::revoke_credential(&pool, "keyed")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !credentials::revoke_credential(&pool, "keyed")
+            .await
+            .unwrap(),
         "nothing left to revoke"
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn malformed_secrets_and_unknown_providers_are_refused(pool: PgPool) {
     let bad = [
         json!({}),
@@ -208,7 +214,7 @@ async fn malformed_secrets_and_unknown_providers_are_refused(pool: PgPool) {
     ];
     for value in bad {
         let fields = value.as_object().unwrap().clone();
-        let result = credentials::set_credential(&pool, &store(), "dhl", "l", &fields).await;
+        let result = credentials::set_credential(&pool, &store(), "keyed", "l", &fields).await;
         assert!(
             matches!(result, Err(credentials::CredentialError::InvalidSecret(_))),
             "{value}"
@@ -228,11 +234,11 @@ async fn malformed_secrets_and_unknown_providers_are_refused(pool: PgPool) {
 
 // ----------------------------------------------------------------------------- dispatch rules
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_provider_that_needs_a_credential_is_refused_until_one_is_stored(pool: PgPool) {
     let app = common::app(&pool);
     let (_, key) = common::user(&pool, "a@example.com").await;
-    let body = json!({ "provider_code": "dhl", "tracking_number": "JD0001" });
+    let body = json!({ "provider_code": "keyed", "tracking_number": "JD0001" });
     let refused = call(
         &app,
         Method::POST,
@@ -249,9 +255,10 @@ async fn a_provider_that_needs_a_credential_is_refused_until_one_is_stored(pool:
         .unwrap();
     assert_eq!(rows, 0, "a refused request leaves nothing behind");
 
-    let credential = credentials::set_credential(&pool, &store(), "dhl", "k", &secret(DHL_KEY))
-        .await
-        .unwrap();
+    let credential =
+        credentials::set_credential(&pool, &store(), "keyed", "k", &secret(COURIER_KEY))
+            .await
+            .unwrap();
     let accepted = call(
         &app,
         Method::POST,
@@ -268,10 +275,10 @@ async fn a_provider_that_needs_a_credential_is_refused_until_one_is_stored(pool:
         .await
         .unwrap();
     assert_eq!(payload["payload"]["credential_ref"], credential.to_string());
-    assert!(!payload.to_string().contains(DHL_KEY));
+    assert!(!payload.to_string().contains(COURIER_KEY));
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_job_for_a_provider_without_credentials_carries_no_reference(pool: PgPool) {
     let (_, key) = common::user(&pool, "a@example.com").await;
     let body = json!({ "provider_code": "dummy", "tracking_number": "DUMMY-OK-1" });
@@ -290,7 +297,7 @@ async fn a_job_for_a_provider_without_credentials_carries_no_reference(pool: PgP
     assert!(payload["payload"].get("credential_ref").is_none());
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_scraping_provider_is_refused_until_scraping_is_authorized(pool: PgPool) {
     let app = common::app(&pool);
     let (_, key) = common::user(&pool, "a@example.com").await;
@@ -327,7 +334,7 @@ async fn a_scraping_provider_is_refused_until_scraping_is_authorized(pool: PgPoo
     assert_eq!(accepted.status, 201);
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: PgPool) {
     let app = common::app(&pool);
     let (_, key) = common::user(&pool, "a@example.com").await;
@@ -349,7 +356,7 @@ async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: Pg
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert!(real.contains(&"dhl".to_string()));
+    assert!(real.contains(&"keyed".to_string()));
     let mut all = [
         real.as_slice(),
         &["demosite".to_string(), "dummy".to_string()],
@@ -406,12 +413,12 @@ async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: Pg
 
 // ----------------------------------------------------------------------------- resolve rules
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_worker_of_the_jobs_adapter_gets_the_secret_while_the_attempt_is_in_flight(
     pool: PgPool,
 ) {
-    let (credential, job, _) = dhl_job(&pool, "JD0002").await;
-    let (_, worker) = token(&pool, "dhl").await;
+    let (credential, job, _) = keyed_job(&pool, "JD0002").await;
+    let (_, worker) = token(&pool, "keyed").await;
 
     for status in ["QUEUED", "PROCESSING"] {
         if status == "PROCESSING" {
@@ -422,7 +429,7 @@ async fn the_worker_of_the_jobs_adapter_gets_the_secret_while_the_attempt_is_in_
                 .unwrap();
         }
         match resolve_as(&pool, &worker, credential, job, 1).await {
-            Resolved::Secret(fields) => assert_eq!(fields["api_key"], DHL_KEY),
+            Resolved::Secret(fields) => assert_eq!(fields["api_key"], COURIER_KEY),
             Resolved::Denied(reason) => panic!("denied while {status}: {reason}"),
         }
     }
@@ -434,13 +441,13 @@ async fn the_worker_of_the_jobs_adapter_gets_the_secret_while_the_attempt_is_in_
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!(!audit.contains(DHL_KEY));
+    assert!(!audit.contains(COURIER_KEY));
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn every_other_request_is_denied_and_audited(pool: PgPool) {
-    let (credential, job, _) = dhl_job(&pool, "JD0003").await;
-    let (_, dhl_worker) = token(&pool, "dhl").await;
+    let (credential, job, _) = keyed_job(&pool, "JD0003").await;
+    let (_, keyed_worker) = token(&pool, "keyed").await;
     let (_, dummy_worker) = token(&pool, "dummy").await;
     let foreign = credentials::set_credential(&pool, &store(), "dummy", "x", &secret("other"))
         .await
@@ -452,19 +459,19 @@ async fn every_other_request_is_denied_and_audited(pool: PgPool) {
             "job_belongs_to_another_adapter",
         ),
         (
-            resolve_as(&pool, &dhl_worker, credential, job, 2).await,
+            resolve_as(&pool, &keyed_worker, credential, job, 2).await,
             "attempt_not_in_flight",
         ),
         (
-            resolve_as(&pool, &dhl_worker, credential, Uuid::now_v7(), 1).await,
+            resolve_as(&pool, &keyed_worker, credential, Uuid::now_v7(), 1).await,
             "unknown_job",
         ),
         (
-            resolve_as(&pool, &dhl_worker, foreign, job, 1).await,
+            resolve_as(&pool, &keyed_worker, foreign, job, 1).await,
             "reference_not_for_this_provider",
         ),
         (
-            resolve_as(&pool, &dhl_worker, Uuid::now_v7(), job, 1).await,
+            resolve_as(&pool, &keyed_worker, Uuid::now_v7(), job, 1).await,
             "reference_not_for_this_provider",
         ),
     ];
@@ -479,7 +486,7 @@ async fn every_other_request_is_denied_and_audited(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(
-        denied_reason(resolve_as(&pool, &dhl_worker, credential, job, 1).await),
+        denied_reason(resolve_as(&pool, &keyed_worker, credential, job, 1).await),
         "attempt_not_in_flight"
     );
 
@@ -492,14 +499,14 @@ async fn every_other_request_is_denied_and_audited(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn a_replaced_credential_resolves_to_the_new_secret_and_a_revoked_one_to_nothing(
     pool: PgPool,
 ) {
-    let (old_reference, job, _) = dhl_job(&pool, "JD0004").await;
-    let (_, worker) = token(&pool, "dhl").await;
+    let (old_reference, job, _) = keyed_job(&pool, "JD0004").await;
+    let (_, worker) = token(&pool, "keyed").await;
 
-    credentials::set_credential(&pool, &store(), "dhl", "rotated", &secret("the-new-key"))
+    credentials::set_credential(&pool, &store(), "keyed", "rotated", &secret("the-new-key"))
         .await
         .unwrap();
     match resolve_as(&pool, &worker, old_reference, job, 1).await {
@@ -507,17 +514,19 @@ async fn a_replaced_credential_resolves_to_the_new_secret_and_a_revoked_one_to_n
         Resolved::Denied(reason) => panic!("denied: {reason}"),
     }
 
-    credentials::revoke_credential(&pool, "dhl").await.unwrap();
+    credentials::revoke_credential(&pool, "keyed")
+        .await
+        .unwrap();
     assert_eq!(
         denied_reason(resolve_as(&pool, &worker, old_reference, job, 1).await),
         "no_credential_in_use"
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn worker_tokens_are_stored_hashed_and_can_be_revoked(pool: PgPool) {
-    let (full, identity) = token(&pool, "dhl").await;
-    assert_eq!(identity.adapter_key, "dhl");
+    let (full, identity) = token(&pool, "keyed").await;
+    assert_eq!(identity.adapter_key, "keyed");
     assert!(full.starts_with("cwt_"));
     let row: String = sqlx::query_scalar("SELECT t::text FROM worker_tokens t")
         .fetch_one(&pool)
@@ -579,17 +588,17 @@ async fn post_resolve(app: &Router, bearer: Option<&str>, body: Value) -> common
     .await
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_internal_api_returns_the_secret_only_to_an_authorized_worker(pool: PgPool) {
-    let (credential, job, user_key) = dhl_job(&pool, "JD0005").await;
-    let (dhl_token, _) = token(&pool, "dhl").await;
+    let (credential, job, user_key) = keyed_job(&pool, "JD0005").await;
+    let (keyed_token, _) = token(&pool, "keyed").await;
     let (dummy_token, _) = token(&pool, "dummy").await;
     let app = internal_app(&pool, true);
     let body = json!({ "credential_ref": credential, "job_id": job, "attempt": 1 });
 
-    let ok = post_resolve(&app, Some(&dhl_token), body.clone()).await;
+    let ok = post_resolve(&app, Some(&keyed_token), body.clone()).await;
     assert_eq!(ok.status, 200);
-    assert_eq!(ok.body["secret"]["api_key"], DHL_KEY);
+    assert_eq!(ok.body["secret"]["api_key"], COURIER_KEY);
     assert_eq!(ok.headers["cache-control"], "no-store");
 
     assert_eq!(post_resolve(&app, None, body.clone()).await.status, 401);
@@ -611,33 +620,33 @@ async fn the_internal_api_returns_the_secret_only_to_an_authorized_worker(pool: 
     let wrong_adapter = post_resolve(&app, Some(&dummy_token), body.clone()).await;
     let wrong_attempt = post_resolve(
         &app,
-        Some(&dhl_token),
+        Some(&keyed_token),
         json!({ "credential_ref": credential, "job_id": job, "attempt": 9 }),
     )
     .await;
     for reply in [&wrong_adapter, &wrong_attempt] {
         assert_eq!(reply.status, 403);
         assert_eq!(reply.body["error"]["code"], "resolve_denied");
-        assert!(!reply.body.to_string().contains(DHL_KEY));
+        assert!(!reply.body.to_string().contains(COURIER_KEY));
     }
     assert_eq!(wrong_adapter.body, wrong_attempt.body);
 
     assert_eq!(
-        post_resolve(&app, Some(&dhl_token), json!({ "job_id": "x" }))
+        post_resolve(&app, Some(&keyed_token), json!({ "job_id": "x" }))
             .await
             .status,
         422
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_resolve_route_does_not_exist_on_the_public_api_and_needs_a_master_key(pool: PgPool) {
-    let (credential, job, user_key) = dhl_job(&pool, "JD0006").await;
-    let (dhl_token, _) = token(&pool, "dhl").await;
+    let (credential, job, user_key) = keyed_job(&pool, "JD0006").await;
+    let (keyed_token, _) = token(&pool, "keyed").await;
     let body = json!({ "credential_ref": credential, "job_id": job, "attempt": 1 });
 
     let public = common::app(&pool);
-    for bearer in [&user_key, &dhl_token] {
+    for bearer in [&user_key, &keyed_token] {
         assert_eq!(
             post_resolve(&public, Some(bearer), body.clone())
                 .await
@@ -659,7 +668,7 @@ async fn the_resolve_route_does_not_exist_on_the_public_api_and_needs_a_master_k
 
     let without_key = internal_app(&pool, false);
     assert_eq!(
-        post_resolve(&without_key, Some(&dhl_token), body)
+        post_resolve(&without_key, Some(&keyed_token), body)
             .await
             .status,
         503
@@ -682,7 +691,7 @@ async fn schedule(pool: &PgPool) -> Vec<(f64, f64)> {
     .unwrap()
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn jobs_for_a_rate_limited_provider_are_spaced_by_its_interval(pool: PgPool) {
     sqlx::query("UPDATE providers SET min_dispatch_interval_ms = 2000, queue_wait_max_ms = 60000 WHERE code = 'dummy'")
         .execute(&pool)
@@ -735,7 +744,7 @@ async fn jobs_for_a_rate_limited_provider_are_spaced_by_its_interval(pool: PgPoo
     assert_eq!(due, 1);
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn simultaneous_requests_each_get_their_own_slot(pool: PgPool) {
     sqlx::query("UPDATE providers SET min_dispatch_interval_ms = 1000 WHERE code = 'dummy'")
         .execute(&pool)
@@ -776,7 +785,7 @@ async fn simultaneous_requests_each_get_their_own_slot(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn an_idle_provider_dispatches_immediately_and_an_unlimited_one_always(pool: PgPool) {
     let app = common::app(&pool);
     let (_, key) = common::user(&pool, "a@example.com").await;
@@ -825,9 +834,9 @@ async fn an_idle_provider_dispatches_immediately_and_an_unlimited_one_always(poo
 
 // ----------------------------------------------------------------------------- audit log
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_audit_log_cannot_be_changed_or_deleted(pool: PgPool) {
-    credentials::set_credential(&pool, &store(), "dhl", "k", &secret("x"))
+    credentials::set_credential(&pool, &store(), "keyed", "k", &secret("x"))
         .await
         .unwrap();
     for statement in [

@@ -463,7 +463,7 @@ async fn an_unmapped_status_is_listed_and_mapping_it_updates_stored_events_and_s
         Some("PKG_HANDED_TO_NEIGHBOUR happened")
     );
     assert!(
-        mappings::list_unmapped(&pool, Some("dhl"))
+        mappings::list_unmapped(&pool, Some("demosite"))
             .await
             .unwrap()
             .is_empty()
@@ -625,16 +625,16 @@ async fn correcting_or_removing_a_mapping_reopens_the_shipment(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "MIGRATOR")]
+#[sqlx::test(migrator = "MIGRATOR", fixtures("keyed_courier"))]
 async fn a_mapping_belongs_to_one_provider_and_leaves_archived_shipments_alone(pool: PgPool) {
     let (_, key) = user(&pool, "a@example.com").await;
     track(&app(&pool), &key, "DUMMY-1").await;
-    answer(&pool, vec![event("transit", "2026-11-20T08:00:00Z")]).await; // DHL's wording, dummy shipment
+    answer(&pool, vec![event("transit", "2026-11-20T08:00:00Z")]).await; // the keyed courier's wording, dummy shipment
     exec(&pool, "UPDATE shipments SET archived_at = now()").await;
     track(&app(&pool), &key, "DUMMY-2").await;
     answer(&pool, vec![event("transit", "2026-11-20T08:00:00Z")]).await;
 
-    // DHL already maps "transit"; that says nothing about the dummy provider.
+    // The keyed courier already maps "transit"; that says nothing about the dummy provider.
     let listed: Vec<String> =
         sqlx::query_scalar("SELECT current_status::text FROM shipments ORDER BY id")
             .fetch_all(&pool)
@@ -669,9 +669,9 @@ async fn a_mapping_belongs_to_one_provider_and_leaves_archived_shipments_alone(p
         "the archived generation is closed"
     );
 
-    let dhl = mappings::list_mappings(&pool, Some("dhl")).await.unwrap();
-    assert_eq!(dhl.len(), 5);
-    assert!(dhl.iter().all(|m| m.provider_code == "dhl"));
+    let keyed = mappings::list_mappings(&pool, Some("keyed")).await.unwrap();
+    assert_eq!(keyed.len(), 5);
+    assert!(keyed.iter().all(|m| m.provider_code == "keyed"));
     assert!(mappings::list_mappings(&pool, None).await.unwrap().len() > 10);
 }
 

@@ -1,5 +1,7 @@
 # Phase 6 — Credentials, first real adapters, rate limiting
 
+> **Since removed:** the DHL adapter described here was removed on 2026-11-30 (migration 0021), with the other hand-written courier adapters. Credentials, the resolve API and rate limiting stay as described; the Engine's tests use a test courier for them. See the README.
+
 What Phase 6 added, how to operate it, and where it deviates from `docs/architecture.md`.
 
 ## What exists now

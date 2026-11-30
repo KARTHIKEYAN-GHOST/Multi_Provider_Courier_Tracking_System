@@ -1,8 +1,9 @@
 """Finds the shipment history table on a courier's tracking page. No network access here.
 
-Used by the adapters for sites whose result page could not be examined when they were
-written (see docs/indian-couriers.md). Instead of a fixed layout it looks for what such
-pages have in common: an HTML table whose header names a date column and a status column.
+For adapters of sites whose result page could not be examined when they were written; the
+AI repair service hands it to every adapter it writes. Instead of a fixed layout it looks
+for what such pages have in common: an HTML table whose header names a date column and a
+status column.
 A page without one is reported as schema drift, never guessed at.
 
 The page is untrusted input: it is parsed as data only; nothing in it is executed, followed
