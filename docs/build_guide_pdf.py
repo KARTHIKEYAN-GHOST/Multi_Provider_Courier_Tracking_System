@@ -744,7 +744,8 @@ B("The repair service gets the login only for a task that is running; every hand
 H2("Per-organization logins")
 P("An organization may store its own login for a courier. Its users' lookups use it and are shared only inside the organization (access_scope org:<id>); everyone else uses the platform's login. The worker always gets the login of the job's shipment.")
 H2("More automatic repairs, automatic deploy")
-B("Besides unreadable answers, a repair opens when a login that worked is now refused (AUTH_INVALID), or when shipments found before are now NOT_FOUND; three different shipments in 24 hours.",
+B("Besides unreadable answers, a repair opens when current shipments found before (not finished, news in the last 30 days) are now NOT_FOUND; three different shipments in 24 hours, at most three repairs per adapter a day.",
+  "Never sent to the AI: a refused login (the login is marked refused, lookups with it stop with 409 login_refused until a new login is stored; a build waits for a new login without spending its tries), a wrong one-time code or CAPTCHA (asked again), a rate limit, a block, a maintenance page.",
   "make auto-update now runs make deploy: make up (migrations), make worker-tokens (a token per new worker, in infrastructure/worker-tokens/, never printed or committed), and every courier's worker.",
   "The adapter's migration keeps a courier that was added at run time (its login and recorded permission) and only adds the adapter; on a fresh database it creates the row.")
 H2("Important functions")
@@ -760,8 +761,10 @@ M("services/credentials.rs: login_for_repair", "The agent works better when it c
   "Hands the login to the repair service only for a running task, prefers the platform's login, then the adding organization's; writes an audit row; the HTTP answer is not cached.")
 M("agent/tools.py: Toolbox.hide, _fill", "The values must reach the website but never the model or Git.",
   "_fill replaces {{login.<field>}} in URLs, headers, form and JSON values and typed text; hide replaces each value, in five spellings, longest first, in every result, refusal and error, and in fixtures before they are written.")
-M("services/repairs.rs: record_failure", "A changed login page or a site that no longer finds known shipments is also a broken adapter.",
-  "Records AUTH_INVALID only if a lookup with the same login succeeded after it was stored, and NOT_FOUND only for shipments that have events; counts different shipments, not jobs.")
+M("services/repairs.rs: record_failure", "A site that no longer finds current shipments is also a broken adapter; a wrong password is not.",
+  "Records NOT_FOUND only for unfinished shipments that have events and news in the last 30 days; counts different shipments, not jobs; opens at most three repairs per adapter in 24 hours.")
+M("services/credentials.rs: mark_refused", "Trying a wrong password again and again does not help and can lock the courier account.",
+  "On AUTH_INVALID marks the login the lookup used (the one in use for its scope that existed when the attempt was sent) refused and audits it; blocked_reason then stops lookups and polls with it; set_credential_for replaces it and restarts a build that waited for it.")
 
 # ---------------------------------------------------------------- 19
 H1("19. The whole system tested live, with Claude")
@@ -792,11 +795,14 @@ P("Later on 2026-11-30 the hand-written courier adapters were removed (DHL, Delh
 B("A stalled connection to GitHub had stopped the automatic update for good (one fetch hung for 12 minutes); the fetch now gives up after AUTO_UPDATE_FETCH_TIMEOUT_S (120 s) and is tried again.",
   "The test-stack script can run a second stack beside another one (TEST_STACK_PORT_OFFSET).")
 
+H2("Fifth run: refused logins and other answers that are not a broken adapter")
+P("Also on 2026-11-30, after the change that keeps a refused login, a wrong one-time code or CAPTCHA, a rate limit, a block and a maintenance page away from the AI. A wrong stored password gave AUTH_INVALID: the login was marked refused, no repair opened, new lookups and refreshes got 409 login_refused, and the right login made them complete. Claude repaired the demo-site adapter (cb127b7) and built Demo Parcel (3841d21), each on the first try. Demo Vault was given a wrong password: the agent signed in, reported login_refused, and the courier waited for a new login without spending a try; storing the right one started the build again, and Claude published it (f40798c). A one-time code and a CAPTCHA were answered by the owner. The password is in no commit, log or table; every commit passed its 8 GitHub checks.")
+
 # ---------------------------------------------------------------- 20
 H1("20. Current state, open points and what comes next")
 H2("Verified")
-B("922 automated tests pass: 99 contract, 205 Engine, 378 adapter, 31 human-interface, 156 AI repair service, 53 end-to-end.",
-  "The whole system ran live with Claude four times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
+B("942 automated tests pass: 99 contract, 210 Engine, 389 adapter, 31 human-interface, 160 AI repair service, 53 end-to-end.",
+  "The whole system ran live with Claude five times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
   "The real Engine binary and real worker process work together through real PostgreSQL and RabbitMQ, including crash, hang, restart and duplicate scenarios.",
   "The worker runs correctly with the restricted RabbitMQ account.")
 H2("Not yet verified")

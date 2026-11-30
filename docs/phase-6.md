@@ -89,6 +89,9 @@ A tracking request (or refresh) is refused with `409 provider_unavailable` when
 - the provider has `requires_credential` and no credential is stored, or
 - the provider's `tracking_method` is `scrape` or `browser` and `scraping_authorized` is false.
 
+When the courier refused the stored login (Phase 12), the answer is `409 login_refused`
+instead, until a new login is stored.
+
 Nothing is written in that case. `scraping_authorized` is set only by an operator
 (`admin set-scraping-authorized`, audited) and records that the site owner permits automated
 access. The only provider with it set is `demosite`, the website shipped with this project.

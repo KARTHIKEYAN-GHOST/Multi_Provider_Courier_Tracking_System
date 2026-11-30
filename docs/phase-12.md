@@ -16,8 +16,9 @@ was asked for with an admin command. Now:
    never sees the values.
 5. **The adapter goes into service by itself.** The AI pushes to GitHub; the automatic
    update pulls, checks, migrates, gives the new worker its token and starts it.
-6. **More reasons to repair automatically**: a login that worked is now refused, or
-   shipments that were found are now "not found".
+6. **More reasons to repair automatically**: shipments that were found are now "not
+   found". A refused login is never one: it waits for a new login (see "What is not a broken
+   adapter").
 7. **Each organization can keep its own login for a courier.** Its users' lookups use it,
    and those lookups are shared only inside the organization.
 
@@ -174,12 +175,35 @@ A courier that needs a login and has none for that user stays unusable, as befor
 Before: three unreadable answers (PARSE_ERROR, SCHEMA_DRIFT) for different shipments within
 24 hours open a repair. Now also:
 
-- **AUTH_INVALID although the same login worked** since it was stored. (A login that never
-  worked is a wrong password, not a broken adapter: no repair.)
-- **NOT_FOUND for shipments found before.** (A number that was never found is the user's
-  mistake: no repair.)
+- **NOT_FOUND for shipments found before**, that are not finished (not delivered or
+  returned) and had news in the last 30 days. (A number that was never found is the user's
+  mistake, and couriers delete old shipments: no repair.)
 
-Counted per shipment: the same shipment failing three times counts once.
+Counted per shipment: the same shipment failing three times counts once. At most three
+repairs per adapter in 24 hours: a courier that keeps changing its pages, or answers garbage,
+does not keep the agent busy for ever (`admin request-repair` still works).
+
+## What is not a broken adapter
+
+These answers are understood by the adapter and are never sent to the AI:
+
+| What the courier says | What happens |
+|---|---|
+| The stored login is wrong (`AUTH_INVALID`) | The login is marked refused (audited as `credential.refused`). New lookups, refreshes and polls with it stop: the API answers `409 login_refused` ("store a new login ..."), and the login is not tried again, so the courier account is not locked by repeated failed sign-ins. Storing a new login (`PUT /v1/providers/<code>/login` or `admin set-credential`) replaces it and lookups go on. `admin list-credentials` shows `REFUSED`. A login stored after the lookup was sent is left alone. |
+| A wrong one-time code or CAPTCHA | A new question for the person (`The previous answer was not accepted.`); after `max_challenges` (3) the lookup ends. |
+| An answer that came too late | `INTERVENTION_EXPIRED`; the lookup ends. |
+| Too many requests (`RATE_LIMITED`), a block page (`BLOCKED`), maintenance or a server error (`HTTP_5XX`), a session that ended (`AUTH_EXPIRED`) | Retried or ended by the usual rules. |
+
+The agent's rules name the exception for each of these pages, so that the adapters it writes
+never report them as SCHEMA_DRIFT.
+
+**While building.** If the courier refuses the login the agent was given, the agent says so
+(its `login_refused` action, accepted only after the login was really sent). The login is
+marked refused, and the courier stops as `failed` with
+"the courier refused the stored login; store a new login for it and the adapter is built
+again by itself" (`waiting_for_login`). Its three tries are not spent. Storing a new login
+puts it back to `building`, and the agent starts again within seconds. Its requests answer
+`409 login_refused` meanwhile.
 
 ## Fully automatic deploy
 
@@ -239,7 +263,7 @@ cargo run --quiet -- admin list-providers
 cargo run --quiet -- admin retry-provider --code shreecourier
 ```
 
-## Database changes (migration 0020)
+## Database changes (migrations 0020 and 0024)
 
 - `providers`: `status`, `tracking_url`, `hosts`, `notes`, `added_by`, `added_by_organization`,
   `permission_recorded_by`, `permission_recorded_at`, `build_started_at`, `build_failure`,
@@ -248,6 +272,8 @@ cargo run --quiet -- admin retry-provider --code shreecourier
   plus one for the platform.
 - `shipments.access_scope` may be `org:<organization id>`.
 - `audit_log.actor_type` may be `user` and `ai_repair`.
+- 0024: `provider_credentials.refused_at` and `refused_reason` (a login the courier refused),
+  `providers.waiting_for_login` (a build that waits for a new login).
 
 ## Not done yet
 

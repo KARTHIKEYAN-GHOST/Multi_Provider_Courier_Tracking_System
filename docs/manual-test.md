@@ -26,7 +26,8 @@ added before it has an adapter and the agent writes it.
    `export TEST_STACK_PORT_OFFSET=100` in every terminal: its ports become 18180, 18181,
    18188 and 18190 (use 18190 in the courier addresses below).
 5. A database of an earlier manual run that applied migrations which no longer exist
-   (0021/0022 of Demo Express and Demo Secure) cannot be migrated any more. Use a new name in
+   (for example 0022/0023 of an AI-built Demo Express and Demo Secure that were removed
+   again) cannot be migrated any more. Use a new name in
    every terminal, for example `export TEST_STACK_NAME=manual2` (database `courier_manual2`).
 
 All commands run in the repository folder.
@@ -116,9 +117,16 @@ completes with the organization's login. Then:
 
 ```bash
 secure_login wrong; track demosecure DEMO-OK-2    # show <id>: FAILED, AUTH_INVALID (no retry, no repair)
+track demosecure DEMO-OK-3                        # 409 login_refused: the refused login is not tried again
+infrastructure/test-stack/stack.sh admin list-credentials   # the wrong one: REFUSED by the courier
+tasks                                             # no repair task: a wrong password is not a broken adapter
 secure_login right; track demosecure DEMO-OK-3    # COMPLETED
 sql "SELECT action, actor_type, count(*) FROM audit_log WHERE action LIKE 'credential%' GROUP BY 1, 2"
 ```
+
+If the login is already wrong while the agent builds the adapter, the agent reports it, and
+the courier waits as `failed` ("the courier refused the stored login; store a new login ...")
+without spending its tries; `secure_login right` starts the build again by itself.
 
 The demo account's password is `SECURE_PW` in `infrastructure/test-stack/run/<name>/secrets`;
 `git show <commit> | grep -c '<password>'` gives 0.

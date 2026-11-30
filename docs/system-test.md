@@ -1,6 +1,6 @@
 # Whole-system test (live, with Claude)
 
-The whole system was run from top to bottom four times (2026-11-27, twice, and 2026-11-30, twice) on this machine: the real Engine,
+The whole system was run from top to bottom five times (2026-11-27, twice, and 2026-11-30, three times) on this machine: the real Engine,
 real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service
 with Claude (`claude-code`, `claude-opus-5-5`) pushing to GitHub, and the automatic update
 pulling, checking and deploying. Nothing was simulated.
@@ -286,6 +286,54 @@ The fresh database held only `demosite` and `dummy`.
 31 human interface, 156 AI repair service, 53 end-to-end. (Before them, on the removal
 commit: 884. Fewer than after the third run because the removed adapters' tests went with
 them; the Engine tests use a test courier that needs a key in place of DHL.)
+
+# Fifth run: answers that are not a broken adapter
+
+Also on 2026-11-30. Before it, the system was changed so that a wrong password, a wrong
+one-time code or CAPTCHA, a rate limit, a block or a maintenance page never reaches the AI
+(`0a47616`, docs/phase-12.md "What is not a broken adapter"):
+
+- `AUTH_INVALID` no longer opens a repair. The login is marked refused (migration 0024);
+  lookups, refreshes and polls with it stop with `409 login_refused` until a new login is
+  stored.
+- The agent can report that the courier refuses the login it was given; a courier being
+  built then waits for a new login without spending its tries, and storing one starts the
+  build again.
+- At most three repairs per adapter in 24 hours; `NOT_FOUND` counts only for unfinished
+  shipments with news in the last 30 days.
+- The agent's rules name the exception for rate limits, blocks, maintenance pages and ended
+  sessions, and say that a rejected one-time code is asked again.
+
+The demo-site repair was reverted (`91090ba`) so that the agent had something to repair; the
+AI-built Demo Express and Demo Secure stayed. The owner's checkout had uncommitted changes
+in `topology.yaml` and `docker-compose.yml`, so the stack ran from a separate clone of
+`main` (database `courier_systest5`, prefix `systest5.`, ports 18280/18281, 18288, 18290).
+Two new couriers were inserted for the agent: Demo Parcel (public pages) and Demo Vault
+Logistics (behind the sign-in, given a wrong password first).
+
+## Results
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Existing adapters (dummy, demo site, "not found") | passed |
+| 2 | A wrong stored password (Demo Secure): `AUTH_INVALID`, login marked refused, no repair task, no sample; a new lookup and a refresh get `409 login_refused`; the right login stored: both complete | passed |
+| 3 | The adapter breaks (three redesigned pages); the AI repairs it | passed, first try, `cb127b7` (3 minutes); pulled, checked, deployed; the broken shipment refreshed and a new one complete |
+| 4 | No adapter (Demo Parcel); the AI builds it | passed, first try, `3841d21`; the waiting request completed by itself |
+| 5 | No adapter and a wrong login (Demo Vault) | the agent signed in with the stored login, saw the sign-in form come back and reported `login_refused` (1 minute); the login was marked refused, the courier `failed` with `waiting_for_login`, requests answered `409 login_refused`, no try spent |
+| 6 | The right login stored for Demo Vault | the build started again within seconds; `f40798c` published first try, deployed; the waiting request completed by itself |
+| 7 | One-time code and CAPTCHA answered by a person | passed (each answered once and accepted) |
+
+- The demo password is in none of the three commits, the logs, the tasks, samples, raw
+  answers, the audit log or the refusal reasons.
+- All three commits passed every GitHub check (8 of 8).
+- Not shown live this time: a wrong one-time code (the person answered right the first
+  time). The Engine's interventions tests cover it: a wrong answer gives a new challenge,
+  and after three the lookup ends; neither reaches the AI.
+
+## The automated suites after the fifth run
+
+942 tests pass on the code with the AI's three commits: 99 contract, 210 Engine, 389 adapter,
+31 human interface, 160 AI repair service, 53 end-to-end.
 
 ## Not covered by these runs
 
