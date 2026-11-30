@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign in | Demo Secure Logistics</title></head>
+<body>
+<div class="topbar"><b>Demo Secure Logistics</b> <a href="/secure/login">Sign in</a></div>
+<div class="content">
+<div class="login">
+  <h2>Business sign in</h2>
+  <p class="login-error">Invalid email or password.</p>
+  <form method="post" action="/secure/login">
+    <input type="hidden" name="form_token" value="f01a7ee5e33bf570537e4a306f184768">
+    <input type="hidden" name="next" value="/secure/track">
+    <label>Email <input name="email" type="email"></label>
+    <label>Password <input name="password" type="password"></label>
+    <button>Sign in</button>
+  </form>
+</div>
+</div>
+<div class="foot">Business customers only. For testing.</div>
+</body>
+</html>
