@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# A separate live stack for testing the whole system by hand (docs/manual-test.md).
+#
+# It runs the real Engine, workers, demo courier website, human interface and AI repair
+# service as processes on this machine, on its own database (courier_manual), its own queue
+# prefix (manual.) and its own ports, so the development stack and its database are not
+# touched. PostgreSQL, RabbitMQ and Redis come from the Docker stack (make up-deps).
+#
+#   stack.sh start     demo site, Engine, workers, human interface (in the background)
+#   stack.sh users     the organization "Manual Traders", a user and an admin (keys in run/)
+#   stack.sh ai        the AI repair service, in this terminal (Ctrl+C stops it)
+#   stack.sh follow    the automatic update from GitHub, in this terminal (Ctrl+C stops it)
+#   stack.sh deploy    rebuild, migrate, restart the Engine and the workers (follow runs this)
+#   stack.sh status    what is running, and the couriers
+#   stack.sh stop      stop everything this stack started (the database is kept)
+#   stack.sh admin ... the Engine's admin commands against this stack's database
+#
+# TEST_STACK_NAME=other makes a second, independent stack (database courier_other, ...).
+# Every process it starts carries TEST_STACK=<name>-<part> in its environment; stop and
+# deploy only ever stop processes with that mark.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+NAME=${TEST_STACK_NAME:-manual}
+RUN=$HERE/run/$NAME
+LOGS=$HERE/logs/$NAME
+mkdir -p "$RUN" "$LOGS"
+ENGINE_PORT=18080 INTERNAL_PORT=18081 SITE_PORT=18090 UI_PORT=18088
+SITE=http://127.0.0.1:$SITE_PORT
+
+# This stack's own secrets, made once and kept in run/<name>/secrets (never printed).
+if [ ! -f "$RUN/secrets" ]; then
+    (umask 077; printf 'MASTER=%s\nREPAIR=%s\nSESSION=%s\nSECURE_PW=%s\n' \
+        "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" \
+        "Demo-$(openssl rand -hex 10)" >"$RUN/secrets")
+fi
+. "$RUN/secrets"
+
+# Processes of this stack carrying the mark $1 (exact line in their environment).
+ours() {
+    grep -lxzF "TEST_STACK=$NAME-$1" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3 || true
+}
+stop_part() {
+    local pids; pids=$(ours "$1")
+    [ -z "$pids" ] && return 0
+    kill $pids 2>/dev/null || true
+    for _ in $(seq 100); do [ -z "$(ours "$1")" ] && return 0; sleep 0.2; done
+    echo "the $1 did not stop in 20 s"; return 1
+}
+
+case ${1:-} in
+    # These two run without the Engine's settings: the AI service reads its own (model,
+    # GitHub) from .env and gets only the Engine's address and its repair token.
+    ai)
+        cd "$REPO/courier-ai-repair"
+        env TEST_STACK="$NAME-ai" \
+            AI_REPAIR_ENGINE_URL="http://127.0.0.1:$INTERNAL_PORT" ENGINE_REPAIR_TOKEN="$REPAIR" \
+            AI_REPAIR_DRY_RUN=false AI_REPAIR_POLL_S=10 AI_REPAIR_WORK_DIR="$RUN/ai-work" \
+            AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
+            uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"
+        exit ;;
+    follow)
+        cd "$REPO"
+        exec env AUTO_UPDATE_INTERVAL_S="${AUTO_UPDATE_INTERVAL_S:-30}" \
+            AUTO_UPDATE_DEPLOY="$HERE/stack.sh deploy" infrastructure/auto-update.sh "${@:2}" ;;
+esac
+
+# The rest needs the database and broker settings of .env. A line whose value starts with a
+# space is skipped: the shell would run that value as a command.
+set -a
+. <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=[^ ]' "$REPO/.env") 2>/dev/null
+set +a
+BASE=${DATABASE_URL%/*}
+DEV_DB=$DATABASE_URL   # only to create this stack's database; never changed
+export DATABASE_URL="$BASE/courier_$NAME"
+export ENGINE_HTTP_ADDR=127.0.0.1:$ENGINE_PORT ENGINE_INTERNAL_ADDR=127.0.0.1:$INTERNAL_PORT
+export ENGINE_TOPOLOGY_PREFIX=$NAME. CREDENTIAL_MASTER_KEY=$MASTER ENGINE_REPAIR_TOKEN=$REPAIR
+export ENABLE_DUMMY_PROVIDER=true LOG_FORMAT=json
+ENGINE=$REPO/courier-engine/target/debug/courier-engine
+PY=$REPO/courier-adapters/.venv/bin/python
+REDIS_URL="redis://:${REDIS_PASSWORD:-dev_redis_password}@127.0.0.1:${REDIS_HOST_PORT:-56379}/0"
+
+admin() { (cd "$REPO/courier-engine" && "$ENGINE" admin "$@"); }
+# Starts a process in the background, in its own session, with only the environment given
+# (plus PATH and HOME) and its output in a log. "exec" leaves no shell behind that would
+# hold this terminal's output open.
+launch() {  # directory, mark, log, NAME=value... command...
+    local dir=$1 mark=$2 log=$3; shift 3
+    (cd "$dir" && exec setsid env -i PATH="$PATH" HOME="$HOME" TEST_STACK="$NAME-$mark" "$@") \
+        </dev/null >>"$log" 2>&1 &
+}
+started() {  # url, what
+    for _ in $(seq 150); do curl -sf -o /dev/null "$1" && { echo "$2 is up"; return 0; }; sleep 0.2; done
+    echo "$2 did not start (see $LOGS)"; return 1
+}
+
+start_site() {
+    [ -n "$(ours site)" ] && return 0
+    launch "$REPO/courier-adapters" site "$LOGS/demo-site.log" DEMO_SITE_PORT=$SITE_PORT \
+        DEMO_SITE_SECURE_EMAIL=ops@demo-secure.example DEMO_SITE_SECURE_PASSWORD="$SECURE_PW" \
+        "$PY" -m demo_site
+    started "$SITE/healthz" "demo site ($SITE)"
+}
+
+start_engine() {
+    (cd "$REPO/courier-engine" && cargo build --quiet && "$ENGINE" migrate >"$LOGS/migrate.log" 2>&1) </dev/null \
+        || { tail -5 "$LOGS/migrate.log"; exit 1; }
+    # The Engine is the one part that gets the settings of .env (database, broker).
+    (cd "$REPO/courier-engine" && TEST_STACK="$NAME-engine" exec setsid "$ENGINE" serve) \
+        </dev/null >>"$LOGS/engine.log" 2>&1 &
+    started "http://127.0.0.1:$ENGINE_PORT/readyz" "Engine (http://127.0.0.1:$ENGINE_PORT)"
+}
+
+# Every adapter of the checkout that has a row in the database gets a worker and a token.
+# The real couriers (DHL and the Indian ones) are left out: they would call real websites.
+start_workers() {
+    for dir in "$REPO"/courier-adapters/adapters/*/; do
+        key=$(basename "$dir")
+        [ -f "$dir/__main__.py" ] || continue
+        case $key in dhl|delhivery|safexpress|abt|balaji|professional) continue ;; esac
+        [ "$(psql -qtA "$DATABASE_URL" -c "SELECT count(*) FROM adapters WHERE key = '$key'")" = 1 ] || continue
+        if [ ! -s "$RUN/$key.token" ]; then
+            (umask 077; admin create-worker-token --adapter "$key" --name "$NAME-stack" 2>/dev/null \
+                | sed -n 's/^worker_token: //p' >"$RUN/$key.token")
+        fi
+        upper=$(echo "$key" | tr a-z A-Z)
+        launch "$REPO/courier-adapters" worker "$LOGS/worker-$key.log" \
+            WORKER_AMQP_URL="$ENGINE_AMQP_URL" WORKER_TOPOLOGY_PREFIX="$NAME." WORKER_ID="$NAME-$key" \
+            WORKER_CONCURRENCY=2 WORKER_ENGINE_INTERNAL_URL="http://127.0.0.1:$INTERNAL_PORT" \
+            WORKER_TOKEN="$(cat "$RUN/$key.token")" WORKER_SESSION_STORE_URL="$REDIS_URL" \
+            WORKER_SESSION_KEY="$SESSION" "${upper}_BASE_URL=$SITE" LOG_FORMAT=json \
+            "$PY" -m "adapters.$key"
+        echo "worker $key started"
+    done
+}
+
+start_ui() {
+    [ -n "$(ours ui)" ] && return 0
+    launch "$REPO/courier-human-interface" ui "$LOGS/human-interface.log" \
+        HUMAN_INTERFACE_ENGINE_URL="http://127.0.0.1:$ENGINE_PORT" HUMAN_INTERFACE_HOST=127.0.0.1 \
+        HUMAN_INTERFACE_PORT=$UI_PORT .venv/bin/python -m human_interface
+    started "http://127.0.0.1:$UI_PORT/healthz" "human interface (http://127.0.0.1:$UI_PORT)"
+}
+
+case ${1:-} in
+    start)
+        psql -qtA "$DEV_DB" -c "SELECT 1 FROM pg_database WHERE datname = 'courier_$NAME'" | grep -q 1 \
+            || { psql -q "$DEV_DB" -c "CREATE DATABASE courier_$NAME" && echo "database courier_$NAME created"; }
+        start_site
+        [ -n "$(ours engine)" ] || start_engine
+        [ -n "$(ours worker)" ] || start_workers
+        start_ui ;;
+    deploy)   # what the automatic update runs after a pull (the AI service keeps running)
+        stop_part worker; stop_part engine
+        start_engine; start_workers ;;
+    users)
+        admin create-organization --name "Manual Traders" >/dev/null 2>&1 || true
+        for who in user admin; do
+            [ -s "$RUN/$who.key" ] && { echo "$who key exists already (run/$NAME/$who.key)"; continue; }
+            if [ $who = user ]; then args=(--email user@manual.example --organization "Manual Traders")
+            else args=(--email ops@manual.example --admin); fi
+            (umask 077; admin create-user "${args[@]}" 2>/dev/null | grep -oE 'ctk_[A-Za-z0-9_]+' >"$RUN/$who.key")
+            [ -s "$RUN/$who.key" ] && echo "$who created (key in run/$NAME/$who.key)" || echo "creating the $who failed"
+        done ;;
+    status)
+        for part in site engine worker ui ai; do
+            printf '%-8s %s\n' "$part" "$([ -n "$(ours $part)" ] && echo running || echo stopped)"
+        done
+        echo; admin list-providers 2>/dev/null | grep -v '^{' || true ;;
+    stop)
+        for part in ai worker engine ui site; do stop_part $part; done
+        echo "stopped; the database courier_$NAME is kept" ;;
+    admin) shift; admin "$@" ;;
+    *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
