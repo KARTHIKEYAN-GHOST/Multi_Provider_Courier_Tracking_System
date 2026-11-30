@@ -221,6 +221,8 @@ def test_one_setting_chooses_the_supplier_and_only_its_secret_is_required(
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY",
         "AI_REPAIR_MODEL_SUPPLIER",
+        "AI_REPAIR_CLAUDE_MODEL",
+        "AI_REPAIR_CLAUDE_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
     base = {"engine_repair_token": "t", "ai_repair_github_repo": "o/r"}
@@ -229,9 +231,13 @@ def test_one_setting_chooses_the_supplier_and_only_its_secret_is_required(
 
     laptop = Settings(_env_file=None, ai_repair_model_supplier="claude-code", **base)  # type: ignore[arg-type]
     assert laptop.missing() == ["CLAUDE_CODE_OAUTH_TOKEN"]
-    assert isinstance(build_model(laptop), ClaudeCodeModel)
+    built = build_model(laptop)
+    assert isinstance(built, ClaudeCodeModel)
+    # Claude Opus 5.5 at medium effort, unless .env says otherwise.
     assert laptop.model_name() == "claude-opus-5-5"
+    assert (built.name, built._effort) == ("claude-opus-5-5", "medium")
 
     server = Settings(_env_file=None, ai_repair_model_supplier="anthropic", anthropic_api_key="k", **base)  # type: ignore[arg-type]
     assert server.missing() == []
     assert isinstance(build_model(server), AnthropicModel)
+    assert build_model(server)._effort == "medium"  # type: ignore[attr-defined]

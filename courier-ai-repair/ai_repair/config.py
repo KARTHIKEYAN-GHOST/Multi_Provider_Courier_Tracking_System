@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     #: The Claude model for both Claude suppliers, and how hard it thinks
     #: (low, medium, high, xhigh, max).
     ai_repair_claude_model: str = "claude-opus-5-5"
-    ai_repair_claude_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    ai_repair_claude_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     #: The Claude Code program (claude-code supplier).
     ai_repair_claude_command: str = "claude"
 

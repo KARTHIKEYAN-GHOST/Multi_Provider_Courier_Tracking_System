@@ -122,7 +122,7 @@ One setting chooses who supplies the model: `AI_REPAIR_MODEL_SUPPLIER`.
 | `anthropic` | `ANTHROPIC_API_KEY` from platform.claude.com | **the server** that many organizations use |
 
 Both Claude suppliers use `AI_REPAIR_CLAUDE_MODEL` (default `claude-opus-5-5`) and
-`AI_REPAIR_CLAUDE_EFFORT` (`low` … `max`, default `high`).
+`AI_REPAIR_CLAUDE_EFFORT` (`low` … `max`, default `medium`).
 
 **Why two Claude ways.** A setup token signs in with your own Claude subscription. Anthropic
 does not allow a subscription's sign-in to power a product offered to others unless

@@ -713,7 +713,7 @@ M("api/interventions.rs: require_admin", "Only admins may see or answer one-time
 M("cli.rs: create-organization / create-user / set-role", "Organizations and roles are managed by the operator.",
   "An organization name is unique regardless of case; creating it again keeps the existing one. A user is created either with --organization (which must exist) or with --admin; the database constraint keeps role and organization consistent.")
 M("llm.py: ClaudeCodeModel.complete", "Claude through a setup token is reached only through the Claude Code program.",
-  "Runs claude --print with tools off, the system prompt as an argument and the conversation on stdin, in a new empty directory used as home and configuration; reads the JSON result and tells a rate limit (try again) from a refused token (stop).")
+  "Runs claude --print with tools off, the system prompt as an argument and the conversation on stdin, in a new empty directory used as home and configuration; reads the JSON result and tells a rate limit (try again) from a refused token (stop). Both Claude suppliers use Claude Opus 5.5 (claude-opus-5-5) at medium effort unless AI_REPAIR_CLAUDE_MODEL or AI_REPAIR_CLAUDE_EFFORT say otherwise.")
 M("llm.py: AnthropicModel.complete", "On the server Claude is reached with an API key through Anthropic's official SDK.",
   "Streams the answer with adaptive thinking and the configured effort; a refusal or a cut-off answer is never taken as an answer; the SDK waits out rate limits and retries.")
 M("migration 0019_remove_skyking.sql", "SkyKing was to be removed from the system.",
