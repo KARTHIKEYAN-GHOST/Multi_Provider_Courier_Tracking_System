@@ -780,13 +780,16 @@ B("The password of Demo Secure is in no commit, file, AI log or table; the looku
   "Security fix: the agent could be pointed at this machine through a public name that resolves to 127.0.0.1; now only an address written as a local one (which the API refuses) is exempt.",
   "A refused login was reported as SCHEMA_DRIFT by the adapter the AI wrote; the agent's rules now say AuthInvalid, and the adapter was fixed (0.1.1).",
   "Demo Express lost one try to a clone cut off by GitHub and one to main moving during the task; cut connections are now retried and work is replayed on top of a moved branch, checked again and pushed, never forced.",
-  "The one-time code was answered wrongly in the second run (answers came within seconds of each challenge, from outside the system); the CAPTCHA passed, and the OTP passed in the first run.")
+  "The one-time code was answered wrongly in the second run (answers came within seconds of each challenge, from outside the system); it passed in the first and third runs.")
+
+H2("Third run: everything the AI built removed again")
+P("On 2026-11-30 Demo Express, Demo Secure and the demo-site repair were removed from main once more. With the fixes of the second run in place, every task succeeded on its first try: Claude repaired the demo-site adapter (4 minutes), built Demo Express and Demo Secure (5 minutes each); each was pushed, pulled and deployed by itself and every waiting request returned its data. The adapter Claude wrote for Demo Secure reports a refused login as AUTH_INVALID by itself, the rule added after the second run. The one-time code and the CAPTCHA were each answered once by the admin and accepted. No person did anything else.")
 
 # ---------------------------------------------------------------- 20
 H1("20. Current state, open points and what comes next")
 H2("Verified")
-B("1033 automated tests pass: 99 contract, 210 Engine, 474 adapter, 31 human-interface, 160 AI repair service, 59 end-to-end.",
-  "The whole system ran live with Claude twice: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
+B("1025 automated tests pass: 99 contract, 210 Engine, 466 adapter, 31 human-interface, 160 AI repair service, 59 end-to-end.",
+  "The whole system ran live with Claude three times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
   "The real Engine binary and real worker process work together through real PostgreSQL and RabbitMQ, including crash, hang, restart and duplicate scenarios.",
   "The worker runs correctly with the restricted RabbitMQ account.")
 H2("Not yet verified")
@@ -804,7 +807,7 @@ B("The dummy courier is created by migration 0008 in every database. Since Phase
   "Test leftovers in the development PostgreSQL: a few smoke-test users and shipments in database courier, the database courier_e2e (recreated by every end-to-end run) and one old _sqlx_test_... database. None affect the system.",
   "adapter_versions is not filled yet; there is no minimum interval between manual refreshes; status mappings are managed by command line only.",
   "The \"job in step with a crashing job\" limitation described in chapter 4.",
-  "The end-to-end test of a courier added by a user waits on the 60-second recheck of waiting requests; it failed once in a full run under load and passed in every run since.",
+  "Two timing-dependent end-to-end tests (a courier added by a user, which waits on the 60-second recheck; calls to a rate-limited courier spaced 0.6 s apart) each failed once in a full run under load and passed in every run since.",
   "The automatic update checks contracts and adapters only; a pushed adapter can be deployed while GitHub's AI-service or end-to-end checks fail on it (as in chapter 19).")
 H2("Roadmap")
 T(["Phase", "Deliverable"], [

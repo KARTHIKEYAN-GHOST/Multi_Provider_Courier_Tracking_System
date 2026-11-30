@@ -1,6 +1,6 @@
 # Whole-system test (live, with Claude)
 
-The whole system was run from top to bottom twice on 2026-11-27 on this machine: the real Engine,
+The whole system was run from top to bottom three times (2026-11-27, twice, and 2026-11-30) on this machine: the real Engine,
 real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service
 with Claude (`claude-code`, `claude-opus-5-5`) pushing to GitHub, and the automatic update
 pulling, checking and deploying. Nothing was simulated.
@@ -191,6 +191,52 @@ answer was not accepted, and a stop after three.
 1033 tests pass: 99 contract, 210 Engine, 474 adapter, 31 human interface, 160 AI repair
 service, 59 end-to-end.
 
+# Third run: all AI-built code removed again
+
+On 2026-11-30 all AI-built code was taken out of `main` again (`bbc48b1`): Demo Express and
+Demo Secure deleted entirely (adapters, tests, fixtures, queues, workers, migrations 0021 and
+0022), the demo-site adapter rolled back to 0.2.0. The agent's rules and the fixes from the
+second run stayed. Fresh stack: database `courier_systest3`, prefix `systest3.`, new secrets.
+
+## Results
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Existing adapters (dummy, demo site; "not found") | passed |
+| 2 | One-time code and CAPTCHA answered by a person | passed (each answered once, accepted at the first try) |
+| 3 | The adapter breaks; the AI repairs it | passed |
+| 4 | No adapter (Demo Express); the AI builds it | passed, first try |
+| 5 | No adapter and a login (Demo Secure); the AI builds it | passed, first try; a refused login is `AUTH_INVALID` |
+| 6 | Couriers with local tracking addresses through the API | refused (422) |
+
+### Timeline
+
+| Time | What happened |
+|---|---|
+| 10:03 | Three redesigned pages: `SCHEMA_DRIFT`; the repair task opens. Demo Express (database) and Demo Secure (its login stored by the organization user through the API, then `retry-provider`) get their build tasks; their requests wait |
+| 10:07 | Claude's repair of the demo site published (`229f673`), deployed 10:08; the failed shipment and a new one complete |
+| 10:08 | An OTP and a CAPTCHA lookup wait; a minute later both still unanswered (nothing answers automatically) |
+| 10:11 | The admin answers both once at the human interface; both lookups complete (raw page and 3 events each) |
+| 10:11 | Claude's Demo Express adapter published (`6977a99`), deployed 10:12; the request waiting since 10:03 completes 25 seconds later |
+| 10:15 | Claude's Demo Secure adapter published (`0adc61c`): "treats a refused login as AuthInvalid", the rule added in the second run; deployed 10:16; the waiting request completes with the organization's login |
+| 10:17 | Live: a wrong stored password gives `AUTH_INVALID` (not retried, no repair), the right one data again |
+
+Every task succeeded on its first try, no person did anything but answer the code and the
+CAPTCHA, and every commit passed all GitHub checks. The password of Demo Secure is in no
+commit, file, AI log or working folder, raw page, failure sample, audit row or task; the AI
+fetched it once (audited) and replaced the account's email by a placeholder in its saved pages.
+
+The one-time code, which failed in the second run, passed: answered once, accepted at the
+first try. The second run's failures came from answers given within seconds of each challenge
+from outside the system.
+
+## The automated suites after the third run
+
+1025 tests pass: 99 contract, 210 Engine, 466 adapter, 31 human interface, 160 AI repair
+service, 59 end-to-end. The end-to-end test of rate-limited couriers (calls at least 0.6 s
+apart) failed once while the live test stack and the AI service ran on the same machine; it
+passed three times on its own and in the next full run.
+
 ## Not covered by these runs
 
 - The Docker parts (`make deploy`, `make worker-tokens`, the containers) are run by the
@@ -198,8 +244,6 @@ service, 59 end-to-end.
   local processes.
 - No real courier website was scraped (that needs its owner's permission); the AI built and
   repaired adapters for the demo site.
-- The one-time code by a person passed in the first run; in the second it was answered
-  wrongly (see above) and is to be retried.
 - The automatic update deploys what it pulls; a commit made in the same checkout is already
   there and is deployed with `make deploy` by hand.
 
