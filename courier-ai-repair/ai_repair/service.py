@@ -338,7 +338,7 @@ class Repairer:
             write_migration(ws.repo, scaffolded[-1], replace(spec, method=method))
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
-        summary = f"{summary} (tracked through its {'API' if method == 'api' else 'website'})"
+        self._built_method = method
         return summary, [*paths, *fixture_paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
     # ------------------------------------------------------------------ entry
@@ -388,7 +388,14 @@ class Repairer:
             else:
                 raise TaskFailed(f"unknown kind of task '{task.kind}'")
             message = (
-                f"{title}\n\n{summary}\n\nTried live before publishing: {self._trial_note}\n\n"
+                f"{title}\n\n{summary}\n\n"
+                + (
+                    f"Tracked through its {'API' if self._built_method == 'api' else 'website'} "
+                    "(found out by the AI; nobody had to say).\n"
+                    if task.kind == "new_provider" and self._built_method
+                    else ""
+                )
+                + f"Tried live before publishing: {self._trial_note}\n\n"
                 f"Written by the AI model {self._used} and published by the repair service "
                 f"without human review, after its automatic checks passed "
                 f"(code rules, ruff, mypy, the adapter's tests in a sandbox).\n\nRepair-Task: {task.id}"

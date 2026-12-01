@@ -477,7 +477,8 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     assert migration.endswith("_provider_fastship.sql")
     sql = git(remote, "show", f"main:{migration}")
     assert "SET status = 'live', tracking_method = 'api'" in sql, "the method the agent built is recorded"
-    assert "tracked through its API" in git(remote, "log", "-1", "--format=%b", "main")
+    body = git(remote, "log", "-1", "--format=%b", "main")
+    assert "\nTracked through its API (found out by the AI; nobody had to say).\nTried live" in body
     assert "find out" in model.asked[0][0]["content"]
     assert sorted(changed) == sorted(
         [f"{base}/__init__.py", f"{base}/__main__.py", f"{base}/adapter.py",

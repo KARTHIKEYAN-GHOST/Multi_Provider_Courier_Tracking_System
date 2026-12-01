@@ -358,6 +358,26 @@ while the test stack's workers use another one (`<KEY>_BASE_URL`); the trial now
 same (`AI_REPAIR_TRIAL_BASE_URL` for all adapters). And an HTTP client network failure
 counted as a crash of the adapter; it is now "inconclusive", as the worker treats it.
 
+## Seventh run: couriers added without a method or a permission (2026-12-01)
+
+Same stack (`systest6`), with Phase 13. The AI service and the automatic update worked against
+a local copy of the repository, so the new code was tried by the whole chain before it went
+to GitHub. Two couriers were added the way a user now adds one: name, address (the demo
+site's home page) and whatever login they have; no method, no permission.
+
+| Courier | Given | The agent built | Recorded | Waiting request |
+|---|---|---|---|---|
+| Demo Freight | the API key "the courier sent us" | an adapter for the documented JSON API, with `X-Api-Key` | `api` (migration 0030) | IN_TRANSIT, 3 events |
+| Demo Post | nothing | an adapter for the tracking page ("the API needs a key and none is stored") | `scrape` | IN_TRANSIT, 3 events |
+
+`admin list-providers` showed `?` while they were built, then `api` and `scrape`. The trial
+runs passed (3 and 5 events; 3 events and not found). The API key is in no commit and no log.
+A website courier whose old `scraping_authorized` flag is false was looked up all the same,
+and `admin set-scraping-authorized` no longer exists.
+
+Found and fixed: the method was appended to the agent's summary, which is cut at 300
+characters, so it followed half a sentence; it now has its own line in the commit message.
+
 ## Not covered by these runs
 
 - The Docker parts (`make deploy`, `make worker-tokens`, the containers) are run by the
