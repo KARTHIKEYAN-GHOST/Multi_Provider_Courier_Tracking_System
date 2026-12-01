@@ -787,3 +787,21 @@ async fn not_found_for_old_or_finished_shipments_is_no_fault_of_the_adapter(pool
     assert_eq!(samples(&pool).await, 0);
     assert!(tasks(&pool).await.is_empty());
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_task_carries_numbers_the_adapter_read_before_for_its_trial_run(pool: PgPool) {
+    // Read once successfully ...
+    let job = new_job(&pool, "DUMMY-GOOD-1").await;
+    report(&pool, job, "SUCCESS", None).await;
+    // ... then the adapter breaks.
+    drift(&pool, "DUMMY-TRIAL", "0.1.0", 3).await;
+    let task = repairs::claim(&pool).await.unwrap().expect("a task");
+    let numbers: Vec<(&str, &str, i64)> = task
+        .trial_numbers
+        .iter()
+        .map(|n| (n.tracking_number.as_str(), n.expect.as_str(), n.events))
+        .collect();
+    assert_eq!(numbers, vec![("DUMMY-GOOD-1", "found", 1)]);
+    let shown = serde_json::to_value(&task).unwrap();
+    assert_eq!(shown["trial_numbers"][0]["expect"], "found");
+}

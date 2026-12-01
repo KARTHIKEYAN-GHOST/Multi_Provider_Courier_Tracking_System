@@ -119,6 +119,37 @@ without a sandbox.
 What runs inside: `ruff check`, `mypy --strict`, the adapter's tests, and the SDK's
 evidence and contract tests.
 
+### The trial run (`ai_repair/trial.py`)
+
+The checks prove the code reads the pages that were saved. Before the work may be pushed,
+the adapter, as written, also looks up a few real tracking numbers at the courier, once:
+
+| Task | Numbers tried | Must |
+|---|---|---|
+| Repair | shipments the adapter read in the last 7 days (from the Engine), and the shipments it failed on | still find the ones read before (with at least half their stored events); read the failed ones without an error |
+| New adapter | shipments users are waiting for (from the Engine), and the numbers the agent saved fixtures from | not crash or misread; at least one of the agent's numbers gives events |
+
+It runs inside the same sandbox, still without network or secrets
+(`trial_harness.py`). Each HTTP request of the adapter comes out as a message, and the
+service decides:
+
+- only the approved addresses are reached (an attempt to go elsewhere fails the trial);
+- the stored login is filled in outside: inside, the adapter's login is made of
+  placeholders, and the answers come back with the login values replaced and without
+  cookies (the session is kept outside), so the adapter's code never holds a secret;
+- at most `AI_REPAIR_TRIAL_MAX_REQUESTS` (30) requests per run, with a polite pause.
+
+A crash, an unreadable answer, "not found" for a shipment read before, or a refused
+login fails the trial: the agent is told why (numbers shown as "trial number 1", ...)
+and must fix its work before it can finish. A courier that cannot be reached, is slow,
+rate-limits, blocks or answers with a server error makes the trial *inconclusive*: not
+the adapter's fault, so the work is published. The commit message says what the trial
+found ("Tried live before publishing: trial number 1: 5 events; ...").
+
+Where the workers reach the courier at another address than the adapter's own (a test
+stack, a container network), the trial uses the same: `<KEY>_BASE_URL` in the service's
+environment, or `AI_REPAIR_TRIAL_BASE_URL` for every adapter.
+
 ### Publishing (`ai_repair/workspace.py`)
 
 The work happens in a fresh clone that is deleted afterwards. Exactly the files of the task
@@ -333,6 +364,9 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
 | `AI_REPAIR_POLL_S` | `60` | seconds between questions to the Engine |
 | `AI_REPAIR_ENGINE_URL` | `http://127.0.0.1:8081` | the Engine's internal API |
 | `AI_REPAIR_SANDBOX_TIMEOUT_S` | `300` | limit for one check |
+| `AI_REPAIR_TRIAL` | `true` | `false`: no trial run before publishing |
+| `AI_REPAIR_TRIAL_MAX_REQUESTS` | `30` | requests one trial run may make to the courier |
+| `AI_REPAIR_TRIAL_BASE_URL` | empty | where the trial reaches the courier if not at the adapter's own address (`<KEY>_BASE_URL` wins) |
 
 ## Tests
 

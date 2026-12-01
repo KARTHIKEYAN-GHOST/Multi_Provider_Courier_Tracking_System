@@ -26,6 +26,16 @@ class Sample:
 
 
 @dataclass(frozen=True)
+class TrialNumber:
+    """A tracking number the finished adapter looks up once before it is published."""
+
+    tracking_number: str
+    #: "found": the adapter read it before; "any": a user waits for it.
+    expect: str
+    events: int
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     kind: str  # "repair" or "new_provider"
@@ -34,6 +44,7 @@ class Task:
     attempts: int
     request: dict[str, Any]
     samples: list[Sample] = field(default_factory=list)
+    trial_numbers: list[TrialNumber] = field(default_factory=list)
 
 
 class EngineClient:
@@ -85,6 +96,15 @@ class EngineClient:
             attempts=int(data.get("attempts", 1)),
             request=dict(data.get("request") or {}),
             samples=samples,
+            trial_numbers=[
+                TrialNumber(
+                    tracking_number=str(n["tracking_number"]),
+                    expect="found" if n.get("expect") == "found" else "any",
+                    events=int(n.get("events") or 0),
+                )
+                for n in data.get("trial_numbers", [])
+                if isinstance(n, dict) and n.get("tracking_number")
+            ],
         )
 
     def login(self, task_id: str) -> dict[str, str] | None:

@@ -14,12 +14,14 @@ was asked for with an admin command. Now:
 4. **The AI may use the login while it builds or repairs**, through placeholders. It logs
    in, sees the logged-in pages and the login errors, and tests against the real site, but
    never sees the values.
-5. **The adapter goes into service by itself.** The AI pushes to GitHub; the automatic
+5. **The adapter is tried for real before it is published**: it looks up the numbers users
+   are waiting for, with the stored login (docs/phase-9.md, "The trial run").
+6. **The adapter goes into service by itself.** The AI pushes to GitHub; the automatic
    update pulls, checks, migrates, gives the new worker its token and starts it.
-6. **More reasons to repair automatically**: shipments that were found are now "not
+7. **More reasons to repair automatically**: shipments that were found are now "not
    found". A refused login is never one: it waits for a new login (see "What is not a broken
    adapter").
-7. **Each organization can keep its own login for a courier.** Its users' lookups use it,
+8. **Each organization can keep its own login for a courier.** Its users' lookups use it,
    and those lookups are shared only inside the organization.
 
 One-time codes and CAPTCHAs are still answered only by a person (an admin); everything else

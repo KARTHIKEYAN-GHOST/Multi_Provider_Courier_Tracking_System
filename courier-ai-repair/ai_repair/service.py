@@ -16,10 +16,12 @@ The order matters and is the safety design:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import structlog
 
 from . import guard, prompts
@@ -34,6 +36,7 @@ from .llm import Model, ModelError
 from .sandbox import Sandbox
 from .scaffold import ProviderSpec, ScaffoldError, scaffold
 from .scrub import scrub
+from .trial import Case, Trial
 from .workspace import GitError, PushRejected, Workspace
 
 log = structlog.get_logger()
@@ -93,6 +96,10 @@ class Repairer:
     def __init__(self, settings: Settings, model: Model, sandbox: Sandbox) -> None:
         self._settings, self._model, self._sandbox = settings, model, sandbox
         self._used = model.name
+        #: What the last trial run found, for the commit message.
+        self._trial_note = "not tried"
+        #: Where the trial run's requests go; set by the tests (None: the courier itself).
+        self.trial_transport: httpx.BaseTransport | None = None
 
     # ------------------------------------------------------------------ the checks
 
@@ -149,6 +156,7 @@ class Repairer:
         fixtures: list[str],
         login: dict[str, str] | None = None,
         origins: set[tuple[str, int | None]] | None = None,
+        cases: list[Case] | None = None,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths."""
         settings = self._settings
@@ -175,8 +183,49 @@ class Repairer:
             except Rejected as error:
                 return f"rejected by the code rules: {error}"
             if failed is None:
+                failed = try_live()
+            if failed is None:
                 accepted[:] = paths
             return failed
+
+        def try_live() -> str | None:
+            """The trial run: the adapter looks up real numbers once (see ``trial``)."""
+            if not settings.ai_repair_trial:
+                self._trial_note = "not tried (switched off)"
+                return None
+            tried = list(cases or [])
+            for number in tools.numbers:
+                if all(case.number != number for case in tried):
+                    tried.append(Case(number, "agent"))
+            python, _ = self._python(ws)
+            # The address the workers use, if the operator points them elsewhere: the trial
+            # goes there too. Set by the operator, so it counts as approved.
+            variable = f"{key.upper()}_BASE_URL"
+            base = os.environ.get(variable) or settings.ai_repair_trial_base_url
+            extra = origins_in(base)
+            reach, reach_origins = (
+                hosts | {host for host, _ in extra},
+                origins_in(code) | (origins or set()) | extra,
+            )
+            trial = Trial(
+                self._sandbox, python,
+                lambda: Net(reach, reach_origins, max_requests=settings.ai_repair_trial_max_requests),
+                fill=tools.fill, hide=tools.hide, timeout_s=settings.ai_repair_sandbox_timeout_s,
+                transport=self.trial_transport, env={variable: base} if base else None,
+            )  # fmt: skip
+            report = trial.run(ws.repo, key, tried[:4], tools.login_fields, new=not before)
+            self._trial_note = report.note() + (
+                " (the courier could not always be asked)" if report.inconclusive else ""
+            )
+            log.info("trial_run", adapter=key, ok=report.ok, result=report.note()[:300])
+            if report.ok:
+                return None
+            return (
+                "The checks pass, but the trial run against the courier failed:\n- "
+                + "\n- ".join(report.problems)
+                + "\nWhat each number gave: "
+                + report.note()
+            )
 
         browser = Browser(net) if settings.ai_repair_agent_browser else None
         tools = Toolbox(ws, key, net, verify, browser=browser, login=login)
@@ -231,7 +280,13 @@ class Repairer:
             if f"adapters.{key}" in content and f"{TESTS}/{file.name}" not in before:
                 context[f"{TESTS}/{file.name}"] = content
         message = prompts.repair(key, before, context, failures, hosts)
-        summary, paths = self._agent_until_accepted(ws, key, message, hosts, before, fixture_names, login)
+        cases = [Case(n.tracking_number, n.expect, n.events) for n in task.trial_numbers]
+        for sample in task.samples:
+            if all(case.number != sample.tracking_number for case in cases):
+                cases.append(Case(sample.tracking_number, "any"))
+        summary, paths = self._agent_until_accepted(
+            ws, key, message, hosts, before, fixture_names, login, cases=cases
+        )
         version = guard.adapter_version(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "") or "?"
         return summary, [*paths, *fixture_paths], f"AI repair: {key} adapter {version}"
 
@@ -267,8 +322,9 @@ class Repairer:
         # only when written as a local address (IP, localhost): the Engine's API refuses those,
         # so only its operator (a row in the database) can set one. See Net.allowed.
         origins = origins_in(spec.tracking_url) if spec.tracking_url else set()
+        cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
         summary, paths = self._agent_until_accepted(
-            ws, key, message, set(spec.hosts), {}, fixture_names, login, origins
+            ws, key, message, set(spec.hosts), {}, fixture_names, login, origins, cases
         )
         return summary, [*paths, *fixture_paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
@@ -310,6 +366,7 @@ class Repairer:
         )
         try:
             base = ws.clone()
+            self._trial_note = "not tried"
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
                 summary, paths, title = self._repair(ws, task, login)
@@ -318,7 +375,7 @@ class Repairer:
             else:
                 raise TaskFailed(f"unknown kind of task '{task.kind}'")
             message = (
-                f"{title}\n\n{summary}\n\n"
+                f"{title}\n\n{summary}\n\nTried live before publishing: {self._trial_note}\n\n"
                 f"Written by the AI model {self._used} and published by the repair service "
                 f"without human review, after its automatic checks passed "
                 f"(code rules, ruff, mypy, the adapter's tests in a sandbox).\n\nRepair-Task: {task.id}"

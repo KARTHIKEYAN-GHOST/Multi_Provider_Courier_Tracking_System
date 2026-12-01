@@ -792,3 +792,25 @@ async fn a_refused_login_is_never_given_to_the_agent(pool: PgPool) {
     .await;
     assert_eq!(reply.status, 204);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_adapter_is_tried_with_the_numbers_users_wait_for(pool: PgPool) {
+    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let app = app_with_store(&pool);
+    assert_eq!(add(&app, &key, courier("Portal Courier")).await.status, 202);
+    assert_eq!(
+        track(&app, &key, "portalcourier", "PC123456").await.status,
+        201
+    );
+    let task = courier_engine::services::repairs::claim(&pool)
+        .await
+        .unwrap()
+        .expect("a task");
+    assert_eq!(task.kind, "new_provider");
+    let numbers: Vec<(&str, &str)> = task
+        .trial_numbers
+        .iter()
+        .map(|n| (n.tracking_number.as_str(), n.expect.as_str()))
+        .collect();
+    assert_eq!(numbers, vec![("PC123456", "any")]);
+}

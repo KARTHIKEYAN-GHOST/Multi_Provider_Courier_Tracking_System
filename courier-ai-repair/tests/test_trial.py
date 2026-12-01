@@ -1,0 +1,187 @@
+"""The trial run: the adapter, as written, looks up real numbers once, from inside the sandbox."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+
+from ai_repair.agent import Net, Toolbox
+from ai_repair.sandbox import Bubblewrap
+from ai_repair.trial import Case, Report, Trial
+
+from .conftest import ROOT, VENV
+from .test_agent import Folder
+
+PAGES = ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite"
+LOCAL: set[tuple[str, int | None]] = {("127.0.0.1", 8090), ("127.0.0.1", 9999)}
+EMAIL, PASSWORD, SESSION = "ops@acme.example.com", "p@ss word&<Secret>/42", "SESSION-cookie-value-123"
+NUMBER = "ACME-4711-REAL"
+
+
+def trial(
+    sandbox: Bubblewrap,
+    handler: object,
+    *,
+    hosts: set[str] | None = None,
+    login: dict[str, str] | None = None,
+) -> Trial:
+    tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None, login=login)
+    return Trial(
+        sandbox, str(VENV / "bin" / "python"),
+        lambda: Net(hosts if hosts is not None else {"127.0.0.1"}, LOCAL, pause_s=0),
+        fill=tools.fill, hide=tools.hide, timeout_s=120,
+        transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
+    )  # fmt: skip
+
+
+def demo(sandbox: Bubblewrap, source: Path, cases: list[Case], handler: object, **options: object) -> Report:
+    return trial(sandbox, handler, **options).run(source, "demosite", cases, [], new=False)  # type: ignore[arg-type]
+
+
+def page(name: str, status: int = 200) -> object:
+    return lambda request: httpx.Response(status, text=(PAGES / name).read_text())
+
+
+def test_a_shipment_read_before_is_read_again(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "found", 5), Case("ANY-1")], page("ok.html"))
+    assert report.ok, report.problems
+    assert report.note() == "trial number 1: 5 events; trial number 2: 5 events"
+
+
+def test_not_found_for_a_shipment_read_before_fails_and_names_no_number(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "found", 5), Case("ANY-1")], page("notfound.html"))
+    assert report.problems == [
+        "trial number 1 (read before, 5 events stored): "
+        "the adapter says not found for a shipment it read before"
+    ]
+    assert "trial number 2: not found" in report.note()
+
+
+def test_an_unreadable_answer_fails(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER)], page("baddate.html"))
+    assert not report.ok
+    assert "ParseError" in report.problems[0]
+
+
+def test_a_courier_that_is_down_is_inconclusive_not_failed(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "found", 5)], page("ok.html", 503))
+    assert report.ok
+    assert report.inconclusive
+    assert report.note() == "trial number 1: inconclusive (ProviderServerError)"
+
+
+def test_an_address_that_is_not_approved_is_not_reached_and_fails(sandbox: Bubblewrap, source: Path) -> None:
+    reached: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reached.append(str(request.url))
+        return httpx.Response(200, text="")
+
+    report = demo(sandbox, source, [Case(NUMBER)], handler, hosts={"track.other.example"})
+    assert reached == []
+    assert any("not approved" in problem for problem in report.problems)
+
+
+def test_an_adapter_that_cannot_be_run_fails(sandbox: Bubblewrap, source: Path) -> None:
+    report = trial(sandbox, page("ok.html")).run(source, "nosuchadapter", [Case(NUMBER)], [], new=True)
+    assert not report.ok
+    assert "could not be run" in report.problems[0]
+
+
+SIGN_IN = '''\
+"""A courier behind a sign-in: shows the trial run what it can see of the login."""
+
+from __future__ import annotations
+
+from typing import ClassVar
+
+from courier_adapter_sdk import Adapter, JobContext, ParseError, TrackingResult, TrackRequest
+
+
+class AcmeAdapter(Adapter):
+    key: ClassVar[str] = "acmelogin"
+    version: ClassVar[str] = "0.1.0"
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        secret = await ctx.credentials()
+        client = ctx.http()
+        signed = await client.post(
+            "http://127.0.0.1:9999/login", data={"email": secret["email"], "password": secret["password"]}
+        )
+        tracked = await client.get("http://127.0.0.1:9999/track", params={"n": request.tracking_number})
+        raise ParseError(
+            f"sent={secret['password']} cookies={dict(client.cookies)} login={signed.text} "
+            f"track={tracked.status_code} {tracked.text} headers={dict(signed.headers)}"
+        )
+'''
+
+
+def test_the_login_is_filled_in_outside_and_never_seen_inside(sandbox: Bubblewrap, source: Path) -> None:
+    adapter = source / "courier-adapters" / "adapters" / "acmelogin"
+    adapter.mkdir()
+    (adapter / "__init__.py").write_text(SIGN_IN)
+    seen: list[httpx.Request] = []
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/login":
+            form = dict(httpx.QueryParams(request.content.decode()))
+            if form != {"email": EMAIL, "password": PASSWORD}:
+                return httpx.Response(401, text="wrong")
+            return httpx.Response(
+                200,
+                text=f"Welcome {EMAIL} ({PASSWORD})",
+                headers={"Set-Cookie": f"session={SESSION}; Path=/"},
+            )
+        if request.headers.get("cookie") != f"session={SESSION}":
+            return httpx.Response(401, text="sign in first")
+        return httpx.Response(200, text=f"shipment {request.url.params['n']}")
+
+    report = trial(sandbox, courier, login={"email": EMAIL, "password": PASSWORD}).run(
+        source, "acmelogin", [Case(NUMBER)], ["email", "password"], new=True
+    )
+    # The courier got the real login, and the session cookie on the next request ...
+    assert [r.url.path for r in seen] == ["/login", "/track"]
+    # ... while the adapter saw placeholders, no cookie, and the shipment's page.
+    told = report.problems[0]
+    assert "sent={{login.password}}" in told
+    assert "Welcome {{login.email}} ({{login.password}})" in told
+    assert "cookies={}" in told
+    assert "track=200 shipment trial number 1" in told
+    for secret in (PASSWORD, EMAIL, SESSION, NUMBER):
+        assert secret not in told
+
+
+def test_the_trial_goes_where_the_workers_are_pointed(sandbox: Bubblewrap, source: Path) -> None:
+    """A test stack or a container network moves the courier (DEMOSITE_BASE_URL): the trial
+    run looks there too, as the worker does."""
+    reached: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reached.append(f"{request.url.host}:{request.url.port}")
+        return httpx.Response(200, text=(PAGES / "ok.html").read_text())
+
+    tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None)
+    moved = Trial(
+        sandbox, str(VENV / "bin" / "python"),
+        lambda: Net({"demo-site"}, {("demo-site", 8090)}, pause_s=0),
+        fill=tools.fill, hide=tools.hide, timeout_s=120, transport=httpx.MockTransport(handler),
+        env={"DEMOSITE_BASE_URL": "http://demo-site:8090"},
+    )  # fmt: skip
+    report = moved.run(source, "demosite", [Case(NUMBER, "found", 5)], [], new=False)
+    assert report.ok, report.problems
+    assert reached == ["demo-site:8090"]
+
+
+def test_a_courier_that_cannot_be_reached_is_inconclusive_not_a_crash(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    report = demo(sandbox, source, [Case(NUMBER, "found", 5)], unreachable)
+    assert report.ok, report.problems
+    assert report.note() == "trial number 1: inconclusive (NetworkConnectError)"

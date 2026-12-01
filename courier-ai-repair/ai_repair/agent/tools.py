@@ -109,6 +109,8 @@ class Toolbox:
         #: Fixtures saved by the agent: file name -> path. They are part of the work.
         self.fixtures: dict[str, str] = {}
         self.summary = ""
+        #: Consignment numbers the agent used for its fixtures: tried again in the trial run.
+        self.numbers: list[str] = []
         #: Set when the agent reports that the courier refuses the stored login.
         self.login_refused: str | None = None
         #: Whether a request was sent with the stored login filled in.
@@ -166,6 +168,10 @@ class Toolbox:
         for value, shown in self._hidden:
             text = text.replace(value, shown)
         return text
+
+    def fill(self, text: str) -> str:
+        """``text`` with each placeholder replaced by the login value (for the trial run)."""
+        return self._fill(text)
 
     def _fill(self, text: str) -> str:
         """``text`` with each placeholder replaced by the login value."""
@@ -276,6 +282,8 @@ class Toolbox:
             raise BadAction('"source" is "page" or "http"')
         if len(body) > _MAX_FIXTURE_CHARS:
             raise BadAction("the answer is too large to keep as a fixture")
+        if number and number.strip() not in self.numbers:
+            self.numbers.append(number.strip()[:60])
         # A fixture goes into Git: the login never does.
         body = self.hide(body)
         try:

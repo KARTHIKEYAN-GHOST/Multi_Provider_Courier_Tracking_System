@@ -15,12 +15,17 @@ If bubblewrap is not available the service refuses to run anything. There is no 
 
 from __future__ import annotations
 
+import json
 import os
+import selectors
 import shutil
+import signal
 import subprocess
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class SandboxUnavailable(Exception):
@@ -33,10 +38,27 @@ class Run:
     output: str
 
 
+#: What the program in the sandbox asks for (one JSON object), and the answer to give it.
+Answer = Callable[[dict[str, Any]], dict[str, Any]]
+#: A message line from the sandbox may be this long (a page sent along is base64).
+_MAX_LINE = 8_000_000
+
+
 class Sandbox(Protocol):
     def run(
         self, command: list[str], *, repo: Path, cwd: Path, timeout_s: float, writable: bool = False
     ) -> Run: ...
+
+    def converse(
+        self,
+        command: list[str],
+        *,
+        repo: Path,
+        cwd: Path,
+        timeout_s: float,
+        answer: Answer,
+        env: dict[str, str] | None = None,
+    ) -> tuple[Run, Any]: ...
 
 
 def python_roots(venv: Path) -> list[Path]:
@@ -112,3 +134,91 @@ class Bubblewrap:
         except subprocess.TimeoutExpired:
             return Run(False, f"the check did not finish within {int(timeout_s)} seconds")
         return Run(done.returncode == 0, (done.stdout + done.stderr).strip())
+
+    def converse(
+        self,
+        command: list[str],
+        *,
+        repo: Path,
+        cwd: Path,
+        timeout_s: float,
+        answer: Answer,
+        env: dict[str, str] | None = None,
+    ) -> tuple[Run, Any]:
+        """Runs ``command`` in the sandbox (clone read-only) and talks with it line by line.
+
+        The program writes one JSON object per line: ``{"request": ...}`` is answered with
+        ``answer(request)`` on its stdin; ``{"result": ...}`` is what it found. It still has no
+        network: whatever it may reach goes through ``answer``. Returns the run (with what it
+        wrote to stderr) and the result, or ``None`` if it gave none. ``env``: variables set
+        inside (never a secret: the environment stays empty otherwise).
+        """
+        settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
+        process = subprocess.Popen(
+            [*self._arguments(repo, cwd, False), *settings, *command],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
+        )  # fmt: skip
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        selector.register(process.stderr, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout_s
+        pending, errors, result = b"", bytearray(), None
+
+        def stop(why: str) -> tuple[Run, Any]:
+            with _quiet():
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            return Run(False, f"{why}\n{errors.decode(errors='replace')[-5000:]}".strip()), result
+
+        try:
+            while selector.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return stop(f"the run did not finish within {int(timeout_s)} seconds")
+                for key, _ in selector.select(min(left, 1.0)):
+                    data = os.read(key.fd, 65536)
+                    if not data:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if key.fileobj is process.stderr:
+                        errors += data
+                        del errors[:-20_000]
+                        continue
+                    pending += data
+                    if len(pending) > _MAX_LINE:
+                        return stop("the run sent a line that is too long")
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        try:
+                            message = json.loads(line)
+                        except ValueError:
+                            return stop("the run sent something that is not a message")
+                        if isinstance(message, dict) and "request" in message:
+                            reply = answer(message["request"])
+                            process.stdin.write(json.dumps(reply).encode() + b"\n")
+                            process.stdin.flush()
+                        elif isinstance(message, dict) and "result" in message:
+                            result = message["result"]
+        except (BrokenPipeError, OSError) as error:
+            return stop(f"the run stopped talking ({type(error).__name__})")
+        finally:
+            selector.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return stop("the run did not end")
+        return Run(process.returncode == 0, errors.decode(errors="replace")[-5000:].strip()), result
+
+
+class _quiet:
+    """Ignores a process that is already gone."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, kind: object, value: object, trace: object) -> bool:
+        return isinstance(value, ProcessLookupError | PermissionError)

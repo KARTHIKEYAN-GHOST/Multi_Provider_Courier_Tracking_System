@@ -165,6 +165,21 @@ pub struct Sample {
     pub body: Value,
 }
 
+/// A tracking number the repair service looks up once with the finished adapter, before it
+/// publishes it (the trial run).
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TrialNumber {
+    pub tracking_number: String,
+    /// `found`: the adapter read this shipment before, so the new code must find it too;
+    /// `any`: a number a user is waiting for, whatever the courier answers.
+    pub expect: String,
+    /// The events stored for it (0 for `any`).
+    pub events: i64,
+}
+
+/// Trial numbers handed out per task.
+const TRIAL_NUMBERS: i64 = 3;
+
 /// A task as handed to the repair service.
 #[derive(Debug, Serialize)]
 pub struct ClaimedTask {
@@ -175,6 +190,7 @@ pub struct ClaimedTask {
     pub attempts: i32,
     pub request: Value,
     pub samples: Vec<Sample>,
+    pub trial_numbers: Vec<TrialNumber>,
 }
 
 /// Hands out the oldest waiting task (or one whose service went silent) and marks it running.
@@ -204,6 +220,7 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
     .bind(SAMPLES_PER_TASK)
     .fetch_all(&mut *tx)
     .await?;
+    let trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key).await?;
     audit(
         &mut tx,
         Audit {
@@ -225,7 +242,48 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
         attempts,
         request,
         samples,
+        trial_numbers,
     }))
+}
+
+/// The numbers the finished adapter is tried with. A repair: shipments this courier's adapter
+/// read in the last 7 days (they must still be found). A new adapter: shipments users are
+/// waiting for.
+async fn trial_numbers(
+    conn: &mut PgConnection,
+    kind: &str,
+    adapter_key: &str,
+) -> Result<Vec<TrialNumber>, sqlx::Error> {
+    if kind == "repair" {
+        sqlx::query_as(
+            "SELECT s.tracking_number, 'found' AS expect,
+                    (SELECT count(*) FROM tracking_events e WHERE e.shipment_id = s.id) AS events
+               FROM shipments s JOIN adapters a ON a.provider_id = s.provider_id
+              WHERE a.key = $1 AND s.archived_at IS NULL
+                AND EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
+                AND EXISTS (SELECT 1 FROM tracking_jobs j
+                             WHERE j.shipment_id = s.id AND j.outcome = 'SUCCESS'
+                               AND j.completed_at > now() - interval '7 days')
+              ORDER BY s.last_event_at DESC NULLS LAST, s.id LIMIT $2",
+        )
+        .bind(adapter_key)
+        .bind(TRIAL_NUMBERS)
+        .fetch_all(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT s.tracking_number, 'any' AS expect, 0::bigint AS events
+               FROM shipments s JOIN providers p ON p.id = s.provider_id
+              WHERE p.code = $1 AND s.archived_at IS NULL
+                AND EXISTS (SELECT 1 FROM tracking_requests r
+                             WHERE r.shipment_id = s.id AND r.status = 'active')
+              ORDER BY s.created_at DESC, s.id LIMIT $2",
+        )
+        .bind(adapter_key)
+        .bind(TRIAL_NUMBERS)
+        .fetch_all(conn)
+        .await
+    }
 }
 
 /// What the repair service reports when it is done with a task.

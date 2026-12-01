@@ -761,6 +761,8 @@ M("services/credentials.rs: login_for_repair", "The agent works better when it c
   "Hands the login to the repair service only for a running task, prefers the platform's login, then the adding organization's; writes an audit row; the HTTP answer is not cached.")
 M("agent/tools.py: Toolbox.hide, _fill", "The values must reach the website but never the model or Git.",
   "_fill replaces {{login.<field>}} in URLs, headers, form and JSON values and typed text; hide replaces each value, in five spellings, longest first, in every result, refusal and error, and in fixtures before they are written.")
+M("ai_repair/trial.py: Trial.run", "Passing tests on saved pages does not prove an adapter works against the courier today.",
+  "Before publishing, the adapter as written looks up real numbers once (shipments it read before for a repair, the ones users wait for and the agent's own for a new adapter) from inside the sandbox; its requests come out as messages, only approved addresses are reached, the login is filled in outside and cookies stay outside. A crash, an unreadable answer or not found for a shipment read before sends the work back to the agent; an unreachable courier is only noted.")
 M("services/repairs.rs: record_failure", "A site that no longer finds current shipments is also a broken adapter; a wrong password is not.",
   "Records NOT_FOUND only for unfinished shipments that have events and news in the last 30 days; counts different shipments, not jobs; opens at most three repairs per adapter in 24 hours.")
 M("services/credentials.rs: mark_refused", "Trying a wrong password again and again does not help and can lock the courier account.",

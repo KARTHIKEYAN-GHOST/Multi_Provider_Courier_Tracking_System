@@ -335,6 +335,29 @@ Logistics (behind the sign-in, given a wrong password first).
 942 tests pass on the code with the AI's three commits: 99 contract, 210 Engine, 389 adapter,
 31 human interface, 160 AI repair service, 53 end-to-end.
 
+## Sixth run: the trial run before publishing (2026-12-01)
+
+On a fresh stack (`TEST_STACK_NAME=systest6`, ports 18380+), with the AI model
+`claude-opus-5-5`, the agent's work was tried against the demo site before each push:
+
+| Task | Trial | Published | Afterwards |
+|---|---|---|---|
+| Repair demoparcel (3 × `DEMO-NEWLAYOUT-*` failed with SCHEMA_DRIFT) | first attempts sent back (the adapter crashed when the courier could not be reached); then 4 numbers passed | `1164907` (0.1.1) | `DEMO-NEWLAYOUT-1` read again: SUCCESS |
+| New courier Demo Locker (behind a sign-in, stored login) | trial number 1: 3 events; trial number 2: 5 events (signed in with placeholders) | `db33963` | the waiting request: IN_TRANSIT, 3 events |
+| New courier Demo Cargo (public) | 3 events; 5 events; not found | `0dc3e47` | the waiting request: IN_TRANSIT, 3 events |
+
+Each commit message carries a line "Tried live before publishing: ...". The stored password
+is in no commit and no log. GitHub's checks passed on the commits.
+
+The gate was also run by hand on the old and the repaired Demo Parcel against the live site,
+with `DEMO-NEWLAYOUT-1` as a shipment read before: 0.1.0 was rejected ("SchemaDrift: the page
+has no history table"), 0.1.1 passed (3 events; 5 events; not found).
+
+Found and fixed during the run: the trial reached the courier at the adapter's own address,
+while the test stack's workers use another one (`<KEY>_BASE_URL`); the trial now uses the
+same (`AI_REPAIR_TRIAL_BASE_URL` for all adapters). And an HTTP client network failure
+counted as a crash of the adapter; it is now "inconclusive", as the worker treats it.
+
 ## Not covered by these runs
 
 - The Docker parts (`make deploy`, `make worker-tokens`, the containers) are run by the

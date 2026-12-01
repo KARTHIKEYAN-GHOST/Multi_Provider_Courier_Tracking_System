@@ -6,11 +6,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ai_repair import guard
 from ai_repair.config import Settings
-from ai_repair.engine import Sample, Task
+from ai_repair.engine import Sample, Task, TrialNumber
 from ai_repair.guard import ADAPTERS, TESTS
 from ai_repair.llm import ModelError
 from ai_repair.sandbox import Bubblewrap, Run
@@ -287,6 +288,18 @@ class NoSandbox:
     ) -> Run:
         raise AssertionError("nothing may be run for this task")
 
+    def converse(
+        self,
+        command: list[str],
+        *,
+        repo: Path,
+        cwd: Path,
+        timeout_s: float,
+        answer: object,
+        env: dict[str, str] | None = None,
+    ) -> tuple[Run, object]:
+        raise AssertionError("nothing may be run for this task")
+
 
 def test_tasks_that_make_no_sense_fail_before_the_model_is_asked(remote: Path, settings: Settings) -> None:
     model = ScriptedModel([])
@@ -551,3 +564,69 @@ def test_a_migration_number_taken_meanwhile_is_not_pushed(
 )
 def test_a_cut_connection_to_github_is_tried_again(message: str) -> None:
     assert _NETWORK_TROUBLE.search(message)
+
+
+# ----------------------------------------------------------------------------- the trial run
+
+GOOD = "DEMO-GOOD-4711"
+OK_PAGE = (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "ok.html").read_text()
+NOT_FOUND_PAGE = (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "notfound.html").read_text()
+
+
+def courier(pages: dict[str, str]) -> httpx.MockTransport:
+    """The demo site as the trial run meets it: a page per consignment number."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=pages.get(request.url.params.get("number", ""), NOT_FOUND_PAGE))
+
+    return httpx.MockTransport(answer)
+
+
+def trial_task() -> Task:
+    task = repair_task()
+    return Task(task.id, task.kind, task.adapter_key, task.adapter_version, 1, {}, task.samples,
+                [TrialNumber(GOOD, "found", 5)])  # fmt: skip
+
+
+def test_a_repair_is_tried_live_before_it_is_published(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
+) -> None:
+    model = ScriptedModel(
+        [
+            *write(
+                {ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")}
+            ),
+            finish(),
+        ]
+    )
+    repairer = Repairer(settings.model_copy(update={"ai_repair_trial": True}), model, sandbox)
+    repairer.trial_transport = courier({GOOD: OK_PAGE, LR: PAGE})
+    done = repairer.process(trial_task())
+    assert done.pushed
+    message = git(remote, "log", "-1", "--format=%B", "main")
+    assert "Tried live before publishing: trial number 1: 5 events; trial number 2: not found" in message
+    assert GOOD not in message
+    assert LR not in message
+
+
+def test_a_repair_that_fails_its_trial_run_is_sent_back_and_not_published(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
+) -> None:
+    model = ScriptedModel(
+        [
+            *write({ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")}),  # noqa: E501
+            finish(), finish(), finish(),
+        ]
+    )  # fmt: skip
+    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 5})
+    repairer = Repairer(trying, model, sandbox)
+    # The courier lost the shipment the adapter read before: the new code must not be trusted.
+    repairer.trial_transport = courier({LR: PAGE})
+    before = head(remote)
+    with pytest.raises(TaskFailed):
+        repairer.process(trial_task())
+    assert head(remote) == before, "nothing published"
+    told = model.asked[3][-1]["content"]
+    assert "the trial run against the courier failed" in told
+    assert "says not found for a shipment it read before" in told
+    assert GOOD not in json.dumps(model.asked)

@@ -59,6 +59,7 @@ case ${1:-} in
         env TEST_STACK="$NAME-ai" \
             AI_REPAIR_ENGINE_URL="http://127.0.0.1:$INTERNAL_PORT" ENGINE_REPAIR_TOKEN="$REPAIR" \
             AI_REPAIR_DRY_RUN=false AI_REPAIR_POLL_S=10 AI_REPAIR_WORK_DIR="$RUN/ai-work" \
+            AI_REPAIR_TRIAL_BASE_URL="$SITE" \
             AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
             uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"
         exit ;;

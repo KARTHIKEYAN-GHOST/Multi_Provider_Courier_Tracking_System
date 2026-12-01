@@ -1,0 +1,280 @@
+"""The trial run: before an adapter is published, it looks up real tracking numbers once.
+
+The checks (code rules, ruff, mypy, the adapter's tests) prove the code reads the pages that
+were saved. The trial proves it works against the courier as it is today: the adapter, as
+written, runs in the sandbox (``trial_harness``) and looks up
+
+  * for a repair: shipments the adapter read in the last days (they must still be found)
+    and the shipments it failed on (it must now understand the answer);
+  * for a new adapter: shipments users are waiting for, and the numbers the agent tried.
+
+Its requests come out of the sandbox as messages. Only the approved addresses are reached,
+the stored login is filled in here (the sandbox holds placeholders), and the answers go back
+without cookies or login values: session cookies are kept on this side. So the adapter's
+code never holds a secret, and the trial cannot reach anything the agent could not.
+
+A courier that is slow, down or rate-limiting makes a trial inconclusive, not failed: that is
+not the adapter's fault, and the work is published with a note. A crash, an unreadable answer,
+"not found" for a shipment that was found before, or an address outside the approved ones
+fail it: the agent is told why and must fix its work first.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .agent.net import Net, NetRefused
+from .sandbox import Sandbox
+
+HARNESS = Path(__file__).with_name("trial_harness.py")
+
+#: Error classes that say the courier could not be asked properly right now.
+INCONCLUSIVE = frozenset(
+    {"NetworkTimeout", "NetworkConnectError", "ProviderServerError", "RateLimited", "Blocked", "Timeout"}
+)
+#: Response headers not passed back into the sandbox.
+_HELD_BACK = frozenset(
+    {"set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection"}
+)
+#: Request headers the sandbox may not set (cookies are kept on this side).
+_NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
+_TEXT = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
+_MAX_BODY = 2_000_000
+
+
+@dataclass(frozen=True)
+class Case:
+    """One tracking number to look up. ``expect``: "found" (the adapter read it before),
+    "agent" (the agent looked it up while working) or "any" (a user waits for it)."""
+
+    number: str
+    expect: str = "any"
+    events: int = 0
+
+
+@dataclass
+class Report:
+    problems: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    inconclusive: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+    def note(self) -> str:
+        """One line for the commit message."""
+        if not self.lines:
+            return "not tried (no tracking number to try)"
+        return "; ".join(self.lines)
+
+
+class Trial:
+    def __init__(
+        self,
+        sandbox: Sandbox,
+        python: str,
+        net: Callable[[], Net],
+        *,
+        fill: Callable[[str], str] = lambda text: text,
+        hide: Callable[[str], str] = lambda text: text,
+        timeout_s: float = 300.0,
+        transport: httpx.BaseTransport | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self._sandbox, self._python, self._new_net = sandbox, python, net
+        self._fill, self._hide, self._timeout_s, self._transport = fill, hide, timeout_s, transport
+        #: Set inside the sandbox: the courier's address where the workers use another one.
+        self._env = env or {}
+
+    def run(self, repo: Path, key: str, cases: list[Case], fields: list[str], *, new: bool) -> Report:
+        """Looks each case up once with the adapter in ``repo``. ``new``: a new adapter."""
+        report = Report()
+        if not cases:
+            return report
+        net = self._new_net()
+        refused: list[str] = []
+        with httpx.Client(
+            timeout=30.0, follow_redirects=False, trust_env=False, transport=self._transport
+        ) as client:
+
+            def answer(request: dict[str, Any]) -> dict[str, Any]:
+                return self._forward(client, net, request, refused)
+
+            config = json.dumps({"numbers": [case.number for case in cases], "fields": fields})
+            run, outcomes = self._sandbox.converse(
+                [self._python, "-c", HARNESS.read_text(), key, config],
+                repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
+                timeout_s=min(self._timeout_s, 60.0 * len(cases) + 60.0),
+            )  # fmt: skip
+        names = {case.number: f"trial number {i}" for i, case in enumerate(cases, 1)}
+
+        def shown(text: str) -> str:
+            for number, name in names.items():
+                text = text.replace(number, name)
+            return self._hide(text)
+
+        if refused:
+            report.problems.append(
+                "the adapter asked for an address that is not approved: "
+                + shown(", ".join(sorted(set(refused))))[:300]
+            )
+        if not isinstance(outcomes, list) or len(outcomes) != len(cases):
+            crash = outcomes.get("crash") if isinstance(outcomes, dict) else None
+            detail = f"{crash}\n{outcomes.get('trace', '')}" if crash else run.output[-1500:]
+            report.problems.append("the adapter could not be run: " + shown(str(detail))[:2000])
+            report.lines.append("the adapter could not be run")
+            return report
+        seen_data = False
+        for i, (case, outcome) in enumerate(zip(cases, outcomes, strict=True), 1):
+            line, problem, inconclusive = _judge(case, outcome)
+            seen_data |= outcome.get("outcome") in ("events", "person")
+            report.lines.append(f"trial number {i}: {line}")
+            report.inconclusive |= inconclusive
+            if problem:
+                report.problems.append(shown(f"trial number {i} ({_expected(case)}): {problem}"))
+        if new and not seen_data and any(case.expect in ("found", "agent") for case in cases):
+            report.problems.append(
+                "no trial number gave events, although numbers you saw found were among them"
+            )
+        return report
+
+    # ------------------------------------------------------------------ one request
+
+    def _forward(
+        self, client: httpx.Client, net: Net, request: dict[str, Any], refused: list[str]
+    ) -> dict[str, Any]:
+        try:
+            url = self._fill_url(str(request["url"]))
+            net.spend(url)
+        except NetRefused as error:
+            if "allowance" not in str(error):
+                refused.append(urllib.parse.urlsplit(str(request.get("url", "")))._replace(query="").geturl())
+            return {"refused": "not reached"}
+        except Exception:
+            return {"refused": "not reached"}
+        headers: list[tuple[str, str]] = []
+        kind = ""
+        for name, value in request.get("headers", []):
+            name, value = str(name), str(value)
+            if name.lower() in _NOT_SENT:
+                continue
+            if name.lower() == "content-type":
+                kind = value.lower()
+            headers.append((name, self._fill_header(value)))
+        try:
+            body = self._fill_body(base64.b64decode(str(request.get("body", ""))), kind)
+        except (binascii.Error, ValueError):
+            return {"refused": "not reached"}
+        try:
+            response = client.request(str(request["method"]), url, headers=headers, content=body or None)
+        except httpx.HTTPError as error:
+            return {"refused": f"the courier could not be reached ({type(error).__name__})"}
+        content = response.content[:_MAX_BODY]
+        kind = response.headers.get("content-type", "").lower()
+        if any(part in kind for part in _TEXT):
+            content = self._hide(content.decode(response.encoding or "utf-8", errors="replace")).encode()
+        return {
+            "status": response.status_code,
+            "headers": [
+                [k, self._hide(v)] for k, v in response.headers.multi_items() if k.lower() not in _HELD_BACK
+            ],
+            "body": base64.b64encode(content).decode(),
+        }
+
+    def _fill_url(self, url: str) -> str:
+        if "{{login." not in urllib.parse.unquote(url):
+            return url
+        parts = urllib.parse.urlsplit(url)
+        path = urllib.parse.quote(self._fill(urllib.parse.unquote(parts.path)), safe="/")
+        pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        query = urllib.parse.urlencode([(k, self._fill(v)) for k, v in pairs])
+        return parts._replace(path=path, query=query).geturl()
+
+    def _fill_header(self, value: str) -> str:
+        scheme, _, encoded = value.partition(" ")
+        if scheme.lower() == "basic" and encoded:
+            try:
+                plain = base64.b64decode(encoded).decode()
+            except (binascii.Error, UnicodeDecodeError):
+                return self._fill(value)
+            if "{{login." in plain:
+                return "Basic " + base64.b64encode(self._fill(plain).encode()).decode()
+        return self._fill(value)
+
+    def _fill_body(self, body: bytes, kind: str) -> bytes:
+        if b"login." not in body:
+            return body
+        text = body.decode("utf-8", errors="replace")
+        if "x-www-form-urlencoded" in kind:
+            pairs = urllib.parse.parse_qsl(text, keep_blank_values=True)
+            return urllib.parse.urlencode([(k, self._fill(v)) for k, v in pairs]).encode()
+        if "json" in kind:
+            try:
+                return json.dumps(_fill_json(json.loads(text), self._fill)).encode()
+            except ValueError:
+                pass
+        return self._fill(text).encode()
+
+
+def _fill_json(value: Any, fill: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return fill(value)
+    if isinstance(value, dict):
+        return {k: _fill_json(v, fill) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_fill_json(v, fill) for v in value]
+    return value
+
+
+def _expected(case: Case) -> str:
+    if case.expect == "found":
+        return f"read before, {case.events} events stored"
+    if case.expect == "agent":
+        return "a number you looked up yourself"
+    return "a number to look up"
+
+
+def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
+    """(what happened, the problem if it failed, whether it was inconclusive)."""
+    kind = outcome.get("outcome")
+    if kind == "events":
+        count = int(outcome.get("events", 0))
+        if case.expect == "found" and count == 0:
+            return "no events", "the adapter returned no events for a shipment it read before", False
+        if case.expect == "found" and count * 2 < case.events:
+            return (
+                f"{count} events",
+                f"the adapter read only {count} events; {case.events} were stored before",
+                False,
+            )
+        return f"{count} events", None, False
+    if kind == "not_found":
+        if case.expect == "found":
+            return "not found", "the adapter says not found for a shipment it read before", False
+        return "not found", None, False
+    if kind == "person":
+        return f"asks a person ({outcome.get('kind', 'challenge')})", None, False
+    name, message = str(outcome.get("class", "?")), str(outcome.get("message", ""))
+    if kind == "error" and name in INCONCLUSIVE:
+        return f"inconclusive ({name})", None, True
+    if kind == "error" and name == "AuthInvalid":
+        return (
+            "login refused",
+            f"AuthInvalid: {message}. If the stored login itself is refused by the courier, use "
+            "login_refused; otherwise the adapter's sign-in is wrong",
+            False,
+        )
+    if kind == "error":
+        return name, f"{name}: {message}", False
+    trace = str(outcome.get("trace", ""))
+    return f"crash ({name})", f"the adapter crashed: {name}: {message}\n{trace}", False

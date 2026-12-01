@@ -59,6 +59,9 @@ def settings(tmp_path: Path, remote: Path) -> Settings:
         ai_repair_dry_run=False,
         # The browser has its own tests; whole tasks here are scripted and need none.
         ai_repair_agent_browser=False,
+        # The trial run has its own tests, with a stand-in courier; here it would reach for
+        # whatever listens on the demo site's address.
+        ai_repair_trial=False,
     )
 
 

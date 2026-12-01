@@ -72,6 +72,16 @@ class Settings(BaseSettings):
     #: false = the agent works without a browser (plain HTTP only).
     ai_repair_agent_browser: bool = True
 
+    #: false = no trial run: the finished adapter is not tried against the courier before it
+    #: is published (see ``trial``). Requests one trial run may make to the courier.
+    ai_repair_trial: bool = True
+    ai_repair_trial_max_requests: int = Field(default=30, ge=1, le=200)
+    #: Where the trial run reaches the courier when the workers are pointed elsewhere than the
+    #: adapter's own address (a test stack, a container network). ``<KEY>_BASE_URL`` in this
+    #: service's environment wins for that adapter, as it does for its worker; this is the
+    #: address for every adapter without one. Empty: the adapter's own address.
+    ai_repair_trial_base_url: str = ""
+
     ai_repair_poll_s: float = Field(default=60.0, ge=1, le=3600)
     ai_repair_sandbox_timeout_s: float = Field(default=300.0, ge=10, le=1800)
     #: Where clones are made. Each task gets its own directory, removed afterwards.
