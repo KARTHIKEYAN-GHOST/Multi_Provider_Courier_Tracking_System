@@ -31,7 +31,7 @@ Track shipments across many courier providers that expose different mechanisms (
 | 13 | Rust/Python contract drift | JSON Schemas are the source of truth; shared fixtures tested in both languages |
 | 14 | Reliability scheduled last | Idempotency, outbox, DLQs, correlation IDs are built in Milestone 1 |
 | 15 | Provider identification | `provider_code` is required in a request; auto-detection is optional later |
-| 16 | Scraping legality and CAPTCHA | Per-provider rate limits and a `scraping_authorized` flag; CAPTCHAs are solved only by a human |
+| 16 | Scraping legality and CAPTCHA | Per-provider rate limits; CAPTCHAs are solved only by a human. (The `scraping_authorized` flag is no longer used since Phase 13: whoever adds a courier is not asked for a permission) |
 
 **Mandatory:** Engine, adapter SDK and workers, contracts, PostgreSQL, RabbitMQ, outbox/inbox, retry and reaper, DLQs, credential encryption and resolve API, shipment scheduler, status normalization, intervention workflow and minimal UI, Redis (from Phase 8), AI diagnosis with deterministic pre-classification, sandboxed repair ending in a pull request with human merge, structured logs and correlation IDs, Compose, tests, CI.
 
@@ -137,7 +137,7 @@ PostgreSQL, owned by the Engine. IDs are UUIDv7.
 | Table | Purpose |
 |---|---|
 | `users`, `api_keys` | Callers; only key hashes are stored |
-| `providers` | Courier definitions, timeouts, attempt limits, poll policy, `scraping_authorized` |
+| `providers` | Courier definitions, timeouts, attempt limits, poll policy, tracking method (set by the AI's adapter) |
 | `provider_credentials` (Phase 6) | Envelope-encrypted secrets or references to an external secrets manager |
 | `adapters`, `adapter_versions` | Which adapter serves a provider; versions seen from workers |
 | `shipments` | One generation of a tracking number; current normalized status |

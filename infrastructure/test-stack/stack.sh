@@ -38,6 +38,11 @@ if [ ! -f "$RUN/secrets" ]; then
         "Demo-$(openssl rand -hex 10)" >"$RUN/secrets")
 fi
 . "$RUN/secrets"
+# The demo courier's API key (Phase 13); added to an older secrets file if it has none.
+if [ -z "${API_KEY:-}" ]; then
+    (umask 077; printf 'API_KEY=%s\n' "dk_$(openssl rand -hex 16)" >>"$RUN/secrets")
+    . "$RUN/secrets"
+fi
 
 # Processes of this stack carrying the mark $1 (exact line in their environment).
 ours() {
@@ -102,7 +107,7 @@ start_site() {
     [ -n "$(ours site)" ] && return 0
     launch "$REPO/courier-adapters" site "$LOGS/demo-site.log" DEMO_SITE_PORT=$SITE_PORT \
         DEMO_SITE_SECURE_EMAIL=ops@demo-secure.example DEMO_SITE_SECURE_PASSWORD="$SECURE_PW" \
-        "$PY" -m demo_site
+        DEMO_SITE_API_KEY="$API_KEY" "$PY" -m demo_site
     started "$SITE/healthz" "demo site ($SITE)"
 }
 

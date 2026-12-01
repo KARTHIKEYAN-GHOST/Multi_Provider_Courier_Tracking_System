@@ -33,10 +33,8 @@ fn app_with_store(pool: &PgPool) -> Router {
 fn courier(name: &str) -> Value {
     json!({
         "name": name,
-        "method": "scrape",
         "tracking_url": "https://track.newcourier.example/status?awb=",
         "notes": "Enter the number, press Track; a table of scans appears.",
-        "permitted": true,
     })
 }
 
@@ -77,7 +75,7 @@ async fn tasks(pool: &PgPool, code: &str) -> Vec<(String, String, Value)> {
 async fn adapter_arrives(pool: &PgPool, code: &str) {
     sqlx::query(
         "INSERT INTO adapters (id, provider_id, key, method, queue_name)
-         SELECT $1, id, code, tracking_method, 'adapter.' || code || '.jobs' FROM providers WHERE code = $2",
+         SELECT $1, id, code, 'scrape', 'adapter.' || code || '.jobs' FROM providers WHERE code = $2",
     )
     .bind(Uuid::now_v7())
     .bind(code)
@@ -144,17 +142,14 @@ async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(po
     );
     assert_eq!(status(&pool, "newcourier").await, "building");
 
-    // Who added it and who recorded the owner's permission are kept.
-    let (added_by, permitted_by, permitted): (Option<Uuid>, Option<Uuid>, bool) = sqlx::query_as(
-        "SELECT added_by, permission_recorded_by, scraping_authorized FROM providers WHERE code = 'newcourier'",
+    // Who added it is kept. Nobody said whether it has an API or a website: the AI finds out.
+    let (added_by, method): (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT added_by, tracking_method::text FROM providers WHERE code = 'newcourier'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        (added_by, permitted_by, permitted),
-        (Some(user_id), Some(user_id), true)
-    );
+    assert_eq!((added_by, method), (Some(user_id), None));
 
     // The AI repair service is asked for an adapter, with what the user told.
     let tasks = tasks(&pool, "newcourier").await;
@@ -165,7 +160,7 @@ async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(po
         ("new_provider", "pending")
     );
     assert_eq!(request["hosts"], json!(["track.newcourier.example"]));
-    assert_eq!(request["method"], "scrape");
+    assert_eq!(request["method"], Value::Null);
     assert_eq!(
         request["tracking_url"],
         "https://track.newcourier.example/status?awb="
@@ -185,17 +180,48 @@ async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(po
         .cloned()
         .unwrap();
     assert_eq!(item["status"], "building");
+    // How it is tracked is not known until the AI has built the adapter.
+    assert_eq!(item["tracking_method"], Value::Null);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_website_needs_its_owners_permission_and_bad_input_is_refused(pool: PgPool) {
+async fn a_courier_is_added_with_only_the_api_key_it_gave_and_no_permission_question(pool: PgPool) {
+    let (_, key) = common::user(&pool, "ops@example.com").await;
+    let app = app_with_store(&pool);
+    // What an organization typically has: the courier's address and the key it was sent.
+    // An older caller's "permitted" is accepted and has no effect.
+    let body = json!({
+        "name": "Key Courier",
+        "tracking_url": "https://www.keycourier.example/",
+        "login": { "api_key": "k-123", "customer_id": "C-77" },
+        "permitted": false,
+    });
+    let reply = add(&app, &key, body).await;
+    assert_eq!(reply.status, 202, "{:?}", reply.body);
+    let tasks = tasks(&pool, "keycourier").await;
+    assert_eq!(tasks.len(), 1);
+    let request = &tasks[0].2;
+    assert_eq!(
+        (&request["method"], &request["login"]),
+        (&Value::Null, &json!(true))
+    );
+
+    // A method may still be given by someone who knows; anything else is refused.
+    let mut known = courier("Known Courier");
+    known["method"] = json!("api");
+    assert_eq!(add(&app, &key, known).await.status, 202);
+    let (method,): (Option<String>,) =
+        sqlx::query_as("SELECT tracking_method::text FROM providers WHERE code = 'knowncourier'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(method.as_deref(), Some("api"));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn bad_input_is_refused(pool: PgPool) {
     let (_, key) = common::user(&pool, "a@example.com").await;
     let app = app(&pool);
-
-    let mut body = courier("Nope Courier");
-    body["permitted"] = json!(false);
-    let reply = add(&app, &key, body).await;
-    assert_eq!(reply.status, 422, "{:?}", reply.body);
 
     for (field, value) in [
         ("method", json!("email")),
@@ -422,7 +448,7 @@ async fn an_adapter_that_arrives_without_setting_the_status_makes_the_courier_li
     );
     sqlx::query(
         "INSERT INTO adapters (id, provider_id, key, method, queue_name)
-         SELECT $1, id, code, tracking_method, 'adapter.quietcourier.jobs' FROM providers WHERE code = 'quietcourier'",
+         SELECT $1, id, code, 'scrape', 'adapter.quietcourier.jobs' FROM providers WHERE code = 'quietcourier'",
     )
     .bind(Uuid::now_v7())
     .execute(&pool)

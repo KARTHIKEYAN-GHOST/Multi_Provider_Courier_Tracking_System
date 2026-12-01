@@ -36,15 +36,19 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 pub struct AddBody {
     code: Option<String>,
     name: String,
-    method: String,
+    /// Usually left out: whether the courier has an API or a website is for the AI to find
+    /// out. `api` or `scrape` if the caller happens to know.
+    #[serde(default)]
+    method: Option<String>,
     tracking_url: String,
     #[serde(default)]
     hosts: Vec<String>,
     #[serde(default)]
     notes: String,
-    /// For a website: its owner has permitted automatic lookups.
-    #[serde(default)]
-    permitted: bool,
+    /// No longer used (Phase 13: no permission is recorded); accepted so that older
+    /// callers still work.
+    #[serde(default, rename = "permitted")]
+    _permitted: Option<bool>,
     #[serde(default)]
     needs_login: bool,
     login: Option<SecretFields>,
@@ -66,11 +70,6 @@ impl From<OnboardError> for ApiError {
                 let field = problem.split(':').next().unwrap_or("body");
                 ApiError::validation(field, problem)
             }
-            OnboardError::PermissionRequired => ApiError::validation(
-                "permitted",
-                "a website is looked up automatically only with its owner's permission: \
-                 set permitted to true once you have it",
-            ),
             OnboardError::Exists(_) => ApiError::Conflict {
                 code: "provider_exists",
                 message: "a courier with this code exists already",
@@ -117,7 +116,6 @@ pub async fn add(
             tracking_url: body.tracking_url,
             hosts: body.hosts,
             notes: body.notes,
-            permitted: body.permitted,
             needs_login: body.needs_login,
             login: body.login,
             sample: body.sample,

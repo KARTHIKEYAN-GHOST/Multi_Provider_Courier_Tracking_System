@@ -9,7 +9,8 @@ use crate::domain::TrackingMethod;
 pub struct ProviderView {
     pub code: String,
     pub name: String,
-    pub tracking_method: TrackingMethod,
+    /// `None` while the AI has not built the adapter yet (Phase 13).
+    pub tracking_method: Option<TrackingMethod>,
     /// building, live or failed (Phase 12).
     pub status: String,
 }
@@ -33,8 +34,6 @@ pub struct DispatchTarget {
     pub timeout_ms: i32,
     pub queue_wait_max_ms: i32,
     pub max_attempts: i32,
-    pub tracking_method: TrackingMethod,
-    pub scraping_authorized: bool,
     pub requires_credential: bool,
     /// Minimum time between two dispatches to this provider; 0 means no limit.
     pub min_dispatch_interval_ms: i32,
@@ -53,9 +52,6 @@ pub struct DispatchTarget {
 impl DispatchTarget {
     /// Why a new job must not be created for this provider right now, if there is a reason.
     pub fn blocked_reason(&self) -> Option<&'static str> {
-        if self.tracking_method != TrackingMethod::Api && !self.scraping_authorized {
-            return Some("scraping this provider has not been authorized");
-        }
         if self.requires_credential && self.credential_id.is_none() {
             return Some("no credential is stored for this provider");
         }
@@ -163,8 +159,8 @@ pub const REPAIR_PAUSE_HOURS: i64 = 6;
 macro_rules! dispatch_target_select {
     () => {
         "SELECT p.id AS provider_id, p.code AS provider_code, a.id AS adapter_id, a.key AS adapter_key,
-                p.timeout_ms, p.queue_wait_max_ms, p.max_attempts, p.tracking_method,
-                p.scraping_authorized, p.requires_credential, p.min_dispatch_interval_ms,
+                p.timeout_ms, p.queue_wait_max_ms, p.max_attempts,
+                p.requires_credential, p.min_dispatch_interval_ms,
                 c.id AS credential_id, c.refused_at IS NOT NULL AS credential_refused,
                 EXISTS (SELECT 1 FROM repair_tasks t
                         WHERE t.adapter_key = a.key AND t.kind = 'repair'

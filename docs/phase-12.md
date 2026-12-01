@@ -4,9 +4,11 @@ Until now a courier was usable only if somebody had written its adapter, and a n
 was asked for with an admin command. Now:
 
 1. **Anyone signed in adds a courier**: an organization user or an admin, through the API
-   (or an admin on the command line, or a row put straight into the database). It is stored
-   with how it is tracked: method (API or website), tracking address, notes, the website
-   owner's permission, and optionally **a login** (email and password, or an API key).
+   (or an admin on the command line, or a row put straight into the database). They give
+   only what they have: its name, an address (its tracking page, website or API), notes, and
+   **the login or API key** the courier or their organization gave them, if any. They need not
+   know whether it has an API or only a website: **the AI finds out**, and its adapter records
+   it. No website owner's permission is asked or recorded (since Phase 13).
 2. **The Engine asks the AI for its adapter by itself.** No admin step: a courier in
    `building` gets a new-adapter task within a second or two.
 3. **Tracking requests for it are accepted and wait.** They start by themselves when the
@@ -69,10 +71,8 @@ curl -s -X POST http://127.0.0.1:8080/v1/providers \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{
         "name": "Shree Courier",
-        "method": "scrape",
         "tracking_url": "https://www.shreecourier.example/track",
         "notes": "Log in, type the docket number in the box, press Track. A table of scans appears. Test number: SC123456.",
-        "permitted": true,
         "login": { "email": "ops@yourcompany.example", "password": "..." }
       }'
 # 202 {"code": "shreecourier", "status": "building"}
@@ -81,16 +81,15 @@ curl -s -X POST http://127.0.0.1:8080/v1/providers \
 | Field | Required | Meaning |
 |---|---|---|
 | `name` | yes | the courier's name; the code is made from it unless `code` is given |
-| `method` | yes | `api` or `scrape` (a website) |
-| `tracking_url` | yes | the tracking page or the API address; its host is the one the AI and the adapter may contact |
+| `tracking_url` | yes | the courier's tracking page, website or API address; its host is the one the AI and the adapter may contact |
+| `method` | no | leave it out: the AI finds out whether the courier has an API or a website. `api` or `scrape` only if you happen to know |
 | `hosts` | no | up to four more hosts it may contact (for example a separate login host) |
 
 Hosts must be public names: an IP address or an internal name (`.local`, `.internal`,
 `.lan`, ...) is refused, and the agent also refuses a name that resolves to an address on
 this machine or in a private network, so nobody can point the AI at the deployment itself.
 | `notes` | no | how it is tracked, in your words; the AI reads it |
-| `permitted` | for a website | `true`: its owner has permitted automatic lookups. Who said so, and when, is recorded |
-| `login` | no | the login, stored encrypted; for an organization user it is **that organization's own** login, for an admin the platform's |
+| `login` | no | whatever the courier gave you, with field names of your choice: `{"api_key": "..."}`, `{"email": "...", "password": "..."}`, `{"customer_id": "...", "token": "..."}`; stored encrypted; for an organization user it is **that organization's own** login, for an admin the platform's |
 | `needs_login` | no | it needs a login that you will store later (`PUT /v1/providers/{code}/login`) |
 | `sample` | no | an example answer (JSON or HTML), if you have one |
 
@@ -110,11 +109,11 @@ curl -s -X PUT http://127.0.0.1:8080/v1/providers/shreecourier/login \
 ```bash
 cd courier-engine
 echo '{"email": "ops@yourcompany.example", "password": "..."}' > /tmp/login.json   # or an editor
-cargo run --quiet -- admin add-provider --name "Shree Courier" --method scrape \
-     --tracking-url https://www.shreecourier.example/track --permitted \
+cargo run --quiet -- admin add-provider --name "Shree Courier" \
+     --tracking-url https://www.shreecourier.example/track \
      --notes "Log in, type the docket number, press Track" --login-file /tmp/login.json
 shred -u /tmp/login.json
-cargo run --quiet -- admin list-providers       # code, status, method, name
+cargo run --quiet -- admin list-providers       # code, status, method ("?" until built), name
 cargo run --quiet -- admin retry-provider --code shreecourier
 cargo run --quiet -- admin set-credential --provider shreecourier --organization "Acme Traders" < login.json
 ```
@@ -126,10 +125,10 @@ cargo run --quiet -- admin set-credential --provider shreecourier --organization
 ```sql
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms,
                        result_grace_ms, max_attempts, retry_base_ms, retry_max_ms,
-                       status, tracking_url, notes, scraping_authorized)
-VALUES (gen_random_uuid(), 'shreecourier', 'Shree Courier', 'scrape', 20000, 900000, 30000,
+                       status, tracking_url, notes)
+VALUES (gen_random_uuid(), 'shreecourier', 'Shree Courier', NULL, 20000, 900000, 30000,
         3, 5000, 300000, 'building', 'https://www.shreecourier.example/track',
-        'Log in, type the docket number, press Track', true);
+        'Log in, type the docket number, press Track');
 ```
 
 The Engine picks it up on its next pass. (A login cannot be inserted this way: it is
@@ -218,8 +217,9 @@ puts it back to `building`, and the agent starts again within seconds. Its reque
    never printed, never in Git). It is done once per adapter.
 3. Every courier's worker is started (`--profile couriers`), so the new one runs too.
 
-The adapter's migration works where somebody added the courier at run time (its row, login
-and recorded permission are kept; only the adapter is added and the status set to `live`)
+The adapter's migration works where somebody added the courier at run time (its row and
+login are kept; only the adapter is added, the status set to `live` and the method set to
+what the adapter does)
 and on a fresh database (the row is created).
 
 ## Step by step: your own courier, start to finish
@@ -236,7 +236,7 @@ cd courier-engine
 cargo run --quiet -- admin create-user --email you@yourcompany.example --organization "Real test"
 KEY=ctk_...
 
-# 2. Add the courier (see "Adding a courier"); for a website you need the owner's permission
+# 2. Add the courier (see "Adding a courier"): name, address, and the login or API key you have
 curl -s -X POST http://127.0.0.1:8080/v1/providers -H "Authorization: Bearer $KEY" \
      -H 'Content-Type: application/json' -d @shree.json
 cargo run --quiet -- admin list-providers         # shreecourier building
@@ -265,7 +265,7 @@ cargo run --quiet -- admin list-providers
 cargo run --quiet -- admin retry-provider --code shreecourier
 ```
 
-## Database changes (migrations 0020 and 0024)
+## Database changes (migrations 0020, 0024 and 0029)
 
 - `providers`: `status`, `tracking_url`, `hosts`, `notes`, `added_by`, `added_by_organization`,
   `permission_recorded_by`, `permission_recorded_at`, `build_started_at`, `build_failure`,
@@ -276,13 +276,16 @@ cargo run --quiet -- admin retry-provider --code shreecourier
 - `audit_log.actor_type` may be `user` and `ai_repair`.
 - 0024: `provider_credentials.refused_at` and `refused_reason` (a login the courier refused),
   `providers.waiting_for_login` (a build that waits for a new login).
+- 0029 (Phase 13): `providers.tracking_method` may be empty until the AI's adapter sets it;
+  `scraping_authorized`, `permission_recorded_by` and `permission_recorded_at` are kept for
+  history but no longer used.
 
 ## Not done yet
 
 - The whole chain has been run live twice with Claude, against the demo courier website:
   repairs and new adapters, one of them for a courier that needs a login, all pushed, pulled
   and deployed by themselves ([system-test.md](system-test.md)). No real courier website has
-  been built yet (that needs its owner's permission).
+  been built yet.
 - No web page for adding couriers; it is the API and the command line.
 - A courier added by an organization is visible (by name and code) to every organization;
   its login is not.

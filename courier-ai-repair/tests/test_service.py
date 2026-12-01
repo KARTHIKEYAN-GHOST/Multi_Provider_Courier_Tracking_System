@@ -451,8 +451,9 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
 ) -> None:
     sample = {"scans": [{"status": "Delivered", "time": "20-11-2026 10:30", "city": "Chennai"},
                         {"status": "Booked", "time": "18-11-2026 09:00", "city": "Tirupur"}]}  # fmt: skip
+    # Phase 13: nobody said whether FastShip has an API or a website (the Engine sends null).
     request = {
-        "code": "fastship", "name": "FastShip Express", "method": "api", "hosts": ["api.fastship.example"],
+        "code": "fastship", "name": "FastShip Express", "method": None, "hosts": ["api.fastship.example"],
         "needs_credential": True, "notes": "GET /track?awb=<number>, header X-Api-Key",
         "sample": json.dumps(sample),
     }  # fmt: skip
@@ -460,17 +461,24 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     model = ScriptedModel(
         [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
-         finish("a new adapter from the example answer")]
+         finish("a new adapter from the example answer"),
+         act("finish", summary="a new adapter from the example answer", method="api")]
     )  # fmt: skip
     done = Repairer(settings, model, sandbox).process(
         Task("task-2", "new_provider", "fastship", None, 1, request)
     )
 
     assert done.pushed
-    assert len(model.asked) == 5
+    assert len(model.asked) == 6
+    # Finishing without saying what was built is sent back, before any check runs.
+    assert '"method": "api"' in model.asked[5][-1]["content"]
     changed = git(remote, "show", "--name-only", "--format=", "main").splitlines()
     migration = next(path for path in changed if path.startswith("courier-engine/migrations/"))
     assert migration.endswith("_provider_fastship.sql")
+    sql = git(remote, "show", f"main:{migration}")
+    assert "SET status = 'live', tracking_method = 'api'" in sql, "the method the agent built is recorded"
+    assert "tracked through its API" in git(remote, "log", "-1", "--format=%b", "main")
+    assert "find out" in model.asked[0][0]["content"]
     assert sorted(changed) == sorted(
         [f"{base}/__init__.py", f"{base}/__main__.py", f"{base}/adapter.py",
          f"{TESTS}/test_fastship_adapter.py", f"{TESTS}/fixtures/fastship/sample.json",

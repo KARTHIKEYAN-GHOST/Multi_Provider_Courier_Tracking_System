@@ -85,8 +85,7 @@ courier-engine admin create-worker-token --adapter safexpress            # -> SA
 
 ## What the two website adapters need from you
 
-1. **Permission** from each company to query its site automatically. Then:
-   `courier-engine admin set-scraping-authorized --provider <abt|balaji> --authorized true`
+1. (Until Phase 13 a recorded permission was needed here; the system no longer asks for one.)
 2. For `abt` and `balaji`: **one saved result page each** (open the tracking page in a
    browser, look up a real LR number, save the page as HTML). With it the reading can be
    confirmed or corrected and the page becomes a test fixture.

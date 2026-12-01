@@ -1,8 +1,9 @@
 //! Phase 12: a courier added before it has an adapter, and its adapter built by the AI.
 //!
-//! 1. Anyone signed in (an organization user or an admin) adds a courier: name, method,
-//!    tracking address, notes, the website owner's permission for a website, and optionally
-//!    a login. A row inserted straight into `providers` with status 'building' works too.
+//! 1. Anyone signed in (an organization user or an admin) adds a courier: its name, an
+//!    address (its tracking page, website or API), notes, and the login or API key they were
+//!    given, if any. Whether it is tracked through an API or its website is for the AI to find
+//!    out (Phase 13). A row inserted straight into `providers` with status 'building' works too.
 //! 2. [`open_build_tasks`] (run by the polling scheduler) sees a courier in 'building' with
 //!    no adapter and no open task, and asks the AI repair service for an adapter.
 //! 3. The AI's adapter arrives with a migration that inserts the adapter row and sets the
@@ -40,15 +41,14 @@ pub struct NewCourier {
     /// Derived from the name when not given.
     pub code: Option<String>,
     pub name: String,
-    /// `api` or `scrape`.
-    pub method: String,
-    /// The tracking page or API address the AI starts from.
+    /// `api` or `scrape` if the adder happens to know; usually not given: the AI finds out
+    /// how the courier is tracked, and its adapter's migration records it.
+    pub method: Option<String>,
+    /// The tracking page, website or API address the AI starts from.
     pub tracking_url: String,
     /// Further hosts it may contact, beside the tracking address's own.
     pub hosts: Vec<String>,
     pub notes: String,
-    /// For a website: the owner has permitted automatic lookups.
-    pub permitted: bool,
     /// Its API or website needs a login even if none is given now.
     pub needs_login: bool,
     /// The login (email, password, API key ...), stored encrypted for the adder's
@@ -61,8 +61,6 @@ pub struct NewCourier {
 pub enum OnboardError {
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("a website is looked up automatically only with its owner's permission")]
-    PermissionRequired,
     #[error("a courier with the code '{0}' exists already")]
     Exists(String),
     #[error("this organization has added the most couriers allowed for one day")]
@@ -147,8 +145,15 @@ pub async fn add_courier<S: SecretStore>(
             "name: 1-100 characters, without quotes, backslashes or line breaks",
         ));
     }
-    if !matches!(input.method.as_str(), "api" | "scrape") {
-        return Err(OnboardError::Invalid("method: api or scrape"));
+    let method = input
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if method.is_some_and(|m| !matches!(m, "api" | "scrape")) {
+        return Err(OnboardError::Invalid(
+            "method: leave it out (the AI finds out), or api or scrape",
+        ));
     }
     let url = input.tracking_url.trim();
     if url.len() > 500 {
@@ -158,7 +163,8 @@ pub async fn add_courier<S: SecretStore>(
     }
     let Some(own_host) = host_of(url).filter(|h| public_host(h)) else {
         return Err(OnboardError::Invalid(
-            "tracking_url: the http(s) address of the tracking page or API, on a public host",
+            "tracking_url: the http(s) address of the courier's tracking page, website or API, \
+             on a public host",
         ));
     };
     let code = match input
@@ -205,9 +211,6 @@ pub async fn add_courier<S: SecretStore>(
     if input.sample.as_ref().is_some_and(|s| s.len() > 100_000) {
         return Err(OnboardError::Invalid("sample: at most 100000 characters"));
     }
-    if input.method == "scrape" && !input.permitted {
-        return Err(OnboardError::PermissionRequired);
-    }
     if let Some(login) = &input.login {
         credentials::validate_secret(login)?;
         if store.is_none() {
@@ -246,29 +249,25 @@ pub async fn add_courier<S: SecretStore>(
         return Err(OnboardError::Exists(code));
     }
     let provider_id = Uuid::now_v7();
-    let permitted = input.method == "scrape" && input.permitted;
     sqlx::query(
         "INSERT INTO providers
              (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
               max_attempts, retry_base_ms, retry_max_ms, requires_credential,
               min_dispatch_interval_ms, status, tracking_url, hosts, notes, added_by,
-              added_by_organization, scraping_authorized, permission_recorded_by,
-              permission_recorded_at, build_started_at, build_sample)
+              added_by_organization, build_started_at, build_sample)
          VALUES ($1, $2, $3, $4::tracking_method, 20000, 900000, 30000, 3, 5000, 300000, $5,
-                 2000, 'building', $6, $7, $8, $9, $10, $11,
-                 CASE WHEN $11 THEN $9 END, CASE WHEN $11 THEN now() END, now(), $12)",
+                 2000, 'building', $6, $7, $8, $9, $10, now(), $11)",
     )
     .bind(provider_id)
     .bind(&code)
     .bind(input.name.trim())
-    .bind(&input.method)
+    .bind(method)
     .bind(input.needs_login || input.login.is_some())
     .bind(url)
     .bind(&hosts)
     .bind(&notes)
     .bind(adder.user_id)
     .bind(adder.organization_id)
-    .bind(permitted)
     .bind(&input.sample)
     .execute(&mut *tx)
     .await?;
@@ -280,12 +279,9 @@ pub async fn add_courier<S: SecretStore>(
             action: "provider.added",
             allowed: true,
             provider_id: Some(provider_id),
-            details: Some(
-                json!({ "code": code, "method": input.method, "hosts": hosts,
+            details: Some(json!({ "code": code, "method": method, "hosts": hosts,
                                   "organization_id": adder.organization_id,
-                                  "permission_recorded": permitted,
-                                  "login": input.login.is_some() }),
-            ),
+                                  "login": input.login.is_some() })),
             ..Audit::default()
         },
     )
@@ -311,7 +307,7 @@ struct Building {
     id: Uuid,
     code: String,
     name: String,
-    method: String,
+    method: Option<String>,
     tracking_url: Option<String>,
     hosts: Vec<String>,
     notes: Option<String>,

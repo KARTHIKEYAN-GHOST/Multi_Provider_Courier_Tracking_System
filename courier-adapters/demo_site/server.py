@@ -6,7 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import secure
+from . import api, secure
 from .pages import Page, captcha_image, inbox, render, verify
 
 _NUMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
@@ -27,6 +27,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, "<p>Page not found.</p>")
             return self._send(200, image, "image/png", (("Cache-Control", "no-store"),))
         query = parse_qs(url.query)
+        if url.path == "/":
+            return self._page(api.home())
+        if url.path == "/api/docs":
+            return self._page(api.docs())
+        if url.path == "/api/v1/track":
+            awb = query.get("awb", [""])[0]
+            if not _NUMBER.match(awb):
+                return self._send(400, '{"error": "awb_required"}', "application/json")
+            return self._page(api.track(awb, self.headers.get("X-Api-Key", "")))
         if url.path == "/secure/login":
             return self._page(secure.login_page(query.get("next", ["/secure/track"])[0]))
         if url.path not in ("/track", "/inbox", "/secure/track"):
@@ -54,7 +63,9 @@ class Handler(BaseHTTPRequestHandler):
         self._page(verify(form.get("token", [""])[0], form.get("answer", [""])[0]))
 
     def _page(self, page: Page) -> None:
-        self._send(page.status, page.body, headers=page.headers)
+        kind = dict(page.headers).get("Content-Type", "text/html; charset=utf-8")
+        rest = tuple((k, v) for k, v in page.headers if k != "Content-Type")
+        self._send(page.status, page.body, kind, rest)
 
     def _send(
         self,

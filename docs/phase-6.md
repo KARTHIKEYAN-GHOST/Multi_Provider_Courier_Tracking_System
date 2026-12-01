@@ -60,8 +60,9 @@ cargo run -- admin list-credentials
 cargo run -- admin create-worker-token --adapter dhl --name "dhl worker 1"   # printed once
 cargo run -- admin revoke-worker-token --prefix <12 hex characters>
 cargo run -- admin revoke-credential --provider dhl
-cargo run -- admin set-scraping-authorized --provider <code> --authorized true|false
 ```
+
+(`admin set-scraping-authorized` was removed in Phase 13: no permission is recorded any more.)
 
 With containers, prefix the admin commands with
 `docker compose ... exec -T engine courier-engine` instead of `cargo run --`, put the worker
@@ -86,16 +87,17 @@ Typing the key inside `echo '...'` leaves it in the shell history; reading it fr
 
 A tracking request (or refresh) is refused with `409 provider_unavailable` when
 
-- the provider has `requires_credential` and no credential is stored, or
-- the provider's `tracking_method` is `scrape` or `browser` and `scraping_authorized` is false.
+- the provider has `requires_credential` and no credential is stored.
+
+(Until Phase 13 a website provider was also refused while `scraping_authorized` was false.
+Whoever adds a courier now only gives its address and login; no permission is asked or
+recorded, and the column is no longer read. Each organization is responsible for using
+only couriers it may track automatically.)
 
 When the courier refused the stored login (Phase 12), the answer is `409 login_refused`
 instead, until a new login is stored.
 
-Nothing is written in that case. `scraping_authorized` is set only by an operator
-(`admin set-scraping-authorized`, audited) and records that the site owner permits automated
-access. The only provider with it set is `demosite`, the website shipped with this project.
-**No real courier website is contacted by any code in this repository.**
+Nothing is written in that case.
 
 ## Rate limiting
 

@@ -140,12 +140,26 @@ def new_provider(
     *,
     tracking_url: str | None = None,
 ) -> str:
+    if method:
+        how = (
+            f"The person who added it says it is tracked through its "
+            f"{'API' if method == 'api' else 'website'}; check that this is so."
+        )
+    else:
+        how = (
+            "Nobody said whether this courier has a tracking API or only a website: find out. "
+            "Start at the address given and look for an API (documentation, or a JSON/XML "
+            "endpoint). If the stored login is an API key or token, the courier most likely has "
+            "an API: use it. Otherwise read its tracking page (the request it makes, with httpx)."
+        )
     parts = [
-        f'Task: write a new adapter with key "{key}" for the courier "{name}" (method: {method}). '
+        f'Task: write a new adapter with key "{key}" for the courier "{name}". '
         f"Create courier-adapters/adapters/{key}/__init__.py, __main__.py, adapter.py (and parser.py "
         f"if useful) and courier-adapters/tests/test_{key}_adapter.py, following the reference "
         f"adapter closely: same structure, same way of building the class, same style of tests. "
         f'Start at version "0.1.0".',
+        how + ' When you finish, say which you built: "method": "api" (an interface for programs) '
+        'or "scrape" (what the website shows or loads).',
         f"Approved hosts (the only ones the adapter may contact): {', '.join(hosts)}",
         *([f"Tracked at: {tracking_url}"] if tracking_url else []),
         "Credential: "

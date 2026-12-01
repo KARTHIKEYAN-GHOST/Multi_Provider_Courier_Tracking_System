@@ -133,10 +133,11 @@ enum AdminCommand {
         /// The courier's name as shown to users
         #[arg(long)]
         name: String,
-        /// How it is tracked: api or scrape
+        /// Usually left out: the AI finds out whether the courier has an API or a website.
+        /// api or scrape if you happen to know
         #[arg(long)]
-        method: String,
-        /// The tracking page or API address, e.g. https://www.example.com/track?no=
+        method: Option<String>,
+        /// The courier's tracking page, website or API address, e.g. https://www.example.com
         #[arg(long)]
         tracking_url: String,
         /// Further hosts it may contact, separated by commas
@@ -145,9 +146,6 @@ enum AdminCommand {
         /// How it is tracked: parameters, what the answer looks like, a test number
         #[arg(long, default_value = "")]
         notes: String,
-        /// For a website: its owner has permitted automatic lookups
-        #[arg(long)]
-        permitted: bool,
         /// Its API or website needs a login (store it with --login-file or set-credential)
         #[arg(long)]
         needs_login: bool,
@@ -173,13 +171,6 @@ enum AdminCommand {
     },
     /// List the most recent AI repair tasks
     ListRepairs,
-    /// Record whether the owner of a provider's website has permitted scraping it
-    SetScrapingAuthorized {
-        #[arg(long)]
-        provider: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        authorized: bool,
-    },
     /// List the raw-status mappings (optionally of one provider)
     ListStatusMappings {
         #[arg(long)]
@@ -590,7 +581,6 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             tracking_url,
             hosts,
             notes,
-            permitted,
             needs_login,
             login_file,
             sample_file,
@@ -629,7 +619,6 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     tracking_url,
                     hosts,
                     notes,
-                    permitted,
                     needs_login,
                     login,
                     sample,
@@ -654,32 +643,25 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             struct Row {
                 code: String,
                 name: String,
-                method: String,
+                method: Option<String>,
                 status: String,
                 enabled: bool,
-                permitted: bool,
                 failure: Option<String>,
             }
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT code, name, tracking_method::text AS method, status, enabled,
-                        scraping_authorized AS permitted, build_failure AS failure
+                        build_failure AS failure
                    FROM providers ORDER BY code",
             )
             .fetch_all(pool)
             .await?;
             for r in rows {
-                let flags = format!(
-                    "{}{}",
-                    if r.enabled { "" } else { " disabled" },
-                    if r.method == "scrape" && !r.permitted {
-                        " no-permission"
-                    } else {
-                        ""
-                    }
-                );
+                let flags = if r.enabled { "" } else { " disabled" };
+                // The method is unknown until the AI has built the adapter.
+                let method = r.method.as_deref().unwrap_or("?");
                 println!(
                     "{:16} {:9} {:7} {}{flags}",
-                    r.code, r.status, r.method, r.name
+                    r.code, r.status, method, r.name
                 );
                 if let Some(failure) = r.failure {
                     println!(
@@ -711,35 +693,6 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                         .unwrap_or_default()
                 );
             }
-        }
-        AdminCommand::SetScrapingAuthorized {
-            provider,
-            authorized,
-        } => {
-            let mut tx = pool.begin().await?;
-            let Some(provider_id) = sqlx::query_scalar::<_, uuid::Uuid>(
-                "UPDATE providers SET scraping_authorized = $2, updated_at = now() WHERE code = $1 RETURNING id",
-            )
-            .bind(&provider)
-            .bind(authorized)
-            .fetch_optional(&mut *tx)
-            .await?
-            else {
-                bail!("no provider with this code");
-            };
-            credentials::audit(
-                &mut tx,
-                credentials::Audit {
-                    actor_type: "admin",
-                    action: "provider.scraping_authorized",
-                    provider_id: Some(provider_id),
-                    details: Some(serde_json::json!({ "authorized": authorized })),
-                    ..credentials::Audit::default()
-                },
-            )
-            .await?;
-            tx.commit().await?;
-            println!("scraping_authorized = {authorized} for {provider}");
         }
         AdminCommand::ListStatusMappings { provider } => {
             for m in mappings::list_mappings(pool, provider.as_deref()).await? {

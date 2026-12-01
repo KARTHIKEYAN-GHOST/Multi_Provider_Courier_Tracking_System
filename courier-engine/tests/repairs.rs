@@ -100,7 +100,7 @@ fn spec() -> NewProvider {
     NewProvider {
         code: "bluedart".into(),
         name: "Blue Dart".into(),
-        method: "api".into(),
+        method: Some("api".into()),
         hosts: vec!["api.bluedart.example".into()],
         needs_credential: true,
         notes: "GET /track?awb=<number> returns JSON with a scans list".into(),
@@ -264,7 +264,7 @@ async fn a_request_that_could_harm_the_generated_files_is_refused(pool: PgPool) 
         Box::new(|s| s.code = "Blue-Dart".into()),
         Box::new(|s| s.code = "../etc".into()),
         Box::new(|s| s.name = "Blue'); DROP TABLE providers; --".into()),
-        Box::new(|s| s.method = "browser".into()),
+        Box::new(|s| s.method = Some("browser".into())),
         Box::new(|s| s.hosts = vec![]),
         Box::new(|s| s.hosts = vec!["https://api.example.com/x".into()]),
         Box::new(|s| s.hosts = vec!["localhost".into()]),

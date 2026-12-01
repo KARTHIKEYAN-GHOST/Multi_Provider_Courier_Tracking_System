@@ -298,28 +298,12 @@ async fn a_job_for_a_provider_without_credentials_carries_no_reference(pool: PgP
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
-async fn a_scraping_provider_is_refused_until_scraping_is_authorized(pool: PgPool) {
+async fn a_website_courier_is_looked_up_without_a_recorded_permission(pool: PgPool) {
     let app = common::app(&pool);
     let (_, key) = common::user(&pool, "a@example.com").await;
     let body = json!({ "provider_code": "demosite", "tracking_number": "DEMO-1" });
+    // Phase 13: nobody records a website owner's permission any more; the flag is ignored.
     sqlx::query("UPDATE providers SET scraping_authorized = false WHERE code = 'demosite'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let refused = call(
-        &app,
-        Method::POST,
-        "/v1/tracking-requests",
-        Some(&key),
-        Some(body.clone()),
-    )
-    .await;
-    assert_eq!(
-        (refused.status.as_u16(), &refused.body["error"]["code"]),
-        (409, &json!("provider_unavailable"))
-    );
-
-    sqlx::query("UPDATE providers SET scraping_authorized = true WHERE code = 'demosite'")
         .execute(&pool)
         .await
         .unwrap();

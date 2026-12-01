@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ from .engine import Task
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Model, ModelError
 from .sandbox import Sandbox
-from .scaffold import ProviderSpec, ScaffoldError, scaffold
+from .scaffold import ProviderSpec, ScaffoldError, scaffold, write_migration
 from .scrub import scrub
 from .trial import Case, Trial
 from .workspace import GitError, PushRejected, Workspace
@@ -100,6 +100,8 @@ class Repairer:
         self._trial_note = "not tried"
         #: Where the trial run's requests go; set by the tests (None: the courier itself).
         self.trial_transport: httpx.BaseTransport | None = None
+        #: For a new courier: "api" or "scrape", as the agent said when its work was accepted.
+        self._built_method: str | None = None
 
     # ------------------------------------------------------------------ the checks
 
@@ -157,6 +159,8 @@ class Repairer:
         login: dict[str, str] | None = None,
         origins: set[tuple[str, int | None]] | None = None,
         cases: list[Case] | None = None,
+        *,
+        ask_method: bool = False,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths."""
         settings = self._settings
@@ -228,7 +232,7 @@ class Repairer:
             )
 
         browser = Browser(net) if settings.ai_repair_agent_browser else None
-        tools = Toolbox(ws, key, net, verify, browser=browser, login=login)
+        tools = Toolbox(ws, key, net, verify, browser=browser, login=login, ask_method=ask_method)
         agent = Agent(self._model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
         if tools.login_fields:
@@ -239,6 +243,7 @@ class Repairer:
             raise TaskFailed(str(error)) from None
         finally:
             self._used = agent.used
+            self._built_method = tools.method
             tools.close()
         if tools.login_refused is not None:
             log.warning("login_refused", adapter=key, steps=agent.steps)
@@ -324,8 +329,16 @@ class Repairer:
         origins = origins_in(spec.tracking_url) if spec.tracking_url else set()
         cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
         summary, paths = self._agent_until_accepted(
-            ws, key, message, set(spec.hosts), {}, fixture_names, login, origins, cases
+            ws, key, message, set(spec.hosts), {}, fixture_names, login, origins, cases, ask_method=True
         )
+        # How the courier is tracked is what the adapter does, whatever was said when it was
+        # added (usually nothing): the migration records it.
+        method = self._built_method or spec.method
+        try:
+            write_migration(ws.repo, scaffolded[-1], replace(spec, method=method))
+        except ScaffoldError as error:
+            raise TaskFailed(f"the provider could not be set up: {error}") from None
+        summary = f"{summary} (tracked through its {'API' if method == 'api' else 'website'})"
         return summary, [*paths, *fixture_paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
     # ------------------------------------------------------------------ entry
@@ -366,7 +379,7 @@ class Repairer:
         )
         try:
             base = ws.clone()
-            self._trial_note = "not tried"
+            self._trial_note, self._built_method = "not tried", None
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
                 summary, paths, title = self._repair(ws, task, login)

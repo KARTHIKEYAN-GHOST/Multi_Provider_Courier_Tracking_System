@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
 
-from ai_repair.scaffold import ProviderSpec, ScaffoldError, scaffold
+from ai_repair.scaffold import ProviderSpec, ScaffoldError, scaffold, write_migration
 
 REQUEST: dict[str, object] = {
     "code": "fastship", "name": "FastShip Express", "method": "api", "hosts": ["api.fastship.example"],
@@ -64,7 +65,7 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
         scaffold(source, ProviderSpec.from_request(REQUEST))
 
 
-def test_a_website_provider_without_a_login_gets_no_token_and_waits_for_permission(source: Path) -> None:
+def test_a_website_provider_without_a_login_gets_no_token_and_no_permission_step(source: Path) -> None:
     spec = ProviderSpec.from_request({**REQUEST, "method": "scrape", "needs_credential": False})
     paths = scaffold(source, spec)
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
@@ -73,8 +74,23 @@ def test_a_website_provider_without_a_login_gets_no_token_and_waits_for_permissi
     assert "WORKER_ENGINE_INTERNAL_URL" not in worker["environment"]
     sql = (source / paths[2]).read_text()
     assert "300000, false, 2000)" in sql
-    assert "scraping_authorized" not in sql, "left at its default: not permitted"
-    assert "set-scraping-authorized" in sql
+    assert "scraping_authorized" not in sql
+    assert "tracking_method = 'scrape'" in sql, "the method of the adapter is recorded"
+
+
+def test_without_a_method_the_migration_waits_for_the_agents_answer(source: Path) -> None:
+    """Phase 13: whoever adds a courier does not say whether it has an API or a website."""
+    spec = ProviderSpec.from_request({**REQUEST, "method": None})
+    assert spec.method == ""
+    paths = scaffold(source, spec)
+    assert not (source / paths[2]).exists(), "not written before the agent says what it built"
+    with pytest.raises(ScaffoldError, match="api or scrape"):
+        write_migration(source, paths[2], spec)
+    write_migration(source, paths[2], replace(spec, method="api"))
+    sql = (source / paths[2]).read_text()
+    assert "'fastship', 'FastShip Express', 'api'" in sql
+    assert "'fastship', 'api', 'adapter.fastship.jobs'" in sql
+    assert "SET status = 'live', tracking_method = 'api'" in sql
 
 
 @pytest.mark.parametrize(

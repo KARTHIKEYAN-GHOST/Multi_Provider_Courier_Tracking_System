@@ -53,7 +53,9 @@ list_files   {}                                   the adapter's files and fixtur
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
-finish       {"summary": "<one sentence>"}        hand the work in; it is accepted only if the checks pass
+finish       {"summary": "<one sentence>", "method": "api|scrape"}
+                                                  hand the work in; it is accepted only if the checks pass.
+                                                  "method" (new couriers): how your adapter tracks it
 login_refused {"evidence": "<what the courier said>"}
                                                   stop: the courier refuses the stored login itself (only
                                                   after signing in with it; see the login note)"""
@@ -98,8 +100,13 @@ class Toolbox:
         browser: Browser | None = None,
         transport: httpx.BaseTransport | None = None,
         login: dict[str, str] | None = None,
+        ask_method: bool = False,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: A new courier: finish must say whether the adapter uses an API or the website.
+        self._ask_method = ask_method
+        #: "api" or "scrape", as the agent said when its work was accepted.
+        self.method: str | None = None
         self._browser = browser
         #: The courier's login, filled into placeholders. Never part of what the model reads.
         self._login = {str(k): str(v) for k, v in (login or {}).items() if isinstance(v, (str, int))}
@@ -368,8 +375,16 @@ class Toolbox:
 
     def _do_finish(self, action: Action) -> str:
         summary = action.text("summary", default="no summary given", limit=1000)
+        method = action.text("method", default="", limit=20).strip().lower()
+        if self._ask_method and method not in ("api", "scrape"):
+            return (
+                'Not finished: also say how your adapter tracks this courier, "method": "api" (it '
+                "uses an interface the courier offers for programs, usually with an API key) or "
+                '"scrape" (it reads what the courier\'s website shows or loads)'
+            )
         problem = self._verify(sorted(self.fixtures))
         if problem is not None:
             return "Not finished, the checks do not pass yet:\n" + problem
         self.summary = summary.strip()[:300] or "no summary given"
+        self.method = method if self._ask_method else None
         return ""

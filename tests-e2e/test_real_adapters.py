@@ -76,16 +76,13 @@ def test_a_site_that_is_down_is_a_retryable_network_error(stack: Stack, user: Us
     assert (job["status"], job["last_error_class"], job["attempt"]) == ("FAILED", "NETWORK_CONNECT", 2)
 
 
-def test_scraping_is_refused_once_its_authorization_is_withdrawn(stack: Stack, user: User) -> None:
-    stack.admin("set-scraping-authorized", "--provider", "demosite", "--authorized", "false")
+def test_a_website_is_looked_up_without_a_recorded_permission(stack: Stack, user: User) -> None:
+    """Phase 13: nobody records a website owner's permission; the old flag has no effect."""
+    stack.execute("UPDATE providers SET scraping_authorized = false WHERE code = 'demosite'")
     try:
-        refused = user.track(number("OK", "DEMO"), "demosite")
-        assert (refused.status_code, refused.json()["error"]["code"]) == (409, "provider_unavailable")
+        assert user.track(number("OK", "DEMO"), "demosite").status_code == 201
     finally:
-        stack.admin("set-scraping-authorized", "--provider", "demosite", "--authorized", "true")
-    assert user.track(number("OK", "DEMO"), "demosite").status_code == 201
-    actions = stack.query("SELECT details FROM audit_log WHERE action = 'provider.scraping_authorized' ORDER BY id")
-    assert [a["details"]["authorized"] for a in actions[-2:]] == [False, True]
+        stack.execute("UPDATE providers SET scraping_authorized = true WHERE code = 'demosite'")
 
 
 # ----------------------------------------------------------------------------- rate limiting

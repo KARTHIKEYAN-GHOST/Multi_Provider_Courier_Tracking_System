@@ -67,10 +67,9 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
         json={
             "code": code,
             "name": "Portal Courier",
-            "method": "scrape",
+            # Phase 13: no method and no permission; only the address and the login it was given.
             "tracking_url": "https://track.portal.example/status",
             "notes": "Log in, enter the number, press Track.",
-            "permitted": True,
             "login": {"email": "ops@acme.example", "password": PASSWORD},
         },
     )
@@ -86,6 +85,7 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
     # The Engine asked for an adapter by itself; the AI repair service claims the task ...
     task = wait_until(lambda: task_of(stack, code), 10, "a new-adapter task")
     assert task["request"]["login"] is True
+    assert task["request"]["method"] is None, "the AI finds out"
     assert PASSWORD not in str(task["request"])
     assert repair_api(stack, f"/{task['id']}/login").status_code == 204, "not before it is claimed"
     claimed = repair_api(stack, "/claim")
@@ -110,14 +110,14 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
     )
     assert finished.status_code == 204, finished.text
     assert stack.query("SELECT status FROM providers WHERE code = %s", code)[0]["status"] == "live"
-    # The user's own login and recorded permission were kept.
+    # The method the AI built (its migration: a website here) is recorded; the login was kept.
     kept = stack.query(
-        "SELECT p.scraping_authorized, p.requires_credential, count(c.id) AS logins FROM providers p "
+        "SELECT p.tracking_method::text AS method, p.requires_credential, count(c.id) AS logins FROM providers p "
         "LEFT JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL "
         "WHERE p.code = %s GROUP BY p.id",
         code,
     )[0]
-    assert (kept["scraping_authorized"], kept["requires_credential"], kept["logins"]) == (True, True, 1)
+    assert (kept["method"], kept["requires_credential"], kept["logins"]) == ("scrape", True, 1)
 
     # The waiting lookup starts by itself, with the organization's own login.
     stack.execute("UPDATE shipments SET next_poll_at = now() WHERE tracking_number = 'PORTAL123'")

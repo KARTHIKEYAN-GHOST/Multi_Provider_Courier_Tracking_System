@@ -166,13 +166,15 @@ It is not in an address, a file, a command line or a log, and never inside the s
 ```bash
 cd courier-engine
 cargo run -- admin request-adapter \
-  --code bluedart --name "Blue Dart" --method api \
+  --code bluedart --name "Blue Dart" \
   --hosts apigateway.bluedart.com --needs-credential \
   --notes "GET /in/transportation/tracking/v1/shipment?awb=<number>; header JWTToken; answer has ShipmentData.Shipment[].Scans[]" \
   --sample-file ~/bluedart-answer.json
 ```
 
-`--method` is `api` or `scrape`. `--hosts` are the only hosts the new adapter may contact.
+`--method` (`api` or `scrape`) is optional and usually left out: the AI finds out whether
+the courier has an API or a website, says so when it finishes, and the migration records
+it (Phase 13). `--hosts` are the only hosts the new adapter may contact.
 `--sample-file` is an example answer; without one the model works from the notes alone and
 marks its reading as provisional.
 
@@ -184,9 +186,8 @@ produced from templates (`ai_repair/scaffold.py`), exactly as for the existing p
   `adapters/india.py`;
 - a worker service in `infrastructure/docker-compose.yml` (profile `couriers`).
 
-The new provider cannot be used right away, like every other: an API provider needs
-`admin set-credential` (and its worker a token), a website provider needs
-`admin set-scraping-authorized` after the site's owner agreed.
+A provider that needs a login cannot be used until it is stored (`admin set-credential`,
+or given when the courier is added); its worker gets a token from `make worker-tokens`.
 
 A repair can also be requested by hand, as soon as one unreadable answer is stored:
 `cargo run -- admin request-repair --adapter balaji`. `make repairs` lists the tasks.
@@ -345,7 +346,7 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
   removes the tracking number, e-mail addresses and Indian phone numbers. It does **not**
   recognize names or street addresses. If the repository is public, so are the fixtures.
 - **A new provider's adapter is untested against the real courier**, exactly like the
-  hand-written ones were. The gates (credential, scraping permission) still apply.
+  hand-written ones were, apart from the trial run. The credential gate still applies.
 - **Cost.** Every step sends the task and the recent steps to the model. Forty steps at
   most per task (`AI_REPAIR_AGENT_MAX_STEPS`), one task per adapter at a time, six hours between failed
   attempts. Set a spending limit on the OpenRouter key.

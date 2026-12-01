@@ -48,7 +48,8 @@ class ScaffoldError(Exception):
 class ProviderSpec:
     code: str
     name: str
-    method: str  # "api" or "scrape"
+    #: "api" or "scrape"; "" when nobody said: the agent finds out and reports it (Phase 13).
+    method: str
     hosts: tuple[str, ...]
     needs_credential: bool
     notes: str
@@ -58,7 +59,7 @@ class ProviderSpec:
     @classmethod
     def from_request(cls, request: dict[str, object]) -> ProviderSpec:
         """Checks the request again: it arrives over the network and ends up in SQL and YAML."""
-        code, name, method = (str(request.get(k, "")) for k in ("code", "name", "method"))
+        code, name, method = (str(request.get(k) or "") for k in ("code", "name", "method"))
         hosts_value = request.get("hosts")
         hosts = tuple(str(h) for h in hosts_value) if isinstance(hosts_value, list) else ()
         sample = request.get("sample")
@@ -66,8 +67,8 @@ class ProviderSpec:
             raise ScaffoldError("the provider code is not valid")
         if not _NAME.match(name.strip()):
             raise ScaffoldError("the provider name is not valid")
-        if method not in ("api", "scrape"):
-            raise ScaffoldError("the method must be api or scrape")
+        if method not in ("", "api", "scrape"):
+            raise ScaffoldError("the method must be api or scrape, or not given")
         if not 1 <= len(hosts) <= 5 or not all(_HOST.match(h) for h in hosts):
             raise ScaffoldError("hosts must be one to five host names")
         return cls(
@@ -135,21 +136,21 @@ def _topology(text: str, code: str) -> str:
 
 
 def _migration(spec: ProviderSpec) -> str:
+    if spec.method not in ("api", "scrape"):
+        raise ScaffoldError("the migration needs the method the adapter uses: api or scrape")
     provider_id, adapter_id = uuid.uuid4(), uuid.uuid4()
     gate = (
-        "its credential is stored (admin set-credential)"
+        "\n-- Elsewhere the provider cannot be used until its credential is stored (admin set-credential)."
         if spec.needs_credential
-        else "its owner's permission is recorded (admin set-scraping-authorized)"
-        if spec.method == "scrape"
-        else "an operator has checked it"
+        else ""
     )
     rows = ",\n".join(f"    ('{uuid.uuid4()}', '{raw}', '{normalized}')" for raw, normalized in _MAPPINGS)
     return f"""-- Provider '{spec.code}' ({spec.name}), added by the AI repair service on request.
 -- Generated from a template; the adapter code itself is in courier-adapters/adapters/{spec.code}/.
 -- On a database where somebody added the courier already (Phase 12: status 'building'), its
--- row is kept as it is (with its login and recorded permission) and only the adapter is
--- added; elsewhere the row is created here. Either way the courier is live afterwards.
--- Elsewhere the provider cannot be used until {gate}.
+-- row is kept as it is (with its login) and only the adapter is added; elsewhere the row is
+-- created here. Either way the courier is live afterwards, with the method its adapter uses
+-- ({spec.method}): nobody had to know it when the courier was added.{gate}
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
                        max_attempts, retry_base_ms, retry_max_ms, requires_credential,
                        min_dispatch_interval_ms)
@@ -172,7 +173,8 @@ SELECT m.id::uuid, p.id, m.raw_status, m.normalized_status::shipment_status
  WHERE p.code = '{spec.code}'
 ON CONFLICT (provider_id, raw_status) DO NOTHING;
 
-UPDATE providers SET status = 'live', build_failure = NULL, updated_at = now()
+UPDATE providers SET status = 'live', tracking_method = '{spec.method}', build_failure = NULL,
+       updated_at = now()
  WHERE code = '{spec.code}';
 """
 
@@ -222,7 +224,11 @@ def _compose(text: str, spec: ProviderSpec) -> str:
 
 
 def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
-    """Adds the provider's queues, database rows and worker service. Returns the changed paths."""
+    """Adds the provider's queues, database rows and worker service. Returns the changed paths.
+
+    The migration (the last path) is written here only if the method is known; otherwise
+    with ``write_migration`` once the agent has said how its adapter tracks the courier.
+    """
     if (repo / "courier-adapters" / "adapters" / spec.code).exists():
         raise ScaffoldError(f"an adapter named '{spec.code}' already exists")
     numbers = [int(p.name[:4]) for p in (repo / MIGRATIONS).glob("[0-9][0-9][0-9][0-9]_*.sql")]
@@ -234,5 +240,11 @@ def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
     compose = _compose((repo / COMPOSE).read_text(), spec)
     (repo / TOPOLOGY).write_text(topology)
     (repo / COMPOSE).write_text(compose)
-    (repo / migration).write_text(_migration(spec))
+    if spec.method:
+        write_migration(repo, migration, spec)
     return [TOPOLOGY, COMPOSE, migration]
+
+
+def write_migration(repo: Path, path: str, spec: ProviderSpec) -> None:
+    """Writes (or rewrites) the provider's migration; ``spec.method`` must be api or scrape."""
+    (repo / path).write_text(_migration(spec))

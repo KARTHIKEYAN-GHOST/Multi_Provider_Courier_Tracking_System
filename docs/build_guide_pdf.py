@@ -406,7 +406,7 @@ T(["Setting", "Meaning"], [
 H1("11. Phase 6: credentials, real adapters, rate limiting")
 P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 20). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
 P("Phase 6 lets the system talk to real couriers. That needs three things the dummy courier never did: secrets (API keys), "
-  "politeness towards the courier (rate limits) and permission (for scraping). Full details are in docs/phase-6.md.")
+  "politeness towards the courier (rate limits). Full details are in docs/phase-6.md.")
 H2("How a secret travels")
 B("An operator stores the secret with the admin command set-credential. The Engine encrypts it; the database holds only ciphertext.",
   "The job message carries only credential_ref, an ID that is useless on its own. No secret ever enters RabbitMQ.",
@@ -425,7 +425,7 @@ M("worker_tokens::issue / authenticate",
   "Token cwt_<prefix>_<secret>; only the prefix and the SHA-256 hash are stored; compared in constant time; revocable.")
 M("DispatchTarget::blocked_reason (db/providers.rs)",
   "A job that cannot succeed, or must not run, should never be created.",
-  "Refuses providers that need a credential but have none, and scraping providers whose site owner's permission has not been recorded (scraping_authorized). The API answers 409 provider_unavailable.")
+  "Refuses providers that need a credential but have none (until Phase 13 also website providers without a recorded permission). The API answers 409 provider_unavailable.")
 M("reserve_dispatch_slot (db/providers.rs)",
   "A courier's API must not be called faster than it allows.",
   "Each provider has min_dispatch_interval_ms. Inside the dispatch transaction the next free time slot is taken from the provider row (row lock = no two jobs share a slot). The outbox message becomes publishable at its slot and the queue-wait deadline starts there.")
@@ -447,7 +447,6 @@ make master-key        # put the output in .env as CREDENTIAL_MASTER_KEY
 cd courier-engine
 cargo run -- admin set-credential --provider dhl < dhl.json     # {"api_key": "..."}
 cargo run -- admin create-worker-token --adapter dhl            # printed once
-cargo run -- admin set-scraping-authorized --provider X --authorized true
 """)
 P("Losing the master key makes the stored credentials unreadable: back it up separately from the database.")
 
@@ -571,7 +570,7 @@ T(["Courier", "How it is tracked", "Needs before use"], [
   ["Balaji Roadlines", "The LR tracking page of Sri Balaji Transport Lines", "The company's permission; a saved result page"],
 ], [32, 76, 56])
 H2("Safe by default")
-B("All four are in the database, but the Engine refuses a job for any of them until its requirement is met: a stored credential for the two APIs, a recorded permission for the two websites.",
+B("All four are in the database, but the Engine refuses a job for any of them until its requirement is met: a stored credential for the two APIs (and, until Phase 13, a recorded permission for the two websites).",
   "The ABT and Balaji result pages could not be examined. Their adapters read a page only if it has a table with a date column and a status column; anything else is reported as SCHEMA_DRIFT, never guessed.",
   "Access data found inside Safexpress's website script belongs to Safexpress and is not used.")
 H2("Important functions")
@@ -613,7 +612,7 @@ T(["Rule", "Detail"], [
 H2("New providers")
 P("An operator runs admin request-adapter with a code, a name, the method (api or scrape), the hosts the adapter may contact, notes and, if available, an example answer. "
   "The model writes only the adapter and its tests. The queue and dead-letter queue, the database rows with the seven status mappings and the worker service are produced from templates, not by the model. "
-  "The new provider stays unusable until its credential is stored or the site owner's permission is recorded, like every other provider.")
+  "A new provider that needs a login stays unusable until it is stored, like every other provider.")
 H2("Important functions")
 M("JobContext.keep_evidence (SDK, context.py) and Worker._execute",
   "A repair needs the exact answer the adapter failed on; logs and error texts do not contain it.",
@@ -747,10 +746,10 @@ H2("More automatic repairs, automatic deploy")
 B("Besides unreadable answers, a repair opens when current shipments found before (not finished, news in the last 30 days) are now NOT_FOUND; three different shipments in 24 hours, at most three repairs per adapter a day.",
   "Never sent to the AI: a refused login (the login is marked refused, lookups with it stop with 409 login_refused until a new login is stored; a build waits for a new login without spending its tries), a wrong one-time code or CAPTCHA (asked again), a rate limit, a block, a maintenance page.",
   "make auto-update now runs make deploy: make up (migrations), make worker-tokens (a token per new worker, in infrastructure/worker-tokens/, never printed or committed), and every courier's worker.",
-  "The adapter's migration keeps a courier that was added at run time (its login and recorded permission) and only adds the adapter; on a fresh database it creates the row.")
+  "The adapter's migration keeps a courier that was added at run time (and its login) and only adds the adapter, setting the method the adapter uses; on a fresh database it creates the row.")
 H2("Important functions")
 M("services/onboarding.rs: add_courier", "Anyone signed in must be able to add a courier, safely.",
-  "Checks name, method, tracking address (its host becomes the only approved host; IP addresses and internal names are refused), extra hosts, notes and the owner's permission for a website; derives the code; limits an organization to five a day (serialized with a row lock); inserts the courier in building with who added it and who recorded the permission; stores the login encrypted for the organization; asks for the adapter at once.")
+  "Checks name, tracking address (its host becomes the only approved host; IP addresses and internal names are refused), extra hosts, notes and the method if one is given (usually not: the AI finds out); derives the code; limits an organization to five a day (serialized with a row lock); inserts the courier in building with who added it; stores the login encrypted for the organization; asks for the adapter at once.")
 M("services/onboarding.rs: open_build_tasks", "No admin should be needed to start building an adapter, also for rows put straight into the database.",
   "Runs on every pass of the polling scheduler: marks couriers with an adapter live; for each building courier without an open task opens a new_provider task (the unique index on open tasks keeps two Engines from opening two); after a failed try it waits 10 minutes; after three it marks the courier failed with the last reason.")
 M("services/dispatch.rs: subscribe_waiting, polling.rs: defer_for_build", "Requests for a courier being built must be accepted and start by themselves later.",
@@ -769,6 +768,10 @@ M("services/credentials.rs: mark_refused", "Trying a wrong password again and ag
   "On AUTH_INVALID marks the login the lookup used (the one in use for its scope that existed when the attempt was sent) refused and audits it; blocked_reason then stops lookups and polls with it; set_credential_for replaces it and restarts a build that waited for it.")
 
 # ---------------------------------------------------------------- 19
+H2("Phase 13: only what the users have")
+P("Whoever adds a courier gives its name, an address and the login or API key the courier or their organization gave them. They no longer say whether it has an API or a website, and no permission is asked or recorded. The AI finds out how the courier is tracked and says so when it finishes; the migration that comes with its adapter records the method. Details: docs/phase-13.md.")
+M("tools.py: _do_finish (method)", "Nobody has to know whether a courier has an API or a website.",
+  "For a new courier, finish must name what the adapter does, api or scrape; otherwise the work is sent back before any check runs. scaffold.write_migration then writes the provider's migration with that method, and the courier becomes live with it.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

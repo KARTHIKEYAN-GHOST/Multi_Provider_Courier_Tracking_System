@@ -461,8 +461,9 @@ fn clip(text: &str, max: usize) -> String {
 pub struct NewProvider {
     pub code: String,
     pub name: String,
-    /// `api` or `scrape`.
-    pub method: String,
+    /// `api` or `scrape` if known; `None`: the AI finds out (Phase 13).
+    #[serde(default)]
+    pub method: Option<String>,
     /// The only hosts the new adapter may contact.
     pub hosts: Vec<String>,
     pub needs_credential: bool,
@@ -572,8 +573,14 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
             "name: 1-100 characters, without quotes, backslashes or line breaks",
         ));
     }
-    if !matches!(spec.method.as_str(), "api" | "scrape") {
-        return Err(RequestError::Invalid("method: api or scrape"));
+    if spec
+        .method
+        .as_deref()
+        .is_some_and(|m| !matches!(m, "api" | "scrape"))
+    {
+        return Err(RequestError::Invalid(
+            "method: leave it out (the AI finds out), or api or scrape",
+        ));
     }
     if spec.hosts.is_empty() || spec.hosts.len() > 5 || !spec.hosts.iter().all(|h| valid_host(h)) {
         return Err(RequestError::Invalid(
