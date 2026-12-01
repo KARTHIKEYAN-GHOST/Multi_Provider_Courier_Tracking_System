@@ -45,24 +45,41 @@ as long as the checks passed.
    - reverts the commit on GitHub and then runs `--approve`, which takes the commit and its
      revert together.
 
-2. **The checks** (`make check-update`, now the default `AUTO_UPDATE_CHECK`):
+2. **The checks** (`make check-update`, now the default `AUTO_UPDATE_CHECK`). Every test
+   must run: **a skipped test counts as a failure**, so a deployment is never checked by less
+   than the whole suite.
    - `make test-contracts` on the host. These tests are written by people; the AI cannot
      change them, and the topology it adds was checked against the template in step 1.
-   - The adapters' `ruff format --check`, `ruff check`, `mypy` and `pytest` run **inside the
-     bubblewrap sandbox** (`deploy_gate.py`, `check`). The sandbox works on an export of the
-     tracked files (`git archive`). It has no `.git`, no `.env`, no worker tokens, no
+   - `make up-deps` makes sure PostgreSQL, RabbitMQ and Redis are running. Containers that
+     already run unchanged are left alone.
+   - **The SDK's broker tests on the host** (`deploy_gate.py`, `host_tests`):
+     `test_worker_integration.py` (44 tests together with the next two; the worker against the
+     real RabbitMQ, with the Engine's account from `.env`), `test_sessions.py` and
+     `test_resume_lease.py` (the Redis session store). They need the network and `.env`, so
+     they cannot run in the sandbox. They are safe on the host because they import nothing the
+     AI may change:
+     - the SDK, `tests/conftest.py` and the test files themselves are outside what the gate
+       allows;
+     - the integration test starts the `dummy` adapter as a worker, so `dummy` is
+       **protected**: the AI may never change it (`guard.PROTECTED`). The repair service
+       refuses such a task up front, and the gate refuses such a commit.
+     - The Redis address comes from `REDIS_PASSWORD` and `REDIS_HOST_PORT` in `.env` (the
+       Compose defaults otherwise). If RabbitMQ or Redis does not answer, tests skip, and that
+       fails the check.
+   - **The adapters' checks inside the bubblewrap sandbox** (`deploy_gate.py`, `check`):
+     `ruff format --check`, `ruff check`, `mypy` and `pytest`, which runs every other adapter
+     test (412 at present), including every test the AI wrote. The sandbox works on an export
+     of the tracked files (`git archive`). It has no `.git`, no `.env`, no worker tokens, no
      untracked files, no network and an empty environment. `courier-adapters/.venv` (built
-     from the lock file, which the AI may not change) is mounted read-only.
-     `tests/test_worker_integration.py` needs a RabbitMQ, which the sandbox cannot reach, so
-     it is left to CI and `make test-e2e`.
-   - Without bubblewrap the check fails, and nothing is deployed.
+     from the lock file, which the AI may not change) is mounted read-only. Without
+     bubblewrap the check fails, and nothing is deployed.
 
 3. **Deploy** as before: `make deploy`. The adapter code then runs in its worker container,
    which is where it is meant to run.
 
 ### Tested
 
-- `courier-ai-repair/tests/test_deploy_gate.py`, 22 tests:
+- `courier-ai-repair/tests/test_deploy_gate.py`, 25 tests:
   - a new courier made by the templates passes (with and without a login);
   - a repair of one adapter passes, including a fixture it deletes;
   - refused:
@@ -75,10 +92,16 @@ as long as the checks passed.
     - a merge commit;
     - a commit recognised only by its `Repair-Task:` line;
     - a second new-courier scaffold for a key whose adapter was deleted;
+    - any change to the protected `dummy` adapter;
   - a person's commit may change anything;
   - the self-check file passes only on its own;
   - the sandboxed check passes on the real adapters, fails on a failing test, and a planted
-    test can see neither `.env`, `.git` nor the host's environment.
+    test can see neither `.env`, `.git` nor the host's environment;
+  - a skipped test fails the sandboxed check;
+  - the repair service refuses a task for `dummy` (`tests/test_service.py`).
+- The broker tests on the host: 44 passed, none skipped, against the running RabbitMQ and
+  Redis. With Redis pointed at a closed port, three tests skipped, and the check failed as it
+  should.
 - The gate passes all 25 commits the AI repair service has made on `main` so far.
 - `auto-update.sh` was tested in a scratch clone with a local bare repository standing in for
   GitHub:
@@ -87,7 +110,12 @@ as long as the checks passed.
      was pulled, and the next look stayed quiet;
   3. a person's revert followed by `--approve` took both commits;
   4. an AI test that looked for `RABBITMQ_WORKER_PASSWORD` failed in the sandbox (the
-     variable was set on the host), so nothing was deployed.
+     variable was set on the host), so nothing was deployed;
+  5. with the broker tests added: an AI commit to `dummy` was refused. After a person
+     reverted it, removed the planted test and ran `--approve`, the broker tests (on the host)
+     and the sandboxed checks passed and the update deployed.
+- `make check-update` on the owner's checkout: contracts 99 passed, broker tests 44 passed,
+  sandbox 412 passed. Nothing was skipped and no running container was recreated.
 
 ### Limits
 

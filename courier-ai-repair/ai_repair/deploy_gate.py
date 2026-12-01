@@ -14,8 +14,13 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
            environment, no ``.env``, no worker tokens, no ``.git``: a test written by the AI
            can read nothing secret and reach nothing.
 
+``host-tests`` The SDK's tests that need the running RabbitMQ and Redis, on the host. They are
+           written by people and import nothing the AI may change (see ``HOST_TESTS``).
+           A skipped test counts as a failure.
+
     python -m ai_repair.deploy_gate gate  <repo> <from> <to>
     python -m ai_repair.deploy_gate check <repo>
+    python -m ai_repair.deploy_gate host-tests <repo>
 
 Exit status 0: allowed / passed; 1: refused / failed (the reasons are printed); 2: could not
 be checked (counts as refused).
@@ -34,7 +39,7 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 
-from .guard import ADAPTERS, TESTS, kind_of, valid_key
+from .guard import ADAPTERS, PROTECTED, TESTS, kind_of, valid_key
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
 
 #: How the AI repair service signs its commits (``Settings.ai_repair_git_email``), and the
@@ -55,8 +60,15 @@ _ROW = re.compile(
 _PLAIN = "100644"
 #: The one file ``make check-ai-push`` writes to show that pushing works. Text, never run.
 SELF_CHECK = "courier-adapters/adapters/demosite/push_check.txt"
-#: Adapter tests that need a running RabbitMQ; they are SDK tests run by CI and test-e2e.
-_NEEDS_BROKER = ("tests/test_worker_integration.py",)
+#: The SDK's tests that need the running RabbitMQ (with the Engine's account from .env) or
+#: Redis. They cannot run in the sandbox, so they run on the host (``host_tests``). The AI may
+#: change none of them, nor anything they import: the SDK, ``tests/conftest.py`` and the
+#: ``dummy`` adapter (``guard.PROTECTED``) are all outside what the gate lets it change.
+HOST_TESTS = (
+    "tests/test_worker_integration.py",
+    "tests/test_sessions.py",
+    "tests/test_resume_lease.py",
+)
 
 
 class Refused(Exception):
@@ -207,6 +219,8 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
     key = keys.pop()
     if not valid_key(key):
         raise Refused(f"'{key}' is not a valid adapter key")
+    if key in PROTECTED:
+        raise Refused(f"the '{key}' adapter is maintained by people; the AI may not change it")
     new = _show(repo, parent, f"{ADAPTERS}/{key}/__init__.py") is None
     scaffolded: dict[str, Change] = {}
     for change in found:
@@ -282,8 +296,8 @@ def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str
             ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", "."]),
             ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", "."]),
             ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy"]),
-            ("pytest", ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-header",
-                        *(f"--ignore={path}" for path in _NEEDS_BROKER)]),
+            ("pytest", ["-m", "pytest", "-rs", "-p", "no:cacheprovider", "--no-header",
+                        *(f"--ignore={path}" for path in HOST_TESTS)]),
         ]  # fmt: skip
         for name, arguments in steps:
             done = sandbox.run(
@@ -291,6 +305,48 @@ def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str
             )
             if not done.ok:
                 return f"{name} failed:\n{done.output[-8000:]}"
+            if name == "pytest" and re.search(r"\d+ skipped", done.output):
+                # Every test must run; a skipped one would check the deployment by less.
+                return f"pytest skipped tests:\n{done.output[-8000:]}"
+    return None
+
+
+def _dotenv(repo: Path) -> dict[str, str]:
+    path = repo / ".env"
+    if not path.exists():
+        return {}
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not key.lstrip().startswith("#"):
+            values[key.strip()] = value.strip()
+    return values
+
+
+def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
+    """The SDK's broker and Redis tests, on the host. What failed, or ``None``.
+
+    Every one of them must run: a test that is skipped (no RabbitMQ, no Redis, no topology)
+    counts as a failure, so a deployment is never checked by less than the whole suite.
+    """
+    venv = repo / "courier-adapters" / ".venv"
+    environment = dict(os.environ)
+    if "TEST_REDIS_URL" not in environment:
+        settings = _dotenv(repo)
+        password = settings.get("REDIS_PASSWORD") or "dev_redis_password"
+        port = settings.get("REDIS_HOST_PORT") or "56379"
+        environment["TEST_REDIS_URL"] = f"redis://:{password}@127.0.0.1:{port}/0"
+    done = subprocess.run(
+        [str(venv / "bin" / "python"), "-m", "pytest", "-p", "no:cacheprovider", "--no-header",
+         "-rs", *HOST_TESTS],
+        cwd=repo / "courier-adapters", env=environment, capture_output=True, text=True,
+        timeout=timeout_s, check=False,
+    )  # fmt: skip
+    output = (done.stdout + done.stderr)[-8000:]
+    if done.returncode != 0:
+        return f"the broker tests failed:\n{output}"
+    if re.search(r"\d+ skipped", output):
+        return f"some broker tests were skipped (is RabbitMQ / Redis running? make up-deps):\n{output}"
     return None
 
 
@@ -317,6 +373,14 @@ def main(arguments: list[str]) -> int:
             print(f"the checks could not be run: {error}")
             return 2
         print(failed or "the adapters' checks passed in the sandbox")
+        return 1 if failed else 0
+    if len(arguments) == 2 and arguments[0] == "host-tests":
+        try:
+            failed = host_tests(Path(arguments[1]).resolve())
+        except (subprocess.SubprocessError, OSError) as error:
+            print(f"the broker tests could not be run: {error}")
+            return 2
+        print(failed or "the broker tests passed, none skipped")
         return 1 if failed else 0
     print(__doc__)
     return 2

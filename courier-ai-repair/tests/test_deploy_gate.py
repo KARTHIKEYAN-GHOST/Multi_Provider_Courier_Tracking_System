@@ -262,3 +262,32 @@ def test_a_second_scaffold_for_a_key_with_queues_is_refused(repo: Path) -> None:
     ai_commit(repo, "AI: new adapter again")
     [reason] = run_gate(repo, start)
     assert "AI: new adapter again" in reason
+
+
+def test_the_dummy_adapter_is_off_limits(repo: Path) -> None:
+    """The broker tests run it on the host, so the AI may never change it."""
+    start = git(repo, "rev-parse", "HEAD")
+    (repo / "courier-adapters" / "adapters" / "dummy" / "adapter.py").write_text("# changed\n")
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair dummy")
+    [reason] = run_gate(repo, start)
+    assert "maintained by people" in reason
+
+
+def test_the_sandbox_leaves_out_the_host_tests(repo: Path, sandbox: Bubblewrap) -> None:
+    """They need the broker; a planted test in one of them could not hide a failure either way."""
+    assert set(deploy_gate.HOST_TESTS) <= {
+        str(path.relative_to(repo / "courier-adapters"))
+        for path in (repo / "courier-adapters" / "tests").glob("test_*.py")
+    }
+
+
+def test_the_check_fails_on_a_skipped_test(repo: Path, sandbox: Bubblewrap) -> None:
+    (repo / "courier-adapters" / "tests" / "test_zz_skips.py").write_text(
+        'import pytest\n\n\ndef test_skips() -> None:\n    pytest.skip("not here")\n'
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "skips")
+    failed = deploy_gate.check(repo, VENV)
+    assert failed is not None
+    assert failed.startswith("pytest skipped tests")

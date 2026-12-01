@@ -300,8 +300,9 @@ make auto-update                       # or: make auto-update DOCKER="sudo docke
 `infrastructure/auto-update.sh` looks at GitHub every two minutes. When `main` has new
 commits it lists them and checks every commit of the AI repair service against what that
 service may change (the gate). Only then does it fast-forward this checkout and run
-`make check-update`: the contract checks, and the adapters' ruff, mypy and pytest **inside the
-sandbox**, with no network and no `.env` (about half a minute). If they pass it runs
+`make check-update`: the contract checks, the SDK's broker tests on the host, and the
+adapters' ruff, mypy and pytest **inside the sandbox**, with no network and no `.env` (about 40
+seconds; a skipped test counts as a failure). If they pass it runs
 `make deploy`. The gate, the sandboxed checks and `--approve` are described in
 [safety.md](safety.md) (S1).
 

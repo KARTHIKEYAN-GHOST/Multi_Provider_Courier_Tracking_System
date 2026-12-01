@@ -368,6 +368,8 @@ class Repairer:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
         if not guard.valid_key(task.adapter_key):
             raise TaskFailed("the task names an adapter key that is not valid")
+        if task.adapter_key in guard.PROTECTED:
+            raise TaskFailed(f"the '{task.adapter_key}' adapter is maintained by people, not by the AI")
         settings = self._settings
         ws = Workspace(
             settings.repo_url(),

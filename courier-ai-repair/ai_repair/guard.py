@@ -58,6 +58,12 @@ class ProposedFile:
     content: str
 
 
+#: Adapters the AI may never change. ``dummy`` is started by the SDK's broker tests, which the
+#: automatic update runs on the deploy host with the Engine's RabbitMQ account
+#: (``deploy_gate.HOST_TESTS``); code the AI wrote must never run there.
+PROTECTED = frozenset({"dummy"})
+
+
 def valid_key(key: str) -> bool:
     return bool(_KEY.match(key))
 

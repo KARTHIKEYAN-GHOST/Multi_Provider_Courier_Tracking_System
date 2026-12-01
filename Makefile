@@ -157,9 +157,11 @@ deploy: env ## Put everything into service: the stack, tokens for new workers, a
 	$(MAKE) worker-tokens
 	$(COMPOSE) --profile couriers up -d --build
 
-check-update: ## What the automatic update checks before deploying: contracts, and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
+check-update: env ## What the automatic update checks before deploying: contracts, the SDK's broker tests on the host, and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
 	$(MAKE) test-contracts
 	cd courier-adapters && uv sync --frozen --quiet
+	$(MAKE) up-deps
+	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
 	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate check ..
 
 auto-update: ## Follow GitHub: pull new commits (e.g. adapters pushed by the AI), check them and redeploy; runs until Ctrl+C

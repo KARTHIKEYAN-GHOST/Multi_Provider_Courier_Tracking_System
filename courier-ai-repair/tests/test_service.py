@@ -307,11 +307,12 @@ def test_tasks_that_make_no_sense_fail_before_the_model_is_asked(remote: Path, s
     sample = repair_task().samples
     for task, reason in [
         (Task("t", "repair", "../etc", None, 1, {}, sample), "not valid"),
+        (Task("t", "repair", "dummy", None, 1, {}, sample), "maintained by people"),
         (Task("t", "repair", "nosuch", None, 1, {}, sample), "no adapter"),
         (Task("t", "repair", "demosite", None, 1, {}, []), "without an answer"),
         (Task("t", "delete_everything", "demosite", None, 1, {}, sample), "unknown kind"),
-        (Task("t", "new_provider", "dummy", None, 1, {"code": "dummy", "name": "x", "method": "api",
-                                                     "hosts": ["a.example"]}, []), "already exists"),
+        (Task("t", "new_provider", "demosite", None, 1, {"code": "demosite", "name": "x", "method": "api",
+                                                        "hosts": ["a.example"]}, []), "already exists"),
         (Task("t", "new_provider", "fastship", None, 1, {"code": "other", "name": "x", "method": "api",
                                                           "hosts": ["a.example"]}, []), "does not match"),
     ]:  # fmt: skip
