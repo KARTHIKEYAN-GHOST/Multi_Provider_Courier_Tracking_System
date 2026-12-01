@@ -39,9 +39,12 @@ up-ai: env ## Additionally start the AI repair service with its agent in a conta
 	$(COMPOSE) --profile ai up -d --build --wait
 
 check-ai: ## Check the running AI repair container without any model: sandbox and browser (needs make up-ai)
+	@# The demo site by its IP address: the agent reaches a private-network address only when
+	@# it is written as one (a name like demo-site could be registered by any user).
 	tar --exclude=.venv --exclude=__pycache__ --exclude='.*_cache' -cf - courier-adapters courier-contracts \
 		| $(DOCKER) exec -i courier-ai-repair-1 sh -c 'rm -rf /tmp/selfcheck && mkdir /tmp/selfcheck && tar -C /tmp/selfcheck -xf -'
-	$(DOCKER) exec courier-ai-repair-1 /app/courier-ai-repair/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck "http://demo-site:8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
+	$(DOCKER) exec courier-ai-repair-1 /app/courier-ai-repair/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck \
+		"http://$$($(DOCKER) inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' courier-demo-site-1):8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
 
 check-ai-push: ## Like check-ai, and also PUSHES one small test file to GitHub the way a finished repair does
 	$(MAKE) check-ai SELFCHECK_FLAGS=--push

@@ -49,6 +49,16 @@ curl -s -X POST http://127.0.0.1:8080/v1/providers \
   sets `tracking_method`), `agent/tools.py` (`finish` with `method`), `prompts.py` (find out
   how the courier is tracked), `service.py`.
 
+## Docker
+
+A worker reaches the courier at the adapter's own address, or at `<KEY>_BASE_URL` if that is
+set in `.env` (every generated worker service has it). The demo couriers point at the
+`demo-site` container. The demo site's test account and API key come from
+`DEMO_SITE_SECURE_PASSWORD` and `DEMO_SITE_API_KEY` in `.env`; without them those demo couriers
+answer 503. A courier the AI should build from a page inside Docker is given by the page's IP
+address (`docker inspect courier-demo-site-1`), never a container name: the agent refuses
+private addresses written as names.
+
 ## Responsibility
 
 The system no longer records whether a courier's website may be queried automatically. Each

@@ -378,11 +378,38 @@ and `admin set-scraping-authorized` no longer exists.
 Found and fixed: the method was appended to the agent's summary, which is cut at 300
 characters, so it followed half a sentence; it now has its own line in the commit message.
 
+## Eighth run: the real Docker stack (2026-12-01)
+
+The owner's Docker stack (built 27 November, database at migration 19) was brought up to date
+with `make deploy`, exactly as the automatic update does. The database was backed up first.
+
+- Migrations 20 to 31 applied without errors; all ten courier workers started; the four that
+  need a login got their worker tokens. The six real couriers without shipments were removed
+  (migration 0021, by design).
+- **Found:** every AI-built demo courier failed with NETWORK_CONNECT. Their adapters default to
+  the test stack's `127.0.0.1` address, which inside a container is the container itself.
+  **Fixed** (`b1b8b81`): every generated worker service has `<KEY>_BASE_URL` (empty: the
+  adapter's own address); the demo couriers point at `demo-site`; the demo site gets its
+  optional test account and API key from `DEMO_SITE_SECURE_PASSWORD` / `DEMO_SITE_API_KEY`.
+- After the fix, one lookup per courier through the public API: all eleven answered on the
+  first attempt (dummy, demosite, demoexpress, demoparcel on the redesigned page, democargo,
+  demopost, the three behind a login, the API courier demofreight; an unknown number gave
+  NOT_FOUND).
+- **Found:** `make check-ai` passed the demo site by name, which the agent refuses since the
+  address rule was tightened (a private address only when written as an IP). **Fixed:** it
+  passes the demo site's IP.
+- The whole chain in Docker: a courier "Demo Trans" was added with only an address and an API
+  key. The AI container (publishing switched on for this run) found the API, the trial run
+  passed (3 and 5 events), it pushed `417065d` ("Tracked through its API"), and
+  `make auto-update` pulled, checked and deployed it; the user's waiting lookup started by
+  itself and completed (IN_TRANSIT, 3 events). GitHub's checks passed; the key is in no commit
+  or log.
+- The deploy failed three times on network errors (Docker Hub and the Rust download server
+  could not be reached); the update loop tried again by itself and deployed on the fourth try.
+
 ## Not covered by these runs
 
-- The Docker parts (`make deploy`, `make worker-tokens`, the containers) are run by the
-  owner, since the test machine's shell has no Docker access. The same steps were run as
-  local processes.
+- The Docker parts were run on the owner's stack only in the eighth run.
 - No real courier website was scraped (that needs its owner's permission); the AI built and
   repaired adapters for the demo site.
 - The automatic update deploys what it pulls; a commit made in the same checkout is already
