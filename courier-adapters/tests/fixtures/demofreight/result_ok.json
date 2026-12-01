@@ -1,0 +1,36 @@
+{
+  "awb": "TRACKING0001",
+  "status": "DLV",
+  "events": [
+    {
+      "at": "2026-04-14T05:41:00+05:30",
+      "code": "DLV",
+      "description": "Delivered to consignee",
+      "location": "Coimbatore, IN"
+    },
+    {
+      "at": "2026-04-13T18:41:00+05:30",
+      "code": "OFD",
+      "description": "With delivery agent",
+      "location": "Coimbatore, IN"
+    },
+    {
+      "at": "2026-04-13T07:41:00+05:30",
+      "code": "ITR",
+      "description": "Arrived at sorting hub",
+      "location": "Bengaluru, IN"
+    },
+    {
+      "at": "2026-04-12T20:41:00+05:30",
+      "code": "PKP",
+      "description": "Collected by courier",
+      "location": "Chennai, IN"
+    },
+    {
+      "at": "2026-04-12T09:41:00+05:30",
+      "code": "BKD",
+      "description": "Shipment booked at origin",
+      "location": "Chennai, IN"
+    }
+  ]
+}
