@@ -1,12 +1,15 @@
 """Scraping adapter for the Demo Parcel courier website.
 
-PROVISIONAL: the reading of the answer is unconfirmed. It was written from one delivered
-page and one "not found" page seen on the site, not from a documented format or an example
-answer supplied with the task.
+PROVISIONAL: the reading of the answer is unconfirmed. It was written from pages seen on
+the site (the older history table and the newer timeline layout), not from a documented
+format or an example answer supplied with the task.
 
-It fetches one page, ``GET /track?number=<number>``, and parses the history table in it.
+It fetches one page, ``GET /track?number=<number>``, and parses the tracking history in it.
 It contacts only the configured Demo Parcel site. Scraping a courier's website needs that
 courier's permission, recorded in the Engine before any job is dispatched.
+
+A courier that cannot be reached (connection refused, no answer in time) is the courier
+being down, reported as ``ProviderServerError``, not a crash of the adapter.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import httpx
 from courier_adapter_sdk import (
     Adapter,
     JobContext,
+    ProviderServerError,
     RawResponse,
     TrackingResult,
     TrackRequest,
@@ -32,7 +36,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:18290"
 
 class DemoParcelAdapter(Adapter):
     key: ClassVar[str] = "demoparcel"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.1.1"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None
@@ -42,7 +46,10 @@ class DemoParcelAdapter(Adapter):
 
     async def fetch(self, tracking_number: str, ctx: JobContext) -> httpx.Response:
         client = ctx.http(transport=self._transport)
-        response = await client.get(f"{self.base_url}/track", params={"number": tracking_number})
+        try:
+            response = await client.get(f"{self.base_url}/track", params={"number": tracking_number})
+        except (httpx.ConnectError, httpx.TimeoutException) as error:
+            raise ProviderServerError("the courier could not be reached") from error
         check_status(response)
         return response
 
