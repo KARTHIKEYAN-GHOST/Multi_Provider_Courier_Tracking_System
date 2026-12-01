@@ -186,6 +186,9 @@ def _compose(text: str, spec: ProviderSpec) -> str:
         "      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}"
         "@rabbitmq:5672/${RABBITMQ_VHOST}",
         f"      WORKER_CONCURRENCY: ${{{spec.code.upper()}_WORKER_CONCURRENCY:-2}}",
+        # Where the worker reaches the courier, if not at the adapter's own address (a test
+        # courier on this machine is "demo-site" inside Docker). Empty: the adapter's own.
+        f"      {spec.code.upper()}_BASE_URL: ${{{spec.code.upper()}_BASE_URL:-}}",
     ]
     if spec.needs_credential:
         # The worker's token comes from infrastructure/worker-tokens/<code>.env, which

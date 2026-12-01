@@ -154,6 +154,11 @@ services:
     environment:
       DEMO_SITE_HOST: 0.0.0.0
       DEMO_SITE_PORT: "8090"
+      # Test accounts of the demo couriers (optional; without them those pages answer 503):
+      # the sign-in of Demo Secure/Vault/Locker, and the API key of its tracking API.
+      DEMO_SITE_SECURE_EMAIL: ${DEMO_SITE_SECURE_EMAIL:-ops@demo-secure.example}
+      DEMO_SITE_SECURE_PASSWORD: ${DEMO_SITE_SECURE_PASSWORD:-}
+      DEMO_SITE_API_KEY: ${DEMO_SITE_API_KEY:-}
     ports:
       # Published so a person can open the pretend phone inbox (/inbox?number=...) in a browser.
       - "127.0.0.1:${DEMO_SITE_HOST_PORT:-8090}:8090"
@@ -262,6 +267,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOEXPRESS_WORKER_CONCURRENCY:-2}
+      DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -281,6 +287,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOSECURE_WORKER_CONCURRENCY:-2}
+      DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
@@ -298,6 +305,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOPARCEL_WORKER_CONCURRENCY:-2}
+      DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -317,6 +325,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOVAULT_WORKER_CONCURRENCY:-2}
+      DEMOVAULT_BASE_URL: ${DEMOVAULT_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
@@ -337,6 +346,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOLOCKER_WORKER_CONCURRENCY:-2}
+      DEMOLOCKER_BASE_URL: ${DEMOLOCKER_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
@@ -354,6 +364,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOCARGO_WORKER_CONCURRENCY:-2}
+      DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -373,6 +384,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOFREIGHT_WORKER_CONCURRENCY:-2}
+      DEMOFREIGHT_BASE_URL: ${DEMOFREIGHT_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
@@ -390,6 +402,7 @@ services:
     environment:
       WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
+      DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
     depends_on:
       engine:

@@ -45,7 +45,11 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     # What every worker needs, and the Engine's address for resolving the login.
     assert set(worker["environment"]) == {
         "WORKER_AMQP_URL", "WORKER_CONCURRENCY", "WORKER_ENGINE_INTERNAL_URL", "LOG_FORMAT",
+        "FASTSHIP_BASE_URL",
     }  # fmt: skip
+    # Found in the Docker test: the operator can point the worker at the courier's address
+    # as seen from inside the container; empty means the adapter's own address.
+    assert worker["environment"]["FASTSHIP_BASE_URL"] == "${FASTSHIP_BASE_URL:-}"
     # The token is in a local file written by `make worker-tokens`, never in Git or .env.
     assert "WORKER_TOKEN" not in worker["environment"]
     assert worker["env_file"] == [{"path": "./worker-tokens/fastship.env", "required": False}]
