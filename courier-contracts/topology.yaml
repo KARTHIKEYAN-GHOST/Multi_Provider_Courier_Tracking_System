@@ -128,6 +128,21 @@ queues:
       - exchange: courier.jobs
         routing_key: job.resume.v1.demolocker
 
+  - name: adapter.democargo.jobs
+    durable: true
+    consumer: adapter-worker
+    arguments:
+      x-queue-type: quorum
+      x-delivery-limit: 3
+      x-dead-letter-exchange: courier.dlx
+      x-dead-letter-routing-key: adapter.democargo.jobs
+    bindings:
+      - exchange: courier.jobs
+        routing_key: job.track.v1.democargo
+      # A lookup continued after a human answer; same queue, same delivery limit.
+      - exchange: courier.jobs
+        routing_key: job.resume.v1.democargo
+
   - name: engine.events
     durable: true
     consumer: engine-event-consumer
@@ -208,6 +223,15 @@ queues:
     bindings:
       - exchange: courier.dlx
         routing_key: adapter.demolocker.jobs
+
+  - name: adapter.democargo.jobs.dlq
+    durable: true
+    consumer: engine-dead-letter-consumer
+    arguments:
+      x-queue-type: quorum
+    bindings:
+      - exchange: courier.dlx
+        routing_key: adapter.democargo.jobs
 
   # Events the Engine itself rejected as malformed. Parked for operators; not auto-consumed.
   - name: engine.events.dlq
