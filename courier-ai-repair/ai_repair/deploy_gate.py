@@ -1,0 +1,326 @@
+"""What the automatic update checks on the deploy host, so that code the AI wrote never runs
+there outside the sandbox (``infrastructure/auto-update.sh``).
+
+``gate``   Before new commits are merged: every commit the AI repair service made may change
+           only what the service is allowed to change. That is one adapter's modules, its two
+           test files and its fixtures; for a new courier also the three scaffolded files (its
+           queues, its worker service, its migration), exactly as the templates write them.
+           The templates are taken from the commit before (trusted: written by a person, or
+           an AI commit that passed this gate and could not change them). A refused commit is
+           never merged, so nothing of it reaches this folder.
+
+``check``  After merging, before deploying: the adapters' checks (ruff, mypy, pytest) run in
+           the bubblewrap sandbox, on an export of the tracked files only. No network, an empty
+           environment, no ``.env``, no worker tokens, no ``.git``: a test written by the AI
+           can read nothing secret and reach nothing.
+
+    python -m ai_repair.deploy_gate gate  <repo> <from> <to>
+    python -m ai_repair.deploy_gate check <repo>
+
+Exit status 0: allowed / passed; 1: refused / failed (the reasons are printed); 2: could not
+be checked (counts as refused).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import types
+from dataclasses import dataclass
+from pathlib import Path
+
+from .guard import ADAPTERS, TESTS, kind_of, valid_key
+from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
+
+#: How the AI repair service signs its commits (``Settings.ai_repair_git_email``), and the
+#: line every one of its commit messages ends with. Either marks a commit as the AI's.
+AI_EMAIL = os.environ.get("AUTO_UPDATE_AI_EMAIL", "courier-ai-repair@users.noreply.github.com")
+_TRAILER = re.compile(r"^Repair-Task: ", re.MULTILINE)
+
+TOPOLOGY = "courier-contracts/topology.yaml"
+COMPOSE = "infrastructure/docker-compose.yml"
+MIGRATIONS = "courier-engine/migrations"
+_FIXTURE = re.compile(r"^[a-z0-9][a-z0-9_]{0,59}\.(html|json|txt|xml)$")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SERVICE_NAME = r"  # (?P<name>.+) \(adapter written by the AI repair service\)\. Started only on request\.\n"
+_ROW = re.compile(
+    r"VALUES \('[0-9a-f-]{36}', '(?P<code>[a-z0-9]+)', '(?P<name>[^']*)', '(?P<method>api|scrape)'"
+)
+#: A regular file. Not executable, not a symbolic link, not a submodule.
+_PLAIN = "100644"
+#: The one file ``make check-ai-push`` writes to show that pushing works. Text, never run.
+SELF_CHECK = "courier-adapters/adapters/demosite/push_check.txt"
+#: Adapter tests that need a running RabbitMQ; they are SDK tests run by CI and test-e2e.
+_NEEDS_BROKER = ("tests/test_worker_integration.py",)
+
+
+class Refused(Exception):
+    """A commit the AI made changes something it may not."""
+
+
+def _git(repo: Path, *arguments: str) -> str:
+    return subprocess.run(["git", *arguments], cwd=repo, capture_output=True, text=True, check=True).stdout
+
+
+def _show(repo: Path, commit: str, path: str) -> str | None:
+    done = subprocess.run(
+        ["git", "show", f"{commit}:{path}"], cwd=repo, capture_output=True, text=True, check=False
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+# ---------------------------------------------------------------------------------- the gate
+
+
+@dataclass(frozen=True)
+class Change:
+    status: str  # A, M or D
+    mode: str  # the new mode ("000000" when deleted)
+    path: str
+
+
+def changes(repo: Path, parent: str, commit: str) -> list[Change]:
+    raw = _git(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--raw", parent, commit)
+    parts = raw.split("\0")
+    found = []
+    for i in range(0, len(parts) - 1, 2):
+        meta, path = parts[i], parts[i + 1]
+        if not meta:
+            continue
+        fields = meta.lstrip(":").split()
+        found.append(Change(status=fields[4][0], mode=fields[1], path=path))
+    return found
+
+
+def is_ai(repo: Path, commit: str) -> bool:
+    author, committer, message = _git(repo, "show", "-s", "--format=%ae%x00%ce%x00%B", commit).split("\0", 2)
+    return AI_EMAIL in (author, committer) or bool(_TRAILER.search(message))
+
+
+def _key_of(path: str) -> str | None:
+    """The adapter a path belongs to, if it is an adapter's module, test or fixture."""
+    for prefix in (f"{ADAPTERS}/", f"{TESTS}/fixtures/"):
+        if path.startswith(prefix):
+            rest = path[len(prefix) :].split("/", 1)
+            return rest[0] if len(rest) == 2 else None
+    match = re.match(rf"^{re.escape(TESTS)}/test_([a-z][a-z0-9]*)_(adapter|repairs)\.py$", path)
+    return match.group(1) if match else None
+
+
+def _templates(repo: Path, commit: str, workdir: Path) -> types.ModuleType:
+    """The scaffold module as it was at ``commit``, loaded under a name of its own."""
+    folder = workdir / commit
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", commit, "courier-ai-repair/ai_repair"],
+        cwd=repo, capture_output=True, check=False,
+    )  # fmt: skip
+    if archive.returncode != 0:
+        raise Refused("the commit before it has no templates to compare with")
+    folder.mkdir(parents=True)
+    tar = folder / "ai_repair.tar"
+    tar.write_bytes(archive.stdout)
+    with tarfile.open(tar) as bundle:
+        bundle.extractall(folder, filter="data")
+    package = folder / "courier-ai-repair" / "ai_repair"
+    name = f"_templates_{commit[:12]}"
+    spec = importlib.util.spec_from_file_location(
+        name, package / "__init__.py", submodule_search_locations=[str(package)]
+    )
+    if spec is None or spec.loader is None:
+        raise Refused("the templates could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return importlib.import_module(f"{name}.scaffold")
+
+
+def _spec(templates: types.ModuleType, key: str, name: str, method: str, login: bool) -> object:
+    return templates.ProviderSpec.from_request(
+        {"code": key, "name": name, "method": method, "hosts": ["gate.invalid"],
+         "needs_credential": login, "notes": ""}
+    )  # fmt: skip
+
+
+def _check_scaffold(
+    repo: Path, parent: str, commit: str, key: str, scaffolded: dict[str, Change], workdir: Path
+) -> None:
+    """The three files of a new courier must be exactly what the templates write."""
+    migrations = [path for path in scaffolded if path.startswith(f"{MIGRATIONS}/")]
+    if set(scaffolded) != {TOPOLOGY, COMPOSE, *migrations} or len(migrations) != 1:
+        raise Refused("a new courier changes its queues, its worker service and one migration, all three")
+    migration = migrations[0]
+    number = re.fullmatch(rf"{MIGRATIONS}/(\d{{4}})_provider_{key}\.sql", migration)
+    if scaffolded[migration].status != "A" or number is None:
+        raise Refused(f"{migration}: not a new migration named NNNN_provider_{key}.sql")
+    earlier = [
+        int(path.rsplit("/", 1)[-1][:4])
+        for path in _git(repo, "ls-tree", "--name-only", parent, f"{MIGRATIONS}/").split()
+        if re.match(r".*/\d{4}_", path)
+    ]
+    if earlier and int(number.group(1)) <= max(earlier):
+        raise Refused(f"{migration}: its number is not above every earlier migration")
+
+    templates = _templates(repo, parent, workdir)
+    before = {path: _show(repo, parent, path) or "" for path in (TOPOLOGY, COMPOSE)}
+    after = {path: _show(repo, commit, path) or "" for path in (TOPOLOGY, COMPOSE, migration)}
+
+    if after[TOPOLOGY] != templates._topology(before[TOPOLOGY], key):
+        raise Refused(f"{TOPOLOGY}: not what the template writes for '{key}'")
+
+    named = re.search(_SERVICE_NAME + rf"  adapter-{key}:\n", after[COMPOSE])
+    row = _ROW.search(after[migration])
+    if named is None or row is None or row.group("code") != key:
+        raise Refused(f"the worker service or the migration of '{key}' is not in the template's form")
+    name, method = named.group("name"), row.group("method")
+    for login in (False, True):
+        spec = _spec(templates, key, name, method, login)
+        if templates._compose(before[COMPOSE], spec) != after[COMPOSE]:
+            continue
+        written = _UUID.sub("<id>", templates._migration(spec))
+        if _UUID.sub("<id>", after[migration]) == written:
+            return
+        raise Refused(f"{migration}: not what the template writes for '{key}'")
+    raise Refused(f"{COMPOSE}: not what the template writes for '{key}'")
+
+
+def check_commit(repo: Path, commit: str, workdir: Path) -> None:
+    """Raises ``Refused`` when an AI commit changes anything it may not."""
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+    if len(parents) != 1:
+        raise Refused("the AI repair service never makes merge commits")
+    parent = parents[0]
+    found = changes(repo, parent, commit)
+    if not found:
+        return
+    if [(c.path, c.status, c.mode) for c in found] in (
+        [(SELF_CHECK, "A", _PLAIN)], [(SELF_CHECK, "M", _PLAIN)],
+    ):  # fmt: skip
+        return
+    keys = {key for change in found if (key := _key_of(change.path)) is not None}
+    if len(keys) != 1:
+        raise Refused(f"it must change exactly one adapter's files, not {sorted(keys) or 'none'}")
+    key = keys.pop()
+    if not valid_key(key):
+        raise Refused(f"'{key}' is not a valid adapter key")
+    new = _show(repo, parent, f"{ADAPTERS}/{key}/__init__.py") is None
+    scaffolded: dict[str, Change] = {}
+    for change in found:
+        if change.status not in "AMD":
+            raise Refused(f"{change.path}: unexpected kind of change {change.status}")
+        if change.status != "D" and change.mode != _PLAIN:
+            raise Refused(f"{change.path}: only plain files (mode {_PLAIN}), not mode {change.mode}")
+        if kind_of(change.path, key) is not None:
+            continue
+        prefix = f"{TESTS}/fixtures/{key}/"
+        if change.path.startswith(prefix) and _FIXTURE.match(change.path[len(prefix) :]):
+            continue
+        if (
+            new
+            and change.status != "D"
+            and (change.path in (TOPOLOGY, COMPOSE) or change.path.startswith(f"{MIGRATIONS}/"))
+        ):
+            scaffolded[change.path] = change
+            continue
+        raise Refused(f"{change.path}: not a file the AI may change for '{key}'")
+    if scaffolded or new:
+        if not new:
+            raise Refused("only a new courier comes with queues, a worker service and a migration")
+        _check_scaffold(repo, parent, commit, key, scaffolded, workdir)
+
+
+def _subject(repo: Path, commit: str) -> str:
+    return f"{commit[:12]} ({_git(repo, 'show', '-s', '--format=%s', commit).strip()[:80]})"
+
+
+def gate(repo: Path, start: str, end: str) -> list[str]:
+    """The reasons the commits after ``start`` up to ``end`` may not be deployed (none: fine)."""
+    refusals = []
+    with tempfile.TemporaryDirectory(prefix="deploy-gate-") as work:
+        for commit in _git(repo, "rev-list", "--reverse", f"{start}..{end}").split():
+            if not is_ai(repo, commit):
+                continue
+            try:
+                check_commit(repo, commit, Path(work))
+            except Refused as reason:
+                refusals.append(f"{_subject(repo, commit)}: {reason}")
+            except Exception as error:  # e.g. the templates refuse: a key that has queues already
+                refusals.append(f"{_subject(repo, commit)}: could not be checked ({error})")
+    return refusals
+
+
+# --------------------------------------------------------------------------------- the check
+
+
+def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str | None:
+    """The adapters' checks in the sandbox. What failed, or ``None``.
+
+    ``venv`` holds ruff, mypy and pytest (default: ``courier-adapters/.venv``). It is mounted
+    read-only; the AI cannot change it, since it is built from the lock file it may not touch.
+    """
+    venv = (venv or repo / "courier-adapters" / ".venv").resolve()
+    if not (venv / "bin" / "python").exists():
+        return f"{venv} is missing (run: cd courier-adapters && uv sync)"
+    sandbox = Bubblewrap(readonly=python_roots(venv))
+    with tempfile.TemporaryDirectory(prefix="deploy-check-") as work:
+        export = Path(work)
+        # The tracked files only: nothing untracked (.env, worker tokens, logs) and no .git.
+        archive = subprocess.run(
+            ["git", "archive", "--format=tar", "HEAD", "courier-adapters", "courier-contracts"],
+            cwd=repo, capture_output=True, check=True,
+        )  # fmt: skip
+        (export / "tree.tar").write_bytes(archive.stdout)
+        with tarfile.open(export / "tree.tar") as bundle:
+            bundle.extractall(export, filter="data")
+        (export / "tree.tar").unlink()
+        python = str(venv / "bin" / "python")
+        steps = [
+            ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", "."]),
+            ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", "."]),
+            ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy"]),
+            ("pytest", ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-header",
+                        *(f"--ignore={path}" for path in _NEEDS_BROKER)]),
+        ]  # fmt: skip
+        for name, arguments in steps:
+            done = sandbox.run(
+                [python, *arguments], repo=export, cwd=export / "courier-adapters", timeout_s=timeout_s
+            )
+            if not done.ok:
+                return f"{name} failed:\n{done.output[-8000:]}"
+    return None
+
+
+def main(arguments: list[str]) -> int:
+    if len(arguments) == 4 and arguments[0] == "gate":
+        repo = Path(arguments[1]).resolve()
+        try:
+            refusals = gate(repo, arguments[2], arguments[3])
+        except (subprocess.CalledProcessError, OSError) as error:
+            print(f"the commits could not be checked: {error}")
+            return 2
+        for reason in refusals:
+            print(f"REFUSED {reason}")
+        if not refusals:
+            print("every commit of the AI repair service changes only what it may")
+        return 1 if refusals else 0
+    if len(arguments) == 2 and arguments[0] == "check":
+        try:
+            failed = check(Path(arguments[1]).resolve())
+        except SandboxUnavailable as error:
+            print(f"the checks need the bubblewrap sandbox, which is not available here: {error}")
+            return 2
+        except (subprocess.CalledProcessError, OSError, tarfile.TarError) as error:
+            print(f"the checks could not be run: {error}")
+            return 2
+        print(failed or "the adapters' checks passed in the sandbox")
+        return 1 if failed else 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

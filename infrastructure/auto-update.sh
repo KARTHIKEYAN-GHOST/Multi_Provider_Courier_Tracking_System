@@ -4,9 +4,19 @@
 #
 #   make auto-update                 # runs until stopped with Ctrl+C
 #   infrastructure/auto-update.sh --once
+#   infrastructure/auto-update.sh --approve   # after a person looked at refused commits
 #
 # It only ever fast-forwards. It never discards local work, never merges, never pushes:
 # if this checkout has commits or changes that stand in the way, it says so and waits.
+#
+# Code the AI wrote never runs on this device outside the sandbox:
+#   1. Before anything is pulled, every commit of the AI repair service is checked
+#      (courier-ai-repair/ai_repair/deploy_gate.py): it may change only one adapter, its
+#      tests and fixtures, and for a new courier the queues, worker service and migration
+#      exactly as the templates write them. If one does more, nothing is pulled; a person
+#      looks at it and runs --approve, or removes it on GitHub.
+#   2. The checks (make check-update) run the adapters' tests in the bubblewrap sandbox, on
+#      the tracked files only: no network, no .env, no worker tokens.
 #
 # Settings (environment):
 #   AUTO_UPDATE_BRANCH      branch to follow                    (default: main)
@@ -14,7 +24,7 @@
 #   AUTO_UPDATE_FETCH_TIMEOUT_S  longest a look at GitHub may take (default: 120); a
 #                           connection that stalls is given up and tried again next time
 #   AUTO_UPDATE_CHECK       command that must succeed before deploying; empty = none
-#                           (default: make test-contracts test-adapters)
+#                           (default: make check-update; the adapters' part in the sandbox)
 #   AUTO_UPDATE_DEPLOY      command that puts the new code into service
 #                           (default: make deploy: the stack, worker tokens for new adapters,
 #                           and every courier's worker, so an adapter the AI wrote starts by itself)
@@ -24,13 +34,20 @@ cd "$(dirname "$0")/.." || exit 1
 BRANCH=${AUTO_UPDATE_BRANCH:-main}
 INTERVAL=${AUTO_UPDATE_INTERVAL_S:-120}
 FETCH_TIMEOUT=${AUTO_UPDATE_FETCH_TIMEOUT_S:-120}
-CHECK=${AUTO_UPDATE_CHECK-make test-contracts test-adapters}
+CHECK=${AUTO_UPDATE_CHECK-make check-update}
 DEPLOY=${AUTO_UPDATE_DEPLOY-make deploy}
 
 PENDING="$(git rev-parse --git-dir)/courier-auto-update-pending"
 LOG="$(git rev-parse --git-dir)/courier-auto-update-check.log"
+GATED="$(git rev-parse --git-dir)/courier-auto-update-gate-refused"
 
 say() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+# The gate is the version in this checkout, not the one being pulled: new commits cannot
+# change the rules they are checked by.
+gate() {
+    (cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate gate .. "$1" "$2")
+}
 
 update_once() {
     if [ "$(git rev-parse --abbrev-ref HEAD)" != "$BRANCH" ]; then
@@ -50,8 +67,21 @@ update_once() {
             say "this checkout and GitHub have gone different ways; update it by hand (git pull --rebase)"
             return 1
         fi
+        if [ "$(cat "$GATED" 2>/dev/null)" = "$there" ] && [ "${APPROVE:-}" != 1 ]; then
+            return 1   # refused already; wait for a person (--approve) or a different branch
+        fi
         say "new on GitHub:"
         git log --format='    %h %an: %s' "$here..$there"
+        if [ "${APPROVE:-}" = 1 ]; then
+            say "approved by hand: the gate is not asked about these commits"
+        elif ! gate "$here" "$there"; then
+            echo "$there" >"$GATED"
+            say "REFUSED: a commit of the AI repair service changes something it may not (above)."
+            say "Nothing was pulled; what is running stays as it was. After looking at the commits,"
+            say "take them with: infrastructure/auto-update.sh --approve"
+            return 1
+        fi
+        rm -f "$GATED"
         if ! git merge --ff-only --quiet "$there" 2>/dev/null; then
             say "could not update: local changes stand in the way of the new commits (see: git status)"
             return 1
@@ -84,6 +114,11 @@ update_once() {
     say "done: this device runs $(git rev-parse --short HEAD)"
 }
 
+if [ "${1:-}" = "--approve" ]; then
+    # A person looked at the refused commits and takes them; the checks still run, sandboxed.
+    APPROVE=1 update_once
+    exit $?
+fi
 if [ "${1:-}" = "--once" ]; then
     update_once
     exit $?

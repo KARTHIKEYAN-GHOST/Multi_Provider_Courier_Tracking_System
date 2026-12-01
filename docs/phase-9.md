@@ -298,15 +298,19 @@ make auto-update                       # or: make auto-update DOCKER="sudo docke
 ```
 
 `infrastructure/auto-update.sh` looks at GitHub every two minutes. When `main` has new
-commits it lists them, fast-forwards this checkout, runs the contract and adapter checks
-(`make test-contracts test-adapters`, about half a minute) and, if they pass, runs
-`make up`, which rebuilds the images and restarts what changed.
+commits it lists them and checks every commit of the AI repair service against what that
+service may change (the gate). Only then does it fast-forward this checkout and run
+`make check-update`: the contract checks, and the adapters' ruff, mypy and pytest **inside the
+sandbox**, with no network and no `.env` (about half a minute). If they pass it runs
+`make deploy`. The gate, the sandboxed checks and `--approve` are described in
+[safety.md](safety.md) (S1).
 
 - It only fast-forwards. Local commits or changes that stand in the way are never
   discarded: it says so and waits for you.
+- If the gate refuses a commit, nothing is pulled. A person looks at it and runs
+  `infrastructure/auto-update.sh --approve` (after reverting it on GitHub if it is wrong).
 - If the checks fail, the new code is in the folder but is **not** deployed; what is
-  running stays as it was, and it waits for a newer commit. This is the only check a
-  second device makes of code that no person reviewed.
+  running stays as it was, and it waits for a newer commit.
 - If deploying fails (Docker or the network), it tries again at the next look.
 - `AUTO_UPDATE_INTERVAL_S`, `AUTO_UPDATE_CHECK`, `AUTO_UPDATE_DEPLOY` and
   `AUTO_UPDATE_BRANCH` change the interval, the checks, the deploy command and the branch.
