@@ -379,6 +379,22 @@ services:
       engine:
         condition: service_healthy
 
+  # Demo Post (adapter written by the AI repair service). Started only on request.
+  adapter-demopost:
+    profiles: ["couriers", "demopost"]
+    build: *worker-build
+    image: courier-adapter-worker:local
+    command: ["-m", "adapters.demopost"]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    environment:
+      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
+      WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   rabbitmq-data:
