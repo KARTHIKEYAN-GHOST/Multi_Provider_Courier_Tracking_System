@@ -323,6 +323,26 @@ services:
       engine:
         condition: service_healthy
 
+  # Demo Locker Logistics (adapter written by the AI repair service). Started only on request.
+  adapter-demolocker:
+    profiles: ["couriers", "demolocker"]
+    build: *worker-build
+    image: courier-adapter-worker:local
+    command: ["-m", "adapters.demolocker"]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file:
+      - path: ./worker-tokens/demolocker.env
+        required: false
+    environment:
+      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
+      WORKER_CONCURRENCY: ${DEMOLOCKER_WORKER_CONCURRENCY:-2}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   rabbitmq-data:
