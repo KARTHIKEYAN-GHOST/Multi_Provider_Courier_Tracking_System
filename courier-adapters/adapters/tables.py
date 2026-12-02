@@ -13,6 +13,7 @@ or interpreted as an instruction.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
 from bs4 import BeautifulSoup, Tag
 
@@ -55,57 +56,96 @@ def in_time_order(events: list[TrackingEvent]) -> list[TrackingEvent]:
     return sorted(events, key=lambda event: event.occurred_at)
 
 
-def _table_events(table: Tag) -> list[TrackingEvent]:
+#: The codes status_code() reduces recognized wording to.
+_CODES = {"booked", "picked-up", "in-transit", "out-for-delivery", "delivered", "undelivered", "returned"}
+#: A column of money: a table of charges, never the history ("Booking charges" reads like a scan).
+#: Whole words only: "Branch In-charge" or "Feedback" is no money column.
+_MONEY = re.compile(r"(?<![-\w])(amount|charges?|price|rates?|fees?|gst|tax(es)?|total|cost|inr|rs)\b|₹")
+
+#: A date column that forecasts: a summary of what is expected, never the history.
+_FORECAST = re.compile(r"expected|estimated|\bedd\b|\beta\b|\bdue\b|promised|delivery by")
+
+
+@dataclass
+class _Table:
+    #: Rows with a date and a status, readable or not.
+    rows: int = 0
+    events: list[TrackingEvent] = field(default_factory=list)
+    #: Rows whose status reads like a scan ("In transit", "Delivered"), readable or not.
+    scans: int = 0
+    #: The first row whose date could not be read, if any.
+    error: Exception | None = None
+
+    @property
+    def is_candidate(self) -> bool:
+        # A table none of whose dates can be read is about the shipment only if most of its
+        # rows read like scans: not a list of holidays, nor notices that mention a "transit hub".
+        return self.rows > 0 and (bool(self.events) or self.scans * 2 > self.rows)
+
+
+def _table_events(table: Tag) -> _Table:
+    found = _Table()
     rows = _rows(table)
     if len(rows) < 2:
-        return []
+        return found
     header = _cells(rows[0])
     date, status = _column(header, _DATE), _column(header, _STATUS)
     if date is None or status is None or date == status:
-        return []
+        return found
+    if any(_MONEY.search(name.lower()) for name in header):
+        return found
+    if _FORECAST.search(header[date].lower()):
+        return found  # a date still to come ("Expected delivery date") is no scan
     time, where = _column(header, _TIME), _column(header, _PLACE)
-    events = []
     for row in rows[1 : _MAX_ROWS + 1]:
         cells = _cells(row)
         if len(cells) != len(header) or not cells[date] or not cells[status]:
             continue  # a spacer or a row spanning the table
+        found.rows += 1
+        code = status_code(cells[status])
+        found.scans += code in _CODES
         moment = cells[date] if time is None else f"{cells[date]} {cells[time]}"
-        events.append(
+        try:
+            occurred_at = local_time(moment)
+        except (ParseError, SchemaDrift, ValueError) as error:
+            found.error = found.error or error
+            continue
+        found.events.append(
             TrackingEvent(
-                raw_status=status_code(cells[status]),
+                raw_status=code,
                 raw_description=cells[status][:2000],
-                occurred_at=local_time(moment),
+                occurred_at=occurred_at,
                 location=place(cells[where]) if where is not None else None,
             )
         )
-    return events
+    return found
 
 
 def history_events(html: str) -> list[TrackingEvent]:
     """Events of the page's history table, oldest first.
 
     Of several tables with a date and a status column (a booking summary above the scans, for
-    example), the one with the most dated rows is the history (bug fixes 2, item 5); a table
-    whose dates cannot be read is skipped, and its error raised only if no table can be read.
+    example), the one with the most rows is the history (bug fixes 2, item 5). A table of
+    charges (a money column) or of forecasts ("Expected date") is never the history, nor is one
+    none of whose dates can be read
+    and none of whose rows reads like a scan (a list of holidays) (bug fixes 3).
+
+    If a row of the history cannot be read (a new date format), or of a table as large as
+    it, that error is raised with the page, so the adapter gets repaired: returning the rest,
+    or the summary, would lose scans without anyone noticing (bug fixes 3).
 
     Raises ``ShipmentNotFound`` when the page says it knows no such shipment, and
     ``SchemaDrift`` when it has neither a history table nor such a message.
     """
     soup = BeautifulSoup(html, "html.parser")
-    best: list[TrackingEvent] = []
-    unreadable: Exception | None = None
-    for table in soup.find_all("table"):
-        try:
-            events = _table_events(table)
-        except (ParseError, SchemaDrift, ValueError) as error:
-            unreadable = unreadable or error
-            continue
-        if len(events) > len(best):
-            best = events
-    if best:
-        return in_time_order(best)
-    if unreadable is not None:
-        raise unreadable
+    candidates = [t for t in (_table_events(table) for table in soup.find_all("table")) if t.is_candidate]
+    if candidates:
+        most = max(t.rows for t in candidates)
+        largest = [t for t in candidates if t.rows == most]
+        unreadable = next((t.error for t in largest if t.error is not None), None)
+        if unreadable is not None:
+            raise unreadable
+        return in_time_order(max(largest, key=lambda t: (t.scans, len(t.events))).events)
     if _NOT_FOUND.search(re.sub(r"\s+", " ", soup.get_text(" ")).lower()):
         raise ShipmentNotFound
     raise SchemaDrift("the page has no shipment history table this adapter recognizes")

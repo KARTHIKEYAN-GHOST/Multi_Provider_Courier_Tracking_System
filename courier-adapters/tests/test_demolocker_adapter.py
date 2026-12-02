@@ -160,6 +160,51 @@ def test_a_long_page_with_an_error_message_is_still_recognized() -> None:
         parse_tracking_page(html)
 
 
+def test_a_block_page_with_a_large_style_is_still_recognized() -> None:
+    # Its message sits in a plain paragraph; its inline style makes it long (bug fixes 3).
+    style = "body { font-family: sans-serif; margin: 0 auto; max-width: 60rem; } " * 20
+    html = (
+        f"<html><head><title>Demo Locker</title><style>{style}</style></head>"
+        "<body><p>Access denied.</p></body></html>"
+    )
+    with pytest.raises(Blocked):
+        parse_tracking_page(html)
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        # Built by a script: a changed page, not a maintenance page for ever.
+        "<html><head><script>" + "var app = render(document.body); " * 30 + "</script></head>"
+        "<body>Loading your shipment... If this takes too long, try again later.</body></html>",
+        # A comment is no message.
+        "<html><body><!-- maintenance banner goes here --><div>Shipment on its way</div></body></html>",
+        # A redesigned page: its menu and footer make it long, so "try again later" in its
+        # content is no maintenance message.
+        "<html><body><nav>" + "<a href='/x'>Branches and service centres</a>" * 12 + "</nav>"
+        "<main>Loading tracking... try again later if nothing shows</main>"
+        "<footer>" + "Copyright Demo Locker Logistics. All rights reserved. " * 6 + "</footer></body></html>",
+    ],
+    ids=["script-built", "comment", "redesigned-with-menu"],
+)
+def test_a_page_that_only_looks_short_is_schema_drift(html: str) -> None:
+    with pytest.raises(SchemaDrift):
+        parse_tracking_page(html)
+
+
+def test_a_block_page_with_its_message_in_the_title_is_recognized() -> None:
+    html = "<html><head><title>Access Denied</title></head><body>Reference #18.abc</body></html>"
+    with pytest.raises(Blocked):
+        parse_tracking_page(html)
+
+
+def test_a_short_page_with_its_message_in_a_header_heading_is_recognized() -> None:
+    with pytest.raises(RateLimited):
+        parse_tracking_page(
+            "<html><body><header><h1>Too many requests</h1></header><p>Ref 42</p></body></html>"
+        )
+
+
 def test_the_form_token_is_read_from_the_sign_in_page() -> None:
     assert login_form_token(LOGIN_PAGE.format(error="")) == TOKEN
 

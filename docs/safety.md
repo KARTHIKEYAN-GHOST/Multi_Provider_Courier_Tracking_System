@@ -794,3 +794,64 @@ Limits: the pause after a merge assumes the update deploys within 15 minutes; th
 not see the new adapter version before a lookup runs with it. Parked outbox messages are only
 counted and logged, nobody is alerted. A repair task's login is found through failure samples,
 which are kept for 10 per adapter.
+
+## Bug fixes 3a: adapters and the worker SDK
+
+A review of Bug fixes 2 after it was pushed found that some of its fixes had brought in new
+problems. Bug fixes 3 is done in three smaller phases; each is read by an independent
+reviewer before it is committed (this one went through four such reviews; each found
+something the one before had brought in, and each was fixed before the commit).
+
+1. **Final statuses for parcels still on their way.** "Return to origin initiated", "Return
+   to shipper in progress", "Returned to origin - OFD", "Will be returned to shipper" and
+   "Return not delivered to shipper" came out RETURNED; "Will be delivered tomorrow",
+   "Partially delivered" and "Delivered to courier partner" came out DELIVERED. Both are
+   final and stop all lookups. Now (`adapters/india.py`):
+   - RETURNED only when the *whole* status is an ended return (`_ENDED_RETURN`: "returned to
+     shipper/sender/consignor/seller/vendor", "RTO/RTS/return delivered or completed", "return
+     to origin delivered", "return received by shipper", "delivered back to the consignor"),
+     with only neutral words before it ("shipment has been", "undelivered -") and only dates,
+     times and closing words after it. "R.T.O." is RTO.
+   - "Returned to origin" alone is not final: couriers write it while the parcel is still on
+     its way back to the origin hub.
+   - DELIVERED is not read for a delivery still to come or done in part ("will", "scheduled",
+     "partially", "partly", "1 of 2", "(1/2)", "2/3 pieces"; a date such as 25/11/2026 is
+     no piece count), nor for one to or at a hub, DC, facility or warehouse, a handover to a
+     branch, delivery centre, post office or another carrier, one to the sender's side, or a
+     mis-delivery ("Mis-delivered", "Delivered to wrong address").
+   - Everything else that mentions a return is passed on as written, for a person to map
+     (`admin map-status`), which is never final.
+   `tests/test_status_phrases.py` holds the wordings each change must pass: ended returns,
+   returns not ended (in progress, future, partial, negated, at a place), deliveries not done,
+   and the common wording of the other codes.
+2. **One unreadable row hid the history.** `adapters/tables.py` picked the readable table
+   and skipped an unreadable one, so a history with one date in a new format was replaced by
+   a one-row summary, without an error and without a repair. Now the history is the largest
+   table about the shipment; tables of charges (a column named by a whole money word:
+   "Amount", "Charges", "GST", not "Branch In-charge"), of forecasts ("Expected date") and
+   tables none of whose dates can be read unless most of their rows read like scans (not a
+   list of holidays, nor notices mentioning a "transit hub") are left out. If the history, or a table as large as it, has a row that cannot
+   be read, that error is raised with the page.
+3. **Smaller.**
+   - demolocker: a large inline style no longer makes a block page "long", so its message
+     in a plain paragraph is read. Menus, headers, footers and scripts still count: a
+     redesigned or script-built page is a changed page for the repair, not a maintenance
+     page. Comments are not text; the title and headings are read on short pages too.
+   - `context.py`: a JSON answer with a lone surrogate ("\ud83d") no longer fails the job (it
+     becomes "?"); one nested deeper than 200 levels is kept as text, as a result carrying it
+     could not be sent.
+   - `worker.py`: jobs whose publishes fail together open one new channel, not one each; the
+     old channel is closed after the publish timeout, so other jobs' publishes still waiting
+     on it are not cut off.
+
+Tested (each new test fails without its fix): `tests/test_status_phrases.py`,
+`tests/test_india_helpers.py`, `tests/test_demolocker_adapter.py`, `tests/test_evidence.py`,
+`tests/test_publisher.py`.
+
+Limits: status wording is free text, so these rules decide on the safe side. A clear ended
+return with extra words ("Returned to shipper at Mumbai") and "Returned to origin" are passed
+on raw and need a mapping once. A holiday list with readable dates and more rows than the
+history (none of whose rows reads like a scan) would still be taken as the history, and rows the table finder skips (a date
+spanning several rows, an empty cell) are dropped without an error, as before. A block page
+whose menu and footer make it long, with its message in a plain paragraph, is schema drift
+(a repair that finds nothing to fix) rather than "blocked": the safe side.

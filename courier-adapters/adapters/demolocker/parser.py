@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 from bs4 import BeautifulSoup, Tag
+from bs4.element import PreformattedString
 
 from courier_adapter_sdk import (
     Blocked,
@@ -52,16 +53,47 @@ def _text(node: Tag | BeautifulSoup) -> str:
     return re.sub(r"\s+", " ", node.get_text(" ")).strip().lower()
 
 
+#: Never a page's message: its styles (the title is read on its own). Navigation, header and
+#: footer do count toward its length: a redesigned page with a large menu is no bare
+#: message page, and "when in doubt, schema drift" (bug fixes 3).
+_FRAME = {"style", "title"}
+#: Not text of the message on a bare page either.
+_AROUND = {"nav", "header", "footer"}
+#: Code: it makes a page long (a page built by a script is no bare message page) but is not
+#: text a reader sees.
+_CODE = {"script", "noscript", "template"}
+
+
+def _strings(page: BeautifulSoup, leave_out: set[str]) -> str:
+    # Comments, the doctype and the like (preformatted strings) are no text a reader sees.
+    words = (
+        str(text)
+        for text in page.find_all(string=True)
+        if not isinstance(text, PreformattedString)
+        and not any(parent.name in leave_out for parent in text.parents)
+    )
+    return re.sub(r"\s+", " ", " ".join(words)).strip().lower()
+
+
 def _message_text(page: BeautifulSoup) -> str:
     """The text of the page's message area only: its title, headings and elements marked as a
     message, or all of a bare page. An error word anywhere else (a footer, a scan, a help
     text) must not turn a changed page into a "try later" for ever, which would keep the
-    adapter from ever being repaired (bug fixes 2, item 11)."""
-    whole = _text(page)
-    if len(whole) <= _BARE_PAGE_CHARS:
-        return whole
+    adapter from ever being repaired (bug fixes 2, item 11).
+
+    A page is bare when its content is short, not counting its styles (bug fixes 3): a block
+    page with a large inline style and its message in a plain paragraph is still one. Its
+    menu, header, footer and scripts count: a redesigned page, or one built by a script
+    ("Loading... try again later"), is a changed page for the repair, not a maintenance page.
+    When in doubt the page is schema drift, which gets the adapter looked at, never a "try
+    later" that hides it for ever. Comments are no text; title and headings are always read.
+    """
     parts = [_text(tag) for tag in page.find_all(["title", "h1", "h2", "h3"]) if isinstance(tag, Tag)]
     parts += [_text(tag) for tag in page.find_all(class_=_MESSAGE_CLASS) if isinstance(tag, Tag)]
+    if len(_strings(page, _FRAME)) <= _BARE_PAGE_CHARS:
+        # A bare page: all of its content too, besides the title and headings (a heading in
+        # its <header> is still its message).
+        parts.append(_strings(page, _FRAME | _CODE | _AROUND))
     return " | ".join(parts)
 
 

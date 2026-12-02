@@ -111,3 +111,33 @@ def test_json_is_kept_as_json_and_a_huge_answer_is_cut() -> None:
     ctx.keep_evidence(httpx.Response(200, headers={"content-type": "application/json"}, text="{not json"))
     assert ctx.evidence.body == "{not json"
     assert len(json.dumps(ctx.evidence.body)) < 100
+
+
+def test_a_json_answer_with_a_lone_surrogate_is_kept_and_can_be_sent() -> None:
+    # Valid JSON, but not UTF-8 text once decoded: it must not fail the job (bug fixes 3).
+    ctx = job_ctx()
+    ctx.keep_evidence(
+        httpx.Response(200, headers={"content-type": "application/json"}, text='{"status": "ok \\ud83d"}')
+    )
+    assert ctx.evidence is not None
+    assert ctx.evidence.body == {"status": "ok ?"}
+    json.dumps(ctx.evidence.body, ensure_ascii=False).encode()
+
+
+def test_a_json_answer_nested_too_deep_is_kept_as_text() -> None:
+    ctx = job_ctx()
+    ctx.keep_evidence(httpx.Response(200, headers={"content-type": "application/json"}, text="[" * 100_000))
+    assert ctx.evidence is not None
+    assert ctx.evidence.body == "[" * len(ctx.evidence.body)
+
+
+def test_a_json_answer_nested_deeper_than_can_be_sent_is_kept_as_text() -> None:
+    # 300 levels load, but a result carrying them could not be sent (bug fixes 3).
+    text = "[" * 300 + "]" * 300
+    ctx = job_ctx()
+    ctx.keep_evidence(httpx.Response(200, headers={"content-type": "application/json"}, text=text))
+    assert ctx.evidence is not None
+    assert ctx.evidence.body == text
+    ctx.evidence.model_dump(mode="json")
+    ctx.keep_evidence(httpx.Response(200, json={"a": [{"b": [1, 2]}]}))
+    assert ctx.evidence.body == {"a": [{"b": [1, 2]}]}

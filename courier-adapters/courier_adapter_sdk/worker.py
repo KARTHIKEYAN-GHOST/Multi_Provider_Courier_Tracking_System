@@ -784,6 +784,16 @@ def broker_user(amqp_url: str) -> str | None:
     return unquote(name) if name else None
 
 
+async def _close_quietly(exchange: aio_pika.abc.AbstractExchange, after_s: float = 0.0) -> None:
+    await asyncio.sleep(after_s)
+    channel = getattr(exchange, "channel", None)
+    close = getattr(channel, "close", None)
+    if close is None:
+        return
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(close(), 5)
+
+
 class AmqpPublisher:
     """Publishes worker events on a channel with publisher confirms."""
 
@@ -798,6 +808,10 @@ class AmqpPublisher:
         self._exchange = exchange
         # Opens a fresh publishing channel on the same connection (bug fixes 2, item 7).
         self._reopen = reopen
+        # Several jobs whose publishes fail together open one new channel, not one each.
+        self._reopening = asyncio.Lock()
+        # Old channels waiting to be closed (a reference keeps their task alive).
+        self._closing: set[asyncio.Task[None]] = set()
         # The broker account this worker connected with. Every event carries it as user_id;
         # RabbitMQ refuses a message whose user_id is not the connection's own, and the Engine
         # accepts an event only from the account of the adapter the job belongs to.
@@ -820,10 +834,9 @@ class AmqpPublisher:
             user_id=self._user,
         )
         # mandatory + confirms: returns only when the broker has routed and stored the message.
+        used = self._exchange
         try:
-            await self._exchange.publish(
-                message, self._keys[message_type], mandatory=True, timeout=self._timeout_s
-            )
+            await used.publish(message, self._keys[message_type], mandatory=True, timeout=self._timeout_s)
             return
         except Exception as error:
             if self._reopen is None:
@@ -832,10 +845,19 @@ class AmqpPublisher:
         # Once more on a fresh channel: a channel the broker closed (or one stuck after an
         # error) is the usual cause. If the connection is gone, that fails too and the
         # session is rebuilt.
-        try:
-            self._exchange = await self._reopen()
-        except Exception:
-            raise first from None
+        async with self._reopening:
+            if self._exchange is used:
+                try:
+                    self._exchange = await self._reopen()
+                except Exception:
+                    raise first from None
+                # The old channel is closed, not left open: one per failed publish would add
+                # up to the connection's channel limit (bug fixes 3). Not at once: other jobs
+                # may still wait for a confirm on it, and a healthy channel closed under them
+                # would fail their publish. After the publish timeout each of them is done.
+                closing = asyncio.create_task(_close_quietly(used, after_s=self._timeout_s + 1))
+                self._closing.add(closing)
+                closing.add_done_callback(self._closing.discard)
         try:
             await self._exchange.publish(
                 message, self._keys[message_type], mandatory=True, timeout=self._timeout_s

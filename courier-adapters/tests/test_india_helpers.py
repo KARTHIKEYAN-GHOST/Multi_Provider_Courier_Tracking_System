@@ -72,7 +72,7 @@ def test_an_unreadable_date_is_a_parse_error_that_does_not_quote_the_value() -> 
         ("Dispatched to Coimbatore", "in-transit"),
         ("Waybill reached final destination", "in-transit"),
         ("Returned to shipper", "returned"),
-        ("Delivery failed, returned to origin", "returned"),
+        ("Delivery failed, returned to shipper", "returned"),
         ("RTO delivered", "returned"),
     ],
 )
@@ -217,6 +217,124 @@ def test_an_unreadable_summary_table_does_not_hide_the_history() -> None:
         "<tr><td>25/11/2026</td><td>In transit</td></tr></table>"
     )
     assert [e.raw_status for e in history_events(page)] == ["in-transit"]
+
+
+def test_a_list_of_holidays_with_unreadable_dates_does_not_fail_the_page() -> None:
+    # Its rows read like no scan: it is not the history, readable or not (bug fixes 3).
+    holidays = "".join(f"<tr><td>{day}</td><td>Office closed</td></tr>" for day in
+                       ("Diwali", "Pongal", "Holi", "Onam", "Christmas"))  # fmt: skip
+    page = (
+        f"<table><tr><th>Date</th><th>Description</th></tr>{holidays}</table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>24/11/2026</td><td>Picked up</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr>"
+        "<tr><td>26/11/2026</td><td>Delivered</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["picked-up", "in-transit", "delivered"]
+
+
+def test_a_history_whose_dates_all_changed_format_is_not_replaced_by_the_summary() -> None:
+    page = (
+        "<table><tr><th>Booking Date</th><th>Status</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>the 25th</td><td>Picked up</td></tr>"
+        "<tr><td>the 26th</td><td>In transit</td></tr></table>"
+    )
+    with pytest.raises(ParseError):
+        history_events(page)
+
+
+def test_a_history_in_wording_no_pattern_knows_wins_over_a_summary() -> None:
+    page = (
+        "<table><tr><th>Booking Date</th><th>Status</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>24/11/2026</td><td>Item Bagged</td></tr>"
+        "<tr><td>25/11/2026</td><td>Item Received</td></tr>"
+        "<tr><td>26/11/2026</td><td>Bag Opened</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["Item Bagged", "Item Received", "Bag Opened"]
+
+
+def test_a_summary_as_large_as_a_history_with_an_unreadable_row_does_not_hide_it() -> None:
+    page = (
+        "<table><tr><th>Date</th><th>Status</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr><tr><td>24/11/2026</td><td>Picked up</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr>"
+        "<tr><td>13 Mar 2024 at 11h</td><td>Delivered</td></tr></table>"
+    )
+    with pytest.raises(ParseError):
+        history_events(page)
+
+
+def test_a_table_of_charges_is_never_the_history() -> None:
+    page = (
+        "<table><tr><th>Date</th><th>Description</th><th>Amount</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booking charges</td><td>120</td></tr>"
+        "<tr><td>24/11/2026</td><td>Booking GST</td><td>21.60</td></tr>"
+        "<tr><td>24/11/2026</td><td>Booking fuel surcharge</td><td>10</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr><tr><td>25/11/2026</td><td>Item Bagged</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["booked", "Item Bagged"]
+
+
+def test_a_not_found_page_with_a_list_of_holidays_is_not_found() -> None:
+    page = (
+        "<p>No record found</p><table><tr><th>Date</th><th>Description</th></tr>"
+        "<tr><td>Diwali 1st Nov</td><td>Office closed</td></tr></table>"
+    )
+    with pytest.raises(ShipmentNotFound):
+        history_events(page)
+
+
+def test_a_column_named_in_charge_is_no_money_column() -> None:
+    page = (
+        "<table><tr><th>Booking Date</th><th>Current Status</th></tr>"
+        "<tr><td>25/11/2026</td><td>Delivered</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th><th>Branch In-charge</th></tr>"
+        "<tr><td>24/11/2026</td><td>Picked up</td><td>Ravi</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td><td>Anil</td></tr>"
+        "<tr><td>26/11/2026</td><td>Out for delivery</td><td>Suresh</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["picked-up", "in-transit", "out-for-delivery"]
+
+
+def test_notices_that_mention_transit_do_not_fail_the_page() -> None:
+    notices = "".join(
+        f"<tr><td>{day}</td><td>{text}</td></tr>"
+        for day, text in (
+            ("Nov 10th", "Operations at transit hubs affected"),
+            ("Nov 12th", "Diwali holiday"),
+            ("Nov 14th", "New branch opened"),
+            ("Nov 20th", "Office closed"),
+        )
+    )
+    page = (
+        f"<table><tr><th>Date</th><th>Remarks</th></tr>{notices}</table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>24/11/2026</td><td>Picked up</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr>"
+        "<tr><td>26/11/2026</td><td>Delivered</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["picked-up", "in-transit", "delivered"]
+
+
+def test_one_row_in_a_new_date_format_does_not_hide_the_history_behind_a_summary() -> None:
+    # The history changed one date's format; the one-row summary above it can still be read.
+    # Returning the summary alone would lose the scans without a repair (bug fixes 3).
+    page = (
+        "<table><tr><th>Booking Date</th><th>Status</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th></tr>"
+        "<tr><td>24/11/2026</td><td>Picked up</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr>"
+        "<tr><td>the 26th of November</td><td>Out for delivery</td></tr></table>"
+    )
+    with pytest.raises(ParseError):
+        history_events(page)
 
 
 @pytest.mark.parametrize(

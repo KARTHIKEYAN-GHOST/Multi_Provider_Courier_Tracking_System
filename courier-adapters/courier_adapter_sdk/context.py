@@ -24,7 +24,37 @@ MAX_EVIDENCE_BYTES = 100_000
 
 
 def _encoded_size(body: Any) -> int:
-    return len(json.dumps(body, ensure_ascii=False).encode())
+    return len(json.dumps(body, ensure_ascii=False).encode(errors="replace"))
+
+
+#: Deeper than this a JSON document cannot be sent (the contract models stop at 255 levels):
+#: it is kept as text instead (bug fixes 3).
+MAX_EVIDENCE_DEPTH = 200
+
+
+def _deeper_than(body: Any, limit: int) -> bool:
+    level: list[Any] = [body]
+    for _ in range(limit + 1):
+        level = [
+            child
+            for node in level
+            for child in (node.values() if isinstance(node, dict) else node if isinstance(node, list) else ())
+        ]
+        if not level:
+            return False
+    return True
+
+
+def _without_lone_surrogates(body: Any) -> Any:
+    """The JSON document with every lone surrogate ("\\ud83d" without its pair) replaced by
+    "?": valid JSON, but no UTF-8 text, so it could neither be measured nor sent (bug
+    fixes 3)."""
+    text = json.dumps(body, ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return json.loads(text.encode(errors="replace").decode())
+    return body
 
 
 def cut_to_encoded_bytes(text: str, limit: int = MAX_EVIDENCE_BYTES) -> str:
@@ -76,9 +106,12 @@ class JobContext:
         body: Any = None
         if "json" in content_type:
             try:
-                body = json.loads(response.text)
-            except ValueError:
+                body = _without_lone_surrogates(json.loads(response.text))
+            except (ValueError, RecursionError):
+                # Not JSON, or nested too deep to be read: kept as cut text below.
                 body = None
+            if body is not None and _deeper_than(body, MAX_EVIDENCE_DEPTH):
+                body = None  # cannot be sent as a document: kept as text below
             if body is not None and _encoded_size(body) > MAX_EVIDENCE_BYTES:
                 body = None  # too large as a document: kept as cut text below
         if body is None:
