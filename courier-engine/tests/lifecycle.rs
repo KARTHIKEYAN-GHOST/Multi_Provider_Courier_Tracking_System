@@ -1804,3 +1804,177 @@ async fn an_unroutable_message_is_parked_after_a_few_tries_and_holds_up_nothing(
     let ready = common::call(&app(&pool), axum::http::Method::GET, "/readyz", None, None).await;
     assert_eq!(ready.body["parked_outbox"], 1, "{:?}", ready.body);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn closing_a_retry_does_not_wait_for_a_shipment_another_transaction_holds(pool: PgPool) {
+    // Bug fixes 3c: polling locks the shipment, then the provider; the scheduler holds the
+    // provider and must not then wait for the shipment (a deadlock between the two).
+    let off = retrying_job(&pool, "DUMMY-FAIL-1").await;
+    exec(
+        &pool,
+        "UPDATE providers SET enabled = false WHERE code = 'dummy'",
+    )
+    .await;
+    exec(
+        &pool,
+        "UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() - interval '1 second'",
+    )
+    .await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM shipments FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        open_due_attempts(&pool, 100),
+    )
+    .await
+    .expect("the scheduler waited for the shipment")
+    .unwrap();
+    assert_eq!(closed, 0);
+    holder.rollback().await.unwrap();
+    assert_eq!(job(&pool, off).await.status, "FAILED");
+}
+
+/// Publishes nothing: while "publishing", another relay sends the row (this one's lease ran
+/// out), then this one's try fails as unroutable.
+#[derive(Clone)]
+struct OvertakenBy {
+    pool: PgPool,
+}
+
+impl Publish for OvertakenBy {
+    async fn publish(&self, message: &OutboxMessage) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE outbox_messages SET status = 'sent', sent_at = clock_timestamp(),
+                    available_at = clock_timestamp() WHERE message_id = $1",
+        )
+        .bind(message.message_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        Err("unroutable: NO_ROUTE".into())
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_relay_whose_lease_ran_out_does_not_undo_what_another_relay_did(pool: PgPool) {
+    new_job(&pool, "DUMMY-OK-1").await;
+    // Its last unroutable try: a late failure would park the message another relay sent.
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET unroutable_attempts = 4, attempts = 4",
+    )
+    .await;
+    relay_once(&pool, &OvertakenBy { pool: pool.clone() }, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&pool, "SELECT status::text FROM outbox_messages").await,
+        "sent"
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT attempts::bigint FROM outbox_messages").await,
+        4,
+        "the late failure is not recorded either"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn tries_while_the_broker_was_unreachable_do_not_count_toward_parking(pool: PgPool) {
+    new_job(&pool, "DUMMY-OK-1").await;
+    // A long outage: many tries failed, none of them because no queue took the message.
+    exec(&pool, "UPDATE outbox_messages SET attempts = 30").await;
+    relay_once(&pool, &NoQueueFor::default(), 50).await.unwrap();
+    assert_eq!(
+        text(&pool, "SELECT status::text FROM outbox_messages").await,
+        "pending",
+        "one unroutable try is not five"
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT unroutable_attempts::bigint FROM outbox_messages"
+        )
+        .await,
+        1
+    );
+}
+
+/// While "publishing", another relay claims the row anew (this one's lease ran out); the row
+/// is still pending. Then this one's try fails as unroutable.
+#[derive(Clone)]
+struct ReclaimedBy {
+    pool: PgPool,
+}
+
+impl Publish for ReclaimedBy {
+    async fn publish(&self, message: &OutboxMessage) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE outbox_messages SET available_at = clock_timestamp() + interval '60 seconds'
+              WHERE message_id = $1",
+        )
+        .bind(message.message_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        Err("unroutable: NO_ROUTE".into())
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_relay_whose_lease_ran_out_leaves_a_row_another_relay_claimed_since(pool: PgPool) {
+    new_job(&pool, "DUMMY-OK-1").await;
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET unroutable_attempts = 4, attempts = 4",
+    )
+    .await;
+    relay_once(&pool, &ReclaimedBy { pool: pool.clone() }, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&pool, "SELECT status::text FROM outbox_messages").await,
+        "pending",
+        "not parked under the other relay"
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT attempts::bigint FROM outbox_messages").await,
+        4
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_parked_message_set_back_to_pending_gets_a_fresh_count(pool: PgPool) {
+    new_job(&pool, "DUMMY-OK-1").await;
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET status = 'parked', unroutable_attempts = 5",
+    )
+    .await;
+    exec(&pool, "UPDATE outbox_messages SET status = 'pending'").await;
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT unroutable_attempts::bigint FROM outbox_messages"
+        )
+        .await,
+        0
+    );
+    // An ordinary update of a pending message keeps its count.
+    exec(&pool, "UPDATE outbox_messages SET unroutable_attempts = 2").await;
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET status = 'pending', attempts = 7",
+    )
+    .await;
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT unroutable_attempts::bigint FROM outbox_messages"
+        )
+        .await,
+        2
+    );
+}

@@ -88,27 +88,47 @@ pub async fn open_due_attempts(pool: &PgPool, limit: i64) -> Result<usize, sqlx:
 
 /// Opens the next attempt of one job, holds it back, or closes it. True when an attempt
 /// was opened.
+/// Whether a lookup that already exists may go on (a retry, or a resume after a person's
+/// answer): the checks a new lookup gets, in one place for both (bug fixes 2, item 2; bug
+/// fixes 3c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MayContinue {
+    Yes,
+    /// Not now: the adapter is being repaired.
+    Held,
+    /// Never: the lookup ends with this error.
+    No(ErrorClass, &'static str),
+}
+
+pub fn may_continue(target: &providers::DispatchTarget) -> MayContinue {
+    if !target.enabled {
+        return MayContinue::No(
+            ErrorClass::Internal,
+            "the courier or its adapter has been switched off",
+        );
+    }
+    if target.login_refused() {
+        return MayContinue::No(
+            ErrorClass::AuthInvalid,
+            "the courier refused the stored login; a new one must be stored",
+        );
+    }
+    if let Some(reason) = target.blocked_reason() {
+        return MayContinue::No(ErrorClass::Internal, reason);
+    }
+    if target.under_repair {
+        return MayContinue::Held;
+    }
+    MayContinue::Yes
+}
+
 async fn open_one(conn: &mut PgConnection, job: &DueJob) -> Result<bool, sqlx::Error> {
     let target = providers::dispatch_target_by_adapter(conn, job.adapter_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let target = providers::scoped(conn, target, job.shipment_id).await?;
-    let refusal = if !target.enabled {
-        Some((
-            ErrorClass::Internal,
-            "the courier or its adapter was switched off before the retry",
-        ))
-    } else if target.login_refused() {
-        Some((
-            ErrorClass::AuthInvalid,
-            "the courier refused the stored login; a new one must be stored",
-        ))
-    } else {
-        target
-            .blocked_reason()
-            .map(|reason| (ErrorClass::Internal, reason))
-    };
-    if let Some((class, reason)) = refusal {
+    let decision = may_continue(&target);
+    if let MayContinue::No(class, reason) = decision {
         sqlx::query(
             "UPDATE tracking_jobs SET status = 'FAILED', outcome = 'FAILURE',
                     last_error_class = $2, last_error_message = $3, next_attempt_at = NULL,
@@ -120,12 +140,14 @@ async fn open_one(conn: &mut PgConnection, job: &DueJob) -> Result<bool, sqlx::E
         .bind(reason)
         .execute(&mut *conn)
         .await?;
-        // Polling picks the shipment up again once the provider is available.
-        super::polling::schedule_next_poll(conn, job.shipment_id).await?;
+        // Polling picks the shipment up again once the provider is available. Not waited
+        // for: polling locks the shipment before the provider rows this batch holds, so
+        // waiting could deadlock; a shipment polling holds gets its next time from it.
+        super::polling::schedule_next_poll_unless_busy(conn, job.shipment_id).await?;
         tracing::warn!(job_id = %job.id, reason, "retry not opened; the job is closed");
         return Ok(false);
     }
-    if target.under_repair {
+    if decision == MayContinue::Held {
         sqlx::query(
             "UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() + $2 * interval '1 second'
               WHERE id = $1",

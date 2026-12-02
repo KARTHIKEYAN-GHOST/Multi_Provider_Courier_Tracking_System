@@ -1136,3 +1136,34 @@ async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_i
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(status(&pool, "slowcourier").await, "live");
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_courier_failed_for_an_undeployed_adapter_can_be_built_again(pool: PgPool) {
+    // Bug fixes 3c: the merged task of the old round must not fail the new round at once.
+    let (_, key) = common::user(&pool, "a@example.com").await;
+    let app = app(&pool);
+    assert_eq!(add(&app, &key, courier("Slow Courier")).await.status, 202);
+    publish_open_task(&pool, "slowcourier", 8).await;
+    sqlx::query("UPDATE repair_tasks SET merged_at = now() - interval '7 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(status(&pool, "slowcourier").await, "failed");
+
+    // The operator starts a new round (the old adapter was removed, say).
+    assert!(onboarding::retry(&pool, "slowcourier").await.unwrap());
+    assert_eq!(status(&pool, "slowcourier").await, "building");
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM repair_tasks WHERE status = 'pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 1, "a new build task");
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(
+        status(&pool, "slowcourier").await,
+        "building",
+        "still building a minute later"
+    );
+}

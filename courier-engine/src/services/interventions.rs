@@ -434,21 +434,23 @@ pub async fn submit(
         return Err(SubmitError::Invalid(problem));
     }
 
-    // A resume gets the checks a new lookup gets (bug fixes 2, item 2): it must not sign in
-    // again with a login the courier refused meanwhile, nor run for a courier switched off.
+    // A resume gets the checks a retry gets, from the same function (bug fixes 2, item 2; bug
+    // fixes 3c): it must not sign in again with a login the courier refused meanwhile, nor run
+    // without a login, for a courier switched off, or with an adapter about to be replaced.
     let target = db::providers::dispatch_target_by_adapter(&mut tx, job.adapter_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let target = db::providers::scoped(&mut tx, target, job.shipment_id).await?;
-    if !target.enabled {
-        return Err(SubmitError::Unavailable(
-            "the courier has been switched off; this lookup cannot continue",
-        ));
-    }
-    if target.login_refused() {
-        return Err(SubmitError::Unavailable(
-            "the courier refused the stored login meanwhile; store a new login, then look the shipment up again",
-        ));
+    match super::retry_scheduler::may_continue(&target) {
+        super::retry_scheduler::MayContinue::Yes => {}
+        super::retry_scheduler::MayContinue::Held => {
+            return Err(SubmitError::Unavailable(
+                "the courier's adapter is being repaired; this answer was not used. Look the shipment up again once the repair is done",
+            ));
+        }
+        super::retry_scheduler::MayContinue::No(_, reason) => {
+            return Err(SubmitError::Unavailable(reason));
+        }
     }
 
     let sealed = master.seal(response.as_bytes(), &binding(intervention_id, job_id));

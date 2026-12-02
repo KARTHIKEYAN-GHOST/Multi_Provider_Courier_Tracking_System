@@ -46,6 +46,24 @@ pub async fn schedule_next_poll(
     Ok(())
 }
 
+/// `schedule_next_poll`, unless another transaction holds the shipment (bug fixes 3c): then
+/// that one sets its next time. For a caller that already holds provider rows, which must
+/// not wait for a shipment (polling locks shipments first, then providers).
+pub async fn schedule_next_poll_unless_busy(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let free: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM shipments WHERE id = $1 FOR UPDATE SKIP LOCKED")
+            .bind(shipment_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if free.is_some() {
+        schedule_next_poll(conn, shipment_id).await?;
+    }
+    Ok(())
+}
+
 /// How long a lookup held back by a repair waits before the scheduler looks again.
 const REPAIR_RECHECK_SECONDS: i32 = 300;
 

@@ -357,7 +357,11 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             AND EXISTS (SELECT 1 FROM repair_tasks t
                          WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                            AND t.status = 'published'
-                           AND t.merged_at < now() - make_interval(hours => $1))
+                           AND t.merged_at < now() - make_interval(hours => $1)
+                           -- This build round's only: after `admin retry-provider` or a new
+                           -- login the old merged task must not fail the new round at once
+                           -- (bug fixes 3c).
+                           AND t.created_at >= COALESCE(p.build_started_at, p.created_at))
          RETURNING p.id, p.code",
     )
     .bind(DEPLOY_WAIT_HOURS)

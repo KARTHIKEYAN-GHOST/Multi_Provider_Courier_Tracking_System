@@ -883,7 +883,42 @@ async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resum
         "the answer is not stored"
     );
 
-    // Once the courier accepts logins again, the same answer goes through.
-    exec(&pool, "UPDATE provider_credentials SET refused_at = NULL").await;
+    // Bug fixes 3c: the same checks as a retry. A login revoked meanwhile, so none is left …
+    exec(
+        &pool,
+        "UPDATE provider_credentials SET refused_at = NULL, revoked_at = now()",
+    )
+    .await;
+    let reply = answer(&pool, &key, &id, ANSWER).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert!(
+        reply.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no credential"),
+        "{:?}",
+        reply.body
+    );
+    // … or the adapter being repaired: the one-time code is not spent on it.
+    exec(&pool, "UPDATE provider_credentials SET revoked_at = NULL").await;
+    exec(
+        &pool,
+        "INSERT INTO repair_tasks (id, kind, adapter_key, status) VALUES (gen_random_uuid(), 'repair', 'dummy', 'pending')",
+    )
+    .await;
+    let reply = answer(&pool, &key, &id, ANSWER).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert!(
+        reply.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("being repaired"),
+        "{:?}",
+        reply.body
+    );
+    assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
+
+    // Once the courier can go on, the same answer goes through.
+    exec(&pool, "DELETE FROM repair_tasks").await;
     assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
 }

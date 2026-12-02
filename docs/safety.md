@@ -902,3 +902,43 @@ owner's choice) until the branch is pushed again; there is no admin command to f
 task yet (an open item). A person who builds their own pull request on top of the AI's branch inside the
 repository is trusted like the AI's own (only people with write access can push branches
 there).
+
+## Bug fixes 3c: the Engine
+
+1. **A courier built again failed again at once.** A courier is marked failed when its
+   merged adapter is not deployed within six hours. `admin retry-provider` (or a new login)
+   starts a new build round, but the check still saw the old round's merged task and failed
+   the courier again before a new task opened. The check now looks at this round's tasks
+   only (`onboarding::open_build_tasks`, `build_started_at`).
+2. **An answer to a challenge skipped checks a retry makes.** A person's answer (one-time
+   code, CAPTCHA) resumed the lookup when no login was left (revoked meanwhile) or while the
+   adapter was being repaired. Retries and resumes now share one check
+   (`retry_scheduler::may_continue`): switched off, login refused, no login, under repair.
+   An answer refused for any of these is not stored (409 `lookup_cannot_continue`); the
+   lookup stays waiting until the challenge expires.
+3. **The outbox relay could undo another relay's work.** A relay whose lease ran out while
+   it waited for the broker (60 s) wrote its late failure over the row anyway: a message
+   another relay had since sent could be parked, its back-off reset, or its claim released
+   while that relay was still publishing (a duplicate). Every update after a failure now
+   applies only while this relay's own claim still holds (`available_at` as the claim's
+   mark); a confirmed publish still marks the row sent (only once). Only "unroutable" tries
+   count toward parking now (`unroutable_attempts`, migration 0034): a message that waited
+   out a broker outage is no longer parked on its first unroutable answer. A parked message an
+   operator sets back to `pending` starts a fresh count (a trigger in migration 0034).
+4. **A rare deadlock.** Polling locks a shipment, then its courier; the retry scheduler held
+   the courier and then waited for the shipment when it closed a retry. It no longer waits:
+   a shipment another transaction holds gets its next poll time from that transaction
+   (`polling::schedule_next_poll_unless_busy`).
+5. **`/readyz` read the whole outbox** to count parked messages on every probe. A partial
+   index (`ix_outbox_parked`, migration 0034) serves the count.
+
+Tested (each fails without its fix): `tests/onboarding.rs` (a courier failed for an
+undeployed adapter is built again), `tests/interventions.rs` (an answer with no login left,
+or while the adapter is repaired, is refused and not stored), `tests/lifecycle.rs` (a late
+failure leaves another relay's sent or newly claimed row alone; outage tries do not park; an
+unparked message starts a fresh count; closing a retry
+does not wait for a locked shipment).
+
+Limits (found in review, not changed here): a courier's build round can show the last
+failure of an earlier round as its reason, and `admin retry-provider` while an earlier
+round's pull request is still open lets two pull requests for the same courier be open.
