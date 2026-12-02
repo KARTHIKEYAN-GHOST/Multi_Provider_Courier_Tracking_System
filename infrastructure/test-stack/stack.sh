@@ -26,6 +26,7 @@ NAME=${TEST_STACK_NAME:-manual}
 RUN=$HERE/run/$NAME
 LOGS=$HERE/logs/$NAME
 mkdir -p "$RUN" "$LOGS"
+chmod 700 "$HERE/run" "$RUN" "$HERE/logs" "$LOGS"   # keys, tokens and logs: yours alone
 OFFSET=${TEST_STACK_PORT_OFFSET:-0}
 ENGINE_PORT=$((18080 + OFFSET)) INTERNAL_PORT=$((18081 + OFFSET))
 SITE_PORT=$((18090 + OFFSET)) UI_PORT=$((18088 + OFFSET))
