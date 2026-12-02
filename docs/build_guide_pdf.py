@@ -806,6 +806,18 @@ M("SDK AmqpPublisher (user_id); Engine Sender and sender_may_report", "A worker 
   "The worker stamps each event with its account as user_id; RabbitMQ refuses a user_id that is not the connection's own. The Engine maps user_id to an adapter and, before the inbox, rejects an event whose adapter_key is not the sender's or whose job does not belong to the sender's provider. An event naming no known account is parked in the dead-letter queue.")
 M("messaging/broker.rs: watch_parked; /readyz parked_events", "Events the Engine refuses are parked in engine.events.dlq, which nothing consumes; a refused worker must not go unnoticed.",
   "Counts the queues marked consumer: none every minute, logs a warning when the number grows, and reports it in /readyz. The test suites also put their start time in their queue prefix and delete stale topologies of killed runs (older than an hour, unused).")
+H2("Bug fixes from the first review (B1 to B5)")
+P("Five bugs the review found, each fixed and tested. Details: docs/safety.md.")
+M("adapters/india.py: status_code", "B1: \"Not delivered\" or \"Delivery attempted\" became DELIVERED, the worst wrong answer the system can give.",
+  "\"Yet to be delivered\" reads as on its way; failed, attempted and refused deliveries read as undelivered; any other negated text is passed on unmapped for a person to map, instead of being guessed.")
+M("courier_adapter_sdk/worker.py: _run", "B2: an answer that broke the message contract was never acknowledged, so it held a worker's slot and the job never finished.",
+  "The job is reported as a non-retryable INTERNAL failure naming the fields (never their values) and its session deleted; any other unexpected error sends the message to the dead-letter queue. Either way the slot is freed.")
+M("services/onboarding.rs: open_build_tasks, DEPLOY_WAIT_HOURS", "B3: an adapter that was published but never deployed kept its courier 'building' for good.",
+  "After 6 hours the courier is marked failed, with the commit and what to check; it still goes live by itself if the adapter is deployed later, and admin retry-provider builds it again.")
+M("infrastructure/check-migrations.sh; cli.rs: explain_migration_error", "B4: released migrations were rewritten, so older databases can no longer be migrated.",
+  "CI and make check-migrations refuse any change to a released migration and new ones that are not numbered after the last. The Engine explains a checksum mismatch and how to repair it.")
+M("infrastructure/worker-accounts.sh (Redis)", "B5: all workers used Redis with full rights and one shared session key, so any worker could read every courier's login sessions.",
+  "Each worker gets a Redis account limited to its own keys and the few commands the SDK uses, and a session key of its own, in its worker-accounts file; Redis holds only hashes and now runs as its own user. verify-deps checks every worker is refused another courier's key.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

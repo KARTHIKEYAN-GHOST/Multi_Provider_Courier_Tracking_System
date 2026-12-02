@@ -1,4 +1,4 @@
-# Safety work after the first review (S1 to S4)
+# Safety work and bug fixes after the first review (S1 to S4, B1 to B5)
 
 The review of the build (`Review_1.html`, read only) found that code written by the AI could
 reach the deploy host and run there without anyone looking at it. This file describes the
@@ -509,3 +509,117 @@ Tested:
 
 **Suites:** Engine 216, adapters 467, end-to-end 53, and `make check-update`. All passed,
 none skipped, no warnings. Afterwards the broker held only the 38 real queues.
+
+## Bug fixes from the first review (B1 to B5)
+
+### B1: "not delivered" was read as delivered
+
+`adapters/india.py` maps a courier's own words to a status. Text such as "Not delivered",
+"Shipment yet to be delivered" or "Delivery attempted - customer not available" matched the
+word *delivered* and became `DELIVERED`: the worst wrong answer the system can give.
+
+What changed (`status_code` and its patterns):
+
+- "not yet / yet to be / to be delivered" reads as out for delivery or in transit, never
+  delivered;
+- undelivered now also covers undeliverable, non-delivery, delivery attempt / failed /
+  unsuccessful / exception, attempted / failed / unsuccessful delivery, and a negation within
+  four words before "deliver";
+- any other negated text ("Shipment not picked up", "Not dispatched", "Booking not
+  confirmed", "Not received at Salem hub") is no longer guessed at: the courier's own text is
+  passed on unmapped, so a person (or the AI) maps it, instead of the system inventing a
+  status;
+- apostrophes are removed before matching ("wasn't", "couldn't").
+
+Tested: `test_a_negation_never_reads_as_delivered` and
+`test_other_negated_wording_is_left_for_a_person` in `tests/test_india_helpers.py`.
+
+### B2: one bad answer stopped a worker's queue
+
+When the adapter's outcome broke the message contract (for example more than 1,000 events),
+publishing raised `ValidationError`. The message was neither acknowledged nor rejected, so it
+held a prefetch slot until the connection closed; enough of them and the worker took no more
+jobs, while the job itself never finished.
+
+What changed (`courier_adapter_sdk/worker.py`, `_run`):
+
+- a `ValidationError` while publishing is logged as `outcome_breaks_contract` (field paths
+  and error types only, never values), the job's session is deleted, and the Engine is sent a
+  `FAILURE` of class `INTERNAL`, not retryable, naming the fields;
+- any other unexpected error rejects the message, which goes to the dead-letter queue;
+- either way the slot is freed.
+
+Tested: two tests in `tests/test_worker_concurrency.py` with an adapter that returns 1,001
+events: the job fails cleanly and the worker's slots come back.
+
+### B3: a courier could stay "building" for ever
+
+A new courier stays `building` until its adapter's migration is applied. If the AI published
+the adapter but the automatic update never deployed it (not running, or its checks failing),
+nothing changed it, and no new build task could open for that courier.
+
+What changed (`services/onboarding.rs`, `open_build_tasks`): a courier still `building`
+whose published `new_provider` task finished more than `DEPLOY_WAIT_HOURS` (6) ago, with no
+adapter, is marked failed. The reason names the commit and says what to check (the automatic
+update) and how to retry (`admin retry-provider <code>`). If the adapter is deployed later,
+its migration still makes the courier live.
+
+Tested: `a_published_adapter_that_is_never_deployed_does_not_keep_the_courier_building` in
+`tests/onboarding.rs`.
+
+### B4: released migrations were rewritten
+
+sqlx stores a checksum of every applied migration and refuses to start when a file changed
+afterwards. Earlier commits (bbc48b1, 719e46e) rewrote released migrations. Databases created
+before them can no longer be migrated.
+
+What changed:
+
+- `infrastructure/check-migrations.sh BASE [HEAD]` refuses any change, removal or rename of a
+  migration that exists at BASE, and requires new ones to be named `NNNN_*.sql` with a number
+  above BASE's highest. `make check-migrations` compares with `origin/main`; the Engine job in
+  CI compares with the commit before the push (or the PR's base) and fetches the full history
+  for that;
+- `courier-engine migrate` (and the Engine's start) now explains a `VersionMismatch` or
+  `VersionMissing`: what happened, and how to repair (restore the file from git history, or
+  create a test database anew).
+
+Tested: the script refuses bbc48b1 and 719e46e and passes f950bf4; the message was checked on
+an old database, which was left unchanged.
+
+### B5: one session-store account and one session key for all workers
+
+Every worker logged in to Redis as the default user, with full rights, and all shared one
+`WORKER_SESSION_KEY`. Sessions hold the cookies of courier logins, so any worker could read,
+decrypt or overwrite every courier's sessions. Redis also ran as root inside its container,
+and its health check put the password on the command line.
+
+What changed:
+
+- `infrastructure/worker-accounts.sh` now also gives every worker a Redis account
+  `adapter-<key>`, limited to `courier:session:<key>:*` and `courier:resume:<key>:*` and to
+  the commands the SDK uses (`get set del exists eval evalsha ping client|setinfo`), and a
+  session key of its own. Both go into `infrastructure/worker-accounts/<key>.env` next to its
+  broker URL; Redis gets only SHA-256 hashes, in `redis-users.acl`;
+- `make up-deps` writes the files before Redis starts (`worker-accounts.sh --files`); the
+  full run loads them with `ACL LOAD`;
+- Redis starts as `redis-server` (so as the `redis` user) with the ACL file; the health
+  check passes the password through `REDISCLI_AUTH`;
+- the Compose file no longer gives workers `WORKER_SESSION_STORE_URL` or
+  `WORKER_SESSION_KEY`; every worker waits for Redis; the scaffold writes new workers the
+  same way;
+- `make verify-deps` checks that each worker can log in and is refused another courier's key.
+
+Tested: `test_a_workers_session_store_account_reaches_only_its_own_keys`; on the Docker
+stack, every worker's login works and another courier's key gives `NOPERM`.
+
+Waiting sessions in Redis were lost when it was recreated; those lookups restart and ask
+again (`SESSION_LOST`), as designed.
+
+### Checked
+
+- Engine 217, adapters 493, AI service 253, end-to-end 53, `make check-update`,
+  `make check-migrations`: all passed, none skipped;
+- the CI jobs replayed in a fresh clone with fresh services (Infrastructure, Adapters,
+  Container stack), where no account file existed yet;
+- one lookup at each of the 11 couriers on the Docker stack: all `DELIVERED`.

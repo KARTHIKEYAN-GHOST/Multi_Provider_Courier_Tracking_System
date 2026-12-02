@@ -47,6 +47,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the migration check compares with the commit before this push
+      - name: Released migrations are never changed or removed
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: infrastructure/check-migrations.sh "$BASE"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

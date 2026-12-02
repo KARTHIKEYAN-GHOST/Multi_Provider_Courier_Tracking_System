@@ -204,9 +204,10 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     restart: unless-stopped
     stop_grace_period: 40s
 """
-        # Its own broker account (infrastructure/worker-accounts.sh, run by make deploy).
+        # Its own broker and session-store accounts and session key
+        # (infrastructure/worker-accounts.sh, run by make deploy).
         + f"""    env_file:
-      - path: ./worker-accounts/{spec.code}.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/{spec.code}.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
 """
         + (
@@ -222,6 +223,8 @@ def _compose(text: str, spec: ProviderSpec) -> str:
         + """
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 """
     )

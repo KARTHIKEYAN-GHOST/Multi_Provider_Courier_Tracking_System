@@ -474,3 +474,55 @@ async def test_a_simulated_duplicate_publishes_the_identical_result_twice() -> N
     assert publisher.bodies[-1] == publisher.bodies[-2], "byte-identical, same message_id"
     assert publisher.results[0]["message_id"] == publisher.results[1]["message_id"]
     await until(lambda: delivery.acked)
+
+
+# ----------------------------------------------------------------------------- never unsettled
+
+
+class ManyEventsAdapter(Adapter):
+    """Returns more events than the result contract allows (1,000)."""
+
+    key: ClassVar[str] = "dummy"
+    version: ClassVar[str] = "0.1.0"
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        from datetime import UTC, datetime
+
+        from courier_adapter_sdk import TrackingEvent
+
+        moment = datetime(2026, 12, 1, tzinfo=UTC)
+        events = [TrackingEvent(raw_status=f"secret-{n}", occurred_at=moment) for n in range(1001)]
+        return TrackingResult(RawResponse(content_type="text/plain", body="x"), events)
+
+
+async def test_an_answer_that_breaks_the_contract_is_reported_and_acknowledged() -> None:
+    """Review finding: it used to leave the message unacknowledged for good."""
+    worker, _, publisher = make_worker(ManyEventsAdapter(), worker_concurrency=1)
+    first, second = FakeDelivery(job_message("MANY-1")), FakeDelivery(job_message("MANY-2"))
+    await submit(worker, first, second)
+    await publisher.wait_for_results(2)
+    await until(lambda: first.acked and second.acked)
+    failure = publisher.results[0]["payload"]
+    assert failure["outcome"] == "FAILURE"
+    assert failure["error"]["class"] == "INTERNAL"
+    assert failure["error"]["retryable"] is False
+    assert "events" in failure["error"]["message"]
+    assert "secret" not in json.dumps(publisher.results), "no provider wording travels in the error"
+    await until(lambda: worker.free_slots == 1)
+
+
+async def test_an_unexpected_error_while_reporting_rejects_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, adapter, _ = make_worker(worker_concurrency=1)
+
+    async def broken(*args: Any, **kwargs: Any) -> NoReturn:
+        raise RuntimeError("bug in the worker")
+
+    monkeypatch.setattr(worker, "_publish_result", broken)
+    delivery = FakeDelivery(job_message("JOB-X"))
+    adapter.open("JOB-X")
+    await submit(worker, delivery)
+    await until(lambda: delivery.settled)
+    assert (delivery.rejected, delivery.acked) == (True, False), "to the dead-letter queue, not left open"
+    await until(lambda: worker.free_slots == 1)

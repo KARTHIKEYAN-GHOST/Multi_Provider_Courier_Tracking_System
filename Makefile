@@ -27,6 +27,8 @@ compose-config: env ## Validate the Compose file (does not need a running Docker
 	$(COMPOSE) config --quiet && echo "compose file OK"
 
 up-deps: env ## Start PostgreSQL, RabbitMQ and Redis and wait until they are healthy
+	@# Redis starts with the workers' accounts: their file must exist first.
+	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh --files
 	$(COMPOSE) up -d --wait postgres rabbitmq redis
 
 verify-deps: env ## Check databases, RabbitMQ vhost, users and permissions
@@ -125,6 +127,9 @@ migrate: env ## Apply database migrations (needs PostgreSQL: make up-deps)
 
 run-engine: env ## Run the Engine (API, outbox relay, consumers, scheduler, reaper) on ENGINE_HTTP_ADDR
 	cd courier-engine && cargo run -- serve
+
+check-migrations: ## Refuse changed, removed or reused migration numbers (compared with origin/main; BASE=<commit> to choose)
+	infrastructure/check-migrations.sh $${BASE:-origin/main}
 
 test-engine: env ## Engine: format check, lints as errors, unit + integration tests (needs PostgreSQL and RabbitMQ: make up-deps)
 	cd courier-engine && cargo fmt --check

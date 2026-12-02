@@ -255,10 +255,29 @@ class Worker:
             if result is None:  # a simulated hang: nothing more happens for this job
                 return
             duplicate, outcome = result
-            if outcome.challenge is not None:
-                await self._publish_intervention(execution, started_at, clock, outcome)
-            else:
-                await self._publish_result(execution, started_at, clock, outcome, duplicate=duplicate)
+            try:
+                if outcome.challenge is not None:
+                    await self._publish_intervention(execution, started_at, clock, outcome)
+                else:
+                    await self._publish_result(execution, started_at, clock, outcome, duplicate=duplicate)
+            except ValidationError as error:
+                # What the adapter returned does not fit the message contract (for example more
+                # than 1,000 events, or a prompt that is too long). Report that as the outcome:
+                # an exception here used to leave the message unacknowledged for good, and
+                # enough of them stopped the worker from receiving anything.
+                execution.log.error("outcome_breaks_contract", fields=_failed_fields(error))
+                if outcome.session_ref is not None and self.sessions is not None:
+                    await self.sessions.delete(outcome.session_ref)
+                broken = _Outcome(
+                    Outcome.FAILURE,
+                    error=ErrorInfo(
+                        error_class=ErrorClass.INTERNAL,
+                        message="the adapter's answer does not fit the message contract: "
+                        + _failed_fields(error),
+                        retryable=False,
+                    ),
+                )
+                await self._publish_result(execution, started_at, clock, broken, duplicate=False)
             if lease is not None:
                 await self._mark_reported(execution, lease)
             await delivery.ack()
@@ -269,6 +288,15 @@ class Worker:
             # Not acknowledged. The session owner drops the connection, RabbitMQ returns the
             # message and counts the failed delivery.
             self.session_lost.set()
+        except Exception as error:
+            # Anything else unexpected: never leave the message unsettled (it would hold one of
+            # the worker's prefetch places for as long as the connection lives). Rejected, it
+            # goes to the dead-letter queue, where the Engine applies its retry policy.
+            execution.log.error("job_failed_unexpectedly", error_type=type(error).__name__)
+            try:
+                await delivery.reject()
+            except Exception as settle:
+                execution.log.error("job_not_settled", error_type=type(settle).__name__)
         finally:
             # Also on errors, cancellation and shutdown: nothing here may keep a lease.
             try:
@@ -635,6 +663,15 @@ class Worker:
             error_class=payload.error.error_class.value if payload.error else None,
             duration_ms=duration_ms,
         )
+
+
+def _failed_fields(error: ValidationError) -> str:
+    """Where a contract check failed (field paths and the kind of failure), never the values:
+    they come from the provider and may hold anything."""
+    places = sorted(
+        {".".join(str(part) for part in item["loc"]) + f" ({item['type']})" for item in error.errors()}
+    )
+    return ", ".join(places[:5])[:400]
 
 
 @dataclass(frozen=True)

@@ -248,7 +248,10 @@ pub async fn run() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(pool, config).await,
         Command::Migrate => {
-            db::MIGRATOR.run(&pool).await.context("migration failed")?;
+            db::MIGRATOR
+                .run(&pool)
+                .await
+                .map_err(explain_migration_error)?;
             println!("migrations applied");
             Ok(())
         }
@@ -832,4 +835,25 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         }
     }
     Ok(())
+}
+
+/// A migration error, with what to do about the one that has a known cause.
+fn explain_migration_error(error: sqlx::migrate::MigrateError) -> anyhow::Error {
+    use sqlx::migrate::MigrateError;
+    match error {
+        MigrateError::VersionMismatch(version) => anyhow::anyhow!(
+            "migration {version} was applied to this database in a different version than the \
+             file in the repository: the file was changed or replaced after it was released. \
+             Released migrations must never change (make check-migrations). To repair: restore \
+             the file this database applied from git history (git log --all -- \
+             'courier-engine/migrations/{version:04}_*'); or, for a test database whose data does \
+             not matter, create it anew."
+        ),
+        MigrateError::VersionMissing(version) => anyhow::anyhow!(
+            "migration {version} was applied to this database but its file is no longer in the \
+             repository: it was removed after it was released. Restore it from git history \
+             (make check-migrations explains the rule)."
+        ),
+        other => anyhow::Error::new(other).context("migration failed"),
+    }
 }

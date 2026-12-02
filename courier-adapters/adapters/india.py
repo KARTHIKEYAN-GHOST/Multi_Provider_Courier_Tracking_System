@@ -61,12 +61,29 @@ def local_time(value: Any) -> datetime:
     return parsed.astimezone(UTC)
 
 
-# Checked in this order: "un-delivered" and "out for delivery" both contain "deliver".
+# Words that turn a status around ("could not be delivered", "unable to deliver").
+_NEGATION = re.compile(
+    r"\b(not|never|cannot|can ?t|couldn ?t|could not|wasn ?t|isn ?t|unable|failed|failure|unsuccessful)\b"
+)
+
+#: "Not yet delivered", "yet to be delivered": on its way, though the wording has a negation.
+_YET = re.compile(r"\b(not yet|yet to be|to be) delivered\b")
+
+# Checked in this order: "un-delivered" and "out for delivery" both contain "deliver", and a
+# shipment that is "yet to be delivered" is on its way, not undelivered.
 _VOCABULARY: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("returned", re.compile(r"\brto\b|\breturn")),
+    ("in-transit", _YET),
     (
         "undelivered",
-        re.compile(r"\bun ?delivered\b|\bnot delivered\b|delivery (attempt|failed)|\brefused\b"),
+        re.compile(
+            r"\bun ?deliver(ed|able)\b|\bnon ?deliver(y|ed)\b|\brefused\b"
+            r"|\bdeliver\w* (attempt\w*|failed|failure|unsuccessful|exception)\b"
+            r"|\b(attempted|failed|unsuccessful) deliver"
+            # A negation up to four words before "deliver": "could not be delivered",
+            # "not delivered", "unable to deliver", "failed to deliver".
+            r"|\b(not|never|cannot|can ?t|couldn ?t|wasn ?t|isn ?t|unable|failed)\b(\W+\w+){0,3}?\W+deliver"
+        ),
     ),
     ("out-for-delivery", re.compile(r"out for delivery|\bofd\b")),
     ("delivered", re.compile(r"\bdelivered\b")),
@@ -80,6 +97,9 @@ _VOCABULARY: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+#: Codes whose own patterns already read negations; any other code is not trusted when the
+#: wording contains one ("Shipment not picked up" is not "picked-up").
+_READS_NEGATION = {"undelivered", "returned"}
 
 
 def status_code(text: str) -> str:
@@ -88,11 +108,17 @@ def status_code(text: str) -> str:
     The Engine maps raw statuses one by one, which free text ("Arrived at Salem hub") would
     make impossible. So wording that is recognized is reduced to one of seven codes. Wording
     that is not recognized is passed on unchanged: it then shows up in the Engine's list of
-    unmapped statuses, where a person decides what it means.
+    unmapped statuses, where a person decides what it means. So is wording with a negation
+    that no pattern reads ("delivery not possible today"): a wrong "delivered" is final and
+    stops all further lookups, a status left for a person is not.
     """
-    words = re.sub(r"[-_]+", " ", text.lower())
+    words = re.sub(r"[-_]+", " ", text.lower()).replace("'", "").replace("\u2019", "")
+    negated = _NEGATION.search(words) is not None
     for code, pattern in _VOCABULARY:
         if pattern.search(words):
+            trusted = code in _READS_NEGATION or pattern is _YET
+            if negated and not trusted:
+                return text[:200]
             return code
     return text[:200]
 

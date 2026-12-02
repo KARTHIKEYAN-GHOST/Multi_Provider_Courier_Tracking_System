@@ -63,14 +63,22 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no --maxmemory 128mb --maxmemory-policy volatile-ttl"]
+    # Accounts from infrastructure/worker-accounts/redis-users.acl (worker-accounts.sh writes it;
+    # make up-deps does so before Redis starts): the default user with REDIS_PASSWORD, and one
+    # account per worker limited to its own keys. Started as "redis-server", so the image runs
+    # it as its own unprivileged user instead of root.
+    command: ["redis-server", "--aclfile", "/etc/redis/users.acl", "--save", "", "--appendonly", "no",
+              "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
     environment:
       # The default keeps a .env written before Phase 8 working; set your own outside local development.
       REDIS_PASSWORD: ${REDIS_PASSWORD:-dev_redis_password}
+    volumes:
+      - ./worker-accounts/redis-users.acl:/etc/redis/users.acl:ro
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-56379}:6379"
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      # The password through the environment, not on the command line.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --no-auth-warning ping | grep -q PONG"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -136,7 +144,7 @@ services:
     restart: unless-stopped   # a crashed worker comes back and RabbitMQ redelivers its jobs
     stop_grace_period: 40s    # longer than WORKER_SHUTDOWN_GRACE_S, so in-flight jobs can finish
     env_file:
-      - path: ./worker-accounts/dummy.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/dummy.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
@@ -145,6 +153,8 @@ services:
     depends_on:
       engine:
         condition: service_healthy   # the Engine declares the queues the worker reads
+      redis:
+        condition: service_healthy
 
   # A small local courier website: the practice target of the scraping adapter. Not a real courier.
   demo-site:
@@ -178,17 +188,16 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demosite.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demosite.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       DEMOSITE_BASE_URL: http://demo-site:8090
       # For shipments behind a one-time code or CAPTCHA (DEMO-OTP-, DEMO-CAPTCHA-): the
-      # session store, the key that encrypts sessions in it, and the worker's token for
-      # fetching the user's answer from the Engine. Without the last two, ordinary lookups
-      # still work and only those shipments fail. See docs/phase-8.md.
-      WORKER_SESSION_STORE_URL: redis://:${REDIS_PASSWORD:-dev_redis_password}@redis:6379/0
-      WORKER_SESSION_KEY: ${WORKER_SESSION_KEY:-}
+      # session store and the key that encrypts sessions in it come from its account file
+      # (its own Redis account and key); the worker's token fetches the user's answer from the
+      # Engine. Without the token, ordinary lookups still work and only those shipments fail.
+      # See docs/phase-8.md.
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       WORKER_TOKEN: ${DEMOSITE_WORKER_TOKEN:-}
       LOG_FORMAT: json
@@ -281,7 +290,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demoexpress.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demoexpress.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${DEMOEXPRESS_WORKER_CONCURRENCY:-2}
@@ -289,6 +298,8 @@ services:
       LOG_FORMAT: json
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   # Demo Secure Logistics (adapter written by the AI repair service). Started only on request.
@@ -300,7 +311,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demosecure.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demosecure.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
       - path: ./worker-tokens/demosecure.env
         required: false
@@ -312,6 +323,8 @@ services:
     depends_on:
       engine:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Demo Parcel (adapter written by the AI repair service). Started only on request.
   adapter-demoparcel:
@@ -322,7 +335,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demoparcel.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demoparcel.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${DEMOPARCEL_WORKER_CONCURRENCY:-2}
@@ -330,6 +343,8 @@ services:
       LOG_FORMAT: json
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   # Demo Vault Logistics (adapter written by the AI repair service). Started only on request.
@@ -341,7 +356,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demovault.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demovault.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
       - path: ./worker-tokens/demovault.env
         required: false
@@ -353,6 +368,8 @@ services:
     depends_on:
       engine:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Demo Locker Logistics (adapter written by the AI repair service). Started only on request.
   adapter-demolocker:
@@ -363,7 +380,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demolocker.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demolocker.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
       - path: ./worker-tokens/demolocker.env
         required: false
@@ -375,6 +392,8 @@ services:
     depends_on:
       engine:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Demo Cargo (adapter written by the AI repair service). Started only on request.
   adapter-democargo:
@@ -385,7 +404,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/democargo.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/democargo.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${DEMOCARGO_WORKER_CONCURRENCY:-2}
@@ -393,6 +412,8 @@ services:
       LOG_FORMAT: json
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   # Demo Freight (adapter written by the AI repair service). Started only on request.
@@ -404,7 +425,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demofreight.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demofreight.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
       - path: ./worker-tokens/demofreight.env
         required: false
@@ -416,6 +437,8 @@ services:
     depends_on:
       engine:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Demo Post (adapter written by the AI repair service). Started only on request.
   adapter-demopost:
@@ -426,7 +449,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demopost.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demopost.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
     environment:
       WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
@@ -434,6 +457,8 @@ services:
       LOG_FORMAT: json
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   # Demo Trans (adapter written by the AI repair service). Started only on request.
@@ -445,7 +470,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
-      - path: ./worker-accounts/demotrans.env   # its broker account (make worker-accounts)
+      - path: ./worker-accounts/demotrans.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
       - path: ./worker-tokens/demotrans.env
         required: false
@@ -456,6 +481,8 @@ services:
       LOG_FORMAT: json
     depends_on:
       engine:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
 volumes:

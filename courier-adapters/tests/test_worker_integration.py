@@ -39,6 +39,13 @@ ADAPTERS = REPO / "courier-adapters"
 TOPOLOGY = load_raw(CONTRACTS / "topology.yaml")
 
 
+def env_or(name: str, default: str) -> str:
+    try:
+        return env(name)
+    except KeyError:
+        return default
+
+
 def env(name: str) -> str:
     """A setting from the environment or the repository's .env file."""
     if value := os.environ.get(name):
@@ -387,9 +394,7 @@ async def test_a_crashed_worker_leaves_the_job_for_the_restarted_one(broker: Bro
 def worker_account_url(key: str) -> str:
     """The broker URL of adapter ``key``'s own account (written by make worker-accounts),
     pointed at the broker's port on this machine instead of its name inside Docker."""
-    file = REPO / "infrastructure" / "worker-accounts" / f"{key}.env"
-    assert file.exists(), f"{file} is missing: run make worker-accounts"
-    url = file.read_text().strip().removeprefix("WORKER_AMQP_URL=")
+    url = worker_account_setting(key, "WORKER_AMQP_URL")
     return url.replace("@rabbitmq:5672/", f"@127.0.0.1:{env('RABBITMQ_HOST_PORT')}/")
 
 
@@ -459,6 +464,49 @@ async def test_a_workers_account_reaches_only_its_own_queues_and_events() -> Non
 async def test_the_shared_worker_account_of_earlier_versions_is_gone() -> None:
     with pytest.raises(aio_pika.exceptions.ProbableAuthenticationError):
         await aio_pika.connect(env("WORKER_AMQP_URL"), timeout=10)
+
+
+def worker_account_setting(key: str, name: str) -> str:
+    file = REPO / "infrastructure" / "worker-accounts" / f"{key}.env"
+    assert file.exists(), f"{file} is missing: run make worker-accounts"
+    for line in file.read_text().splitlines():
+        if line.startswith(f"{name}="):
+            return line.split("=", 1)[1]
+    raise KeyError(name)
+
+
+async def test_a_workers_session_store_account_reaches_only_its_own_keys() -> None:
+    """B5: saved sessions hold courier logins; one worker must not reach another's."""
+    import redis.asyncio as aioredis
+    from redis.exceptions import NoPermissionError
+
+    port = os.environ.get("REDIS_HOST_PORT") or env_or("REDIS_HOST_PORT", "56379")
+    url = worker_account_setting("dummy", "WORKER_SESSION_STORE_URL").replace(
+        "@redis:6379/", f"@127.0.0.1:{port}/"
+    )
+    own = f"courier:session:dummy:probe-{secrets.token_hex(4)}"
+    client = aioredis.from_url(url)
+    try:
+        await client.set(own, "x", ex=30)
+        assert await client.get(own) == b"x"
+        await client.delete(own)
+        for refused in (
+            client.get("courier:session:demosite:anything"),
+            client.set("courier:resume:demosite:lease:x", "1"),
+            client.keys("*"),
+            client.scan(0),
+            client.flushall(),
+            client.config_get("*"),
+            client.eval("return redis.call('get', KEYS[1])", 1, "courier:session:demosite:x"),
+        ):
+            with pytest.raises(NoPermissionError):
+                await refused
+    finally:
+        await client.aclose()
+    # Each worker encrypts its sessions with a key of its own.
+    keys = {worker_account_setting(k, "WORKER_SESSION_KEY") for k in ("dummy", "demosite")}
+    assert len(keys) == 2
+    assert all(len(k) == 64 for k in keys)
 
 
 def test_the_broker_declares_the_events_exchange_as_the_engine_does() -> None:

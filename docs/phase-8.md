@@ -198,13 +198,13 @@ picture is passed on unchanged and **never solved automatically**.
 
 ```
 make master-key        → CREDENTIAL_MASTER_KEY=…   (if not set already: answers are stored with it)
-make session-key       → WORKER_SESSION_KEY=…
-make up                # then, once:
+make up                # each worker gets its own session-store account and session key
+                       # (infrastructure/worker-accounts/<key>.env); then, once:
 docker compose … exec engine courier-engine admin create-worker-token --adapter demosite
                        → DEMOSITE_WORKER_TOKEN=…   then: make up   (recreates the worker)
 ```
 
-Without the session key or the token, ordinary demo-site lookups still work; only
+Without the token, ordinary demo-site lookups still work; only
 `DEMO-OTP-` / `DEMO-CAPTCHA-` shipments fail (class `INTERNAL` or `AUTH_INVALID`).
 
 Try it:
@@ -245,7 +245,9 @@ The Compose service keeps nothing on disk and requires a password; the host port
 lookups report `SESSION_LOST`, restart, and ask again.
 
 Every worker of one adapter must share the same `WORKER_SESSION_KEY`. Changing the key makes
-stored sessions unreadable, which is handled the same way as losing them.
+stored sessions unreadable, which is handled the same way as losing them. Since the bug fixes
+(B5, docs/safety.md) each adapter has its own key and its own Redis account, made by
+`make worker-accounts`; `make session-key` is only for running a worker on the host.
 
 ## Deviations from the architecture document
 

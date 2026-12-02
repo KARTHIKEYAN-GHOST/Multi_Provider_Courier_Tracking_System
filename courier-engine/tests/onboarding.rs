@@ -840,3 +840,57 @@ async fn a_new_adapter_is_tried_with_the_numbers_users_wait_for(pool: PgPool) {
         .collect();
     assert_eq!(numbers, vec![("PC123456", "any")]);
 }
+
+/// Marks the courier's open build task published, `hours` ago.
+async fn publish_open_task(pool: &PgPool, code: &str, hours: i32) {
+    sqlx::query(
+        "UPDATE repair_tasks SET status = 'published', commit_sha = 'abcdef1234567890',
+                finished_at = now() - make_interval(hours => $2)
+          WHERE adapter_key = $1 AND status IN ('pending', 'running')",
+    )
+    .bind(code)
+    .bind(hours)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_published_adapter_that_is_never_deployed_does_not_keep_the_courier_building(
+    pool: PgPool,
+) {
+    let (_, key) = common::user(&pool, "a@example.com").await;
+    let app = app(&pool);
+    assert_eq!(add(&app, &key, courier("Lost Courier")).await.status, 202);
+
+    // Published a moment ago: waiting for the deploy is right, and no second task opens.
+    publish_open_task(&pool, "lostcourier", 1).await;
+    assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
+    assert_eq!(status(&pool, "lostcourier").await, "building");
+
+    // Never deployed within the window: failed, with a reason that says what to look at.
+    sqlx::query("UPDATE repair_tasks SET finished_at = now() - make_interval(hours => $1 + 1)")
+        .bind(onboarding::DEPLOY_WAIT_HOURS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
+    assert_eq!(status(&pool, "lostcourier").await, "failed");
+    let failure: String =
+        sqlx::query_scalar("SELECT build_failure FROM providers WHERE code = 'lostcourier'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        failure.contains("never deployed") && failure.contains("abcdef123456"),
+        "{failure}"
+    );
+    assert_eq!(
+        track(&app, &key, "lostcourier", "L1").await.body["error"]["code"],
+        "adapter_build_failed"
+    );
+
+    // The deploy happens after all: its migration makes the courier live.
+    adapter_arrives(&pool, "lostcourier").await;
+    assert_eq!(status(&pool, "lostcourier").await, "live");
+}

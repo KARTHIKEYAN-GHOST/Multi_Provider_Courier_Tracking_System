@@ -52,7 +52,10 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     assert worker["environment"]["FASTSHIP_BASE_URL"] == "${FASTSHIP_BASE_URL:-}"
     # The token is in a local file written by `make worker-tokens`, never in Git or .env.
     assert "WORKER_TOKEN" not in worker["environment"]
-    # S3: its broker URL (own account) also comes from a local file, never from .env.
+    # S3 / B5: its broker URL and session store (own accounts, own session key) come from a
+    # local file, never from .env; it waits for the session store.
+    assert {"WORKER_SESSION_STORE_URL", "WORKER_SESSION_KEY"}.isdisjoint(worker["environment"])
+    assert set(worker["depends_on"]) == {"engine", "redis"}
     assert "WORKER_AMQP_URL" not in worker["environment"]
     assert worker["env_file"] == [
         {"path": "./worker-accounts/fastship.env", "required": False},
@@ -138,7 +141,10 @@ def test_a_website_with_a_login_gets_a_token_file_like_an_api(source: Path) -> N
     assert spec.needs_credential, "the worker fetches the website's login from the Engine"
     paths = scaffold(source, spec)
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
-    # S3: its broker URL (own account) also comes from a local file, never from .env.
+    # S3 / B5: its broker URL and session store (own accounts, own session key) come from a
+    # local file, never from .env; it waits for the session store.
+    assert {"WORKER_SESSION_STORE_URL", "WORKER_SESSION_KEY"}.isdisjoint(worker["environment"])
+    assert set(worker["depends_on"]) == {"engine", "redis"}
     assert "WORKER_AMQP_URL" not in worker["environment"]
     assert worker["env_file"] == [
         {"path": "./worker-accounts/fastship.env", "required": False},

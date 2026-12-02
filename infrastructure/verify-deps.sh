@@ -58,10 +58,17 @@ for file in infrastructure/worker-accounts/*.env; do
     || fail "$user may publish more than the worker events"
   [ "$(printf '%s\n' "$perms" | grep -c "^$user$tab")" -eq 1 ] && [ "$(printf '%s\n' "$topics" | grep -c "^$user$tab")" -eq 1 ] \
     || fail "$user has more than one set of rights"
+  # Its session-store account: it logs in, and cannot read keys of other couriers.
+  store=$(sed -n "s#^WORKER_SESSION_STORE_URL=redis://$user:\([A-Za-z0-9]*\)@.*#\1#p" "$file")
+  [ -n "$store" ] || fail "$file holds no session store URL for $user"
+  REDISCLI_AUTH=$store $COMPOSE exec -T -e REDISCLI_AUTH redis redis-cli --no-auth-warning --user "$user" ping \
+    | grep -qx PONG || fail "session-store account $user cannot log in"
+  REDISCLI_AUTH=$store $COMPOSE exec -T -e REDISCLI_AUTH redis redis-cli --no-auth-warning --user "$user" \
+      get "courier:session:x${key}x:probe" | grep -q NOPERM || fail "session-store account $user reaches other couriers' keys"
   accounts=$((accounts + 1))
 done
 [ "$accounts" -gt 0 ] || fail "no worker accounts (run: make worker-accounts)"
-ok "$accounts workers each have their own account, limited to their own queues"
+ok "$accounts workers each have their own broker and session-store accounts, limited to their own queues and keys"
 
 if echo "$perms" | awk '$1 !~ /^adapter-/ {print $1}' | grep -vxF -e "$RABBITMQ_ADMIN_USER" -e "$RABBITMQ_ENGINE_USER" -e user | grep -q .; then
   fail "an account other than the administrator, the Engine and the workers has rights in the vhost"

@@ -79,6 +79,43 @@ def test_recognized_wording_becomes_one_of_seven_codes(text: str, code: str) -> 
     assert status_code(text) == code
 
 
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        # The review's case: was "delivered", final, and polling stopped.
+        ("Shipment could not be delivered", "undelivered"),
+        ("Could not be delivered - address incomplete", "undelivered"),
+        ("Couldn't be delivered", "undelivered"),
+        ("Unable to deliver: consignee not available", "undelivered"),
+        ("Failed to deliver", "undelivered"),
+        ("Delivery attempted - premises closed", "undelivered"),
+        ("Delivery unsuccessful", "undelivered"),
+        ("Delivery failed", "undelivered"),
+        ("Attempted delivery", "undelivered"),
+        ("Undeliverable address", "undelivered"),
+        ("Non-delivery report", "undelivered"),
+        ("Was not delivered", "undelivered"),
+        ("Cannot be delivered today", "undelivered"),
+        ("Never delivered", "undelivered"),
+        ("Not yet delivered", "in-transit"),
+        ("Yet to be delivered", "in-transit"),
+        ("Shipment delivered", "delivered"),
+        ("Delivered successfully", "delivered"),
+        ("RTO delivered to shipper", "returned"),
+    ],
+)
+def test_a_negation_never_reads_as_delivered(text: str, code: str) -> None:
+    assert status_code(text) == code
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Shipment not picked up", "Not dispatched", "Booking not confirmed", "Not received at Salem hub"],
+)
+def test_other_negated_wording_is_left_for_a_person(text: str) -> None:
+    assert status_code(text) == text
+
+
 def test_wording_that_is_not_recognized_is_passed_on_for_a_person_to_map() -> None:
     assert status_code("RPS has been closed Successfully") == "RPS has been closed Successfully"
     assert len(status_code("x" * 500)) == 200
