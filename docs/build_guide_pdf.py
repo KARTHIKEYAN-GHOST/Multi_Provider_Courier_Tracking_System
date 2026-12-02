@@ -114,7 +114,7 @@ T(["Path", "Contents"], [
   ["courier-engine/", "The Rust Engine: src/api (HTTP), src/db (queries), src/services (business logic), src/messaging (RabbitMQ), migrations/, tests/"],
   ["courier-adapters/", "courier_adapter_sdk/ (worker runtime and contracts), adapters/dummy/, tests/"],
   ["courier-human-interface/", "Small FastAPI website where users answer one-time-code and CAPTCHA questions (Phase 8)"],
-  ["courier-ai-repair/", "The AI repair service: asks a model to repair or write an adapter, checks and tests the result, pushes it to GitHub (Phase 9)"],
+  ["courier-ai-repair/", "The AI repair service: asks a model to repair or write an adapter, checks and tests the result, opens a pull request on GitHub (Phase 9, S4)"],
   ["tests-e2e/", "End-to-end tests that run the real Engine and worker"],
   ["infrastructure/", "docker-compose.yml, PostgreSQL and RabbitMQ setup scripts, smoke.sh"],
   ["docs/", "architecture.md (whole system), milestone-1.md (detailed plan + notes), contracts.md (messages)"],
@@ -590,7 +590,7 @@ M("parse_packages (adapters/delhivery/parser.py)",
 # ---------------------------------------------------------------- 15
 H1("15. Phase 9: the AI repair service")
 P("When an adapter can no longer read its courier's answers, or a courier has no adapter yet, an AI model writes the code. "
-  "A separate program, the repair service, checks that code, tests it in a sandbox and pushes it to the main branch on GitHub; other devices get it by themselves when make auto-update is left running there (it pulls new commits every two minutes, checks them and redeploys), or by hand with git pull. "
+  "A separate program, the repair service, checks that code, tests it in a sandbox and opens a pull request for it on GitHub (S4); once a person merges it, other devices get it by themselves when make auto-update is left running there (every two minutes it pulls the commits of merged pull requests, checks them and redeploys), or by hand with git pull. "
   "Nobody reviews the code before it reaches main: that was chosen for this phase, and the automatic checks are the only gate. Full details are in docs/phase-9.md.")
 H2("The path of a repair")
 B("The adapter calls ctx.keep_evidence(response) on the courier's answer. If the lookup fails with PARSE_ERROR or SCHEMA_DRIFT, the worker sends that answer along with the failure.",
@@ -599,7 +599,7 @@ B("The adapter calls ctx.keep_evidence(response) on the courier's answer. If the
   "It makes a fresh clone from GitHub, removes the tracking number, e-mail addresses and phone numbers from the answers, and hands the task to the agent, which works in steps (chapter 16).",
   "The guard checks the proposal against fixed rules before a file is written.",
   "The linter, the type checker and the adapter's tests run in a sandbox without network and without secrets. What is refused or fails goes back to the agent, until its steps run out.",
-  "Only the files of the task are committed and pushed (never forced). The Engine records the commit, or the reason for the failure.")
+  "Only the files of the task are committed and pushed, to a branch of the task's own (never main, never forced), and a pull request is opened. The Engine records the commit and the pull request, or the reason for the failure.")
 H2("What generated code may not do")
 T(["Rule", "Detail"], [
   ["Files", "Only the adapter's own folder and its one test file. Not the SDK, another adapter, the Engine, CI or configuration."],
@@ -635,9 +635,9 @@ M("Bubblewrap.run (repair service, sandbox.py)",
 M("scaffold (repair service, scaffold.py)",
   "A provider needs queues, database rows and a worker service; none of that may be left to a model.",
   "It validates the request again and inserts template blocks into the topology and Compose files and writes the next numbered migration. An existing adapter is never overwritten.")
-M("Workspace.commit and Workspace.push (repair service, workspace.py)",
+M("Workspace.commit and Workspace.push(branch) (repair service, workspace.py)",
   "Only the task's files may be published, and the GitHub token must not leak.",
-  "commit fails if any other file changed. The token reaches Git only through its environment for clone and push; hooks are switched off; the push is never forced, so it fails if main moved.")
+  "commit fails if any other file changed. The token reaches Git only through its environment for clone and push; hooks are switched off; push goes only to a new branch of the task's own: never the base branch, never forced, so an existing branch is never replaced.")
 H2("What can still go wrong")
 B("The tests are written by the same model as the code. An adapter can pass them and still read a courier's page wrongly.",
   "The guard is not a proof: code could assemble an address from pieces at run time. Once on main, an adapter has what a worker has. Setting AI_REPAIR_PUSH_BRANCH to another branch restores a human review.",
@@ -727,7 +727,7 @@ user/admin --POST /v1/providers--> provider "building" (+ login, encrypted)
         Engine scheduler: a building courier without a task --> new_provider task
 user --POST /v1/tracking-requests--> accepted, waits (provider_status: building)
 AI repair service: claims the task, fetches the login (only while running, audited),
-        the agent logs in with {{login.email}} / {{login.password}}, checks, pushes to main
+        the agent logs in with {{login.email}} / {{login.password}}, checks, opens a pull request
 automatic update: pull, check, make deploy (migrate, worker token, start the worker)
 provider "live" --> the waiting lookups start; the worker logs in with the stored login
 """)
@@ -812,12 +812,20 @@ M("adapters/india.py: status_code", "B1: \"Not delivered\" or \"Delivery attempt
   "\"Yet to be delivered\" reads as on its way; failed, attempted and refused deliveries read as undelivered; any other negated text is passed on unmapped for a person to map, instead of being guessed.")
 M("courier_adapter_sdk/worker.py: _run", "B2: an answer that broke the message contract was never acknowledged, so it held a worker's slot and the job never finished.",
   "The job is reported as a non-retryable INTERNAL failure naming the fields (never their values) and its session deleted; any other unexpected error sends the message to the dead-letter queue. Either way the slot is freed.")
-M("services/onboarding.rs: open_build_tasks, DEPLOY_WAIT_HOURS", "B3: an adapter that was published but never deployed kept its courier 'building' for good.",
-  "After 6 hours the courier is marked failed, with the commit and what to check; it still goes live by itself if the adapter is deployed later, and admin retry-provider builds it again.")
+M("services/onboarding.rs: open_build_tasks", "B3: an adapter that was published but never deployed kept its courier 'building' for good.",
+  "First fixed with a 6-hour limit; S4 (below) replaced it: a courier now waits for the review of its pull request as long as it takes, and a pull request closed without merging marks it failed.")
 M("infrastructure/check-migrations.sh; cli.rs: explain_migration_error", "B4: released migrations were rewritten, so older databases can no longer be migrated.",
   "CI and make check-migrations refuse any change to a released migration and new ones that are not numbered after the last. The Engine explains a checksum mismatch and how to repair it.")
 M("infrastructure/worker-accounts.sh (Redis)", "B5: all workers used Redis with full rights and one shared session key, so any worker could read every courier's login sessions.",
   "Each worker gets a Redis account limited to its own keys and the few commands the SDK uses, and a session key of its own, in its worker-accounts file; Redis holds only hashes and now runs as its own user. verify-deps checks every worker is refused another courier's key.")
+H2("S4: the AI proposes, a person merges, this machine pulls only what was merged")
+P("The AI service pushed straight to main, and the automatic update deployed whatever passed the gate and the sandboxed checks. The model reads untrusted courier pages, so a page written to steer it (prompt injection) could make it write code that keeps every rule and still does harm, with no person looking. Now a person reviews every change before this machine takes it. Details: docs/safety.md.")
+M("service.py: _propose; github.py: GitHub.open_pull_request", "AI-written code must not reach main without a person's review.",
+  "The commit goes to a branch of its own, ai-repair/<task>-<time>; push refuses the base branch and is never forced. The pull request says a model wrote it after reading untrusted pages; the model's summary is shown in a code block, so it cannot mention (notify) anyone or load images.")
+M("__main__.py: report_closed_pull_requests; repairs::not_merged", "A pull request a person closes must not leave its courier waiting for good.",
+  "Every 5 minutes the service lists its closed, unmerged pull requests and tells the Engine (repair token only). The task becomes failed, a courier being built from it becomes failed (admin retry-provider starts again), and the pause before another repair counts from the close. While a pull request is open, a courier waits without a time limit (the 6-hour limit of B3 was removed).")
+M("deploy_gate.py: not_merged; auto-update.sh", "This machine must not pull a commit nobody merged, even if the token could push to main.",
+  "Before pulling, every new commit on main must belong to a pull request merged into main, and not by the AI's own account (AUTO_UPDATE_AI_LOGIN). A direct push waits for auto-update.sh --approve; if GitHub cannot be asked, the update tries again later. The gate and the sandboxed checks still follow. On GitHub the owner must also require pull requests on main and give the AI's token only Contents and Pull requests rights.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

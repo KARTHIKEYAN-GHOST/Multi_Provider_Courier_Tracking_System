@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import signal
 import sys
 import time
@@ -12,6 +13,7 @@ import structlog
 
 from .config import Settings
 from .engine import EngineClient, EngineUnavailable
+from .github import GitHub, GitHubError
 from .llm import build_model
 from .sandbox import Bubblewrap, SandboxUnavailable, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
@@ -53,6 +55,22 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
         else:
             engine.failed(task.id, "dry run: checked and committed locally, not pushed")
     return True
+
+
+_TASK_IN_BRANCH = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-\d+$")
+
+
+def report_closed_pull_requests(engine: EngineClient, github: GitHub, prefix: str) -> int:
+    """Tells the Engine about the service's pull requests that a person closed without merging
+    (S4): their tasks failed, and a courier being built for one stops waiting. Returns how many
+    were new to the Engine; telling it twice does nothing."""
+    told = 0
+    for pull in github.closed_unmerged(prefix):
+        match = _TASK_IN_BRANCH.search(pull.head.removeprefix(prefix))
+        if match and engine.not_merged(match.group(1), pull.url):
+            log.info("pull_request_not_merged", task=match.group(1), pull_request=pull.url)
+            told += 1
+    return told
 
 
 def main() -> int:
@@ -101,7 +119,7 @@ def main() -> int:
         supplier=settings.ai_repair_model_supplier,
         model=settings.model_name(),
         dry_run=settings.ai_repair_dry_run,
-        branch=settings.ai_repair_push_branch,
+        pull_requests_into=settings.ai_repair_push_branch,
     )
     print(
         "The repair service keeps running and waits for tasks; it is silent while there are none. "
@@ -109,6 +127,7 @@ def main() -> int:
         file=sys.stderr,
     )
     idle_reported = False
+    reviews_checked = 0.0
     # "docker stop" sends SIGTERM: treated like Ctrl+C, so a task in work is handed back.
     signal.signal(signal.SIGTERM, _stop)
     try:
@@ -125,6 +144,15 @@ def main() -> int:
                     # Said once, not every minute: the Engine answers, there is just no work.
                     log.info("no_task_waiting", engine="reachable", next_check_s=settings.ai_repair_poll_s)
                     idle_reported = True
+            if (
+                not settings.ai_repair_dry_run
+                and time.monotonic() - reviews_checked >= settings.ai_repair_review_check_s
+            ):
+                reviews_checked = time.monotonic()
+                try:
+                    report_closed_pull_requests(engine, repairer.github(), settings.ai_repair_branch_prefix)
+                except (GitHubError, EngineUnavailable) as error:
+                    log.warning("pull_requests_not_checked", reason=str(error)[:300])
             if once:
                 return 0
             if not worked:

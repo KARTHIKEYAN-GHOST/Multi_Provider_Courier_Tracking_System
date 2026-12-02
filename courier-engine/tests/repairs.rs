@@ -240,6 +240,43 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
     assert_eq!((again.id, again.attempts), (second.id, 2));
 }
 
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_the_next(
+    pool: PgPool,
+) {
+    drift(&pool, "DUMMY-A", "0.1.0", 3).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    let done = Finish::Published {
+        commit_sha: "0123abc".into(),
+        summary: "reads the new layout".into(),
+    };
+    assert!(repairs::finish(&pool, task.id, &done).await.unwrap());
+    // Published long ago, and the pull request waited for review all that time.
+    sqlx::query("UPDATE repair_tasks SET finished_at = now() - interval '30 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let reason = "the pull request was closed without being merged: https://github.com/o/r/pull/9";
+    assert!(repairs::not_merged(&pool, task.id, reason).await.unwrap());
+    assert!(
+        !repairs::not_merged(&pool, task.id, reason).await.unwrap(),
+        "only once"
+    );
+    let (status, failure): (String, String) =
+        sqlx::query_as("SELECT status, failure_reason FROM repair_tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), failure.as_str()), ("failed", reason));
+
+    // The adapter still fails, but the person just turned the AI's fix down: no new pull
+    // request right away (the pause counts from the close, not from the publication).
+    drift(&pool, "DUMMY-B", "0.1.0", 3).await;
+    assert_eq!(tasks(&pool).await.len(), 1);
+}
+
 // ----------------------------------------------------------------------------- operator requests
 
 #[sqlx::test(migrator = "MIGRATOR")]

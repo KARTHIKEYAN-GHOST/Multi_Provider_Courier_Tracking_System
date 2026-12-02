@@ -567,6 +567,10 @@ its migration still makes the courier live.
 Tested: `a_published_adapter_that_is_never_deployed_does_not_keep_the_courier_building` in
 `tests/onboarding.rs`.
 
+**Replaced by S4 (below).** Once a person reviews every adapter, a fixed limit would fail
+couriers whose pull request is simply waiting. The 6-hour limit was removed at the owner's
+choice; a pull request closed without merging now fails the courier instead.
+
 ### B4: released migrations were rewritten
 
 sqlx stores a checksum of every applied migration and refuses to start when a file changed
@@ -623,3 +627,71 @@ again (`SESSION_LOST`), as designed.
 - the CI jobs replayed in a fresh clone with fresh services (Infrastructure, Adapters,
   Container stack), where no account file existed yet;
 - one lookup at each of the 11 couriers on the Docker stack: all `DELIVERED`.
+
+## S4: the AI proposes, a person merges, this machine pulls only what was merged
+
+The AI repair service pushed its work straight to `main`, and the automatic update pulled
+and deployed anything that passed the gate and the sandboxed checks. The model reads
+courier web pages and API answers, which are not trusted: a page written to steer it
+(prompt injection) could make it write code that keeps every rule the gate checks and still
+does harm, for example an adapter that reports wrong statuses. No person had to look at it.
+
+What changed:
+
+- **The service opens a pull request** (`ai_repair/service.py` `_propose`,
+  `ai_repair/github.py`). Its commit goes to a branch of its own, `ai-repair/<task>-<time>`;
+  `Workspace.push` refuses the base branch and is never forced, so an existing branch is
+  never replaced. The pull request says the code was written by a model that read untrusted
+  pages, and shows the model's summary in a code block: GitHub renders no mention (which
+  would notify someone), link or image in it. The replay-on-a-moved-main loop is gone;
+  GitHub shows conflicts on the pull request.
+- **A closed pull request is reported** (`__main__.py` `report_closed_pull_requests`). Every
+  `AI_REPAIR_REVIEW_CHECK_S` (300 s) the service lists its closed, unmerged pull requests
+  and tells the Engine (`POST /internal/v1/repairs/{id}/not-merged`, repair token only).
+  The Engine (`repairs::not_merged`) marks the task failed and audits `repair.not_merged`;
+  a courier being built from it becomes `failed` (`admin retry-provider` starts again). The
+  pause before another repair of that adapter counts from the close, so a turned-down fix
+  is not proposed again at once. Telling the Engine twice changes nothing.
+- **No time limit while a person reviews.** The 6-hour limit of B3 was removed (owner's
+  choice): a courier stays `building` as long as its pull request is open.
+- **The automatic update pulls only merged pull requests** (`deploy_gate.not_merged`, run by
+  `auto-update.sh` before the existing gate). Every new commit on `main`, whoever made it,
+  must belong to a pull request merged into `main`, and not merged by the AI service's own
+  account (`AUTO_UPDATE_AI_LOGIN`). A commit pushed straight to `main` is not pulled; a
+  person looks and runs `auto-update.sh --approve`. If GitHub cannot be asked, the update
+  tries again later instead of refusing. The deploy gate and the sandboxed checks still run
+  after it.
+- `make check-ai-push` now pushes a test branch and opens a pull request, then closes it and
+  deletes the branch.
+
+New settings: `AI_REPAIR_BRANCH_PREFIX` (`ai-repair/`), `AI_REPAIR_REVIEW_CHECK_S` (300),
+`AI_REPAIR_GITHUB_API_URL`; on this machine `AUTO_UPDATE_GITHUB_TOKEN` (read-only, needed for
+a private repository), `AUTO_UPDATE_AI_LOGIN`, `AUTO_UPDATE_GITHUB_REPO` (default: from
+`origin`), `AUTO_UPDATE_REQUIRE_PULL_REQUEST` (`false` only for a repository not on GitHub).
+`AI_REPAIR_PUSH_BRANCH` now names the branch pull requests are opened against.
+
+What only the owner can set on GitHub (nothing in this repository can enforce it):
+
+- the AI's token: fine-grained, this repository only, **Contents** and **Pull requests**
+  read and write, nothing else;
+- a rule on `main` that **requires a pull request before merging**, with no bypass. Without
+  it the token could still push to `main`; the service never does, and the automatic update
+  would refuse such a commit, but GitHub itself would accept it.
+
+Tested:
+
+- service: the work lands on its own branch and `main` is untouched; the pull request's
+  text; a summary with a mention, an image and backtick runs stays plain text; `main`
+  moving meanwhile does not matter; the base branch is never pushed to or deleted and an
+  existing branch is never replaced; a token without the right fails the task and says
+  where the work is; a dry run pushes and opens nothing (`tests/test_service.py`);
+- client, watcher and gate (`tests/test_pull_requests.py`): the token is only in the
+  header and never in an error; only the service's closed, unmerged pull requests are
+  reported, once each; a direct push, a merge into another branch and a merge by the AI's
+  account are refused; GitHub being down gives exit status 3;
+- Engine: a courier waits 30 days for review and stays `building`; a closed pull request
+  fails it with the link, only with the repair token, once; a closed repair pauses before
+  the next (`tests/onboarding.rs`, `tests/repairs.rs`);
+- `auto-update.sh --once` against a stand-in GitHub API and a local "GitHub" repository: a
+  direct push is refused and nothing is pulled; GitHub down means "try again later"; a merge
+  by the AI's account is refused; a merge by a person is pulled and deployed.

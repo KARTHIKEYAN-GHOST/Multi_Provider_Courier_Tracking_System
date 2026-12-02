@@ -30,7 +30,7 @@ from ai_repair.llm import ModelError
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.service import Repairer
 
-from .conftest import ROOT, VENV, git
+from .conftest import ROOT, VENV, PullRequests, git
 from .test_service import (
     FIXTURE,
     ScriptedModel,
@@ -407,7 +407,12 @@ def repairs_file(existing: str | None) -> str:
 
 
 def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_saw(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, site: str
+    source: Path,
+    remote: Path,
+    settings: Settings,
+    sandbox: Bubblewrap,
+    site: str,
+    pull_requests: PullRequests,
 ) -> None:
     try:
         probe = Browser(local_net(site))
@@ -454,10 +459,11 @@ def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_s
     fixture = f"{TESTS}/fixtures/demosite/delivered_page.html"
     assert fixture in done.paths
     assert repairs in done.paths
-    saved = git(remote, "show", f"main:{fixture}")
+    branch = str(pull_requests.opened[0]["head"])  # S4: the work waits in a pull request
+    saved = git(remote, "show", f"{branch}:{fixture}")
     assert "TRACKING0001" in saved
     assert "DEMO-OK-4711" not in saved, "the consignment number never reaches the repository"
-    assert f'"{bumped}"' in git(remote, "show", f"main:{adapter}")
+    assert f'"{bumped}"' in git(remote, "show", f"{branch}:{adapter}")
 
 
 # ----------------------------------------------------------------------------- the courier's login

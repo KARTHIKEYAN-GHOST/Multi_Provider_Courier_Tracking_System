@@ -34,6 +34,10 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/login", post(repair_login))
+        .route(
+            "/internal/v1/repairs/{id}/not-merged",
+            post(repair_not_merged),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_repair_token,
@@ -246,5 +250,26 @@ async fn finish_repair(
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("repair task"))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotMerged {
+    reason: String,
+}
+
+/// POST /internal/v1/repairs/{id}/not-merged
+/// The AI's pull request for a published task was closed without merging (S4). 404 when there
+/// is no such published task, so telling it again is harmless.
+async fn repair_not_merged(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    ApiJson(body): ApiJson<NotMerged>,
+) -> Result<Response, ApiError> {
+    if repairs::not_merged(&state.pool, id, &body.reason).await? {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::NotFound("published repair task"))
     }
 }

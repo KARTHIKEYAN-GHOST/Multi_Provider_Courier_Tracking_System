@@ -1,7 +1,16 @@
 """What the automatic update checks on the deploy host, so that code the AI wrote never runs
 there outside the sandbox (``infrastructure/auto-update.sh``).
 
-``gate``   Before new commits are merged: every commit the AI repair service made may change
+``gate``   Before new commits are merged, two checks.
+
+           First (S4): every new commit, whoever made it, must have reached the branch through
+           a pull request that was merged on GitHub, and not by the AI service's own account
+           (``AUTO_UPDATE_AI_LOGIN``). The AI service only opens pull requests; a person
+           reviews and merges them. A commit pushed straight to the branch waits for
+           ``auto-update.sh --approve``. ``AUTO_UPDATE_REQUIRE_PULL_REQUEST=false`` switches
+           this check off (for a repository that is not on GitHub).
+
+           Then every commit the AI repair service made may change
            only what the service is allowed to change. That is one adapter's modules, its two
            test files and its fixtures; for a new courier also the three scaffolded files (its
            queues, its worker service, its migration), exactly as the templates write them.
@@ -23,7 +32,7 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
     python -m ai_repair.deploy_gate host-tests <repo>
 
 Exit status 0: allowed / passed; 1: refused / failed (the reasons are printed); 2: could not
-be checked (counts as refused).
+be checked (counts as refused); 3: GitHub could not be asked (``gate``: try again later).
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 
+from .github import GitHub, GitHubError, repo_of
 from .guard import ADAPTERS, PROTECTED, TESTS, kind_of, valid_key
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
 
@@ -267,6 +277,38 @@ def gate(repo: Path, start: str, end: str) -> list[str]:
     return refusals
 
 
+def not_merged(repo: Path, start: str, end: str, github: GitHub, base: str, ai_login: str = "") -> list[str]:
+    """S4: the commits after ``start`` up to ``end`` that did not reach ``base`` through a pull
+    request merged by someone other than the AI service's account. Raises ``GitHubError``
+    when GitHub cannot be asked."""
+    refusals = []
+    for commit in _git(repo, "rev-list", "--reverse", f"{start}..{end}").split():
+        merged = github.merged_pull_request(commit, base)
+        if merged is None:
+            refusals.append(f"{_subject(repo, commit)}: not part of a pull request merged into {base}")
+        elif ai_login and merged.merged_by.lower() == ai_login.lower():
+            refusals.append(
+                f"{_subject(repo, commit)}: pull request #{merged.number} was merged by the AI "
+                f"service's own account ({merged.merged_by}), not by a person"
+            )
+    return refusals
+
+
+def _github_for(repo: Path) -> tuple[GitHub, str, str] | None:
+    """The GitHub repository this checkout follows, the branch and the AI's account, from the
+    environment or ``.env``; ``None`` when the check is switched off."""
+    settings = {**_dotenv(repo), **{k: v for k, v in os.environ.items() if k.startswith("AUTO_UPDATE_")}}
+    if settings.get("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "true").strip().lower() in ("false", "0", "no"):
+        return None
+    slug = settings.get("AUTO_UPDATE_GITHUB_REPO") or _git(repo, "remote", "get-url", "origin").strip()
+    github = GitHub(
+        repo_of(slug),
+        settings.get("AUTO_UPDATE_GITHUB_TOKEN", ""),
+        api_url=settings.get("AUTO_UPDATE_GITHUB_API_URL", "https://api.github.com"),
+    )
+    return github, settings.get("AUTO_UPDATE_BRANCH", "main"), settings.get("AUTO_UPDATE_AI_LOGIN", "")
+
+
 # --------------------------------------------------------------------------------- the check
 
 
@@ -354,7 +396,22 @@ def main(arguments: list[str]) -> int:
     if len(arguments) == 4 and arguments[0] == "gate":
         repo = Path(arguments[1]).resolve()
         try:
-            refusals = gate(repo, arguments[2], arguments[3])
+            reviewed = _github_for(repo)
+            if reviewed is None:
+                print("NOTE pull requests are not checked (AUTO_UPDATE_REQUIRE_PULL_REQUEST=false)")
+                refusals = []
+            else:
+                github, base, ai_login = reviewed
+                try:
+                    refusals = not_merged(repo, arguments[2], arguments[3], github, base, ai_login)
+                finally:
+                    github.close()
+                if not refusals:
+                    print(f"every new commit came through a pull request merged into {base}")
+            refusals += gate(repo, arguments[2], arguments[3])
+        except GitHubError as error:
+            print(f"GitHub could not be asked about the new commits: {error}")
+            return 3
         except (subprocess.CalledProcessError, OSError) as error:
             print(f"the commits could not be checked: {error}")
             return 2

@@ -10,13 +10,17 @@ The order matters and is the safety design:
     run in the sandbox (no network, no secrets). The agent can ask for this as often as
     its steps allow; it cannot skip it;
  5. only what passed is committed, and only the files that belong to the task;
- 6. the commit is pushed, and the Engine is told the outcome.
+ 6. the commit is pushed to a branch of its own and a pull request is opened (S4); the
+    Engine is told the outcome. Nothing reaches the base branch until a person merges it:
+    the model read untrusted courier pages, so what it wrote is reviewed first.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -31,13 +35,14 @@ from .agent.net import origins_in
 from .agent.tools import LOGIN_NOTE
 from .config import Settings
 from .engine import Task
+from .github import GitHub, GitHubError
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Model, ModelError
 from .sandbox import Sandbox
 from .scaffold import ProviderSpec, ScaffoldError, scaffold, write_migration
 from .scrub import scrub
 from .trial import Case, Trial
-from .workspace import GitError, PushRejected, Workspace
+from .workspace import GitError, Workspace
 
 log = structlog.get_logger()
 
@@ -45,8 +50,6 @@ log = structlog.get_logger()
 #: adapter, the one shipped adapter that calls a courier (HTTP, evidence, parser, tests). The
 #: rules in prompts.py say what differs for an API or a login.
 _REFERENCE = "demosite"
-#: How often the work is replayed on top of a branch that moved meanwhile, then pushed again.
-_PUSH_TRIES = 3
 _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_support.py")
 
 
@@ -67,6 +70,8 @@ class Published:
     summary: str
     paths: list[str]
     pushed: bool
+    #: The pull request that proposes the work (empty in a dry run).
+    pull_request: str = ""
 
 
 def _adapter_files(ws: Workspace, key: str) -> dict[str, str]:
@@ -93,8 +98,12 @@ def _fixture(key: str, name: str, body: Any) -> tuple[str, str]:
 
 
 class Repairer:
-    def __init__(self, settings: Settings, model: Model, sandbox: Sandbox) -> None:
+    def __init__(
+        self, settings: Settings, model: Model, sandbox: Sandbox, github: GitHub | None = None
+    ) -> None:
         self._settings, self._model, self._sandbox = settings, model, sandbox
+        #: Opens the pull requests; made from the settings when not given (the tests give one).
+        self._github = github
         self._used = model.name
         #: What the last trial run found, for the commit message.
         self._trial_note = "not tried"
@@ -343,26 +352,49 @@ class Repairer:
 
     # ------------------------------------------------------------------ entry
 
-    def _push(self, ws: Workspace, task: Task, paths: list[str], sha: str) -> str:
-        """Pushes; when somebody pushed to the branch meanwhile, the work is replayed on top of
-        it and checked again before it is pushed. Never forced."""
-        for _ in range(_PUSH_TRIES):
-            try:
-                ws.push()
-                return sha
-            except PushRejected:
-                sha = ws.take_in_remote()
-                log.info("rebased_on_newer_branch", task=task.id, commit=sha[:12])
-            numbers = [path.name[:4] for path in (ws.repo / "courier-engine" / "migrations").glob("*.sql")]
-            if len(numbers) != len(set(numbers)):
-                raise TaskFailed("a migration with the same number was pushed meanwhile")
-            checked = [path for path in paths if guard.kind_of(path, task.adapter_key)]
-            failed = self._checks(ws, task.adapter_key, checked) if checked else None
-            if failed is not None:
-                raise TaskFailed(f"the checks failed on top of the changes pushed meanwhile: {failed[:2000]}")
-            if ws.changed():
-                raise TaskFailed("the checks changed files on top of the changes pushed meanwhile")
-        raise TaskFailed("the branch kept moving; the work was not pushed")
+    def github(self) -> GitHub:
+        if self._github is None:
+            settings = self._settings
+            self._github = GitHub(
+                settings.ai_repair_github_repo,
+                settings.ai_repair_github_token.get_secret_value(),
+                api_url=settings.ai_repair_github_api_url,
+            )
+        return self._github
+
+    def _propose(self, ws: Workspace, task: Task, title: str, summary: str, sha: str) -> str:
+        """Pushes the commit to a branch of its own and opens a pull request for it. Returns
+        the pull request's address."""
+        settings = self._settings
+        branch = f"{settings.ai_repair_branch_prefix}{task.id}-{int(time.time())}"
+        ws.push(branch)
+        # The model's words are shown as plain text: in a code block GitHub renders no
+        # mention (which would notify someone), link or image (which would load from outside).
+        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", summary)), default=0))
+        quoted = f"{fence}text\n{summary}\n{fence}"
+        body = (
+            "**Written by an AI model; review the diff before merging.**\n\n"
+            "The model read courier web pages and API answers while it worked. Those are not "
+            "trusted, so anything below may have been steered by them: judge the code, not the "
+            "description. Nothing reaches this device until this pull request is merged; then "
+            "the automatic update checks it again (deploy gate, the adapter's tests in a sandbox) "
+            "before deploying.\n\n"
+            f"- task: `{task.id}` ({task.kind}, adapter `{task.adapter_key}`)\n"
+            f"- commit: `{sha}`\n"
+            f"- model: {self._used}\n"
+            f"- tried live before proposing: {self._trial_note}\n\n"
+            "The model's own summary (untrusted):\n\n"
+            f"{quoted}\n"
+        )
+        try:
+            pull = self.github().open_pull_request(
+                head=branch, base=settings.ai_repair_push_branch, title=title, body=body
+            )
+        except GitHubError as error:
+            raise TaskFailed(
+                f"the work was pushed to {branch}, but no pull request could be opened: {error}"
+            ) from None
+        return pull.url
 
     def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
@@ -398,17 +430,18 @@ class Repairer:
                     else ""
                 )
                 + f"Tried live before publishing: {self._trial_note}\n\n"
-                f"Written by the AI model {self._used} and published by the repair service "
-                f"without human review, after its automatic checks passed "
+                f"Written by the AI model {self._used} and proposed by the repair service in a "
+                f"pull request, after its automatic checks passed "
                 f"(code rules, ruff, mypy, the adapter's tests in a sandbox).\n\nRepair-Task: {task.id}"
             )
             sha = ws.commit(sorted(set(paths)), message)
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
                 return Published(sha, summary, sorted(set(paths)), pushed=False)
-            sha = self._push(ws, task, sorted(set(paths)), sha)
-            log.info("published", task=task.id, commit=sha[:12], branch=settings.ai_repair_push_branch)
-            return Published(sha, summary, sorted(set(paths)), pushed=True)
+            url = self._propose(ws, task, title, summary, sha)
+            log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
+            summary = f"{summary}\n\nPull request: {url}"
+            return Published(sha, summary, sorted(set(paths)), pushed=True, pull_request=url)
         except GitError as error:
             raise TaskFailed(str(error)) from None
         except ModelError as error:

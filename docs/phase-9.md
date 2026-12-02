@@ -2,8 +2,12 @@
 
 When an adapter stops being able to read its courier's answers, or when a courier has no
 adapter yet, an AI model writes the code. The repair service checks that code, tests it in
-a sandbox and pushes it to the `main` branch on GitHub, so every device gets it with
-`git pull`.
+a sandbox and proposes it in a pull request on GitHub; once a person merges it, every
+device gets it with `git pull`.
+
+> **Changed by S4** ([safety.md](safety.md)). The service no longer pushes to `main`. It
+> pushes to a branch of its own and opens a pull request; a person reviews and merges it,
+> and the automatic update pulls only commits that came through a merged pull request.
 
 > **Changed in Phase 10.** The model is no longer asked once for whole files. It is used
 > only inside the **agent**, which works in steps with a browser, an HTTP client and the
@@ -31,7 +35,8 @@ Engine: adapter_failure_samples ──3 lookups──► repair_tasks (pending)
         5 sandbox: ruff, mypy and the adapter's tests, no network, no secrets
           (what is refused or fails goes back to the agent, until its steps run out)
         6 commit only the files that belong to the task
-        7 git push origin HEAD:main   (never forced)
+        7 git push to ai-repair/<task>-<time>, then a pull request into main
+          (never main itself, never forced; a person merges it)
                                                      │  POST /internal/v1/repairs/{id}/result
                                                      ▼
                                    repair_tasks: published (commit) or failed (reason)
@@ -161,12 +166,20 @@ environment, or `AI_REPAIR_TRIAL_BASE_URL` for every adapter.
 
 The work happens in a fresh clone that is deleted afterwards. Exactly the files of the task
 are committed; if anything else changed, the task fails. The commit is made as
-`courier-ai-repair` and says in its message that an AI model wrote it and that nobody
-reviewed it. The push is never forced: if `main` moved in the meantime, the push fails, the
-task fails, and the Engine opens a new one later.
+`courier-ai-repair` and says in its message that an AI model wrote it. It is pushed to a
+new branch, `ai-repair/<task>-<time>`, never to `main` and never forced, and a pull request
+into `main` is opened for it (`ai_repair/github.py`). The pull request says that an AI model
+wrote it after reading untrusted courier pages; the model's own summary is shown as plain
+text, so it cannot mention anyone or load anything. If `main` moved meanwhile, GitHub shows
+any conflict on the pull request.
 
-The GitHub token is given to Git through its environment for the clone and the push only.
-It is not in an address, a file, a command line or a log, and never inside the sandbox.
+A pull request closed without merging is noticed by the service within
+`AI_REPAIR_REVIEW_CHECK_S` and reported to the Engine (`/internal/v1/repairs/{id}/not-merged`):
+the task becomes failed, and a courier being built from it stops waiting.
+
+The GitHub token is given to Git through its environment for the clone and the push, and to
+the GitHub API in one request header. It is not in an address, a file, a command line or a
+log, and never inside the sandbox.
 
 ## New providers
 
@@ -266,23 +279,24 @@ Three more things to know about free models:
 
 ### 3. GitHub token
 
-A *fine-grained* personal access token that can do one thing: write the contents of this
-one repository.
+A *fine-grained* personal access token for this one repository that can push branches and
+open pull requests.
 
 1. GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens →
    Generate new token.
 2. Repository access: **Only select repositories** → this repository.
-3. Permissions → Repository permissions → **Contents: Read and write**. Nothing else.
+3. Permissions → Repository permissions → **Contents: Read and write** and **Pull
+   requests: Read and write**. Nothing else (in particular not Workflows or Administration).
 4. Set an expiry and copy the token.
+5. Protect `main`: Settings → Branches (or Rules) → a rule for `main` that **requires a pull
+   request before merging** and allows no bypass. Only then can the token not push to `main`
+   directly; the service never tries, and the automatic update refuses such a commit anyway.
 
 ```
 AI_REPAIR_GITHUB_REPO=<owner>/<repository>
 AI_REPAIR_GITHUB_TOKEN=github_pat_…
 ```
 
-If `main` has a branch-protection rule that requires pull requests, the push is refused.
-Either leave `main` unprotected (what "push directly" means), or set
-`AI_REPAIR_PUSH_BRANCH=ai-repair` and merge that branch yourself.
 
 ### 4. Run it
 
@@ -292,9 +306,9 @@ make setup                         # creates courier-ai-repair/.venv and courier
 make run-ai-repair                 # asks the Engine for work every 60 seconds
 ```
 
-The service starts in dry-run mode: everything happens except the push, and the task is
-reported as failed with the note "dry run". Set `AI_REPAIR_DRY_RUN=false` in `.env` when
-finished work should really be pushed.
+The service starts in dry-run mode: everything happens except the push and the pull request,
+and the task is reported as failed with the note "dry run". Set `AI_REPAIR_DRY_RUN=false` in
+`.env` when finished work should really be proposed.
 
 ### On the other devices
 
@@ -372,8 +386,10 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
 | `OPENROUTER_API_KEY` | — | required |
 | `OPENROUTER_MODEL` | two free models, then `openrouter/free` | the model that writes the code; several names = first choice and fallbacks |
 | `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN` | — | required |
-| `AI_REPAIR_PUSH_BRANCH` | `main` | where finished work is pushed |
-| `AI_REPAIR_DRY_RUN` | `true` | `true`: everything except the push. Set `false` to publish |
+| `AI_REPAIR_PUSH_BRANCH` | `main` | the branch it clones and opens pull requests against (never pushed to) |
+| `AI_REPAIR_BRANCH_PREFIX` | `ai-repair/` | where its own branches go |
+| `AI_REPAIR_REVIEW_CHECK_S` | `300` | seconds between looks for its pull requests closed without merging |
+| `AI_REPAIR_DRY_RUN` | `true` | `true`: everything except the push and the pull request. Set `false` to publish |
 | `AI_REPAIR_AGENT_MAX_STEPS` | `40` | actions the agent may take on one task |
 | `AI_REPAIR_POLL_S` | `60` | seconds between questions to the Engine |
 | `AI_REPAIR_ENGINE_URL` | `http://127.0.0.1:8081` | the Engine's internal API |

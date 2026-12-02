@@ -128,6 +128,19 @@ class EngineClient:
             body["login_refused"] = True
         self._finish(task_id, body)
 
+    def not_merged(self, task_id: str, pull_request: str) -> bool:
+        """A pull request of a published task was closed without being merged (S4): the task
+        failed after all. False when the Engine has no such published task (told already)."""
+        response = self._post(
+            f"/internal/v1/repairs/{task_id}/not-merged",
+            {"reason": f"the pull request was closed without being merged: {pull_request}"[:2000]},
+        )
+        if response.status_code not in (204, 404):
+            raise EngineUnavailable(
+                f"unexpected answer to a closed pull request (HTTP {response.status_code})"
+            )
+        return response.status_code == 204
+
     def _finish(self, task_id: str, body: dict[str, Any]) -> None:
         response = self._post(f"/internal/v1/repairs/{task_id}/result", body)
         if response.status_code not in (204, 404):

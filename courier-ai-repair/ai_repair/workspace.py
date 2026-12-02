@@ -1,4 +1,4 @@
-"""A fresh clone of the repository for one task: read, write, commit, push.
+"""A fresh clone of the repository for one task: read, write, commit, push to a branch of its own.
 
 Git is run with a minimal environment and with hooks switched off, so nothing in the clone
 can make Git execute something. The GitHub token is handed to Git through its environment
@@ -9,7 +9,6 @@ clone or a command line, and it does not reach the sandbox.
 from __future__ import annotations
 
 import base64
-import contextlib
 import re
 import shutil
 import subprocess
@@ -26,10 +25,6 @@ _NETWORK_TROUBLE = re.compile(
 
 class GitError(Exception):
     """A Git command failed. The text never contains the token."""
-
-
-class PushRejected(GitError):
-    """The branch moved on GitHub since the clone (somebody else pushed meanwhile)."""
 
 
 class Workspace:
@@ -127,31 +122,19 @@ class Workspace:
         self._git("commit", "--quiet", "--no-verify", "-m", message)
         return self._git("rev-parse", "HEAD")
 
-    def push(self) -> None:
-        """Pushes the commit. Never forced: if the branch moved meanwhile, ``PushRejected``."""
-        try:
-            self._git("push", "--quiet", "origin", f"HEAD:refs/heads/{self._branch}", remote=True)
-        except GitError:
-            self._git("fetch", "--quiet", "origin", self._branch, remote=True)
-            moved = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"],
-                cwd=self.repo, env={"PATH": "/usr/bin:/bin", "HOME": str(self._home)},
-                capture_output=True, check=False, stdin=subprocess.DEVNULL,
-            ).returncode != 0  # fmt: skip
-            if moved:
-                raise PushRejected("the branch moved on GitHub since the clone") from None
-            raise
+    def push(self, branch: str) -> None:
+        """Pushes the commit to a new branch of its own (S4: a pull request takes it into the
+        base branch after a person merges it). Never the base branch, never forced: a branch
+        that exists already is an error."""
+        if branch == self._branch or not branch or branch.startswith(("-", "refs/")):
+            raise GitError("the work is pushed only to a branch of its own, never to the base branch")
+        self._git("push", "--quiet", "origin", f"HEAD:refs/heads/{branch}", remote=True)
 
-    def take_in_remote(self) -> str:
-        """Replays the commit on top of what was pushed meanwhile (fetched by ``push``) and
-        returns the new commit. A conflict is an error: nothing is merged by guessing."""
-        try:
-            self._git("rebase", "--quiet", "FETCH_HEAD")
-        except GitError:
-            with contextlib.suppress(GitError):
-                self._git("rebase", "--abort")
-            raise GitError("the work conflicts with changes pushed to the branch meanwhile") from None
-        return self._git("rev-parse", "HEAD")
+    def delete_branch(self, branch: str) -> None:
+        """Deletes a branch this service pushed (the self-check's); never the base branch."""
+        if branch == self._branch or not branch or branch.startswith(("-", "refs/")):
+            raise GitError("the base branch is never deleted")
+        self._git("push", "--quiet", "origin", f":refs/heads/{branch}", remote=True)
 
     def remove(self) -> None:
         shutil.rmtree(self._root, ignore_errors=True)

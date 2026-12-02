@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .agent.browser import Browser
 from .agent.net import Net, NetRefused
 from .config import Settings
+from .github import GitHub, GitHubError
 from .llm import ModelError, build_model
 from .sandbox import Bubblewrap, python_roots
 from .workspace import GitError, Workspace
@@ -115,11 +117,31 @@ def main() -> int:
             sha = ws.commit([path], "AI repair self-check: a test file (safe to delete)")
             report("git: a commit can be made in the clone", len(sha) == 40)
             if "--push" in sys.argv:
-                # The same push a finished repair makes: to the branch, never forced.
-                ws.push()
-                report(f"github: commit {sha[:12]} was pushed to {settings.ai_repair_push_branch}", True)
+                # What a finished repair does (S4): its own branch and a pull request into the
+                # base branch. Both are removed again; nothing reaches the base branch.
+                branch = f"{settings.ai_repair_branch_prefix}selfcheck-{int(time.time())}"
+                ws.push(branch)
+                report(f"github: commit {sha[:12]} was pushed to the branch {branch}", True)
+                github = GitHub(
+                    settings.ai_repair_github_repo,
+                    settings.ai_repair_github_token.get_secret_value(),
+                    api_url=settings.ai_repair_github_api_url,
+                )
+                try:
+                    pull = github.open_pull_request(
+                        head=branch, base=settings.ai_repair_push_branch,
+                        title="AI repair self-check (closed by itself)",
+                        body="Opened and closed by `make check-ai-push`. Nothing to review.",
+                    )  # fmt: skip
+                    github.close_pull_request(pull.number)
+                    report(f"github: a pull request can be opened ({pull.url}, closed again)", True)
+                except GitHubError as error:
+                    report("github: a pull request can be opened", False, str(error))
+                finally:
+                    github.close()
+                    ws.delete_branch(branch)
             else:
-                print("       (not pushed; make check-ai-push also pushes a test file)")
+                print("       (not pushed; make check-ai-push also opens and closes a test pull request)")
         except GitError as error:
             report("github: clone, commit and push", False, str(error))
         finally:

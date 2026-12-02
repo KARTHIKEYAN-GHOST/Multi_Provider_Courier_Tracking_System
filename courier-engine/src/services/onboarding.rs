@@ -9,8 +9,9 @@
 //! 3. The AI's adapter arrives with a migration that inserts the adapter row and sets the
 //!    courier 'live'. Tracking requests that waited start by themselves.
 //! 4. After three failed tries the courier is 'failed'; `admin retry-provider` starts again.
-//!    So is a courier whose adapter was published but not deployed within
-//!    [`DEPLOY_WAIT_HOURS`]; its adapter's migration still makes it 'live' if it arrives later.
+//!    The adapter is proposed in a pull request (S4) and may wait for a person's review as
+//!    long as it takes; a pull request closed without merging fails the courier
+//!    ([`crate::services::repairs::not_merged`]).
 //!
 //! The Engine still runs no AI and no generated code: it only records the courier and opens
 //! tasks, as for repairs.
@@ -26,11 +27,6 @@ use super::repairs::{self, NewProvider, RequestError, valid_code, valid_host};
 pub const MAX_BUILD_TRIES: i64 = 3;
 /// After a failed try the next one waits this long (the site may be down for a moment).
 pub const RETRY_AFTER_MINUTES: i32 = 10;
-/// How long a published adapter may wait to be deployed (its migration applied) before the
-/// courier stops waiting for it and is marked failed with the reason. Without a limit a build
-/// that was published but never deployed (the automatic update not running, or its checks
-/// failing) kept the courier in 'building' for good, and no new task could open.
-pub const DEPLOY_WAIT_HOURS: i32 = 6;
 /// New couriers one organization may add per day. Admins are not limited.
 pub const MAX_PER_ORGANIZATION_PER_DAY: i64 = 5;
 
@@ -337,34 +333,6 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     )
     .execute(pool)
     .await?;
-
-    // Published in this round but still not deployed after the deploy window: stop waiting.
-    let undeployed = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-        "SELECT DISTINCT ON (p.id) p.id, p.code, t.commit_sha
-           FROM providers p
-           JOIN repair_tasks t ON t.adapter_key = p.code AND t.kind = 'new_provider'
-                              AND t.status = 'published'
-                              AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
-          WHERE p.status = 'building'
-            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
-            AND t.finished_at < now() - make_interval(hours => $1)
-          ORDER BY p.id, t.finished_at DESC",
-    )
-    .bind(DEPLOY_WAIT_HOURS)
-    .fetch_all(pool)
-    .await?;
-    for (id, code, commit) in undeployed {
-        let commit = commit
-            .map(|sha| format!(" (commit {})", sha.chars().take(12).collect::<String>()))
-            .unwrap_or_default();
-        let reason = format!(
-            "the adapter was published{commit} more than {DEPLOY_WAIT_HOURS} hours ago but was never \
-             deployed. Check that the automatic update (make auto-update) is running and that its \
-             checks pass; once the adapter is deployed the courier goes live by itself, or \
-             `admin retry-provider {code}` builds it again."
-        );
-        give_up(pool, id, Some(&reason)).await?;
-    }
 
     let due = sqlx::query_as::<_, Building>(
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ai_repair.config import Settings
+from ai_repair.github import GitHub
 from ai_repair.sandbox import Bubblewrap, SandboxUnavailable, python_roots
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,3 +76,40 @@ def sandbox() -> Bubblewrap:
         return Bubblewrap(readonly=python_roots(VENV))
     except SandboxUnavailable as error:
         pytest.skip(f"no sandbox on this machine: {error}")
+
+
+class PullRequests:
+    """GitHub's API as the service meets it (S4): records the pull requests it opens."""
+
+    def __init__(self) -> None:
+        self.opened: list[dict[str, object]] = []
+        #: An HTTP status to refuse new pull requests with (e.g. a token without the right).
+        self.refuse: int | None = None
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/repos/owner/courier/pulls":
+            if self.refuse:
+                return httpx.Response(
+                    self.refuse, json={"message": "Resource not accessible by personal access token"}
+                )
+            body = json.loads(request.content)
+            self.opened.append(body)
+            number = len(self.opened)
+            url = f"https://github.com/owner/courier/pull/{number}"
+            return httpx.Response(
+                201, json={"number": number, "html_url": url, "head": {"ref": body["head"]}}
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+
+@pytest.fixture(autouse=True)
+def pull_requests(monkeypatch: pytest.MonkeyPatch) -> PullRequests:
+    from ai_repair.service import Repairer
+
+    record = PullRequests()
+    monkeypatch.setattr(
+        Repairer,
+        "github",
+        lambda self: GitHub("owner/courier", "token", transport=httpx.MockTransport(record.answer)),
+    )
+    return record

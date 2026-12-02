@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Keeps this device in step with GitHub: when the branch has new commits (for example an
-# adapter the AI repair service just pushed), pull them, check them and redeploy.
+# adapter of the AI repair service whose pull request a person merged), pull them, check them
+# and redeploy.
 #
 #   make auto-update                 # runs until stopped with Ctrl+C
 #   infrastructure/auto-update.sh --once
@@ -9,7 +10,12 @@
 # It only ever fast-forwards. It never discards local work, never merges, never pushes:
 # if this checkout has commits or changes that stand in the way, it says so and waits.
 #
-# Code the AI wrote never runs on this device outside the sandbox:
+# Code the AI wrote reaches this device only after a person merged it, and never runs here
+# outside the sandbox:
+#   0. (S4) The AI repair service never pushes to the branch; it opens a pull request. Before
+#      anything is pulled, every new commit must have come through a pull request merged on
+#      GitHub (and not by the AI's own account). A commit pushed straight to the branch is
+#      not pulled; a person looks at it and runs --approve.
 #   1. Before anything is pulled, every commit of the AI repair service is checked
 #      (courier-ai-repair/ai_repair/deploy_gate.py): it may change only one adapter, its
 #      tests and fixtures, and for a new courier the queues, worker service and migration
@@ -25,6 +31,11 @@
 #                           connection that stalls is given up and tried again next time
 #   AUTO_UPDATE_CHECK       command that must succeed before deploying; empty = none
 #                           (default: make check-update; the adapters' part in the sandbox)
+#   AUTO_UPDATE_GITHUB_TOKEN  read-only token for GitHub's API, to see who merged what
+#                           (needed for a private repository; environment or .env)
+#   AUTO_UPDATE_AI_LOGIN    GitHub account of the AI repair service's token; a pull request
+#                           that account merged itself does not count (empty: not checked)
+#   AUTO_UPDATE_REQUIRE_PULL_REQUEST  false = skip step 0 (a repository not on GitHub)
 #   AUTO_UPDATE_DEPLOY      command that puts the new code into service
 #                           (default: make deploy: the stack, worker tokens for new adapters,
 #                           and every courier's worker, so an adapter the AI wrote starts by itself)
@@ -46,7 +57,8 @@ say() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 # The gate is the version in this checkout, not the one being pulled: new commits cannot
 # change the rules they are checked by.
 gate() {
-    (cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate gate .. "$1" "$2")
+    (cd courier-ai-repair && AUTO_UPDATE_BRANCH=$BRANCH \
+        uv run --quiet --frozen python -m ai_repair.deploy_gate gate .. "$1" "$2")
 }
 
 update_once() {
@@ -74,12 +86,19 @@ update_once() {
         git log --format='    %h %an: %s' "$here..$there"
         if [ "${APPROVE:-}" = 1 ]; then
             say "approved by hand: the gate is not asked about these commits"
-        elif ! gate "$here" "$there"; then
-            echo "$there" >"$GATED"
-            say "REFUSED: a commit of the AI repair service changes something it may not (above)."
-            say "Nothing was pulled; what is running stays as it was. After looking at the commits,"
-            say "take them with: infrastructure/auto-update.sh --approve"
-            return 1
+        else
+            gate "$here" "$there"
+            case $? in
+                0) ;;
+                3)  say "GitHub could not say how these commits arrived; trying again later"
+                    return 1 ;;
+                *)  echo "$there" >"$GATED"
+                    say "REFUSED: a commit did not come through a merged pull request, or a commit of the"
+                    say "AI repair service changes something it may not (above). Nothing was pulled; what"
+                    say "is running stays as it was. After looking at the commits, take them with:"
+                    say "    infrastructure/auto-update.sh --approve"
+                    return 1 ;;
+            esac
         fi
         rm -f "$GATED"
         if ! git merge --ff-only --quiet "$there" 2>/dev/null; then

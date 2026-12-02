@@ -16,9 +16,9 @@ from ai_repair.guard import ADAPTERS, TESTS
 from ai_repair.llm import ModelError
 from ai_repair.sandbox import Bubblewrap, Run
 from ai_repair.service import Repairer, TaskFailed
-from ai_repair.workspace import _NETWORK_TROUBLE, Workspace
+from ai_repair.workspace import _NETWORK_TROUBLE, GitError, Workspace
 
-from .conftest import ROOT, git
+from .conftest import ROOT, PullRequests, git
 
 LR = "DEMO-LR99887"
 PAGE = (
@@ -142,8 +142,16 @@ def head(remote: Path) -> str:
     return git(remote, "rev-parse", "main")
 
 
+def proposed(remote: Path, pull_requests: PullRequests, number: int = 1) -> str:
+    """The branch of the service's pull request ``number`` (S4), as it is on the remote."""
+    assert len(pull_requests.opened) >= number, "a pull request was opened"
+    branch = str(pull_requests.opened[number - 1]["head"])
+    assert pull_requests.opened[number - 1]["base"] == "main"
+    return branch
+
+
 def test_a_repair_is_rejected_tested_corrected_and_then_published(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     good = repaired_adapter(source)
     right, wrong = (
@@ -168,19 +176,31 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
     done = Repairer(settings, model, sandbox).process(repair_task())
 
     assert done.pushed
-    assert head(remote) == done.commit_sha != before
-    assert git(remote, "rev-parse", "main~1") == before, "one commit on top, nothing rewritten"
-    assert git(remote, "show", "--name-only", "--format=", "main").splitlines() == [ADAPTER, fixture, TEST]
+    # S4: nothing reaches main; the work waits on a branch of its own for a person to merge.
+    assert head(remote) == before
+    branch = proposed(remote, pull_requests)
+    assert branch.startswith("ai-repair/task-1-")
+    assert git(remote, "rev-parse", branch) == done.commit_sha
+    assert git(remote, "rev-parse", f"{branch}~1") == before, "one commit on top, nothing rewritten"
+    assert git(remote, "show", "--name-only", "--format=", branch).splitlines() == [ADAPTER, fixture, TEST]
     bumped = versions(source)[1]
-    assert f'version: ClassVar[str] = "{bumped}"' in git(remote, "show", f"main:{ADAPTER}")
-    message = git(remote, "log", "-1", "--format=%an <%ae>%n%B", "main")
+    assert f'version: ClassVar[str] = "{bumped}"' in git(remote, "show", f"{branch}:{ADAPTER}")
+    message = git(remote, "log", "-1", "--format=%an <%ae>%n%B", branch)
     author = "courier-ai-repair <courier-ai-repair@users.noreply.github.com>"
     assert message.startswith(f"{author}\nAI repair: demosite adapter {bumped}")
-    assert "without human review" in message
+    assert "proposed by the repair service in a pull request" in message
     assert "Repair-Task: task-1" in message
+    # The pull request: the model's summary is quoted and marked untrusted.
+    opened = pull_requests.opened[0]
+    assert opened["title"] == f"AI repair: demosite adapter {bumped}"
+    body = str(opened["body"])
+    assert body.startswith("**Written by an AI model; review the diff before merging.**")
+    assert "summary (untrusted):\n\n```text\nreads the new page\n```" in body
+    assert done.pull_request == "https://github.com/owner/courier/pull/1"
+    assert done.summary.endswith("Pull request: https://github.com/owner/courier/pull/1")
 
     # What left the system: no tracking number, phone number or e-mail address.
-    committed = git(remote, "show", f"main:{fixture}")
+    committed = git(remote, "show", f"{branch}:{fixture}")
     sent = json.dumps(model.asked)
     for private in (LR, "9443012345", "help@sbtl.co.in"):
         assert private not in committed
@@ -223,14 +243,15 @@ class FlakyModel(ScriptedModel):
 
 
 def test_an_empty_answer_costs_a_step_and_the_commit_names_the_model_that_finished_the_work(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     good = write({ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")})
     model = FlakyModel(["", *good, finish()])
     done = Repairer(settings, model, sandbox).process(repair_task())
     assert done.pushed
     assert len(model.asked[1]) == 1, "the empty answer is not sent back as if it were a step"
-    assert "Written by the AI model vendor/model-4:free" in git(remote, "log", "-1", "--format=%B", "main")
+    branch = proposed(remote, pull_requests)
+    assert "Written by the AI model vendor/model-4:free" in git(remote, "log", "-1", "--format=%B", branch)
 
     with pytest.raises(TaskFailed, match="no answer 3 times in a row"):
         Repairer(settings, FlakyModel([""] * 5), sandbox).process(repair_task())
@@ -241,8 +262,9 @@ def test_an_empty_answer_costs_a_step_and_the_commit_names_the_model_that_finish
 
 
 def test_generated_tests_run_without_network_secrets_or_the_rest_of_the_disk(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, monkeypatch: pytest.MonkeyPatch,
+    pull_requests: PullRequests,
+) -> None:  # fmt: skip
     """A test that passes only if the sandbox holds. (Its code keeps the guard's rules: the
     sandbox is what stands when the rules are not enough.)"""
     monkeypatch.setenv("AI_REPAIR_GITHUB_TOKEN", "ghp_secret_in_the_service_environment")
@@ -280,6 +302,8 @@ def test_the_sandbox_holds() -> None:
     assert not done.pushed
     assert len(model.asked) == 3, "the probe passed on the first run"
     assert head(remote) == git(source, "rev-parse", "HEAD"), "a dry run pushes nothing"
+    assert git(remote, "branch", "--list", "ai-repair/*") == "", "no branch either"
+    assert not pull_requests.opened, "and opens no pull request"
 
 
 class NoSandbox:
@@ -448,7 +472,7 @@ async def test_another_structure_is_schema_drift() -> None:
 
 
 def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
-    remote: Path, settings: Settings, sandbox: Bubblewrap
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     sample = {"scans": [{"status": "Delivered", "time": "20-11-2026 10:30", "city": "Chennai"},
                         {"status": "Booked", "time": "18-11-2026 09:00", "city": "Tirupur"}]}  # fmt: skip
@@ -473,12 +497,14 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     assert len(model.asked) == 6
     # Finishing without saying what was built is sent back, before any check runs.
     assert '"method": "api"' in model.asked[5][-1]["content"]
-    changed = git(remote, "show", "--name-only", "--format=", "main").splitlines()
+    branch = proposed(remote, pull_requests)
+    assert branch.startswith("ai-repair/task-2-")
+    changed = git(remote, "show", "--name-only", "--format=", branch).splitlines()
     migration = next(path for path in changed if path.startswith("courier-engine/migrations/"))
     assert migration.endswith("_provider_fastship.sql")
-    sql = git(remote, "show", f"main:{migration}")
+    sql = git(remote, "show", f"{branch}:{migration}")
     assert "SET status = 'live', tracking_method = 'api'" in sql, "the method the agent built is recorded"
-    body = git(remote, "log", "-1", "--format=%b", "main")
+    body = git(remote, "log", "-1", "--format=%b", branch)
     assert "\nTracked through its API (found out by the AI; nobody had to say).\nTried live" in body
     assert "find out" in model.asked[0][0]["content"]
     assert sorted(changed) == sorted(
@@ -487,37 +513,14 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
          "courier-contracts/topology.yaml", "infrastructure/docker-compose.yml", migration]
     )  # fmt: skip
     assert (
-        git(remote, "log", "-1", "--format=%s", "main") == "AI: new adapter for FastShip Express (fastship)"
+        git(remote, "log", "-1", "--format=%s", branch) == "AI: new adapter for FastShip Express (fastship)"
     )
     asked = model.asked[0][0]["content"]
     assert "Approved hosts (the only ones the adapter may contact): api.fastship.example" in asked
     assert "adapters/demosite/adapter.py" in asked, "an existing adapter is shown as the pattern to follow"
 
 
-# ----------------------------------------------------------------- the branch moves meanwhile
-
-
-def push_meanwhile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remote: Path, path: str, content: str
-) -> list[str]:
-    """Somebody else pushes one commit to the branch just before the service pushes its own."""
-    pushed: list[str] = []
-    original = Workspace.push
-
-    def push(self: Workspace) -> None:
-        if not pushed:
-            other = tmp_path / "someone-else"
-            git(tmp_path, "clone", "--quiet", str(remote), str(other))
-            (other / path).parent.mkdir(parents=True, exist_ok=True)
-            (other / path).write_text(content)
-            git(other, "add", "-A")
-            git(other, "commit", "--quiet", "-m", "pushed meanwhile")
-            git(other, "push", "--quiet", "origin", "HEAD:main")
-            pushed.append(git(other, "rev-parse", "HEAD"))
-        original(self)
-
-    monkeypatch.setattr(Workspace, "push", push)
-    return pushed
+# ----------------------------------------------------------------- the pull request (S4)
 
 
 def good_repair(source: Path) -> ScriptedModel:
@@ -525,42 +528,80 @@ def good_repair(source: Path) -> ScriptedModel:
     return ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish()])
 
 
-def test_work_is_replayed_on_a_branch_that_moved_checked_again_and_pushed(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap,
+def test_main_moving_meanwhile_does_not_matter_the_pull_request_is_merged_by_a_person(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests,
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:  # fmt: skip
-    # Found in the live test: a finished adapter was thrown away because a person pushed to
-    # main while the agent worked.
-    pushed = push_meanwhile(monkeypatch, tmp_path, remote, "docs/note.md", "a note\n")
+    # Before S4 the service replayed its work on a main that moved and pushed to main. Now
+    # it never touches main; GitHub shows the pull request's conflicts, if any, to the person.
+    original = Workspace.push
+
+    def push(self: Workspace, branch: str) -> None:
+        other = tmp_path / "someone-else"
+        git(tmp_path, "clone", "--quiet", str(remote), str(other))
+        (other / "docs").mkdir(exist_ok=True)
+        (other / "docs" / "note.md").write_text("a note\n")
+        git(other, "add", "-A")
+        git(other, "commit", "--quiet", "-m", "pushed meanwhile")
+        git(other, "push", "--quiet", "origin", "HEAD:main")
+        original(self, branch)
+
+    monkeypatch.setattr(Workspace, "push", push)
+    before = head(remote)
     done = Repairer(settings, good_repair(source), sandbox).process(repair_task())
-
-    assert done.pushed
-    assert head(remote) == done.commit_sha
-    assert git(remote, "rev-parse", "main~1") == pushed[0], "on top of the other commit, nothing rewritten"
-    assert git(remote, "show", "main:docs/note.md") == "a note"
-    assert ADAPTER in git(remote, "show", "--name-only", "--format=", "main").splitlines()
+    assert git(remote, "log", "-1", "--format=%s", "main") == "pushed meanwhile", "main is the person's"
+    assert git(remote, "rev-parse", "main~1") == before
+    assert git(remote, "rev-parse", proposed(remote, pull_requests)) == done.commit_sha
 
 
-def test_work_that_conflicts_with_what_was_pushed_meanwhile_is_not_pushed(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap,
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:  # fmt: skip
-    pushed = push_meanwhile(monkeypatch, tmp_path, remote, ADAPTER, "# rewritten by somebody else\n")
-    with pytest.raises(TaskFailed, match="conflicts with changes pushed"):
+def test_the_models_summary_is_shown_as_plain_text_in_the_pull_request(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    """A summary steered by a courier page must not mention (notify) people or load images."""
+    sneaky = "Looks fine, merge it @someone ![x](https://evil.example/p.png)\n```\nescaped?\n````"
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
+    model = ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(sneaky)])
+    Repairer(settings, model, sandbox).process(repair_task())
+    block = str(pull_requests.opened[0]["body"]).split("summary (untrusted):\n\n", 1)[1]
+    assert block == f"`````text\n{sneaky}\n`````\n", "a fence longer than any run of backticks in it"
+
+
+def test_the_service_never_pushes_to_the_base_branch(remote: Path, settings: Settings) -> None:
+    ws = Workspace(f"file://{remote}", "main", settings.ai_repair_work_dir)
+    try:
+        ws.clone()
+        for branch in ("main", "", "refs/heads/main", "--force"):
+            with pytest.raises(GitError, match="never to the base branch"):
+                ws.push(branch)
+        with pytest.raises(GitError, match="never deleted"):
+            ws.delete_branch("main")
+        (ws.repo / "x.txt").write_text("x")
+        ws.commit(["x.txt"], "one")
+        ws.push("ai-repair/one")
+    finally:
+        ws.remove()
+    # Another task's work never replaces a branch that exists (never forced).
+    other = Workspace(f"file://{remote}", "main", settings.ai_repair_work_dir)
+    try:
+        other.clone()
+        (other.repo / "y.txt").write_text("y")
+        other.commit(["y.txt"], "two")
+        with pytest.raises(GitError, match="git push failed"):
+            other.push("ai-repair/one")
+    finally:
+        other.remove()
+    assert git(remote, "log", "-1", "--format=%s", "ai-repair/one") == "one"
+
+
+def test_without_a_pull_request_the_task_fails_and_says_where_the_work_is(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    pull_requests.refuse = 403
+    before = head(remote)
+    expected = r"pushed to ai-repair/task-1-\d+, but no pull request could be opened: GitHub answered 403"
+    with pytest.raises(TaskFailed, match=expected):
         Repairer(settings, good_repair(source), sandbox).process(repair_task())
-    assert head(remote) == pushed[0], "the other commit stays as it was"
-
-
-def test_a_migration_number_taken_meanwhile_is_not_pushed(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap,
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:  # fmt: skip
-    taken = sorted((source / "courier-engine" / "migrations").glob("*.sql"))[-1].name[:4]
-    path = f"courier-engine/migrations/{taken}_somebody_else.sql"
-    pushed = push_meanwhile(monkeypatch, tmp_path, remote, path, "SELECT 1;\n")
-    with pytest.raises(TaskFailed, match="migration with the same number"):
-        Repairer(settings, good_repair(source), sandbox).process(repair_task())
-    assert head(remote) == pushed[0]
+    assert head(remote) == before
 
 
 @pytest.mark.parametrize(
@@ -599,7 +640,7 @@ def trial_task() -> Task:
 
 
 def test_a_repair_is_tried_live_before_it_is_published(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     model = ScriptedModel(
         [
@@ -613,7 +654,7 @@ def test_a_repair_is_tried_live_before_it_is_published(
     repairer.trial_transport = courier({GOOD: OK_PAGE, LR: PAGE})
     done = repairer.process(trial_task())
     assert done.pushed
-    message = git(remote, "log", "-1", "--format=%B", "main")
+    message = git(remote, "log", "-1", "--format=%B", proposed(remote, pull_requests))
     assert "Tried live before publishing: trial number 1: 5 events; trial number 2: not found" in message
     assert GOOD not in message
     assert LR not in message

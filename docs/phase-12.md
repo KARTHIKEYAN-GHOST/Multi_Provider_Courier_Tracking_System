@@ -18,8 +18,10 @@ was asked for with an admin command. Now:
    never sees the values.
 5. **The adapter is tried for real before it is published**: it looks up the numbers users
    are waiting for, with the stored login (docs/phase-9.md, "The trial run").
-6. **The adapter goes into service by itself.** The AI pushes to GitHub; the automatic
-   update pulls, checks, migrates, gives the new worker its token and starts it.
+6. **The adapter goes into service once a person merged it.** The AI opens a pull request
+   on GitHub (S4, docs/safety.md); after it is merged, the automatic update pulls, checks,
+   migrates, gives the new worker its token and starts it. The courier stays `building`
+   while the pull request waits; closing it unmerged marks the courier `failed`.
 7. **More reasons to repair automatically**: shipments that were found are now "not
    found". A refused login is never one: it waits for a new login (see "What is not a broken
    adapter").
@@ -41,7 +43,9 @@ user ──POST /v1/tracking-requests──▶ accepted, waits             │ c
                                                                   │ agent: browser/HTTP with {{login.email}} ...
                                                                   │ checks in the sandbox
                                                                   ▼
-                                                          git push to main
+                                                   branch + pull request
+                                                                  │
+                                                     a person reviews and merges
                                                                   │
                                    automatic update on the server ◀┘
                                    (pull, check, make deploy: migrate,
@@ -56,7 +60,7 @@ user ──POST /v1/tracking-requests──▶ accepted, waits             │ c
 |---|---|---|---|
 | `building` | its adapter is being written | 201, waits (`provider_status: "building"`) | 409 `adapter_being_built` |
 | `live` | it has an adapter | as always | as always |
-| `failed` | three tries failed (`build_failure` says why) | 409 `adapter_build_failed` | 409 `adapter_build_failed` |
+| `failed` | three tries failed, or its pull request was closed unmerged (`build_failure` says why) | 409 `adapter_build_failed` | 409 `adapter_build_failed` |
 
 After a failed try the Engine waits 10 minutes and tries again; after the third it marks
 the courier `failed`. `admin retry-provider --code X` starts a new round of three tries;

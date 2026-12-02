@@ -52,7 +52,7 @@ check-ai: ## Check the running AI repair container without any model: sandbox an
 	$(DOCKER) exec courier-ai-repair-1 /app/courier-ai-repair/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck \
 		"http://$$($(DOCKER) inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' courier-demo-site-1):8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
 
-check-ai-push: ## Like check-ai, and also PUSHES one small test file to GitHub the way a finished repair does
+check-ai-push: ## Like check-ai, and also pushes a test branch and opens (then closes) a pull request, as a finished repair does
 	$(MAKE) check-ai SELFCHECK_FLAGS=--push
 
 up-couriers: env ## Additionally start the workers of the adapters the AI repair service wrote (Compose profile "couriers")

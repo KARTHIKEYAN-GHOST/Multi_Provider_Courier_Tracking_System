@@ -856,41 +856,76 @@ async fn publish_open_task(pool: &PgPool, code: &str, hours: i32) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_published_adapter_that_is_never_deployed_does_not_keep_the_courier_building(
+async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is_closed(
     pool: PgPool,
 ) {
     let (_, key) = common::user(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Lost Courier")).await.status, 202);
 
-    // Published a moment ago: waiting for the deploy is right, and no second task opens.
-    publish_open_task(&pool, "lostcourier", 1).await;
+    // S4: the adapter waits in a pull request for a person's review, however long it takes;
+    // no second task opens meanwhile.
+    publish_open_task(&pool, "lostcourier", 24 * 30).await;
     assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
     assert_eq!(status(&pool, "lostcourier").await, "building");
 
-    // Never deployed within the window: failed, with a reason that says what to look at.
-    sqlx::query("UPDATE repair_tasks SET finished_at = now() - make_interval(hours => $1 + 1)")
-        .bind(onboarding::DEPLOY_WAIT_HOURS)
-        .execute(&pool)
+    // The person closes the pull request without merging: the service tells the Engine.
+    let task: Uuid = sqlx::query_scalar("SELECT id FROM repair_tasks")
+        .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config));
+    let path = format!("/internal/v1/repairs/{task}/not-merged");
+    let body = json!({ "reason": "the pull request was closed without being merged: https://github.com/o/r/pull/7" });
+    let unsigned = call(&internal, Method::POST, &path, None, Some(body.clone())).await;
+    assert_eq!(unsigned.status, 401, "only the repair service may say so");
+    let reply = call(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let again = call(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(again.status, 404, "told twice: nothing more happens");
+
     assert_eq!(status(&pool, "lostcourier").await, "failed");
-    let failure: String =
-        sqlx::query_scalar("SELECT build_failure FROM providers WHERE code = 'lostcourier'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (failure, task_status): (String, String) = sqlx::query_as(
+        "SELECT p.build_failure, t.status FROM providers p, repair_tasks t WHERE p.code = 'lostcourier'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(task_status, "failed");
     assert!(
-        failure.contains("never deployed") && failure.contains("abcdef123456"),
+        failure.contains("closed without being merged")
+            && failure.contains("pull/7")
+            && failure.contains("retry-provider lostcourier"),
         "{failure}"
     );
     assert_eq!(
         track(&app, &key, "lostcourier", "L1").await.body["error"]["code"],
         "adapter_build_failed"
     );
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'repair.not_merged'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited, 1);
 
-    // The deploy happens after all: its migration makes the courier live.
+    // The courier's adapter is deployed after all (merged by hand later): it goes live.
     adapter_arrives(&pool, "lostcourier").await;
     assert_eq!(status(&pool, "lostcourier").await, "live");
 }

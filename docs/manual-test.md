@@ -88,8 +88,9 @@ The address of a courier on this machine can only be set in the database: the AP
 `admin add-provider` refuse local addresses on purpose.
 
 In T2 the agent opens the site, writes the adapter, its tests and fixtures, runs them in the
-sandbox and pushes to GitHub without asking (about 5 minutes); `tasks` shows `published`
-and the commit. In T3 the automatic update pulls it, runs the checks, migrates and starts
+sandbox, pushes a branch and opens a pull request (about 5 minutes); `tasks` shows
+`published`, the commit and the pull request. Review and merge it on GitHub. In T3 the
+automatic update pulls it (only merged pull requests), runs the checks, migrates and starts
 the new worker. `show <id>` then turns COMPLETED by itself, and `stored DEMO-TRANSIT-1` shows
 the raw answer and the events.
 

@@ -10,10 +10,10 @@ A multi-provider courier tracking system: a Rust Engine that owns the database a
 - [docs/phase-8.md](docs/phase-8.md) — one-time codes and CAPTCHAs: sessions in Redis, the intervention workflow, the human interface
 - [docs/indian-couriers.md](docs/indian-couriers.md) — Delhivery, Safexpress, ABT and Balaji Roadlines as they were built (removed since; the AI builds an adapter when one is needed)
 - [docs/phase-10.md](docs/phase-10.md) — The agent: the AI works in steps with a browser, an HTTP client and the adapter's files, with any chat model
-- [docs/phase-9.md](docs/phase-9.md) — AI repair service: repairs a broken adapter or writes one for a new courier, checks it, and pushes it to GitHub
+- [docs/phase-9.md](docs/phase-9.md) — AI repair service: repairs a broken adapter or writes one for a new courier, checks it, and opens a pull request for it on GitHub
 - [docs/phase-11.md](docs/phase-11.md) — organizations and the two roles (organization user, admin), testing with data put straight into the database, Claude as the agent's model
 - [docs/phase-12.md](docs/phase-12.md) — couriers added by anyone before they have an adapter; the AI builds the adapter by itself, may log in with the stored login (placeholders), and the new adapter is deployed automatically; per-organization logins; a refused login, a wrong one-time code, a block or a rate limit is never sent to the AI
-- [docs/safety.md](docs/safety.md) — fixes from the first review: the automatic update gates every AI commit and runs AI-written tests only in the sandbox (S1); the guard, the agent's network (redirect hops, DNS rebinding), the worker's fence and the sandbox's limits (S2); a kernel filter for the sandbox and the browser, and a seccomp profile for the AI container (S2b); one RabbitMQ account per worker, and the Engine accepts a result only from the job's own worker (S3); bug fixes B1–B5: "not delivered" is never read as delivered, a bad answer no longer stalls a worker, a courier no longer stays "building" for ever, released migrations cannot change, and each worker has its own session-store account and key
+- [docs/safety.md](docs/safety.md) — fixes from the first review: the automatic update gates every AI commit and runs AI-written tests only in the sandbox (S1); the guard, the agent's network (redirect hops, DNS rebinding), the worker's fence and the sandbox's limits (S2); a kernel filter for the sandbox and the browser, and a seccomp profile for the AI container (S2b); one RabbitMQ account per worker, and the Engine accepts a result only from the job's own worker (S3); the AI opens pull requests instead of pushing to main, and this machine pulls only merged ones (S4); bug fixes B1–B5: "not delivered" is never read as delivered, a bad answer no longer stalls a worker, a courier no longer stays "building" once its pull request is closed, released migrations cannot change, and each worker has its own session-store account and key
 - [docs/system-test.md](docs/system-test.md) — the whole system tested live with Claude: working adapters, a person answering a code and a CAPTCHA, an adapter repaired and a new one built, pushed, pulled and deployed by themselves
 - [docs/manual-test.md](docs/manual-test.md) — testing the whole system by hand, step by step, on a separate stack (`infrastructure/test-stack/`)
 
@@ -23,7 +23,8 @@ Only the two test couriers: **dummy** (no network; its tracking number picks a b
 and **demosite** (the demo courier website in `courier-adapters/demo_site`, with one-time
 codes, CAPTCHAs, a redesigned page and a courier behind a login). Every other courier is
 added before it has an adapter, and the AI repair service writes the adapter, tests it,
-pushes it to GitHub, and the automatic update pulls and deploys it (docs/phase-12.md).
+opens a pull request for it; once a person merges it, the automatic update pulls and deploys
+it (docs/phase-12.md, docs/safety.md S4).
 The adapters written by hand earlier (DHL, Delhivery, Safexpress, ABT, Balaji Roadlines, The
 Professional Couriers) were removed on 2026-11-30; migration 0021 removes their rows.
 
@@ -54,7 +55,7 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | `courier-contracts/` | JSON Schemas, fixtures and RabbitMQ topology shared by Rust and Python |
 | `courier-adapters/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website |
 | `courier-human-interface/` | Small FastAPI site where a user answers one-time-code and CAPTCHA challenges (thin client of the Engine API) |
-| `courier-ai-repair/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, pushes it to GitHub (Phase 9) |
+| `courier-ai-repair/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, opens a pull request on GitHub (Phase 9, S4) |
 | `infrastructure/` | Docker Compose, PostgreSQL, RabbitMQ and Redis configuration |
 | `tests-e2e/` | End-to-end tests: real Engine and worker processes on a private database and queues |
 | `docs/` | Architecture, contracts and plans |

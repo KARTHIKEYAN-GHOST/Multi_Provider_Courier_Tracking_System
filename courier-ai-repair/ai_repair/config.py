@@ -53,16 +53,24 @@ class Settings(BaseSettings):
     #: Room for the answer. Models that think before answering use part of it for that.
     ai_repair_max_output_tokens: int = Field(default=32000, ge=1000, le=128000)
 
-    #: "owner/name" of the GitHub repository the service clones and pushes to.
+    #: "owner/name" of the GitHub repository the service clones, pushes its branches to and
+    #: opens pull requests in.
     ai_repair_github_repo: str = ""
     ai_repair_github_token: SecretStr = SecretStr("")
     #: Overrides the address built from the repository name (used by the tests: a local path).
     ai_repair_repo_url: str = ""
-    #: The branch the finished work is pushed to.
+    #: The branch the service clones and opens its pull requests against (S4). The work itself
+    #: is pushed only to a branch of its own, <AI_REPAIR_BRANCH_PREFIX><task>-<time>; a person
+    #: merges the pull request.
     ai_repair_push_branch: str = "main"
+    ai_repair_branch_prefix: str = Field(default="ai-repair/", pattern=r"^[a-z0-9][a-z0-9._-]{0,30}/$")
+    ai_repair_github_api_url: str = "https://api.github.com"
+    #: How often the service looks for its pull requests that were closed without merging.
+    ai_repair_review_check_s: float = Field(default=300.0, ge=30, le=86400)
     ai_repair_git_name: str = "courier-ai-repair"
     ai_repair_git_email: str = "courier-ai-repair@users.noreply.github.com"
-    #: true = do everything except the push (to look at what it would publish).
+    #: true = do everything except the push and the pull request (to look at what it would
+    #: publish).
     ai_repair_dry_run: bool = True
 
     #: How many actions the agent may take on one task, and how many requests it may make
@@ -116,6 +124,9 @@ class Settings(BaseSettings):
             key_name: key,
             "AI_REPAIR_GITHUB_REPO": self.ai_repair_github_repo or self.ai_repair_repo_url,
         }
-        if not self.ai_repair_repo_url and not self.ai_repair_dry_run:
+        if not self.ai_repair_dry_run:
+            # The pull request is opened through GitHub's API, also when the clone comes from
+            # another address.
+            needed["AI_REPAIR_GITHUB_REPO"] = self.ai_repair_github_repo
             needed["AI_REPAIR_GITHUB_TOKEN"] = self.ai_repair_github_token.get_secret_value()
         return [name for name, value in needed.items() if not value]

@@ -364,6 +364,61 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
     Ok(true)
 }
 
+/// A pull request of a published task was closed without being merged (S4): a person decided
+/// against the AI's work. The task becomes 'failed' with the reason, and a courier still being
+/// built from it stops waiting ('failed'; `admin retry-provider` starts again). Returns false
+/// when there is no such published task (told already, or never published).
+pub async fn not_merged(pool: &PgPool, id: Uuid, reason: &str) -> Result<bool, sqlx::Error> {
+    let reason = clip(reason, 2000);
+    let mut tx = pool.begin().await?;
+    let task: Option<(String, String, Option<String>)> = sqlx::query_as(
+        // finished_at = now(): the pause before another repair of this adapter
+        // (RETRY_AFTER_HOURS) counts from the person's decision, not from the publication.
+        "UPDATE repair_tasks SET status = 'failed', failure_reason = $2, finished_at = now(),
+                                 updated_at = now()
+          WHERE id = $1 AND status = 'published' RETURNING adapter_key, kind, commit_sha",
+    )
+    .bind(id)
+    .bind(&reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((adapter_key, kind, commit_sha)) = task else {
+        return Ok(false);
+    };
+    if kind == "new_provider" {
+        sqlx::query(
+            "UPDATE providers p SET status = 'failed', build_failure = $2, updated_at = now()
+              WHERE p.code = $1 AND p.status = 'building'
+                AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
+        )
+        .bind(&adapter_key)
+        .bind(clip(
+            &format!("{reason}. `admin retry-provider {adapter_key}` builds it again."),
+            2000,
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "worker",
+            actor_id: Some("ai-repair".into()),
+            action: "repair.not_merged",
+            allowed: false,
+            reason: Some("pull_request_closed"),
+            details: Some(
+                json!({ "task_id": id, "adapter_key": adapter_key, "commit_sha": commit_sha }),
+            ),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::warn!(repair_task_id = %id, adapter = %adapter_key, "the AI's pull request was closed without being merged");
+    Ok(true)
+}
+
 /// The agent reported that the courier refuses the login it was given for task `id`: that
 /// login (the one its `credential.agent_use` audit names) is marked refused, and a courier
 /// being built stops as 'failed' with `waiting_for_login` until a new login is stored

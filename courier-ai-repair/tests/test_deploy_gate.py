@@ -188,7 +188,11 @@ def test_a_merge_commit_by_the_ai_is_refused(repo: Path) -> None:
     assert any("merge commits" in reason for reason in reasons)
 
 
-def test_main_reports_refusals_with_status_1(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_reports_refusals_with_status_1(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The pull-request check has its own tests (test_pull_requests.py).
+    monkeypatch.setenv("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "false")
     start = git(repo, "rev-parse", "HEAD")
     (repo / "Makefile").write_text("all:\n")
     git(repo, "add", "-A")
