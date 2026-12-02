@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import signal
 import sys
 import time
@@ -13,7 +12,7 @@ import structlog
 
 from .config import Settings
 from .engine import EngineClient, EngineUnavailable, Task
-from .github import GitHub, GitHubError
+from .github import GitHub, GitHubError, Reviewed
 from .llm import build_model
 from .sandbox import Bubblewrap, SandboxUnavailable, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
@@ -76,25 +75,40 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     return True
 
 
-_TASK_IN_BRANCH = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-\d+$")
+def report_reviewed_pull_requests(engine: EngineClient, github: GitHub, base: str, branch_prefix: str) -> int:
+    """Tells the Engine what a person did with the pull request of each task it lists as
+    awaiting review: merged (bug fixes 2, item 4: held lookups start again once the fix is
+    deployed, and a new courier whose adapter is not deployed in time is marked failed), or
+    closed without merging (S4: the task failed, and a courier being built for it stops
+    waiting).
 
-
-def report_closed_pull_requests(engine: EngineClient, github: GitHub, prefix: str) -> int:
-    """Tells the Engine about the service's pull requests that a person closed: without merging
-    (S4: their tasks failed, and a courier being built for one stops waiting), or merged (bug
-    fixes 2, item 4: held lookups start again once the fix is deployed, and a new courier whose
-    adapter is not deployed in time is marked failed). Returns how many were new to the
-    Engine; telling it twice does nothing."""
+    GitHub is asked about each task's own commit (bug fixes 3b), not about the last pages of
+    closed pull requests, so a merge is never missed however many pull requests close
+    meanwhile; one closed without merging is found from the task's own branch, which GitHub
+    does not list by commit. Only a pull request from this repository's own branch counts,
+    and the Engine accepts a report only for the task's published commit. When GitHub itself
+    fails, the round ends at once rather than waiting out a timeout per task. Returns how many
+    were new to the Engine; telling it twice does nothing."""
     told = 0
-    for pull in github.closed_unmerged(prefix):
-        match = _TASK_IN_BRANCH.search(pull.head.removeprefix(prefix))
-        if match and engine.not_merged(match.group(1), pull.url):
-            log.info("pull_request_not_merged", task=match.group(1), pull_request=pull.url)
-            told += 1
-    for pull in github.closed_merged(prefix):
-        match = _TASK_IN_BRANCH.search(pull.head.removeprefix(prefix))
-        if match and engine.merged(match.group(1)):
-            log.info("pull_request_merged", task=match.group(1), pull_request=pull.url)
+    for task in engine.awaiting_review():
+        try:
+            reviewed = github.pull_request_of(task.commit_sha, base)
+            if reviewed is None:
+                closed = github.closed_from(f"{branch_prefix}{task.id}-", base, task.commit_sha)
+                reviewed = Reviewed(closed, "closed") if closed is not None else None
+        except GitHubError as error:
+            if error.about_github:
+                raise
+            log.warning("pull_request_not_checked", task=task.id, reason=str(error)[:300])
+            continue
+        if reviewed is None or reviewed.state == "open":
+            continue
+        if reviewed.state == "merged":
+            new = engine.merged(task.id, task.commit_sha)
+        else:
+            new = engine.not_merged(task.id, reviewed.pull.url, task.commit_sha)
+        if new:
+            log.info("pull_request_" + reviewed.state, task=task.id, pull_request=reviewed.pull.url)
             told += 1
     return told
 
@@ -176,9 +190,19 @@ def main() -> int:
             ):
                 reviews_checked = time.monotonic()
                 try:
-                    report_closed_pull_requests(engine, repairer.github(), settings.ai_repair_branch_prefix)
+                    report_reviewed_pull_requests(
+                        engine,
+                        repairer.github(),
+                        settings.ai_repair_push_branch,
+                        settings.ai_repair_branch_prefix,
+                    )
                 except (GitHubError, EngineUnavailable) as error:
                     log.warning("pull_requests_not_checked", reason=str(error)[:300])
+                except (ValueError, KeyError, TypeError) as error:
+                    # An answer of an unexpected shape: said by kind, and tried again next time.
+                    log.warning(
+                        "pull_requests_not_checked", reason=f"unexpected answer ({type(error).__name__})"
+                    )
             if once:
                 return 0
             if not worked:

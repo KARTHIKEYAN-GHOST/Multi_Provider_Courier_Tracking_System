@@ -416,9 +416,12 @@ class Repairer:
             raise TaskFailed(f"GitHub could not be asked about earlier work on this task: {error}") from None
         if pull is None:
             return None
+        if not pull.sha:
+            # Its commit is what the Engine checks every later report against (bug fixes 3b).
+            raise TaskFailed(f"GitHub did not say which commit the earlier pull request proposes: {pull.url}")
         log.info("earlier_pull_request_found", task=task.id, pull_request=pull.url)
         summary = f"Proposed by an earlier attempt at this task.\n\nPull request: {pull.url}"
-        return Published(pull.sha or "unknown", summary, [], pushed=True, pull_request=pull.url)
+        return Published(pull.sha, summary, [], pushed=True, pull_request=pull.url)
 
     def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""

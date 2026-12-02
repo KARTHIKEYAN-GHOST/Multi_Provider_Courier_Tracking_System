@@ -12,7 +12,7 @@ use courier_engine::{
         close_attempt::RetryPolicy,
         events::{Sender, handle_event},
         polling::poll_due,
-        repairs::{self, Finish, NewProvider, RequestError},
+        repairs::{self, Finish, NewProvider, Reported, RequestError},
         worker_tokens,
     },
     state::AppState,
@@ -213,7 +213,7 @@ async fn a_published_repair_is_not_reopened_by_workers_still_running_the_old_ver
         "only once"
     );
     // The pull request is merged and the fix deployed (bug fixes 2, item 3): lookups resume.
-    assert!(repairs::merged(&pool, task.id).await.unwrap());
+    assert!(repairs::merged(&pool, task.id, "0123abc").await.unwrap() == Reported::Recorded);
     deployed(&pool).await;
 
     drift(&pool, "DUMMY-B", "0.1.0", 4).await;
@@ -285,9 +285,62 @@ async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_
         .unwrap();
 
     let reason = "the pull request was closed without being merged: https://github.com/o/r/pull/9";
-    assert!(repairs::not_merged(&pool, task.id, reason).await.unwrap());
+    // Bug fixes 3b: someone opened and closed a pull request from a branch of the same name;
+    // it proposed another commit, so it cannot fail the AI's real proposal.
+    assert_eq!(
+        repairs::not_merged(&pool, task.id, "f00ba4", reason)
+            .await
+            .unwrap(),
+        Reported::WrongCommit
+    );
+    assert_eq!(
+        repairs::merged(&pool, task.id, "f00ba4").await.unwrap(),
+        Reported::WrongCommit
+    );
+    let (status, merged): (String, bool) =
+        sqlx::query_as("SELECT status, merged_at IS NOT NULL FROM repair_tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), merged),
+        ("published", false),
+        "nothing changed"
+    );
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE reason = 'commit_mismatch' AND outcome = 'denied'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refused, 2, "each refusal is audited");
     assert!(
-        !repairs::not_merged(&pool, task.id, reason).await.unwrap(),
+        repairs::awaiting_review(&pool).await.unwrap().is_empty(),
+        "a commit id GitHub cannot be asked about is not listed"
+    );
+    sqlx::query("UPDATE repair_tasks SET commit_sha = repeat('0123abcd', 5)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let waiting = repairs::awaiting_review(&pool).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].0, task.id);
+    sqlx::query("UPDATE repair_tasks SET commit_sha = '0123abc'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        repairs::not_merged(&pool, task.id, "0123abc", reason)
+            .await
+            .unwrap()
+            == Reported::Recorded
+    );
+    assert!(
+        repairs::not_merged(&pool, task.id, "0123abc", reason)
+            .await
+            .unwrap()
+            == Reported::Unknown,
         "only once"
     );
     let (status, failure): (String, String) =
@@ -580,10 +633,17 @@ async fn a_provider_under_repair_starts_no_lookup_until_the_repair_has_ended(poo
     sqlx::query(due).execute(&pool).await.unwrap();
     let stats = poll_due(&pool, 10).await.unwrap();
     assert_eq!((stats.started, stats.postponed), (0, 1), "in review");
-    assert!(repairs::merged(&pool, task.id).await.unwrap());
+    assert!(repairs::merged(&pool, task.id, "0123abc").await.unwrap() == Reported::Recorded);
     assert!(
-        !repairs::merged(&pool, task.id).await.unwrap(),
+        repairs::merged(&pool, task.id, "0123abc").await.unwrap() == Reported::Unknown,
         "reported once"
+    );
+    assert_eq!(
+        repairs::not_merged(&pool, task.id, "0123abc", "closed")
+            .await
+            .unwrap(),
+        Reported::Unknown,
+        "a merged task is never failed afterwards"
     );
     sqlx::query(due).execute(&pool).await.unwrap();
     let stats = poll_due(&pool, 10).await.unwrap();

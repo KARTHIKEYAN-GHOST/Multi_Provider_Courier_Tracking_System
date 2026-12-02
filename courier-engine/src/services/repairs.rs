@@ -413,23 +413,94 @@ pub async fn finish(
     Ok(true)
 }
 
+/// What became of a report about a published task's pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reported {
+    /// Recorded now.
+    Recorded,
+    /// No such published task (or it was told already): nothing to do.
+    Unknown,
+    /// The task's published commit is another one: the report is about some other pull
+    /// request and is refused (bug fixes 3b; a second line behind the service's own check).
+    WrongCommit,
+}
+
+/// Why a report about task `id` and `commit_sha` changed nothing: no such task, or one whose
+/// published commit is another (then the refusal is audited).
+async fn unrecorded(
+    conn: &mut PgConnection,
+    id: Uuid,
+    commit_sha: &str,
+    action: &'static str,
+) -> Result<Reported, sqlx::Error> {
+    let published: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT adapter_key, commit_sha FROM repair_tasks WHERE id = $1 AND status = 'published'",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((adapter_key, published_sha)) = published else {
+        return Ok(Reported::Unknown);
+    };
+    if published_sha.as_deref() == Some(commit_sha) {
+        return Ok(Reported::Unknown); // told already
+    }
+    audit(
+        conn,
+        Audit {
+            actor_type: "worker",
+            actor_id: Some("ai-repair".into()),
+            action,
+            allowed: false,
+            reason: Some("commit_mismatch"),
+            details: Some(json!({ "task_id": id, "adapter_key": adapter_key,
+                                  "published_commit": published_sha,
+                                  "reported_commit": clip(commit_sha, 64) })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tracing::warn!(repair_task_id = %id, adapter = %adapter_key,
+        "a report about a pull request whose commit is not the task's was refused");
+    Ok(Reported::WrongCommit)
+}
+
+/// The published tasks whose pull request is not merged yet, with the commit each proposed:
+/// the repair service asks GitHub about exactly these commits (bug fixes 3b), so a merge or a
+/// close is never missed, however many other pull requests close meanwhile.
+pub async fn awaiting_review(pool: &PgPool) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        // Newest first: a task GitHub never links to a pull request (its branch deleted, say)
+        // must not keep newer ones from being asked about. Only full commit ids can be asked.
+        "SELECT id, adapter_key, commit_sha FROM repair_tasks
+          WHERE status = 'published' AND merged_at IS NULL AND commit_sha ~ '^[0-9a-f]{40}$'
+          ORDER BY finished_at DESC, id LIMIT 200",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// A pull request of a published task was merged (bug fixes 2, items 3 and 4): the fix is on
 /// its way into service. Lookups held for a repair start again
 /// `providers::DEPLOY_GRACE_MINUTES` later; a courier still being built fails if its adapter
-/// is not deployed within `onboarding::DEPLOY_WAIT_HOURS`. Returns false when there is no such
-/// published task or it was reported merged already, so telling it again is harmless.
-pub async fn merged(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+/// is not deployed within `onboarding::DEPLOY_WAIT_HOURS`. The report names the commit the
+/// pull request proposed; only the task's own published commit counts (bug fixes 3b). Telling
+/// it again is harmless (`Reported::Unknown`).
+pub async fn merged(pool: &PgPool, id: Uuid, commit_sha: &str) -> Result<Reported, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let task: Option<(String, Option<String>)> = sqlx::query_as(
         "UPDATE repair_tasks SET merged_at = now(), updated_at = now()
-          WHERE id = $1 AND status = 'published' AND merged_at IS NULL
+          WHERE id = $1 AND status = 'published' AND merged_at IS NULL AND commit_sha = $2
          RETURNING adapter_key, commit_sha",
     )
     .bind(id)
+    .bind(commit_sha)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((adapter_key, commit_sha)) = task else {
-        return Ok(false);
+        let why = unrecorded(&mut tx, id, commit_sha, "repair.merged").await?;
+        tx.commit().await?;
+        return Ok(why);
     };
     audit(
         &mut tx,
@@ -447,14 +518,21 @@ pub async fn merged(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
     .await?;
     tx.commit().await?;
     tracing::info!(repair_task_id = %id, adapter = %adapter_key, "the AI's pull request was merged");
-    Ok(true)
+    Ok(Reported::Recorded)
 }
 
 /// A pull request of a published task was closed without being merged (S4): a person decided
 /// against the AI's work. The task becomes 'failed' with the reason, and a courier still being
-/// built from it stops waiting ('failed'; `admin retry-provider` starts again). Returns false
-/// when there is no such published task (told already, or never published).
-pub async fn not_merged(pool: &PgPool, id: Uuid, reason: &str) -> Result<bool, sqlx::Error> {
+/// built from it stops waiting ('failed'; `admin retry-provider` starts again). Only a report
+/// naming the task's own published commit counts, and never for a task reported merged (bug
+/// fixes 3b). This is a second line: the service itself takes only pull requests from the
+/// repository's own branches, so a stranger's pull request never reaches here.
+pub async fn not_merged(
+    pool: &PgPool,
+    id: Uuid,
+    commit_sha: &str,
+    reason: &str,
+) -> Result<Reported, sqlx::Error> {
     let reason = clip(reason, 2000);
     let mut tx = pool.begin().await?;
     let task: Option<(String, String, Option<String>)> = sqlx::query_as(
@@ -462,14 +540,18 @@ pub async fn not_merged(pool: &PgPool, id: Uuid, reason: &str) -> Result<bool, s
         // (RETRY_AFTER_HOURS) counts from the person's decision, not from the publication.
         "UPDATE repair_tasks SET status = 'failed', failure_reason = $2, finished_at = now(),
                                  updated_at = now()
-          WHERE id = $1 AND status = 'published' RETURNING adapter_key, kind, commit_sha",
+          WHERE id = $1 AND status = 'published' AND merged_at IS NULL AND commit_sha = $3
+         RETURNING adapter_key, kind, commit_sha",
     )
     .bind(id)
     .bind(&reason)
+    .bind(commit_sha)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((adapter_key, kind, commit_sha)) = task else {
-        return Ok(false);
+        let why = unrecorded(&mut tx, id, commit_sha, "repair.not_merged").await?;
+        tx.commit().await?;
+        return Ok(why);
     };
     if kind == "new_provider" {
         sqlx::query(
@@ -502,7 +584,7 @@ pub async fn not_merged(pool: &PgPool, id: Uuid, reason: &str) -> Result<bool, s
     .await?;
     tx.commit().await?;
     tracing::warn!(repair_task_id = %id, adapter = %adapter_key, "the AI's pull request was closed without being merged");
-    Ok(true)
+    Ok(Reported::Recorded)
 }
 
 /// The agent reported that the courier refuses the login it was given for task `id`: that

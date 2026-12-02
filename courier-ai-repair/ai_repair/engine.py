@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import structlog
+
+log = structlog.get_logger()
 
 
 class EngineUnavailable(Exception):
@@ -50,6 +53,13 @@ class Task:
     claim_token: str = field(default="", repr=False)
 
 
+@dataclass(frozen=True)
+class AwaitingReview:
+    id: str
+    adapter_key: str
+    commit_sha: str
+
+
 class EngineClient:
     def __init__(self, base_url: str, token: str, transport: httpx.BaseTransport | None = None) -> None:
         self._client = httpx.Client(
@@ -62,9 +72,14 @@ class EngineClient:
     def _post(
         self, path: str, body: dict[str, Any] | None = None, *, claim_token: str | None = None
     ) -> httpx.Response:
+        return self._request("POST", path, body, claim_token=claim_token)
+
+    def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, claim_token: str | None = None
+    ) -> httpx.Response:
         headers = {"X-Claim-Token": claim_token} if claim_token else None
         try:
-            response = self._client.post(path, json=body, headers=headers)
+            response = self._client.request(method, path, json=body, headers=headers)
         except httpx.HTTPError as error:
             # Only the kind of failure: the exception text can contain the address.
             raise EngineUnavailable(f"the Engine could not be reached ({type(error).__name__})") from None
@@ -135,28 +150,47 @@ class EngineClient:
             body["login_refused"] = True
         self._finish(task, body)
 
-    def merged(self, task_id: str) -> bool:
-        """A pull request of a published task was merged (bug fixes 2, items 3 and 4): the
-        Engine lets the held lookups start once the fix is deployed. False when the Engine has
-        no such unmerged published task (told already)."""
-        response = self._post(f"/internal/v1/repairs/{task_id}/merged")
-        if response.status_code not in (204, 404):
-            raise EngineUnavailable(
-                f"unexpected answer to a merged pull request (HTTP {response.status_code})"
-            )
-        return response.status_code == 204
+    def awaiting_review(self) -> list[AwaitingReview]:
+        """The published tasks whose pull request is not merged yet, with the commit each
+        proposed (bug fixes 3b)."""
+        response = self._request("GET", "/internal/v1/repairs/awaiting-review")
+        if response.status_code != 200:
+            raise EngineUnavailable(f"unexpected answer to a list of reviews (HTTP {response.status_code})")
+        items = response.json().get("items", [])
+        return [
+            AwaitingReview(str(item["id"]), str(item["adapter_key"]), str(item["commit_sha"]))
+            for item in items
+            if isinstance(item, dict) and item.get("id") and item.get("commit_sha")
+        ]
 
-    def not_merged(self, task_id: str, pull_request: str) -> bool:
-        """A pull request of a published task was closed without being merged (S4): the task
-        failed after all. False when the Engine has no such published task (told already)."""
+    def merged(self, task_id: str, commit_sha: str) -> bool:
+        """The pull request that proposed ``commit_sha`` for a published task was merged (bug
+        fixes 2, items 3 and 4): the Engine lets the held lookups start once the fix is
+        deployed. False when the Engine has no such unmerged published task (told already) or
+        refuses the commit as not the task's (bug fixes 3b)."""
+        response = self._post(f"/internal/v1/repairs/{task_id}/merged", {"commit_sha": commit_sha})
+        return self._reported(response, "a merged pull request")
+
+    def not_merged(self, task_id: str, pull_request: str, commit_sha: str) -> bool:
+        """The pull request that proposed ``commit_sha`` for a published task was closed
+        without being merged (S4): the task failed after all. False when the Engine has no
+        such published task (told already) or refuses the commit as not the task's."""
         response = self._post(
             f"/internal/v1/repairs/{task_id}/not-merged",
-            {"reason": f"the pull request was closed without being merged: {pull_request}"[:2000]},
+            {
+                "reason": f"the pull request was closed without being merged: {pull_request}"[:2000],
+                "commit_sha": commit_sha,
+            },
         )
+        return self._reported(response, "a closed pull request")
+
+    @staticmethod
+    def _reported(response: httpx.Response, what: str) -> bool:
+        if response.status_code == 409:
+            log.warning("pull_request_report_refused", what=what, reason="not the task's commit")
+            return False
         if response.status_code not in (204, 404):
-            raise EngineUnavailable(
-                f"unexpected answer to a closed pull request (HTTP {response.status_code})"
-            )
+            raise EngineUnavailable(f"unexpected answer to {what} (HTTP {response.status_code})")
         return response.status_code == 204
 
     def _finish(self, task: Task, body: dict[str, Any]) -> None:

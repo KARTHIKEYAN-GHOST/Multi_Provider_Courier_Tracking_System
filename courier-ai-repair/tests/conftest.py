@@ -99,7 +99,8 @@ class PullRequests:
             number = len(self.opened)
             url = f"https://github.com/owner/courier/pull/{number}"
             self.listed.append(
-                {"number": number, "html_url": url, "head": {"ref": body["head"], "sha": "f" * 40},
+                {"number": number, "html_url": url,
+                 "head": {"ref": body["head"], "sha": "f" * 40, "repo": {"full_name": "owner/courier"}},
                  "state": "open", "merged_at": None}
             )  # fmt: skip
             return httpx.Response(

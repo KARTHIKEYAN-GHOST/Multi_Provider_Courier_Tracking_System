@@ -855,3 +855,50 @@ history (none of whose rows reads like a scan) would still be taken as the histo
 spanning several rows, an empty cell) are dropped without an error, as before. A block page
 whose menu and footer make it long, with its message in a plain paragraph, is schema drift
 (a repair that finds nothing to fix) rather than "blocked": the safe side.
+
+## Bug fixes 3b: which pull request is the AI's
+
+1. **A stranger's pull request could pass for the AI's.** The service found its pull requests
+   by branch name (`ai-repair/<task>-…`) only, and GitHub lists pull requests from forks too.
+   Anyone who can see the repository could open a pull request from their own copy with such
+   a branch name and close it, so that the Engine failed the AI's real repair or new courier;
+   or leave it open, so that a task claimed again reported it as the AI's proposal. Now:
+   - **AI service** (`github.py: GitHub._ours`): a pull request counts only when its branch is
+     in this repository (`head.repo.full_name`); one from a fork, or from a fork that was
+     deleted, never does.
+   - **Engine** (`repairs::merged`, `repairs::not_merged`): a report must name the commit the
+     pull request proposed, and only the task's own published commit counts. Any other is
+     refused (409 `commit_mismatch`) and audited, and changes nothing; a task reported
+     merged is never failed afterwards. This is a second line: the service sends only what
+     its own check found, so a mistake there cannot fail or release a task either.
+2. **A merge could be missed.** Merges were found in the last two pages of closed pull
+   requests; with the service down while many pull requests closed, a merge fell off the
+   list and that courier's lookups stayed held for ever. Now the Engine lists the tasks
+   awaiting review (`GET /internal/v1/repairs/awaiting-review`, repair token), and the
+   service asks GitHub about each task's own commit (`GitHub.pull_request_of`:
+   `GET /commits/{sha}/pulls`, this repository's pull requests into the branch only). A
+   merged one is reported merged, an open one waits. GitHub does not list a pull request
+   closed without merging by a commit that is not on the default branch, so that one is
+   found from the task's own branch (`GitHub.closed_from`: the repository's branches named
+   `ai-repair/<task>-…`, then the pull requests from each; it must hold the task's commit, so
+   an earlier attempt's closed pull request does not count). The list is newest first and
+   holds only full commit ids; when GitHub itself fails (unreachable, 5xx, token refused),
+   the round ends at the first task instead of waiting out a timeout for each.
+3. **`AUTO_UPDATE_AI_LOGIN` is trimmed once** (`deploy_gate._github_for`, and again where it
+   is compared): a stray space from the environment could pass the check and then match no
+   merge, so a merge by the AI's own account would have counted.
+
+Tested (each fails without its fix): `tests/test_pull_requests.py` (a fork's closed and
+merged pull requests with the AI's branch name and commit; a fork's open one when a task is
+claimed again; a pull request into another branch; the reports carry the commit; the trimmed
+login), `tests/repairs.rs` and `tests/onboarding.rs` (a report with another commit is refused
+with 409 and audited and changes nothing; the list of tasks awaiting review, behind the
+repair token).
+
+Limits: a task is reported only once GitHub links its commit to a pull request of this
+repository. If a person deletes the AI's branch after closing its pull request unmerged, the
+close is not found and the courier's lookups stay held (no limit while in review, the
+owner's choice) until the branch is pushed again; there is no admin command to fail such a
+task yet (an open item). A person who builds their own pull request on top of the AI's branch inside the
+repository is trusted like the AI's own (only people with write access can push branches
+there).

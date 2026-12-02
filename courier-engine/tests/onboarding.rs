@@ -902,7 +902,7 @@ async fn a_new_adapter_is_tried_with_the_numbers_users_wait_for(pool: PgPool) {
 /// Marks the courier's open build task published, `hours` ago.
 async fn publish_open_task(pool: &PgPool, code: &str, hours: i32) {
     sqlx::query(
-        "UPDATE repair_tasks SET status = 'published', commit_sha = 'abcdef1234567890',
+        "UPDATE repair_tasks SET status = 'published', commit_sha = 'abcdef1234567890abcdef1234567890abcdef12',
                 finished_at = now() - make_interval(hours => $2)
           WHERE adapter_key = $1 AND status IN ('pending', 'running')",
     )
@@ -936,7 +936,25 @@ async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is
     config.engine_repair_token = Some(REPAIR_TOKEN.into());
     let internal = api::internal::router(AppState::new(pool.clone(), config));
     let path = format!("/internal/v1/repairs/{task}/not-merged");
-    let body = json!({ "reason": "the pull request was closed without being merged: https://github.com/o/r/pull/7" });
+    // Bug fixes 3b: the commit the pull request proposed must be the task's own.
+    let stranger = json!({ "reason": "closed", "commit_sha": "f00ba4" });
+    let refused = call(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(stranger),
+    )
+    .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "commit_mismatch");
+    assert_eq!(
+        status(&pool, "lostcourier").await,
+        "building",
+        "not failed by a stranger"
+    );
+    let body = json!({ "reason": "the pull request was closed without being merged: https://github.com/o/r/pull/7",
+                       "commit_sha": "abcdef1234567890abcdef1234567890abcdef12" });
     let unsigned = call(&internal, Method::POST, &path, None, Some(body.clone())).await;
     assert_eq!(unsigned.status, 401, "only the repair service may say so");
     let reply = call(
@@ -977,7 +995,7 @@ async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is
         "adapter_build_failed"
     );
     let audited: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'repair.not_merged'")
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'repair.not_merged' AND reason = 'pull_request_closed'")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -1006,24 +1024,86 @@ async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_i
     config.engine_repair_token = Some(REPAIR_TOKEN.into());
     let internal = api::internal::router(AppState::new(pool.clone(), config));
     let path = format!("/internal/v1/repairs/{task}/merged");
+    let ours = json!({ "commit_sha": "abcdef1234567890abcdef1234567890abcdef12" });
+    let awaiting = call(
+        &internal,
+        Method::GET,
+        "/internal/v1/repairs/awaiting-review",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(awaiting.status, 401, "only the repair service may ask");
+    let awaiting = call(
+        &internal,
+        Method::GET,
+        "/internal/v1/repairs/awaiting-review",
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(awaiting.status, 200);
+    assert_eq!(awaiting.body["items"][0]["id"], task.to_string());
     assert_eq!(
-        call(&internal, Method::POST, &path, None, None)
+        awaiting.body["items"][0]["commit_sha"],
+        "abcdef1234567890abcdef1234567890abcdef12"
+    );
+    assert_eq!(
+        call(&internal, Method::POST, &path, None, Some(ours.clone()))
             .await
             .status,
         401
     );
     assert_eq!(
-        call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None)
-            .await
-            .status,
+        call(
+            &internal,
+            Method::POST,
+            &path,
+            Some(REPAIR_TOKEN),
+            Some(json!({ "commit_sha": "f00ba4" }))
+        )
+        .await
+        .status,
+        409,
+        "another commit's pull request"
+    );
+    assert_eq!(
+        call(
+            &internal,
+            Method::POST,
+            &path,
+            Some(REPAIR_TOKEN),
+            Some(ours.clone())
+        )
+        .await
+        .status,
         204
     );
     assert_eq!(
-        call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None)
-            .await
-            .status,
+        call(
+            &internal,
+            Method::POST,
+            &path,
+            Some(REPAIR_TOKEN),
+            Some(ours)
+        )
+        .await
+        .status,
         404,
         "reported once"
+    );
+    let after = call(
+        &internal,
+        Method::GET,
+        "/internal/v1/repairs/awaiting-review",
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after.body["items"],
+        json!([]),
+        "merged: no longer awaiting review"
     );
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(

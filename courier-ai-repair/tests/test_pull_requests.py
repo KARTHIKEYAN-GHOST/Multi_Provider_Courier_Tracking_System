@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from ai_repair import deploy_gate
-from ai_repair.__main__ import report_closed_pull_requests
-from ai_repair.engine import EngineClient
+from ai_repair.__main__ import report_reviewed_pull_requests
+from ai_repair.engine import AwaitingReview, EngineClient
 from ai_repair.github import GitHub, GitHubError, repo_of
 
 from .conftest import git
@@ -65,80 +65,204 @@ def test_an_unreachable_github_is_an_error_without_the_address() -> None:
         GitHub("owner/courier", TOKEN, transport=httpx.MockTransport(cut)).closed_unmerged("ai-repair/")
 
 
-def closed(head: str, number: int, merged: bool) -> dict[str, object]:
-    return {"number": number, "html_url": f"https://github.com/owner/courier/pull/{number}",
-            "head": {"ref": head}, "merged_at": "2026-12-02T10:00:00Z" if merged else None}  # fmt: skip
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+
+
+def pull(
+    head: str, number: int, *, merged: bool = False, state: str = "closed", repo: str | None = "owner/courier"
+) -> dict[str, object]:
+    return {"number": number, "html_url": f"https://github.com/{repo or 'gone'}/pull/{number}",
+            "head": {"ref": head, "sha": SHA, "repo": {"full_name": repo} if repo else None},
+            "base": {"ref": "main"}, "state": state,
+            "merged_at": "2026-12-02T10:00:00Z" if merged else None}  # fmt: skip
 
 
 def test_only_the_services_own_pull_requests_closed_without_merging_are_listed() -> None:
     pulls = [
-        closed(f"ai-repair/{TASK}-1764660000", 7, merged=False),
-        closed("ai-repair/merged-one-1", 8, merged=True),
-        closed("someone/feature", 9, merged=False),
+        pull(f"ai-repair/{TASK}-1764660000", 7),
+        pull("ai-repair/merged-one-1", 8, merged=True),
+        pull("someone/feature", 9),
+        # Bug fixes 3b: the AI's branch name, but from someone else's copy, or a deleted one.
+        pull(f"ai-repair/{TASK}-1764660001", 10, repo="stranger/courier"),
+        pull(f"ai-repair/{TASK}-1764660002", 11, repo=None),
     ]
     github = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=pulls)))
     assert [p.number for p in github.closed_unmerged("ai-repair/")] == [7]
 
 
-# ------------------------------------------------------------------- closed pull requests
+def test_an_open_pull_request_from_someone_elses_copy_is_never_the_ais() -> None:
+    # Bug fixes 3b: a task claimed again looks for its own earlier pull request; a stranger's
+    # with the same branch name must not be reported as the AI's proposal for review.
+    pulls = [pull(f"ai-repair/{TASK}-1764660009", 12, state="open", repo="stranger/courier")]
+    github = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=pulls)))
+    assert github.open_from(f"ai-repair/{TASK}-") is None
+
+
+# ---------------------------------------------------------------- pull requests reviewed
 
 
 class Engine:
-    def __init__(self) -> None:
-        self.told: list[tuple[str, str]] = []
+    def __init__(self, *tasks: AwaitingReview) -> None:
+        self.tasks = list(tasks)
+        self.told: list[tuple[str, str, str]] = []
 
-    def not_merged(self, task_id: str, pull_request: str) -> bool:
-        first = (task_id, pull_request) not in self.told
-        self.told.append((task_id, pull_request))
+    def awaiting_review(self) -> list[AwaitingReview]:
+        return list(self.tasks)
+
+    def not_merged(self, task_id: str, pull_request: str, commit_sha: str) -> bool:
+        return self._tell((task_id, pull_request, commit_sha))
+
+    def merged(self, task_id: str, commit_sha: str) -> bool:
+        return self._tell((task_id, "merged", commit_sha))
+
+    def _tell(self, told: tuple[str, str, str]) -> bool:
+        first = told not in self.told
+        self.told.append(told)
         return first
 
-    def merged(self, task_id: str) -> bool:
-        first = (task_id, "merged") not in self.told
-        self.told.append((task_id, "merged"))
-        return first
+
+def github_answering(
+    by_commit: dict[str, list[dict[str, object]]],
+    asked: list[str] | None = None,
+    *,
+    branches: dict[str, list[dict[str, object]]] | None = None,
+    pr_commits: dict[int, list[str]] | None = None,
+    down: bool = False,
+) -> GitHub:
+    """GitHub as the review check meets it: pull requests by commit (merged and open only, as
+    GitHub lists them for a commit not on the default branch), the repository's own branches,
+    and the pull requests from a branch."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if asked is not None:
+            asked.append(path)
+        if down:
+            return httpx.Response(502, json={"message": "Bad Gateway"})
+        if "/commits/" in path:
+            listed = by_commit.get(path.split("/commits/")[1].split("/")[0], [])
+            return httpx.Response(200, json=[p for p in listed if p["state"] == "open" or p["merged_at"]])
+        if "/git/matching-refs/heads/" in path:
+            prefix = path.split("/git/matching-refs/heads/")[1]
+            refs = [{"ref": f"refs/heads/{b}"} for b in (branches or {}) if b.startswith(prefix)]
+            return httpx.Response(200, json=refs)
+        if path.endswith("/commits") and "/pulls/" in path:
+            number = int(path.split("/pulls/")[1].split("/")[0])
+            return httpx.Response(200, json=[{"sha": c} for c in (pr_commits or {}).get(number, [])])
+        if path.endswith("/pulls"):
+            branch = request.url.params["head"].split(":", 1)[1]
+            return httpx.Response(200, json=(branches or {}).get(branch, []))
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    return GitHub("owner/courier", transport=httpx.MockTransport(answer))
 
 
-def test_the_engine_is_told_about_each_closed_pull_request_of_a_task() -> None:
-    pulls = [
-        closed(f"ai-repair/{TASK}-1764660000", 7, merged=False),
-        closed("ai-repair/selfcheck-1764660000", 8, merged=False),  # the self-check's: no task
-        closed("ai-repair/not-a-task-1", 9, merged=False),
+def test_the_engine_is_told_what_a_person_did_with_each_tasks_pull_request() -> None:
+    merged_task, closed_task, open_task = TASK, TASK[:-4] + "0001", TASK[:-4] + "0002"
+    engine = Engine(
+        AwaitingReview(merged_task, "demosite", SHA),
+        AwaitingReview(closed_task, "demopost", OTHER_SHA),
+        AwaitingReview(open_task, "democargo", "c" * 40),
+    )
+    by_commit = {
+        SHA: [pull("ai-repair/x-1", 7, merged=True)],
+        OTHER_SHA: [pull("ai-repair/y-1", 8)],
+        "c" * 40: [pull("ai-repair/z-1", 9, state="open")],
+    }
+    asked: list[str] = []
+    # GitHub does not list a pull request closed without merging by its commit: it is found
+    # from the task's own branch (bug fixes 3b).
+    branch = f"ai-repair/{closed_task}-1764660000"
+    rejected = pull(branch, 8)
+    rejected["head"] = {"ref": branch, "sha": OTHER_SHA, "repo": {"full_name": "owner/courier"}}
+    github = github_answering(by_commit, asked, branches={branch: [rejected]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 2  # type: ignore[arg-type]
+    assert engine.told == [
+        (merged_task, "merged", SHA),
+        (closed_task, "https://github.com/owner/courier/pull/8", OTHER_SHA),
     ]
-    github = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=pulls)))
-    engine = Engine()
-    assert report_closed_pull_requests(engine, github, "ai-repair/") == 1  # type: ignore[arg-type]
-    assert engine.told == [(TASK, "https://github.com/owner/courier/pull/7")]
-    assert report_closed_pull_requests(engine, github, "ai-repair/") == 0, "told twice: nothing new"  # type: ignore[arg-type]
+    commits = [p.split("/commits/")[1].split("/")[0] for p in asked if "/commits/" in p]
+    assert commits == [SHA, OTHER_SHA, "c" * 40], "each task's own commit, not a list of closed pull requests"
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0, "told twice: nothing new"  # type: ignore[arg-type]
 
 
-def test_the_engine_is_told_about_each_merged_pull_request_of_a_task() -> None:
-    # Bug fixes 2, item 4: held lookups start once the fix is deployed; a new courier whose
-    # adapter is not deployed in time is marked failed.
-    pulls = [
-        closed(f"ai-repair/{TASK}-1764660000", 7, merged=True),
-        closed("ai-repair/merged-one-1", 8, merged=True),
-    ]
-    github = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=pulls)))
-    engine = Engine()
-    assert report_closed_pull_requests(engine, github, "ai-repair/") == 1  # type: ignore[arg-type]
-    assert engine.told == [(TASK, "merged")]
-    assert report_closed_pull_requests(engine, github, "ai-repair/") == 0  # type: ignore[arg-type]
+def test_a_stranger_closing_a_pull_request_with_the_ais_branch_name_changes_nothing() -> None:
+    # Bug fixes 3b: someone copies the repository with the AI's commit, opens a pull request
+    # from a branch named like the AI's, and closes or merges it into their own copy. Only
+    # the repository's own pull request counts; GitHub lists only the stranger's here.
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA))
+    closed_by_stranger = pull(f"ai-repair/{TASK}-1764660000", 13, repo="stranger/courier")
+    merged_by_stranger = pull(f"ai-repair/{TASK}-1764660001", 14, merged=True, repo="stranger/courier")
+    github = github_answering({SHA: [closed_by_stranger, merged_by_stranger]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+    assert engine.told == []
 
 
-def test_the_engine_client_reports_a_merge() -> None:
+def test_a_strangers_closed_pull_request_from_a_branch_of_that_name_is_not_found() -> None:
+    # The branches are the repository's own; a pull request GitHub returns for one that
+    # comes from a fork anyway is not taken.
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA))
+    branch = f"ai-repair/{TASK}-1764660000"
+    github = github_answering({}, branches={branch: [pull(branch, 13, repo="stranger/courier")]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+    assert engine.told == []
+
+
+def test_an_earlier_attempts_closed_pull_request_does_not_fail_the_current_task() -> None:
+    # Its branch has the task's name, but it proposed other work: not this commit.
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA))
+    branch = f"ai-repair/{TASK}-1764600000"
+    earlier = pull(branch, 5)
+    earlier["head"] = {"ref": branch, "sha": OTHER_SHA, "repo": {"full_name": "owner/courier"}}
+    github = github_answering({}, branches={branch: [earlier]}, pr_commits={5: [OTHER_SHA]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+    # The same pull request with the task's commit among its commits (a person added one) counts.
+    github = github_answering({}, branches={branch: [earlier]}, pr_commits={5: [SHA, OTHER_SHA]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 1  # type: ignore[arg-type]
+
+
+def test_when_github_fails_the_round_ends_at_the_first_task() -> None:
+    engine = Engine(*(AwaitingReview(TASK[:-4] + f"{n:04d}", "demosite", SHA) for n in range(50)))
+    asked: list[str] = []
+    with pytest.raises(GitHubError):
+        report_reviewed_pull_requests(engine, github_answering({}, asked, down=True), "main", "ai-repair/")  # type: ignore[arg-type]
+    assert len(asked) == 1, "not one timeout per task"
+
+
+def test_a_task_whose_commit_cannot_be_asked_about_does_not_stop_the_others() -> None:
+    engine = Engine(
+        AwaitingReview(TASK[:-4] + "0001", "demopost", "unknown"), AwaitingReview(TASK, "demosite", SHA)
+    )
+    github = github_answering({SHA: [pull("ai-repair/x-1", 7, merged=True)]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 1  # type: ignore[arg-type]
+    assert engine.told == [(TASK, "merged", SHA)]
+
+
+def test_a_pull_request_into_another_branch_does_not_count() -> None:
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA))
+    into_other = pull("ai-repair/x-1", 7, merged=True)
+    into_other["base"] = {"ref": "experiments"}
+    github = github_answering({SHA: [into_other]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+
+
+def test_the_engine_client_reports_a_merge_with_its_commit() -> None:
     sent: list[httpx.Request] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
-        return httpx.Response(204 if len(sent) == 1 else 404)
+        return httpx.Response({1: 204, 2: 404}.get(len(sent), 409))
 
     engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
-    assert engine.merged(TASK)
-    assert not engine.merged(TASK), "told already"
+    assert engine.merged(TASK, SHA)
+    assert not engine.merged(TASK, SHA), "told already"
+    assert not engine.merged(TASK, OTHER_SHA), "refused: not the task's commit"
     assert sent[0].url.path == f"/internal/v1/repairs/{TASK}/merged"
+    assert json.loads(sent[0].content) == {"commit_sha": SHA}
 
 
-def test_the_engine_client_says_which_pull_request_was_closed() -> None:
+def test_the_engine_client_says_which_pull_request_was_closed_and_its_commit() -> None:
     sent: list[httpx.Request] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
@@ -146,12 +270,24 @@ def test_the_engine_client_says_which_pull_request_was_closed() -> None:
         return httpx.Response(204 if len(sent) == 1 else 404)
 
     engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
-    assert engine.not_merged(TASK, "https://github.com/owner/courier/pull/7")
-    assert not engine.not_merged(TASK, "https://github.com/owner/courier/pull/7")
+    assert engine.not_merged(TASK, "https://github.com/owner/courier/pull/7", SHA)
+    assert not engine.not_merged(TASK, "https://github.com/owner/courier/pull/7", SHA)
     assert sent[0].url.path == f"/internal/v1/repairs/{TASK}/not-merged"
     assert json.loads(sent[0].content) == {
-        "reason": "the pull request was closed without being merged: https://github.com/owner/courier/pull/7"
+        "reason": "the pull request was closed without being merged: https://github.com/owner/courier/pull/7",
+        "commit_sha": SHA,
     }
+
+
+def test_the_engine_client_lists_the_tasks_awaiting_review() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ("GET", "/internal/v1/repairs/awaiting-review")
+        return httpx.Response(
+            200, json={"items": [{"id": TASK, "adapter_key": "demosite", "commit_sha": SHA}]}
+        )
+
+    engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
+    assert engine.awaiting_review() == [AwaitingReview(TASK, "demosite", SHA)]
 
 
 # ----------------------------------------------------------------------- the update's gate
@@ -214,6 +350,18 @@ def test_commits_merged_by_a_person_pass_and_anything_else_is_named(source: Path
     assert deploy_gate.not_merged(source, start, reviewed, merges.github(), "main", "courier-ai-bot") == []
     # Without the AI's account named, a merge counts whoever made it.
     assert len(deploy_gate.not_merged(source, start, "HEAD", merges.github(), "main")) == 2
+    # Bug fixes 3b: a stray space in the setting must not let the AI's own merge through.
+    assert (
+        len(deploy_gate.not_merged(source, start, "HEAD", merges.github(), "main", " courier-ai-bot ")) == 3
+    )
+
+
+def test_the_ai_login_from_the_environment_is_trimmed(source: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTO_UPDATE_AI_LOGIN", " courier-ai-bot\t")
+    monkeypatch.setenv("AUTO_UPDATE_GITHUB_REPO", "owner/courier")
+    found = deploy_gate._github_for(source)
+    assert found is not None
+    assert found[2] == "courier-ai-bot"
 
 
 def use(monkeypatch: pytest.MonkeyPatch, merges: Merges, ai_login: str = "courier-ai-bot") -> None:

@@ -39,6 +39,10 @@ pub fn router(state: AppState) -> Router {
             post(repair_not_merged),
         )
         .route("/internal/v1/repairs/{id}/merged", post(repair_merged))
+        .route(
+            "/internal/v1/repairs/awaiting-review",
+            axum::routing::get(repairs_awaiting_review),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_repair_token,
@@ -277,6 +281,40 @@ async fn finish_repair(
 #[serde(deny_unknown_fields)]
 struct NotMerged {
     reason: String,
+    /// The commit the closed pull request proposed (bug fixes 3b).
+    commit_sha: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Merged {
+    /// The commit the merged pull request proposed (bug fixes 3b).
+    commit_sha: String,
+}
+
+fn reported(outcome: repairs::Reported, missing: &'static str) -> Result<Response, ApiError> {
+    match outcome {
+        repairs::Reported::Recorded => Ok(StatusCode::NO_CONTENT.into_response()),
+        repairs::Reported::Unknown => Err(ApiError::NotFound(missing)),
+        repairs::Reported::WrongCommit => Err(ApiError::Conflict {
+            code: "commit_mismatch",
+            message: "the pull request did not propose this task's published commit",
+        }),
+    }
+}
+
+/// GET /internal/v1/repairs/awaiting-review
+/// The published tasks whose pull request is not merged yet, each with its commit (bug fixes
+/// 3b): the repair service asks GitHub about exactly these.
+async fn repairs_awaiting_review(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let items: Vec<_> = repairs::awaiting_review(&state.pool)
+        .await?
+        .into_iter()
+        .map(|(id, adapter_key, commit_sha)| {
+            json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })).into_response())
 }
 
 /// POST /internal/v1/repairs/{id}/not-merged
@@ -287,11 +325,8 @@ async fn repair_not_merged(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
     ApiJson(body): ApiJson<NotMerged>,
 ) -> Result<Response, ApiError> {
-    if repairs::not_merged(&state.pool, id, &body.reason).await? {
-        Ok(StatusCode::NO_CONTENT.into_response())
-    } else {
-        Err(ApiError::NotFound("published repair task"))
-    }
+    let outcome = repairs::not_merged(&state.pool, id, &body.commit_sha, &body.reason).await?;
+    reported(outcome, "published repair task")
 }
 
 /// POST /internal/v1/repairs/{id}/merged
@@ -301,10 +336,8 @@ async fn repair_not_merged(
 async fn repair_merged(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
+    ApiJson(body): ApiJson<Merged>,
 ) -> Result<Response, ApiError> {
-    if repairs::merged(&state.pool, id).await? {
-        Ok(StatusCode::NO_CONTENT.into_response())
-    } else {
-        Err(ApiError::NotFound("unmerged published repair task"))
-    }
+    let outcome = repairs::merged(&state.pool, id, &body.commit_sha).await?;
+    reported(outcome, "unmerged published repair task")
 }

@@ -293,7 +293,7 @@ def not_merged(repo: Path, start: str, end: str, github: GitHub, base: str, ai_l
         merged = github.merged_pull_request(commit, base)
         if merged is None:
             refusals.append(f"{_subject(repo, commit)}: not part of a pull request merged into {base}")
-        elif ai_login and merged.merged_by.lower() == ai_login.lower():
+        elif ai_login.strip() and merged.merged_by.lower() == ai_login.strip().lower():
             refusals.append(
                 f"{_subject(repo, commit)}: pull request #{merged.number} was merged by the AI "
                 f"service's own account ({merged.merged_by}), not by a person"
@@ -313,7 +313,13 @@ def _github_for(repo: Path) -> tuple[GitHub, str, str] | None:
         settings.get("AUTO_UPDATE_GITHUB_TOKEN", ""),
         api_url=settings.get("AUTO_UPDATE_GITHUB_API_URL", "https://api.github.com"),
     )
-    return github, settings.get("AUTO_UPDATE_BRANCH", "main"), settings.get("AUTO_UPDATE_AI_LOGIN", "")
+    # Trimmed once, here: the value that is checked is the value that is compared (a login
+    # with a stray space from the environment would pass the check and match no merge).
+    return (
+        github,
+        settings.get("AUTO_UPDATE_BRANCH", "main"),
+        settings.get("AUTO_UPDATE_AI_LOGIN", "").strip(),
+    )
 
 
 # --------------------------------------------------------------------------------- the check
