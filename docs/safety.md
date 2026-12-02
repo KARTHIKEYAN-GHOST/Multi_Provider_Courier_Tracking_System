@@ -40,10 +40,16 @@ as long as the checks passed.
    If a commit is refused, **nothing is pulled**; what is running stays as it was. The update
    prints the reasons and then waits without asking again. A person looks at the commits and
    then either:
-   - takes them as they are: `infrastructure/auto-update.sh --approve` (the checks below still
+   - takes them as they are: `infrastructure/auto-update.sh --approve COMMIT`, with the commit
+     the refusal printed (the checks below still
      run), or
-   - reverts the commit on GitHub and then runs `--approve`, which takes the commit and its
-     revert together.
+   - reverts the commit on GitHub, lets the update look again (`--once`, or the next round:
+     it refuses the range again, shows the commit with its revert and prints a new commit to
+     name), then runs `--approve` with that commit, which takes them together.
+
+   `--approve` takes exactly what was refused and shown (bug fixes 4a): it approves nothing if
+   the commit named is not the one the last refusal printed, or if GitHub or this checkout has
+   moved since; the next look shows it all again.
 
 2. **The checks** (`make check-update`, now the default `AUTO_UPDATE_CHECK`). Every test
    must run: **a skipped test counts as a failure**, so a deployment is never checked by less
@@ -658,7 +664,7 @@ What changed:
   `auto-update.sh` before the existing gate). Every new commit on `main`, whoever made it,
   must belong to a pull request merged into `main`, and not merged by the AI service's own
   account (`AUTO_UPDATE_AI_LOGIN`). A commit pushed straight to `main` is not pulled; a
-  person looks and runs `auto-update.sh --approve`. If GitHub cannot be asked, the update
+  person looks and runs `auto-update.sh --approve COMMIT`. If GitHub cannot be asked, the update
   tries again later instead of refusing. The deploy gate and the sandboxed checks still run
   after it.
 - `make check-ai-push` now pushes a test branch and opens a pull request, then closes it and
@@ -942,3 +948,67 @@ does not wait for a locked shipment).
 Limits (found in review, not changed here): a courier's build round can show the last
 failure of an earlier round as its reason, and `admin retry-provider` while an earlier
 round's pull request is still open lets two pull requests for the same courier be open.
+
+## Bug fixes 4a: the deploy chain
+
+1. **`--approve` took whatever GitHub had when it ran**, not what the person had looked at: a
+   commit that arrived in between was pulled without being checked. Now it is
+   `--approve COMMIT`, with the commit the refusal printed. The refusal records where this
+   checkout was and what GitHub had; nothing is approved if the commit is not the one the
+   last refusal printed (the loop may have refused a newer range meanwhile, shown only in its
+   own terminal), or if GitHub or this checkout has moved since, or GitHub cannot be reached. The next look then checks and
+   shows the whole range again, so a person's revert is taken together with what it reverts,
+   never the bad commit alone.
+2. **A squash-merged AI pull request could pass as a person's.** The gate knew the AI's commits
+   by its address or its `Repair-Task:` line; a squash merge under the owner's account
+   (`same-as-owner`) with a rewritten message keeps neither. Now a commit whose merged pull
+   request came from one of the AI's branches (`AI_REPAIR_BRANCH_PREFIX`, `ai-repair/` by
+   default) is checked as the AI's whatever name is on it (`deploy_gate.reviewed`). A merge
+   commit of such a pull request is not: the AI's own commits in it are checked one by one.
+   A person's fix-up commit inside an AI pull request that is squashed is checked with it:
+   if it reaches beyond the adapter, it is refused and waits for `--approve`.
+3. **Local changes were deployed unchecked.** The checks look at the commit; the images are
+   built from the folder. Now nothing is pulled or deployed while a file that goes into the
+   images (the components' folders, `infrastructure/`, the `Makefile`, `.dockerignore`) has
+   local changes or untracked files; files elsewhere (notes at the top level) do not count.
+4. **The gate ran code from commits nobody had reviewed** (older than 4a; found in its
+   review). For a new courier it loads the templates of the commit before the AI's, which
+   could be a commit pushed straight to main, or an AI commit that was itself refused. Now
+   the content check runs only when every new commit came through a merged pull request, and
+   stops at the first refused commit (the later ones are not checked). `--approve` does not
+   run the content check at all: it is the person's own review. The refusal says so and prints
+   the command that shows every change (`git log -p FROM..TO`). With
+   `AUTO_UPDATE_REQUIRE_PULL_REQUEST=false` (a repository not on GitHub) every commit is
+   trusted as reviewed, and the templates are loaded from them.
+5. **A check that could not run became a permanent refusal.** Only status 1 (refused) waits
+   for a person now; anything else (a missing tool, a git error, an unforeseen error in the
+   gate, which now exits 2) is tried again at the next look.
+6. **Two runs could update at once** (the loop and a `--once`). Each round holds a lock in
+   `.git`; `--approve` waits for a round under way (up to 30 minutes). The gate, the checks
+   and the deploy do not inherit it, so a process a deploy leaves running (the test stack's
+   workers) cannot hold it.
+7. **Failed checks could not be retried** without deleting a file in `.git`:
+   `--approve COMMIT` with this checkout's commit (printed with the failure) runs them again
+   and pulls nothing newer. A deploy that failed is tried again even while GitHub cannot be
+   reached.
+8. **"Done" while a worker crash-loops.** `docker compose up --wait` calls a container without
+   a healthcheck ready once it has started (tried: one that exits after two seconds and
+   restarts for ever passed). `make deploy` now ends with `infrastructure/deployed-ok.sh`,
+   which looks twice, 20 seconds apart, at the services the deploy starts (not the AI
+   container's profile, nor containers left from a removed service), and fails on a restart,
+   a stop, an unhealthy container or a one-shot service that failed. The update then says DEPLOYING FAILED and
+   tries again; nothing is rolled back (automatic rollback is deferred, Phase D).
+
+Tested (each fails without its fix): `tests/test_auto_update.py` runs the real script in a
+clone of a throwaway repository with a stand-in gate (approve exactly what was refused, not
+when GitHub moved on; status 2 tried again; local changes in each built folder stop it, a
+note at the top does not; the lock; failed checks run again on approval) and the real
+`deployed-ok.sh` with a stand-in docker; `tests/test_deploy_gate.py` (a squash-merged AI pull
+request is checked as the AI's; the service's branch prefix setting; a merge commit of an AI
+pull request; an unforeseen error is "could not be checked"; the templates of a commit pushed
+straight to main, or of a refused AI commit, are never loaded).
+
+Limits: an AI pull request is known by its branch; if a person renames the branch or moves
+the AI's commits to a branch of their own and squash-merges it with the trailer removed, the
+gate takes it for theirs (only someone with write access can). A check that fails because of
+the machine (Docker down) waits for `--approve COMMIT` like a failing test.

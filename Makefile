@@ -168,7 +168,9 @@ worker-tokens: env ## Give the workers of AI-written adapters their tokens (in i
 deploy: env ## Put everything into service: the stack, tokens for new workers, and every courier's worker (what the automatic update runs)
 	$(MAKE) up
 	$(MAKE) worker-tokens
-	$(COMPOSE) --profile couriers up -d --build
+	$(COMPOSE) --profile couriers up -d --build --wait
+	@# --wait calls a worker without a healthcheck ready once it started: look twice (bug fixes 4a).
+	DOCKER="$(DOCKER)" infrastructure/deployed-ok.sh courier $$($(COMPOSE) --profile couriers config --services)
 
 check-update: env ## What the automatic update checks before deploying: contracts, the SDK's broker tests on the host, and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
 	$(MAKE) test-contracts

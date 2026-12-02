@@ -7,7 +7,7 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
            a pull request that was merged on GitHub, and not by the AI service's own account
            (``AUTO_UPDATE_AI_LOGIN``). The AI service only opens pull requests; a person
            reviews and merges them. A commit pushed straight to the branch waits for
-           ``auto-update.sh --approve``. ``AUTO_UPDATE_REQUIRE_PULL_REQUEST=false`` switches
+           ``auto-update.sh --approve COMMIT``. ``AUTO_UPDATE_REQUIRE_PULL_REQUEST=false`` switches
            this check off (for a repository that is not on GitHub).
 
            ``AUTO_UPDATE_AI_LOGIN`` must be set while the check is on (bug fixes 2, item 12):
@@ -268,12 +268,15 @@ def _subject(repo: Path, commit: str) -> str:
     return f"{commit[:12]} ({_git(repo, 'show', '-s', '--format=%s', commit).strip()[:80]})"
 
 
-def gate(repo: Path, start: str, end: str) -> list[str]:
-    """The reasons the commits after ``start`` up to ``end`` may not be deployed (none: fine)."""
+def gate(repo: Path, start: str, end: str, also_ai: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """The reasons the commits after ``start`` up to ``end`` may not be deployed (none: fine).
+    ``also_ai``: commits known to be the AI's work from the pull request they came in by, even
+    if a squash merge left neither the AI's address nor its trailer on them (bug fixes 4a)."""
     refusals = []
     with tempfile.TemporaryDirectory(prefix="deploy-gate-") as work:
-        for commit in _git(repo, "rev-list", "--reverse", f"{start}..{end}").split():
-            if not is_ai(repo, commit):
+        commits = _git(repo, "rev-list", "--reverse", f"{start}..{end}").split()
+        for index, commit in enumerate(commits):
+            if commit not in also_ai and not is_ai(repo, commit):
                 continue
             try:
                 check_commit(repo, commit, Path(work))
@@ -281,6 +284,15 @@ def gate(repo: Path, start: str, end: str) -> list[str]:
                 refusals.append(f"{_subject(repo, commit)}: {reason}")
             except Exception as error:  # e.g. the templates refuse: a key that has queues already
                 refusals.append(f"{_subject(repo, commit)}: could not be checked ({error})")
+            if refusals:
+                # A later commit's templates come from the commit before it: after a refused
+                # one they are no longer trusted, and loading them would run its code here
+                # (bug fixes 4a).
+                if index < len(commits) - 1:
+                    refusals.append(
+                        "the commits after it were not checked: their templates would come from it"
+                    )
+                break
     return refusals
 
 
@@ -288,9 +300,31 @@ def not_merged(repo: Path, start: str, end: str, github: GitHub, base: str, ai_l
     """S4: the commits after ``start`` up to ``end`` that did not reach ``base`` through a pull
     request merged by someone other than the AI service's account. Raises ``GitHubError``
     when GitHub cannot be asked."""
+    return reviewed(repo, start, end, github, base, ai_login)[0]
+
+
+#: The AI repair service's branches (``Settings.ai_repair_branch_prefix``).
+AI_BRANCH_PREFIX = "ai-repair/"
+
+
+def reviewed(
+    repo: Path, start: str, end: str, github: GitHub, base: str, ai_login: str = "",
+    ai_branch_prefix: str = AI_BRANCH_PREFIX,
+) -> tuple[list[str], set[str]]:  # fmt: skip
+    """``not_merged``, and the commits that came in by a pull request from one of the AI's
+    branches: the AI's work whoever's name a squash merge put on them (bug fixes 4a). A merge
+    commit is left out: it carries the AI's commits, which are checked one by one."""
     refusals = []
+    ai_commits: set[str] = set()
     for commit in _git(repo, "rev-list", "--reverse", f"{start}..{end}").split():
         merged = github.merged_pull_request(commit, base)
+        if (
+            merged is not None
+            and ai_branch_prefix
+            and merged.head.startswith(ai_branch_prefix)
+            and len(_git(repo, "rev-list", "--parents", "-n", "1", commit).split()) == 2
+        ):
+            ai_commits.add(commit)
         if merged is None:
             refusals.append(f"{_subject(repo, commit)}: not part of a pull request merged into {base}")
         elif ai_login.strip() and merged.merged_by.lower() == ai_login.strip().lower():
@@ -298,7 +332,7 @@ def not_merged(repo: Path, start: str, end: str, github: GitHub, base: str, ai_l
                 f"{_subject(repo, commit)}: pull request #{merged.number} was merged by the AI "
                 f"service's own account ({merged.merged_by}), not by a person"
             )
-    return refusals
+    return refusals, ai_commits
 
 
 def _github_for(repo: Path) -> tuple[GitHub, str, str] | None:
@@ -320,6 +354,13 @@ def _github_for(repo: Path) -> tuple[GitHub, str, str] | None:
         settings.get("AUTO_UPDATE_BRANCH", "main"),
         settings.get("AUTO_UPDATE_AI_LOGIN", "").strip(),
     )
+
+
+def ai_branch_prefix(repo: Path) -> str:
+    """The AI service's branch prefix, as the service itself reads it (``.env`` or the
+    environment), so the two cannot disagree."""
+    settings = {**_dotenv(repo), **os.environ}
+    return (settings.get("AI_REPAIR_BRANCH_PREFIX") or "").strip() or AI_BRANCH_PREFIX
 
 
 # --------------------------------------------------------------------------------- the check
@@ -422,15 +463,26 @@ def ai_login_problem(ai_login: str) -> str | None:
 
 
 def main(arguments: list[str]) -> int:
+    try:
+        return _main(arguments)
+    except Exception as error:  # anything unforeseen is "could not be checked"
+        # Not "refused" (1): auto-update.sh tries a check that could not run again later,
+        # while a refusal waits for a person (bug fixes 4a).
+        print(f"the commits could not be checked: {type(error).__name__}: {str(error)[:300]}")
+        return 2
+
+
+def _main(arguments: list[str]) -> int:
     if len(arguments) == 4 and arguments[0] == "gate":
         repo = Path(arguments[1]).resolve()
+        ai_commits: set[str] = set()
         try:
-            reviewed = _github_for(repo)
-            if reviewed is None:
+            following = _github_for(repo)
+            if following is None:
                 print("NOTE pull requests are not checked (AUTO_UPDATE_REQUIRE_PULL_REQUEST=false)")
-                refusals = []
+                refusals: list[str] = []
             else:
-                github, base, ai_login = reviewed
+                github, base, ai_login = following
                 problem = ai_login_problem(ai_login)
                 if problem is not None:
                     github.close()
@@ -445,12 +497,21 @@ def main(arguments: list[str]) -> int:
                     )
                     ai_login = ""
                 try:
-                    refusals = not_merged(repo, arguments[2], arguments[3], github, base, ai_login)
+                    refusals, ai_commits = reviewed(
+                        repo, arguments[2], arguments[3], github, base, ai_login, ai_branch_prefix(repo)
+                    )
                 finally:
                     github.close()
                 if not refusals:
                     print(f"every new commit came through a pull request merged into {base}")
-            refusals += gate(repo, arguments[2], arguments[3])
+            if refusals:
+                # The content check loads the templates of the commit before each AI commit: a
+                # commit nobody reviewed could run its code here. Checked once every commit
+                # came through a merged pull request (bug fixes 4a).
+                print("NOTE the AI's commits were not checked: that loads code of the commits before")
+                print("     them, and not every commit came through a merged pull request")
+            else:
+                refusals = gate(repo, arguments[2], arguments[3], ai_commits)
         except GitHubError as error:
             print(f"GitHub could not be asked about the new commits: {error}")
             return 3

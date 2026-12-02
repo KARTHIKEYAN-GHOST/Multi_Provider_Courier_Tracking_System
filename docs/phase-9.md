@@ -330,10 +330,15 @@ seconds; a skipped test counts as a failure). If they pass it runs
 - It only fast-forwards. Local commits or changes that stand in the way are never
   discarded: it says so and waits for you.
 - If the gate refuses a commit, nothing is pulled. A person looks at it and runs
-  `infrastructure/auto-update.sh --approve` (after reverting it on GitHub if it is wrong).
+  `infrastructure/auto-update.sh --approve COMMIT` with the commit the refusal printed,
+  which takes exactly what was shown. If it is wrong, revert it on GitHub first and let the
+  update look again (`--once`): it shows the commit with its revert and a new commit to name.
+- Nothing is pulled or deployed while a file that goes into the images has local changes or
+  untracked files (`git status`); one run at a time.
 - If the checks fail, the new code is in the folder but is **not** deployed; what is
   running stays as it was, and it waits for a newer commit.
-- If deploying fails (Docker or the network), it tries again at the next look.
+- If deploying fails (Docker or the network, or a container that does not stay up:
+  `infrastructure/deployed-ok.sh`), it tries again at the next look. Nothing is rolled back.
 - `AUTO_UPDATE_INTERVAL_S`, `AUTO_UPDATE_CHECK`, `AUTO_UPDATE_DEPLOY` and
   `AUTO_UPDATE_BRANCH` change the interval, the checks, the deploy command and the branch.
   `AUTO_UPDATE_FETCH_TIMEOUT_S` (default 120) is the longest a look at GitHub may take: a

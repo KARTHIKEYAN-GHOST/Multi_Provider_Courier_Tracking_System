@@ -60,6 +60,8 @@ class Reviewed:
 class Merged:
     number: int
     merged_by: str
+    #: The branch the pull request came from (empty when GitHub did not say).
+    head: str = ""
 
 
 def repo_of(url: str) -> str:
@@ -236,7 +238,11 @@ class GitHub:
                 # The list leaves out who merged; the pull request itself says.
                 pull = self._call("GET", f"/pulls/{int(listed['number'])}")
                 if pull.get("merged") and pull.get("base", {}).get("ref") == base:
-                    return Merged(int(pull["number"]), str((pull.get("merged_by") or {}).get("login", "")))
+                    return Merged(
+                        int(pull["number"]),
+                        str((pull.get("merged_by") or {}).get("login", "")),
+                        str((pull.get("head") or {}).get("ref") or ""),
+                    )
         return None
 
     def close(self) -> None:

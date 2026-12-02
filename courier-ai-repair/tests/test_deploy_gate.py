@@ -7,9 +7,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ai_repair import deploy_gate
+from ai_repair.github import GitHub
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.scaffold import ProviderSpec, scaffold
 
@@ -295,3 +297,154 @@ def test_the_check_fails_on_a_skipped_test(repo: Path, sandbox: Bubblewrap) -> N
     failed = deploy_gate.check(repo, VENV)
     assert failed is not None
     assert failed.startswith("pytest skipped tests")
+
+
+# ------------------------------------------------ bug fixes 4a: the pull request names the AI
+
+
+class PullRequests:
+    """GitHub's answer to "which merged pull request brought this commit?", with its branch."""
+
+    def __init__(self) -> None:
+        #: commit -> (pull request number, the branch it came from)
+        self.by_commit: dict[str, tuple[int, str]] = {}
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/repos/owner/courier")
+        if path.startswith("/commits/") and path.endswith("/pulls"):
+            found = self.by_commit.get(path.split("/")[2])
+            listed = (
+                [] if found is None else [{"number": found[0], "merged_at": "x", "base": {"ref": "main"}}]
+            )
+            return httpx.Response(200, json=listed)
+        if path.startswith("/pulls/"):
+            number = int(path.split("/")[2])
+            for n, branch in self.by_commit.values():
+                if n == number:
+                    return httpx.Response(200, json={"number": n, "merged": True, "base": {"ref": "main"},
+                                                      "merged_by": {"login": "the-owner"},
+                                                      "head": {"ref": branch}})  # fmt: skip
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    def github(self, *_: object, **__: object) -> GitHub:
+        return GitHub("owner/courier", transport=httpx.MockTransport(self.answer))
+
+
+@pytest.fixture
+def on_github(monkeypatch: pytest.MonkeyPatch) -> PullRequests:
+    pulls = PullRequests()
+    monkeypatch.setattr(deploy_gate, "GitHub", pulls.github)
+    monkeypatch.setenv("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "true")
+    monkeypatch.setenv("AUTO_UPDATE_GITHUB_REPO", "owner/courier")
+    monkeypatch.setenv("AUTO_UPDATE_AI_LOGIN", "same-as-owner")
+    monkeypatch.delenv("AI_REPAIR_BRANCH_PREFIX", raising=False)
+    return pulls
+
+
+@pytest.mark.parametrize(
+    "branch", ["ai-repair/00000000-0000-0000-0000-000000000000-1764660000", "ai-repair/x"]
+)
+def test_a_squash_merged_ai_pull_request_is_checked_as_the_ais(
+    repo: Path, on_github: PullRequests, branch: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A squash merge under the owner's account, its message rewritten: neither the AI's address
+    # nor its trailer is left. The branch it came from still says whose work it is.
+    start = git(repo, "rev-parse", "HEAD")
+    (repo / "Makefile").write_text("all:\n")
+    git(repo, "add", "-A")
+    squashed = human_commit(repo, "Fix the demo adapter (#5)")
+    on_github.by_commit[squashed] = (5, branch)
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 1
+    out = capsys.readouterr().out
+    assert "REFUSED" in out
+    assert "exactly one adapter" in out
+
+
+def test_a_persons_pull_request_may_still_change_anything(repo: Path, on_github: PullRequests) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    (repo / "Makefile").write_text("all:\n")
+    git(repo, "add", "-A")
+    on_github.by_commit[human_commit(repo, "Build tweak (#6)")] = (6, "feature/ai-repair-notes")
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 0
+
+
+def test_the_ai_branch_prefix_follows_the_services_setting(
+    repo: Path, on_github: PullRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AI_REPAIR_BRANCH_PREFIX", "bot/")
+    start = git(repo, "rev-parse", "HEAD")
+    (repo / "Makefile").write_text("all:\n")
+    git(repo, "add", "-A")
+    on_github.by_commit[human_commit(repo, "squashed (#7)")] = (7, "bot/repair-1")
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 1
+
+
+def test_the_merge_commit_of_an_ai_pull_request_is_not_refused_for_being_one(
+    repo: Path, on_github: PullRequests
+) -> None:
+    # "Create a merge commit": the AI's own commit is checked; the person's merge commit that
+    # brings it in is not the AI's work.
+    new_courier(repo)
+    git(repo, "commit", "--quiet", "-m", "people: the courier exists")
+    start = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "--quiet", "-b", "ai-repair/x-1")
+    (repo / "courier-adapters" / "adapters" / "gatetest" / "__init__.py").write_text(ADAPTER + "VALUE = 2\n")
+    git(repo, "add", "-A")
+    fix = ai_commit(repo, "AI repair: gatetest")
+    git(repo, "checkout", "--quiet", "-")
+    git(repo, "merge", "--quiet", "--no-ff", "-m", "Merge pull request #8", "ai-repair/x-1")
+    merge = git(repo, "rev-parse", "HEAD")
+    on_github.by_commit[fix] = (8, "ai-repair/x-1")
+    on_github.by_commit[merge] = (8, "ai-repair/x-1")
+    refusals, ai_commits = deploy_gate.reviewed(repo, start, "HEAD", on_github.github(), "main")
+    assert refusals == []
+    assert ai_commits == {fix}
+    assert deploy_gate.gate(repo, start, "HEAD", ai_commits) == []
+
+
+def test_anything_unforeseen_is_could_not_be_checked_not_refused(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # auto-update.sh tries "could not be checked" (2) again later; "refused" (1) waits for a person.
+    monkeypatch.setenv("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "false")
+
+    def broken(*_: object, **__: object) -> list[str]:
+        raise RuntimeError("something nobody thought of")
+
+    monkeypatch.setattr(deploy_gate, "gate", broken)
+    assert deploy_gate.main(["gate", str(repo), "HEAD", "HEAD"]) == 2
+    assert "could not be checked" in capsys.readouterr().out
+
+
+def test_the_gate_never_loads_the_templates_of_a_commit_nobody_reviewed(
+    repo: Path, on_github: PullRequests, tmp_path: Path
+) -> None:
+    # A commit pushed straight to main changes the templates so that loading them runs its code;
+    # an AI commit for a new courier on top would have them loaded (bug fixes 4a).
+    marker = tmp_path / "ran"
+    start = git(repo, "rev-parse", "HEAD")
+    init = repo / "courier-ai-repair" / "ai_repair" / "__init__.py"
+    init.write_text(init.read_text() + f"\nopen({str(marker)!r}, 'w').write('x')\n")
+    git(repo, "add", "-A")
+    human_commit(repo, "pushed straight")
+    new_courier(repo)
+    on_github.by_commit[ai_commit(repo, "AI: new courier")] = (9, "ai-repair/x-1")
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 1
+    assert not marker.exists()
+
+
+def test_after_a_refused_ai_commit_the_next_ones_wait(repo: Path, tmp_path: Path) -> None:
+    # The AI changes the templates itself (refused), then adds a courier: its templates would
+    # be the refused commit's.
+    marker = tmp_path / "ran"
+    start = git(repo, "rev-parse", "HEAD")
+    init = repo / "courier-ai-repair" / "ai_repair" / "__init__.py"
+    init.write_text(init.read_text() + f"\nopen({str(marker)!r}, 'w').write('x')\n")
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: templates")
+    new_courier(repo)
+    ai_commit(repo, "AI: new courier")
+    reasons = run_gate(repo, start)
+    assert len(reasons) == 2
+    assert "were not checked" in reasons[1]
+    assert not marker.exists()
