@@ -136,10 +136,11 @@ update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (d
 	cd courier-engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test contracts the_engines_job_track_message
 	$(MAKE) test-contracts
 
-test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ: make up-deps; the Redis test is skipped without Redis)
+test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ: make up-deps; makes the worker accounts; the Redis test is skipped without Redis)
 	cd courier-adapters && uv run ruff format --check .
 	cd courier-adapters && uv run ruff check .
 	cd courier-adapters && uv run mypy
+	$(MAKE) worker-accounts
 	cd courier-adapters && uv run pytest
 
 run-worker: env ## Run the dummy adapter worker (needs RabbitMQ and a running Engine, which declares the queues)

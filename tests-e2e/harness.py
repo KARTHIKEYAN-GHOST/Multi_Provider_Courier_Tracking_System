@@ -14,6 +14,7 @@ the Engine account here. The worker account itself is checked by the adapter tes
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import signal
 import socket
@@ -174,7 +175,9 @@ class Stack:
 
     def __init__(self, log_dir: Path) -> None:
         self.settings = dotenv()
-        self.prefix = f"e2e-{secrets.token_hex(5)}."
+        # The start time is in the name, so a later run can tell a run that was killed
+        # before it cleaned up (sweep_stale_topologies) from one that is still going.
+        self.prefix = f"e2e-{int(time.time())}-{secrets.token_hex(5)}."
         self.log_dir = log_dir
         self.database_url = self._database_url(E2E_DATABASE)
         self.port, self.internal_port, self.site_port = free_port(), free_port(), free_port()
@@ -287,6 +290,7 @@ class Stack:
             timeout=10,
         )
         self._vhost = quote(self.settings["RABBITMQ_VHOST"], safe="")
+        self.sweep_stale_topologies()
         self._users = 0
         self._answerer: User | None = None
 
@@ -474,6 +478,22 @@ class Stack:
         )
         response.raise_for_status()
         assert response.json()["routed"] is True
+
+    def sweep_stale_topologies(self, older_than_s: int = 3600) -> list[str]:
+        """Deletes what earlier runs left behind when they were killed before cleaning up:
+        topologies of this suite older than an hour whose queues nobody consumes."""
+        stale: dict[str, bool] = {}
+        queues = self._management.get(f"/queues/{self._vhost}", params={"columns": "name,consumers"}).json()
+        for queue in queues:
+            found = re.match(r"(e2e-(\d+)-[0-9a-f]+\.)", queue["name"])
+            if found and found.group(1) != self.prefix and int(found.group(2)) < time.time() - older_than_s:
+                stale[found.group(1)] = stale.get(found.group(1), True) and not queue.get("consumers")
+        removed = [prefix for prefix, unused in stale.items() if unused]
+        for kind in ("queues", "exchanges"):
+            for item in self._management.get(f"/{kind}/{self._vhost}", params={"columns": "name"}).json():
+                if any(item["name"].startswith(prefix) for prefix in removed):
+                    self._management.delete(f"/{kind}/{self._vhost}/{quote(item['name'], safe='')}")
+        return removed
 
     def delete_topology(self) -> None:
         for kind in ("queues", "exchanges"):

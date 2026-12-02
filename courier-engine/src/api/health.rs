@@ -20,15 +20,19 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
             tracing::warn!(error = %e, "readiness check failed: database");
             ApiError::Unavailable("database")
         })?;
-    let broker = match &state.broker {
-        Some(health) if health.is_connected() => "ok",
+    let (broker, parked) = match &state.broker {
+        Some(health) if health.is_connected() => ("ok", Some(health.parked_events())),
         Some(_) => {
             tracing::warn!("readiness check failed: broker");
             return Err(ApiError::Unavailable("broker"));
         }
-        None => "not_configured",
+        None => ("not_configured", None),
     };
-    Ok(Json(
-        json!({ "status": "ready", "checks": { "database": "ok", "broker": broker } }),
-    ))
+    // Parked events do not make the Engine unready (everything else keeps working), but they
+    // are shown here so that a refused worker does not go unnoticed.
+    Ok(Json(json!({
+        "status": "ready",
+        "checks": { "database": "ok", "broker": broker },
+        "parked_events": parked,
+    })))
 }

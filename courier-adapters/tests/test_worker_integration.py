@@ -12,15 +12,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import signal
 import sys
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import aio_pika
 import aiormq.exceptions
+import httpx
 import pytest
 from aio_pika.abc import AbstractChannel, AbstractQueue, AbstractRobustConnection
 
@@ -109,11 +113,40 @@ class Broker:
         return await self.queues[queue].get(no_ack=True, fail=False)
 
 
+def private_prefix() -> str:
+    """A private queue prefix; the start time in it lets a later run find what a killed run
+    left behind (see ``sweep_stale_topologies``)."""
+    return f"test-{int(time.time())}-{secrets.token_hex(6)}."
+
+
+@pytest.fixture(scope="module", autouse=True)
+def sweep_stale_topologies() -> None:
+    """Deletes the private topologies of earlier runs that were killed before their cleanup
+    ran: older than an hour, and nobody consuming any of their queues."""
+    management = httpx.Client(
+        base_url=f"http://127.0.0.1:{env('RABBITMQ_MGMT_HOST_PORT')}/api",
+        auth=(env("RABBITMQ_ADMIN_USER"), env("RABBITMQ_ADMIN_PASSWORD")),
+        timeout=10,
+    )
+    vhost = quote(env("RABBITMQ_VHOST"), safe="")
+    with management:
+        stale: dict[str, bool] = {}
+        for queue in management.get(f"/queues/{vhost}", params={"columns": "name,consumers"}).json():
+            found = re.match(r"(test-(\d+)-[0-9a-f]+\.)", queue["name"])
+            if found and int(found.group(2)) < time.time() - 3600:
+                stale[found.group(1)] = stale.get(found.group(1), True) and not queue.get("consumers")
+        removed = [prefix for prefix, unused in stale.items() if unused]
+        for kind in ("queues", "exchanges"):
+            for item in management.get(f"/{kind}/{vhost}", params={"columns": "name"}).json():
+                if any(item["name"].startswith(prefix) for prefix in removed):
+                    management.delete(f"/{kind}/{vhost}/{quote(item['name'], safe='')}").raise_for_status()
+
+
 @pytest.fixture
 async def broker() -> AsyncIterator[Broker]:
     connection = await aio_pika.connect_robust(env("ENGINE_AMQP_URL"), timeout=10)
     channel = await connection.channel()
-    instance = Broker(connection, channel, f"test-{secrets.token_hex(6)}.")
+    instance = Broker(connection, channel, private_prefix())
     await instance.declare()
     try:
         yield instance
@@ -254,8 +287,7 @@ async def test_a_result_that_cannot_be_published_ends_in_the_dead_letter_queue_n
 
 async def test_the_worker_waits_for_its_queue_and_reconnects(broker: Broker) -> None:
     """Started before the Engine has declared the topology: retries until the queue exists."""
-    other_prefix = f"test-{secrets.token_hex(6)}."
-    late = Broker(broker.connection, broker.channel, other_prefix)
+    late = Broker(broker.connection, broker.channel, private_prefix())
     process = WorkerProcess(DummyAdapter(), settings_for(late))
     running = asyncio.create_task(process.run())
     try:
@@ -363,11 +395,15 @@ def worker_account_url(key: str) -> str:
 
 async def test_a_workers_account_reaches_only_its_own_queues_and_events() -> None:
     """S3, checked against the real topology, which the Engine declares when it starts."""
-    engine = await aio_pika.connect(env("ENGINE_AMQP_URL"), timeout=10)
+    engine = await aio_pika.connect_robust(env("ENGINE_AMQP_URL"), timeout=10)
     try:
-        channel = await engine.channel()
-        await channel.declare_queue("adapter.dummy.jobs", passive=True)
-        await channel.declare_queue("adapter.demosite.jobs", passive=True)
+        try:
+            probe = await engine.channel()
+            await probe.declare_queue("adapter.dummy.jobs", passive=True)
+        except aio_pika.exceptions.ChannelClosed:
+            # No Engine has run on this broker yet (CI): declare the topology as it would,
+            # from the same contract, instead of skipping the test.
+            await Broker(engine, await engine.channel(), prefix="").declare()
     finally:
         await engine.close()
 
@@ -423,6 +459,18 @@ async def test_a_workers_account_reaches_only_its_own_queues_and_events() -> Non
 async def test_the_shared_worker_account_of_earlier_versions_is_gone() -> None:
     with pytest.raises(aio_pika.exceptions.ProbableAuthenticationError):
         await aio_pika.connect(env("WORKER_AMQP_URL"), timeout=10)
+
+
+def test_the_broker_declares_the_events_exchange_as_the_engine_does() -> None:
+    """The workers' topic permissions need it before the Engine starts; it must not differ."""
+    definitions = json.loads((REPO / "infrastructure/rabbitmq/definitions.template.json").read_text())
+    contract = {e["name"]: e for e in TOPOLOGY["exchanges"]}
+    assert [e["name"] for e in definitions["exchanges"]] == ["courier.events"]
+    for exchange in definitions["exchanges"]:
+        assert (exchange["type"], exchange["durable"]) == (
+            contract[exchange["name"]]["type"], contract[exchange["name"]]["durable"],
+        )  # fmt: skip
+        assert (exchange["auto_delete"], exchange["internal"], exchange["arguments"]) == (False, False, {})
 
 
 def test_the_env_helper_reads_the_repository_env_file() -> None:

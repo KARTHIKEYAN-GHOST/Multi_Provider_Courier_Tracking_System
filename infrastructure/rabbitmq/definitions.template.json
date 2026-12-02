@@ -2,6 +2,17 @@
   "vhosts": [
     { "name": "__VHOST__" }
   ],
+  "exchanges": [
+    {
+      "name": "courier.events",
+      "vhost": "__VHOST__",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
   "users": [
     { "name": "__ADMIN_USER__", "password": "__ADMIN_PASSWORD__", "tags": ["administrator"] },
     { "name": "__ENGINE_USER__", "password": "__ENGINE_PASSWORD__", "tags": [] }

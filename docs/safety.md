@@ -449,3 +449,63 @@ could:
 - `RABBITMQ_WORKER_USER` / `RABBITMQ_WORKER_PASSWORD` are still in `.env` and `.env.example`.
   Nothing uses them now except the script, to find the old account and remove it. They can
   be deleted from `.env` by hand.
+
+### Follow-up: CI, leftover test queues, parked events
+
+**CI failed on the S3 commit** (Container stack, Infrastructure and Adapters). My live test
+had run on a broker the Engine had already set up, which hid three gaps. Each was
+reproduced in a fresh clone with an empty broker before fixing:
+
+- **Container stack:** on an empty broker, `courier.events` does not exist until the Engine
+  starts, and RabbitMQ refuses topic permissions on an exchange that does not exist, so
+  `make worker-accounts` (inside `make up`) failed. RabbitMQ now creates that one exchange
+  at boot from `definitions.template.json`, exactly as the Engine declares it (a test
+  compares the two).
+- **Infrastructure:** CI never created the accounts, so `verify-deps` found none. CI now
+  runs `make worker-accounts` first.
+- **Adapters:** the broker test needed the accounts and the Engine's queues, and no Engine
+  runs in that job. `make test-adapters` now creates the accounts. The test declares the
+  queues from the same contract when no Engine has done so yet, rather than skipping.
+
+The replay in the clone then passed all three jobs, `make smoke` included.
+
+**Leftover test queues.** The broker held 13 sets of test queues and exchanges (about 290
+objects) with no consumers. There were two causes:
+
+- the SDK's broker tests and the end-to-end suite delete their private topology only at
+  the end of a run, so a run that was killed (timeout, Ctrl+C) left everything behind
+  (`test-…` twice, `e2e-…` once);
+- the hand-run test stacks keep their queues when stopped (`manual`, `systest…`, `mtest`,
+  `teststack`).
+
+What changed:
+
+- both suites now put their start time in the prefix (`test-<time>-<hex>.`,
+  `e2e-<time>-<hex>.`);
+- each run first deletes its own suite's topologies that are older than an hour and have no
+  consumers;
+- the existing leftovers were removed once, after checking each had no consumers. The 4
+  messages in them came from interrupted tests.
+
+The hand-run stacks' databases were not touched.
+
+**Parked events were invisible.** Nothing consumes `engine.events.dlq`. Before, the only
+trace of a refused event was one warning at the time of the refusal; a worker that lost its
+account, for example, would have failed quietly.
+
+What changed:
+
+- the Engine counts the queues the topology marks `consumer: none` every minute
+  (`watch_parked` in `messaging/broker.rs`);
+- it logs a warning whenever the count grows;
+- `/readyz` reports the count as `parked_events`. The Engine stays "ready", because
+  everything else still works.
+
+Tested:
+
+- the broker test sees the count rise to 3 and return to 0 when the queue is emptied;
+- on the Docker stack, `/readyz` shows `"parked_events":2`: the two forged results of the
+  S3 attack test, still kept as evidence.
+
+**Suites:** Engine 216, adapters 467, end-to-end 53, and `make check-update`. All passed,
+none skipped, no warnings. Afterwards the broker held only the 38 real queues.

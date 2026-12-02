@@ -31,6 +31,8 @@ jobs:
         run: make compose-config
       - name: Start PostgreSQL, RabbitMQ and Redis
         run: make up-deps
+      - name: Give every worker its own RabbitMQ account
+        run: make worker-accounts
       - name: Verify databases, vhost, users and permissions
         run: make verify-deps
       - name: Container logs on failure

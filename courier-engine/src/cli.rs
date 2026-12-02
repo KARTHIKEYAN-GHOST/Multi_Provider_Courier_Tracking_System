@@ -275,6 +275,7 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         event_prefetch: config.event_prefetch,
         outbox_batch: config.outbox_batch,
         outbox_poll: Duration::from_millis(config.outbox_poll_ms),
+        parked_check: crate::messaging::broker::PARKED_CHECK_EVERY,
     };
 
     let shutdown = CancellationToken::new();

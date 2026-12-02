@@ -74,6 +74,7 @@ impl Broker {
             event_prefetch: 10,
             outbox_batch: 50,
             outbox_poll: Duration::from_millis(50),
+            parked_check: Duration::from_millis(200),
         }
     }
 
@@ -443,6 +444,16 @@ async fn invalid_events_are_parked_in_the_events_dlq_and_do_not_block_later_ones
     broker.publish_event("job.result.v1", &valid).await;
 
     eventually(&pool, "SELECT status::text FROM tracking_jobs", "COMPLETED").await;
+    // Item 5: the three parked events are counted for /readyz (and logged as a warning).
+    let mut counted = 0;
+    for _ in 0..100 {
+        counted = session.health.parked_events();
+        if counted == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(counted, 3, "parked events are counted");
     let first = broker
         .take("engine.events.dlq")
         .await
@@ -470,6 +481,17 @@ async fn invalid_events_are_parked_in_the_events_dlq_and_do_not_block_later_ones
     second.ack(BasicAckOptions::default()).await.unwrap();
     unsigned.ack(BasicAckOptions::default()).await.unwrap();
     assert_eq!(broker.depth("engine.events").await, 0);
+    for _ in 0..100 {
+        if session.health.parked_events() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        session.health.parked_events(),
+        0,
+        "and the count follows the queue"
+    );
 
     session.stop().await;
     broker.delete().await;

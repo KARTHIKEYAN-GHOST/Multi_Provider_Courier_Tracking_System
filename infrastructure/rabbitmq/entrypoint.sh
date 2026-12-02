@@ -2,8 +2,10 @@
 # Renders the definitions file from the template using environment variables,
 # then hands over to the image's normal entrypoint.
 #
-# Exchanges and queues are NOT defined here: the Engine declares them at startup
-# from courier-contracts/topology.yaml. This file only creates the vhost, the
+# Queues are NOT defined here: the Engine declares them at startup from
+# courier-contracts/topology.yaml. The one exception is the courier.events exchange,
+# declared exactly as the Engine does: the workers' topic permissions name it, and RabbitMQ
+# refuses those for an exchange that does not exist yet. This file also creates the vhost, the
 # administrator and the Engine's account. Each worker gets an account of its own from
 # infrastructure/worker-accounts.sh (make worker-accounts), with a password only it has.
 set -eu

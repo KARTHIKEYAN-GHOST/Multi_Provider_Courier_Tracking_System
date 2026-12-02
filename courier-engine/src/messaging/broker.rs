@@ -7,7 +7,7 @@
 
 use std::{
     sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -38,14 +38,67 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether the Engine currently has a working broker session. Read by `/readyz`.
 #[derive(Clone, Default)]
-pub struct BrokerHealth(Arc<AtomicBool>);
+pub struct BrokerHealth {
+    connected: Arc<AtomicBool>,
+    parked: Arc<AtomicU64>,
+}
 
 impl BrokerHealth {
     pub fn is_connected(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.connected.load(Ordering::Relaxed)
     }
     fn set(&self, connected: bool) {
-        self.0.store(connected, Ordering::Relaxed);
+        self.connected.store(connected, Ordering::Relaxed);
+    }
+    /// Events waiting in the parked queues (`engine.events.dlq`) as last counted: events the
+    /// Engine refused, for example from a worker whose account does not match its jobs.
+    /// Nothing consumes them, so this is how an operator learns of them.
+    pub fn parked_events(&self) -> u64 {
+        self.parked.load(Ordering::Relaxed)
+    }
+}
+
+/// How often the Engine counts the parked queues.
+pub const PARKED_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Counts the messages in the queues nothing consumes (`consumer: none` in the topology) and
+/// warns when the number grows. Runs for the life of the broker session.
+async fn watch_parked(
+    channel: Channel,
+    queues: Vec<String>,
+    health: BrokerHealth,
+    every: Duration,
+    shutdown: CancellationToken,
+) -> Result<(), lapin::Error> {
+    let mut reported = health.parked_events();
+    loop {
+        let mut parked = 0u64;
+        for queue in &queues {
+            let declared = channel
+                .queue_declare(
+                    queue.as_str().into(),
+                    QueueDeclareOptions {
+                        passive: true,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await?;
+            parked += u64::from(declared.message_count());
+        }
+        health.parked.store(parked, Ordering::Relaxed);
+        if parked > reported {
+            tracing::warn!(
+                parked,
+                queues = ?queues,
+                "events are parked: the Engine refused them (the reason of each is in an earlier \"event rejected\" warning). Look at them in the RabbitMQ management page"
+            );
+        }
+        reported = parked;
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(every) => {}
+        }
     }
 }
 
@@ -57,6 +110,8 @@ pub struct BrokerSettings {
     pub event_prefetch: u16,
     pub outbox_batch: i64,
     pub outbox_poll: Duration,
+    /// How often the parked queues are counted (`BrokerHealth::parked_events`).
+    pub parked_check: Duration,
 }
 
 pub async fn connect(amqp_url: &str) -> Result<Connection, lapin::Error> {
@@ -460,6 +515,19 @@ async fn session(
             shutdown.clone(),
         ));
     }
+
+    let parked: Vec<String> = topology
+        .queues_for("none")
+        .iter()
+        .map(|queue| topology.physical(&queue.name))
+        .collect();
+    consumers.spawn(watch_parked(
+        connection.create_channel().await?,
+        parked,
+        health.clone(),
+        settings.parked_check,
+        shutdown.clone(),
+    ));
 
     health.set(true);
     tracing::info!("broker session established; topology declared");

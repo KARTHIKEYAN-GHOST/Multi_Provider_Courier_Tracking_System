@@ -263,7 +263,7 @@ All `/v1` routes require `Authorization: Bearer <api-key>`. Every response carri
 | Method & path | Behaviour |
 |---|---|
 | `GET /healthz` | Process alive |
-| `GET /readyz` | Postgres and RabbitMQ reachable |
+| `GET /readyz` | Postgres and RabbitMQ reachable; also `parked_events`, the events the Engine refused and parked in `engine.events.dlq` (counted every minute, a warning is logged when it grows; see [safety.md](safety.md), S3 follow-up) |
 | `GET /v1/providers` | Enabled providers |
 | `POST /v1/tracking-requests` | Body `{provider_code, tracking_number, reference?}`; transaction per 1.6. 201 for a new subscription, 200 if the caller already has one. 404 unknown provider, 422 invalid input |
 | `GET /v1/tracking-requests` | Caller's requests, cursor-paginated |
