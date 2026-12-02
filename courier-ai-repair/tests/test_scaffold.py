@@ -44,7 +44,7 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     assert worker["build"] == model["build"]
     # What every worker needs, and the Engine's address for resolving the login.
     assert set(worker["environment"]) == {
-        "WORKER_AMQP_URL", "WORKER_CONCURRENCY", "WORKER_ENGINE_INTERNAL_URL", "LOG_FORMAT",
+        "WORKER_CONCURRENCY", "WORKER_ENGINE_INTERNAL_URL", "LOG_FORMAT",
         "FASTSHIP_BASE_URL",
     }  # fmt: skip
     # Found in the Docker test: the operator can point the worker at the courier's address
@@ -52,7 +52,12 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     assert worker["environment"]["FASTSHIP_BASE_URL"] == "${FASTSHIP_BASE_URL:-}"
     # The token is in a local file written by `make worker-tokens`, never in Git or .env.
     assert "WORKER_TOKEN" not in worker["environment"]
-    assert worker["env_file"] == [{"path": "./worker-tokens/fastship.env", "required": False}]
+    # S3: its broker URL (own account) also comes from a local file, never from .env.
+    assert "WORKER_AMQP_URL" not in worker["environment"]
+    assert worker["env_file"] == [
+        {"path": "./worker-accounts/fastship.env", "required": False},
+        {"path": "./worker-tokens/fastship.env", "required": False},
+    ]
 
     sql = (source / migration).read_text()
     assert "'fastship', 'FastShip Express', 'api'" in sql
@@ -74,7 +79,7 @@ def test_a_website_provider_without_a_login_gets_no_token_and_no_permission_step
     paths = scaffold(source, spec)
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
     assert "WORKER_TOKEN" not in worker["environment"]
-    assert "env_file" not in worker
+    assert worker["env_file"] == [{"path": "./worker-accounts/fastship.env", "required": False}]
     assert "WORKER_ENGINE_INTERNAL_URL" not in worker["environment"]
     sql = (source / paths[2]).read_text()
     assert "300000, false, 2000)" in sql
@@ -133,5 +138,10 @@ def test_a_website_with_a_login_gets_a_token_file_like_an_api(source: Path) -> N
     assert spec.needs_credential, "the worker fetches the website's login from the Engine"
     paths = scaffold(source, spec)
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
-    assert worker["env_file"] == [{"path": "./worker-tokens/fastship.env", "required": False}]
+    # S3: its broker URL (own account) also comes from a local file, never from .env.
+    assert "WORKER_AMQP_URL" not in worker["environment"]
+    assert worker["env_file"] == [
+        {"path": "./worker-accounts/fastship.env", "required": False},
+        {"path": "./worker-tokens/fastship.env", "required": False},
+    ]
     assert worker["environment"]["WORKER_ENGINE_INTERNAL_URL"] == "http://engine:8081"

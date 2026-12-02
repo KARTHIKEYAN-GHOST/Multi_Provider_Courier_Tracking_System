@@ -4,13 +4,13 @@
 #
 # Exchanges and queues are NOT defined here: the Engine declares them at startup
 # from courier-contracts/topology.yaml. This file only creates the vhost, the
-# users and their permissions.
+# administrator and the Engine's account. Each worker gets an account of its own from
+# infrastructure/worker-accounts.sh (make worker-accounts), with a password only it has.
 set -eu
 
 for var in RABBITMQ_VHOST \
            RABBITMQ_ADMIN_USER RABBITMQ_ADMIN_PASSWORD \
-           RABBITMQ_ENGINE_USER RABBITMQ_ENGINE_PASSWORD \
-           RABBITMQ_WORKER_USER RABBITMQ_WORKER_PASSWORD; do
+           RABBITMQ_ENGINE_USER RABBITMQ_ENGINE_PASSWORD; do
   eval "value=\${$var:-}"
   if [ -z "$value" ]; then
     echo "entrypoint: required variable $var is not set" >&2
@@ -33,8 +33,6 @@ sed \
   -e "s|__ADMIN_PASSWORD__|${RABBITMQ_ADMIN_PASSWORD}|g" \
   -e "s|__ENGINE_USER__|${RABBITMQ_ENGINE_USER}|g" \
   -e "s|__ENGINE_PASSWORD__|${RABBITMQ_ENGINE_PASSWORD}|g" \
-  -e "s|__WORKER_USER__|${RABBITMQ_WORKER_USER}|g" \
-  -e "s|__WORKER_PASSWORD__|${RABBITMQ_WORKER_PASSWORD}|g" \
   /opt/courier/definitions.template.json > "$target"
 chown rabbitmq:rabbitmq "$target"
 chmod 600 "$target"

@@ -17,7 +17,7 @@ use courier_engine::{
     services::{
         close_attempt::RetryPolicy,
         dead_letter::{DeadLetterHandled, handle_dead_letter},
-        events::{Handled, handle_event},
+        events::{Handled, Sender, handle_event},
         reaper::reap_expired,
         retry_scheduler::open_due_attempts,
     },
@@ -131,7 +131,9 @@ fn failure(
 }
 
 async fn handle(pool: &PgPool, body: &[u8]) -> Handled {
-    handle_event(pool, body, POLICY).await.unwrap()
+    handle_event(pool, body, Sender::Engine, POLICY)
+        .await
+        .unwrap()
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -1415,4 +1417,97 @@ async fn two_relays_running_together_publish_each_message_once(pool: PgPool) {
     published.dedup();
     assert_eq!(published.len(), 10);
     assert_eq!(broker.published().len(), 10, "no message published twice");
+}
+
+// ----------------------------------------------------------------------------- S3: who sent it
+
+/// A job of the dummy courier, and a result for it that says it comes from `adapter_key`.
+fn result_from(job_id: Uuid, adapter_key: &str) -> Vec<u8> {
+    let mut body: Value = serde_json::from_slice(&delivered(job_id, 1, Uuid::now_v7())).unwrap();
+    body["payload"]["adapter_key"] = json!(adapter_key);
+    serde_json::to_vec(&body).unwrap()
+}
+
+async fn job_status(pool: &PgPool, job_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status::text FROM tracking_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_jobs_own_adapter_account_may_report_on_it(pool: PgPool) {
+    let job_id = new_job(&pool, "DUMMY-OK-S3").await;
+    let handled = handle_event(
+        &pool,
+        &result_from(job_id, "dummy"),
+        Sender::Adapter("dummy"),
+        POLICY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(handled, Handled::Processed);
+    assert_eq!(job_status(&pool, job_id).await, "COMPLETED");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn another_adapters_account_cannot_report_on_a_job(pool: PgPool) {
+    let job_id = new_job(&pool, "DUMMY-OK-S3").await;
+    // demosite's worker, in its own name, about a dummy job: refused, and nothing recorded.
+    let forged = result_from(job_id, "demosite");
+    let handled = handle_event(&pool, &forged, Sender::Adapter("demosite"), POLICY)
+        .await
+        .unwrap();
+    assert!(
+        matches!(handled, Handled::Rejected(ref r) if r.contains("not its own")),
+        "{handled:?}"
+    );
+    // ... and in the dummy's name: refused as well.
+    let posing = result_from(job_id, "dummy");
+    let handled = handle_event(&pool, &posing, Sender::Adapter("demosite"), POLICY)
+        .await
+        .unwrap();
+    assert!(
+        matches!(handled, Handled::Rejected(ref r) if r.contains("another adapter")),
+        "{handled:?}"
+    );
+    assert_ne!(job_status(&pool, job_id).await, "COMPLETED");
+    let inbox: i64 = sqlx::query_scalar("SELECT count(*) FROM processed_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(inbox, 0, "a refused message takes up no inbox id");
+    // The genuine result with the very message id of the posing one still counts.
+    let handled = handle_event(&pool, &posing, Sender::Adapter("dummy"), POLICY)
+        .await
+        .unwrap();
+    assert_eq!(handled, Handled::Processed);
+}
+
+#[test]
+fn a_message_names_a_known_account_or_is_refused() {
+    assert_eq!(
+        Sender::from_user_id(Some("engine"), "engine"),
+        Some(Sender::Engine)
+    );
+    assert_eq!(
+        Sender::from_user_id(Some("adapter-demo_post2"), "engine"),
+        Some(Sender::Adapter("demo_post2"))
+    );
+    for refused in [
+        None,
+        Some(""),
+        Some("adapter-"),
+        Some("adapter-Dummy"),
+        Some("adapter-1x"),
+        Some("adapter-a.b"),
+        Some("adapter_worker"),
+        Some("courier_admin"),
+        Some("engine2"),
+    ] {
+        assert_eq!(Sender::from_user_id(refused, "engine"), None, "{refused:?}");
+    }
+    let long = format!("adapter-{}", "a".repeat(51));
+    assert_eq!(Sender::from_user_id(Some(&long), "engine"), None);
 }

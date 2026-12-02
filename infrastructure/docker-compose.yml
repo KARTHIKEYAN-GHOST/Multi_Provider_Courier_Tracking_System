@@ -42,8 +42,6 @@ services:
       RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD}
       RABBITMQ_ENGINE_USER: ${RABBITMQ_ENGINE_USER}
       RABBITMQ_ENGINE_PASSWORD: ${RABBITMQ_ENGINE_PASSWORD}
-      RABBITMQ_WORKER_USER: ${RABBITMQ_WORKER_USER}
-      RABBITMQ_WORKER_PASSWORD: ${RABBITMQ_WORKER_PASSWORD}
     ports:
       - "127.0.0.1:${RABBITMQ_HOST_PORT}:5672"
       - "127.0.0.1:${RABBITMQ_MGMT_HOST_PORT}:15672"
@@ -127,7 +125,8 @@ services:
       retries: 20
       start_period: 5s
 
-  # The worker uses the restricted RabbitMQ account and has no database access at all.
+  # Each worker has a RabbitMQ account of its own (infrastructure/worker-accounts.sh): it reads
+  # only its adapter's queues and may report only on its adapter's jobs. No database access.
   adapter-dummy:
     build: &worker-build
       context: ..
@@ -136,8 +135,10 @@ services:
     command: ["-m", "adapters.dummy"]
     restart: unless-stopped   # a crashed worker comes back and RabbitMQ redelivers its jobs
     stop_grace_period: 40s    # longer than WORKER_SHUTDOWN_GRACE_S, so in-flight jobs can finish
+    env_file:
+      - path: ./worker-accounts/dummy.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       WORKER_ALLOW_FAULT_INJECTION: ${WORKER_ALLOW_FAULT_INJECTION:-false}
       LOG_FORMAT: json
@@ -176,8 +177,10 @@ services:
     command: ["-m", "adapters.demosite"]
     restart: unless-stopped
     stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demosite.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       DEMOSITE_BASE_URL: http://demo-site:8090
       # For shipments behind a one-time code or CAPTCHA (DEMO-OTP-, DEMO-CAPTCHA-): the
@@ -277,8 +280,10 @@ services:
     command: ["-m", "adapters.demoexpress"]
     restart: unless-stopped
     stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demoexpress.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOEXPRESS_WORKER_CONCURRENCY:-2}
       DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
@@ -295,10 +300,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
+      - path: ./worker-accounts/demosecure.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
       - path: ./worker-tokens/demosecure.env
         required: false
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOSECURE_WORKER_CONCURRENCY:-2}
       DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
@@ -315,8 +321,10 @@ services:
     command: ["-m", "adapters.demoparcel"]
     restart: unless-stopped
     stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demoparcel.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOPARCEL_WORKER_CONCURRENCY:-2}
       DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
@@ -333,10 +341,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
+      - path: ./worker-accounts/demovault.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
       - path: ./worker-tokens/demovault.env
         required: false
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOVAULT_WORKER_CONCURRENCY:-2}
       DEMOVAULT_BASE_URL: ${DEMOVAULT_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
@@ -354,10 +363,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
+      - path: ./worker-accounts/demolocker.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
       - path: ./worker-tokens/demolocker.env
         required: false
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOLOCKER_WORKER_CONCURRENCY:-2}
       DEMOLOCKER_BASE_URL: ${DEMOLOCKER_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
@@ -374,8 +384,10 @@ services:
     command: ["-m", "adapters.democargo"]
     restart: unless-stopped
     stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/democargo.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOCARGO_WORKER_CONCURRENCY:-2}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
@@ -392,10 +404,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
+      - path: ./worker-accounts/demofreight.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
       - path: ./worker-tokens/demofreight.env
         required: false
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOFREIGHT_WORKER_CONCURRENCY:-2}
       DEMOFREIGHT_BASE_URL: ${DEMOFREIGHT_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
@@ -412,8 +425,10 @@ services:
     command: ["-m", "adapters.demopost"]
     restart: unless-stopped
     stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demopost.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
       DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
       LOG_FORMAT: json
@@ -430,10 +445,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
+      - path: ./worker-accounts/demotrans.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
       - path: ./worker-tokens/demotrans.env
         required: false
     environment:
-      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       WORKER_CONCURRENCY: ${DEMOTRANS_WORKER_CONCURRENCY:-2}
       DEMOTRANS_BASE_URL: ${DEMOTRANS_BASE_URL:-}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081

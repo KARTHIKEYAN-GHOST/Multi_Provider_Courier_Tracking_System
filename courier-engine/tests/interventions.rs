@@ -15,7 +15,7 @@ use courier_engine::{
         close_attempt::RetryPolicy,
         credentials::PgSecretStore,
         crypto::MasterKey,
-        events::{Handled, handle_event},
+        events::{Handled, Sender, handle_event},
         interventions::{self, ResponseRequest, ResponseResolved},
         reaper::reap_expired,
         worker_tokens,
@@ -93,7 +93,9 @@ fn delivered(job_id: Uuid, execution_id: Uuid) -> Vec<u8> {
 }
 
 async fn handle(pool: &PgPool, body: &[u8]) -> Handled {
-    handle_event(pool, body, POLICY).await.unwrap()
+    handle_event(pool, body, Sender::Engine, POLICY)
+        .await
+        .unwrap()
 }
 
 async fn text(pool: &PgPool, sql: &'static str) -> String {

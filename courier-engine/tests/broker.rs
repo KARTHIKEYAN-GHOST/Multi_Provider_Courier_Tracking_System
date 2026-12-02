@@ -116,15 +116,30 @@ impl Broker {
             .message_count()
     }
 
-    /// Publishes as a worker would: to the events exchange.
+    /// Publishes as a worker would: to the events exchange, naming its account (here the
+    /// Engine's own, which these tests connect with) as RabbitMQ-checked `user_id`.
     async fn publish_event(&self, routing_key: &str, body: &[u8]) {
+        let user = amqp_url()
+            .parse::<lapin::uri::AMQPUri>()
+            .unwrap()
+            .authority
+            .userinfo
+            .username;
+        self.publish_event_as(routing_key, body, Some(&user)).await;
+    }
+
+    async fn publish_event_as(&self, routing_key: &str, body: &[u8], user: Option<&str>) {
+        let mut properties = BasicProperties::default().with_delivery_mode(2);
+        if let Some(user) = user {
+            properties = properties.with_user_id(user.into());
+        }
         self.channel
             .basic_publish(
                 self.name("courier.events").into(),
                 routing_key.into(),
                 BasicPublishOptions::default(),
                 body,
-                BasicProperties::default().with_delivery_mode(2),
+                properties,
             )
             .await
             .unwrap()
@@ -423,6 +438,8 @@ async fn invalid_events_are_parked_in_the_events_dlq_and_do_not_block_later_ones
                 .as_bytes(),
         )
         .await;
+    // S3: a valid event that names no account is parked too, and leaves the job open.
+    broker.publish_event_as("job.result.v1", &valid, None).await;
     broker.publish_event("job.result.v1", &valid).await;
 
     eventually(&pool, "SELECT status::text FROM tracking_jobs", "COMPLETED").await;
@@ -444,8 +461,14 @@ async fn invalid_events_are_parked_in_the_events_dlq_and_do_not_block_later_ones
             .iter()
             .any(|m| m.contains("\"schema_version\":\"2.0\""))
     );
+    let unsigned = broker
+        .take("engine.events.dlq")
+        .await
+        .expect("the event without an account is parked");
+    assert_eq!(unsigned.data, valid, "parked unchanged");
     first.ack(BasicAckOptions::default()).await.unwrap();
     second.ack(BasicAckOptions::default()).await.unwrap();
+    unsigned.ack(BasicAckOptions::default()).await.unwrap();
     assert_eq!(broker.depth("engine.events").await, 0);
 
     session.stop().await;

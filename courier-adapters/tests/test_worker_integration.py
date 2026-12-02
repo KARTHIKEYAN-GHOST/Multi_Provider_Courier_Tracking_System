@@ -352,46 +352,79 @@ async def test_a_crashed_worker_leaves_the_job_for_the_restarted_one(broker: Bro
 # ----------------------------------------------------------------------------- worker account
 
 
-async def test_the_worker_account_can_only_read_its_queue_and_publish_events() -> None:
-    """Checked against the real topology, which the Engine declares when it starts."""
+def worker_account_url(key: str) -> str:
+    """The broker URL of adapter ``key``'s own account (written by make worker-accounts),
+    pointed at the broker's port on this machine instead of its name inside Docker."""
+    file = REPO / "infrastructure" / "worker-accounts" / f"{key}.env"
+    assert file.exists(), f"{file} is missing: run make worker-accounts"
+    url = file.read_text().strip().removeprefix("WORKER_AMQP_URL=")
+    return url.replace("@rabbitmq:5672/", f"@127.0.0.1:{env('RABBITMQ_HOST_PORT')}/")
+
+
+async def test_a_workers_account_reaches_only_its_own_queues_and_events() -> None:
+    """S3, checked against the real topology, which the Engine declares when it starts."""
     engine = await aio_pika.connect(env("ENGINE_AMQP_URL"), timeout=10)
     try:
         channel = await engine.channel()
-        try:
-            await channel.declare_queue("adapter.dummy.jobs", passive=True)
-        except aio_pika.exceptions.ChannelClosed:
-            pytest.skip("the Engine has not declared the topology on this broker yet")
+        await channel.declare_queue("adapter.dummy.jobs", passive=True)
+        await channel.declare_queue("adapter.demosite.jobs", passive=True)
     finally:
         await engine.close()
 
-    worker = await aio_pika.connect(env("WORKER_AMQP_URL"), timeout=10)
+    worker = await aio_pika.connect(worker_account_url("dummy"), timeout=10)
     try:
-        # Allowed: look its queue up without creating it, and reach the events exchange.
+        # Allowed: look its own queue up without creating it, and reach the events exchange.
+        # (That it can publish its events is shown by every lookup the workers answer.)
         channel = await worker.channel()
         await channel.get_queue("adapter.dummy.jobs", ensure=True)
         await channel.get_exchange("courier.events", ensure=False)
 
-        async def refused(action: Any) -> None:
+        async def refused(
+            action: Any, error: type[Exception] = aiormq.exceptions.ChannelAccessRefused
+        ) -> None:
             fresh = await worker.channel(publisher_confirms=True)
-            with pytest.raises(aiormq.exceptions.ChannelAccessRefused):
+            with pytest.raises(error):
                 await action(fresh)
 
-        async def publish_job(ch: AbstractChannel) -> None:
-            exchange = await ch.get_exchange("courier.jobs", ensure=False)
-            await exchange.publish(aio_pika.Message(b"{}"), "job.track.v1.dummy")
+        def read_queue(name: str) -> Any:
+            async def action(ch: AbstractChannel) -> None:
+                queue = await ch.get_queue(name, ensure=False)
+                await queue.get(fail=False)
 
-        async def read_engine_events(ch: AbstractChannel) -> None:
-            queue = await ch.get_queue("engine.events", ensure=False)
-            await queue.get(fail=False)
+            return action
 
+        def publish(exchange: str, key: str, user_id: str | None = None) -> Any:
+            async def action(ch: AbstractChannel) -> None:
+                target = await ch.get_exchange(exchange, ensure=False)
+                await target.publish(aio_pika.Message(b"{}", user_id=user_id), key)
+
+            return action
+
+        # Another courier's jobs, and the Engine's own queue: not readable.
+        await refused(read_queue("adapter.demosite.jobs"))
+        await refused(read_queue("adapter.demosite.resume"))
+        await refused(read_queue("engine.events"))
+        # Jobs cannot be published, nor anything but the worker events.
+        await refused(publish("courier.jobs", "job.track.v1.dummy"))
+        await refused(publish("courier.events", "job.track.v1.dummy"))
+        await refused(publish("courier.events", "anything.else"))
+        # Speaking in another account's name: RabbitMQ itself refuses the message.
+        await refused(
+            publish("courier.events", "job.result.v1", user_id="adapter-demosite"),
+            aiormq.exceptions.ChannelPreconditionFailed,
+        )
+        # Nothing can be created.
         await refused(lambda ch: ch.declare_queue(f"adapter.probe{secrets.token_hex(4)}.jobs", durable=True))
         await refused(lambda ch: ch.declare_exchange("courier.probe", "topic"))
-        await refused(publish_job)
-        await refused(read_engine_events)
     finally:
         await worker.close()
 
 
+async def test_the_shared_worker_account_of_earlier_versions_is_gone() -> None:
+    with pytest.raises(aio_pika.exceptions.ProbableAuthenticationError):
+        await aio_pika.connect(env("WORKER_AMQP_URL"), timeout=10)
+
+
 def test_the_env_helper_reads_the_repository_env_file() -> None:
     assert Path(REPO / ".env").exists()
-    assert env("WORKER_AMQP_URL").startswith("amqp://")
+    assert env("ENGINE_AMQP_URL").startswith("amqp://")

@@ -232,6 +232,23 @@ impl IncomingEvent {
             IncomingEvent::InterventionRequired(e) => e.message_id,
         }
     }
+
+    pub fn job_id(&self) -> Uuid {
+        match self {
+            IncomingEvent::Started(e) => e.payload.job_id,
+            IncomingEvent::Result(e) => e.payload.job_id,
+            IncomingEvent::InterventionRequired(e) => e.payload.job_id,
+        }
+    }
+
+    /// The adapter the event says it comes from (checked against the sender's account).
+    pub fn adapter_key(&self) -> &str {
+        match self {
+            IncomingEvent::Started(e) => &e.payload.adapter_key,
+            IncomingEvent::Result(e) => &e.payload.adapter_key,
+            IncomingEvent::InterventionRequired(e) => &e.payload.adapter_key,
+        }
+    }
 }
 
 /// Why a message was refused. Shown in logs; never contains message content beyond field names.

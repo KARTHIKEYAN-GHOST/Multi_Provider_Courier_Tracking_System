@@ -251,7 +251,7 @@ P("Every query is filtered by the caller's user ID. Using another user's request
   "that does not exist, so the API never confirms that someone else's request exists. Subscribers of the same shipment "
   "see the same events but never each other.")
 H2("Other security measures in place")
-B("Two RabbitMQ accounts: the Engine account manages the topology; the worker account can only read adapter queues and publish to the events exchange. It cannot create anything and has no database access.",
+B("RabbitMQ accounts: the Engine account manages the topology; each worker has its own account (adapter-<key>, since S3) that can only read its adapter's queues and publish the worker events. It cannot create anything and has no database access, and the Engine accepts an event only from the account of the job's own adapter.",
   "Configuration objects print [redacted] instead of connection strings.",
   "Unexpected adapter errors are reported by type only; their text (possibly courier content) stays in the worker log.",
   "Containers run as non-root users and have no secrets baked into the images.")
@@ -798,6 +798,12 @@ M("agent/browser.py: contained_chromium", "Pages of courier websites were render
   "Starts the headless Chromium inside bubblewrap: the same filter, a read-only file system except /tmp and /dev, the home folder hidden, a PID namespace and /proc of its own. The network is shared, so the proxy still checks every connection.")
 M("sandbox.py: keep_to_itself; seccomp/ai-repair.json", "The service's tokens must not be readable by other processes of its user; the container must not run without a filter.",
   "The service makes itself non-dumpable at start. The container uses Docker's default profile plus only clone with namespace flags, unshare, mount, umount2 and pivot_root; systempaths=unconfined so bubblewrap can give a private /proc; init: true reaps orphans; 6 GB and 1,024 processes at most.")
+H2("S3: one RabbitMQ account per worker")
+P("All workers shared one RabbitMQ account and the Engine never checked who sent a result, so any worker could read every courier's jobs (tracking numbers) and report a forged result, such as DELIVERED, for any shipment. Details: docs/safety.md.")
+M("infrastructure/worker-accounts.sh", "Each worker must reach only its own courier's work.",
+  "Gives every adapter-<key> service in the Compose file the account adapter-<key> with a random password kept only in infrastructure/worker-accounts/<key>.env (mode 600, not in Git), passed to RabbitMQ on standard input. Rights: read only adapter.<key>.jobs/resume/control, write only courier.events with the three worker event routing keys, create nothing. Removes the old shared account and accounts of removed workers. make up, up-ai, deploy and check-update run it.")
+M("SDK AmqpPublisher (user_id); Engine Sender and sender_may_report", "A worker could otherwise still report on another courier's job through courier.events.",
+  "The worker stamps each event with its account as user_id; RabbitMQ refuses a user_id that is not the connection's own. The Engine maps user_id to an adapter and, before the inbox, rejects an event whose adapter_key is not the sender's or whose job does not belong to the sender's provider. An event naming no known account is parked in the dead-letter queue.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

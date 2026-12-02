@@ -12,7 +12,7 @@ use courier_engine::{
     domain::ShipmentStatus,
     services::{
         close_attempt::RetryPolicy,
-        events::{Handled, handle_event},
+        events::{Handled, Sender, handle_event},
         mappings::{self, Applied},
         polling::{PollStats, poll_due},
         retention::{self, RetentionSettings},
@@ -90,7 +90,9 @@ async fn answer(pool: &PgPool, events: Vec<Value>) {
         },
     })
     .to_string();
-    let handled = handle_event(pool, body.as_bytes(), POLICY).await.unwrap();
+    let handled = handle_event(pool, body.as_bytes(), Sender::Engine, POLICY)
+        .await
+        .unwrap();
     assert!(matches!(handled, Handled::Processed), "{handled:?}");
 }
 

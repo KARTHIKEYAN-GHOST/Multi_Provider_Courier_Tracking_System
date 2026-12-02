@@ -362,3 +362,90 @@ three more things:
   it, but a bug in an allowed call stays exploitable. Keep the host's kernel updated.
 - The `bwrap` parent of the browser runs without the inner filter; it only starts Chromium
   and waits. It is under the container's profile.
+
+## S3: one RabbitMQ account per worker
+
+### The problem
+
+All workers connected with one shared RabbitMQ account (`adapter_worker`), which could read
+the queues of *every* adapter. The Engine accepted a worker event without asking who sent it.
+So any one worker (a broken adapter, or one the AI wrote and a page talked into misbehaving)
+could:
+
+- read every other courier's jobs, which hold the users' tracking numbers;
+- publish a result for any job of any courier, for example a forged "DELIVERED".
+
+### What changed
+
+1. **An account per worker** (`infrastructure/worker-accounts.sh`, `make worker-accounts`):
+   - each `adapter-<key>` service in `docker-compose.yml` gets the account `adapter-<key>`;
+   - its password is random, made once, and kept only in
+     `infrastructure/worker-accounts/<key>.env`. That file has mode 600, is not in Git and is
+     never printed. Compose hands the worker its broker URL from it;
+   - the password reaches RabbitMQ on standard input, never on a command line;
+   - the account may read only `adapter.<key>.jobs`, `.resume` and `.control`;
+   - it may write only to `courier.events`, and there, through topic permissions, only with
+     `job.started.v1`, `job.result.v1` and `job.intervention_required.v1`;
+   - it may create nothing;
+   - every run makes the broker match the files again, including after a reset of
+     RabbitMQ's volume. It also removes the old shared account and the accounts of workers
+     no longer in the Compose file;
+   - `make up`, `make up-ai`, `make deploy` and `make check-update` run it before the workers
+     start;
+   - the scaffold gives workers the AI adds the same `env_file`.
+2. **The sender is checked twice:**
+   - the SDK stamps each event with its account as `user_id`. RabbitMQ refuses a message
+     whose `user_id` is not the publishing connection's own, so no worker can claim another's
+     name;
+   - the Engine (`Sender`, `sender_may_report` in `services/events.rs`) maps `user_id` to an
+     adapter. Before the event touches the inbox, it rejects one whose `adapter_key` is not
+     the sender's, or whose job does not belong to the sender's courier;
+   - an event naming no known account is parked in `engine.events.dlq`;
+   - the Engine's own account, which the end-to-end tests run workers with, is not limited to
+     one adapter. It can already do everything in the vhost.
+3. **The shared account is gone:** removed from `definitions.template.json` and
+   `entrypoint.sh`, and deleted from the running broker by the script.
+4. **`verify-deps` passes passwords on standard input.** Before, it put the administrator's,
+   the Engine's and the workers' passwords on the `docker exec` command line, where any
+   user of the host could read them in the process list while the check ran. It now checks
+   each worker account's password, rights and topic rights exactly, and that no other
+   account has rights in the vhost.
+
+### Tested
+
+- **Engine:**
+  - a result from the job's own adapter account completes it;
+  - another adapter's account is refused both in its own name and posing as the right
+    adapter, and the refused message takes up no inbox id, so the genuine one with the same
+    message id still counts;
+  - account names are parsed strictly;
+  - on the real broker, a valid event with no `user_id` is parked.
+  - Suite: 216 passed.
+- **SDK, on the real broker, with the dummy worker's own account:**
+  - it cannot read demosite's jobs or resume queue, or `engine.events`;
+  - it cannot publish jobs, or events with any other routing key;
+  - a message claiming `adapter-demosite` is refused by RabbitMQ (PRECONDITION_FAILED);
+  - it cannot create queues or exchanges;
+  - the old shared account no longer logs in.
+  - Suite: 466 passed, none skipped.
+- **Other suites:** AI service 253 (scaffold), end-to-end 53, `make check-update`; all
+  passed, none skipped.
+- **On the owner's Docker stack:**
+  - `make deploy` created 11 accounts and removed `adapter_worker`;
+  - `make verify-deps` passed;
+  - each worker is connected with its own account, with no restarts;
+  - one lookup at every one of the 11 couriers was delivered;
+  - **the attack, live:** with the demosite worker stopped and a demosite job queued, the
+    dummy worker's account published a forged DELIVERED result for it. In its own name, the
+    Engine rejected it ("reported on a job that is not its own"). Posing as demosite, the
+    Engine rejected it ("in the name of another adapter"). With demosite's `user_id`,
+    RabbitMQ refused it. The job stayed QUEUED. When demosite's worker came back, its genuine
+    result completed the job and the shipment showed DELIVERED. The two forged messages were
+    left in `engine.events.dlq` as evidence.
+
+### Limits
+
+- A worker still sees every job of its *own* courier. That is its work.
+- `RABBITMQ_WORKER_USER` / `RABBITMQ_WORKER_PASSWORD` are still in `.env` and `.env.example`.
+  Nothing uses them now except the script, to find the old account and remove it. They can
+  be deleted from `.env` by hand.

@@ -31,7 +31,7 @@ use super::topology::{Argument, DEAD_LETTER_CONSUMER, EVENT_CONSUMER, Topology};
 use crate::services::{
     close_attempt::RetryPolicy,
     dead_letter::handle_dead_letter,
-    events::{Handled, handle_event},
+    events::{Handled, Sender, handle_event},
 };
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -284,6 +284,7 @@ pub async fn run_event_consumer(
     queue: String,
     pool: PgPool,
     policy: RetryPolicy,
+    engine_user: String,
     shutdown: CancellationToken,
 ) -> Result<(), lapin::Error> {
     let mut consumer = consume(&channel, &queue, "engine-events").await?;
@@ -295,7 +296,18 @@ pub async fn run_event_consumer(
                 None => return Err(lapin::Error::from(std::io::Error::other("event consumer was cancelled by the broker"))),
             },
         };
-        match handle_event(&pool, &delivery.data, policy).await {
+        let user_id = delivery
+            .properties
+            .user_id()
+            .as_ref()
+            .map(|user| user.as_str());
+        let handled = match Sender::from_user_id(user_id, &engine_user) {
+            Some(sender) => handle_event(&pool, &delivery.data, sender, policy).await,
+            None => Ok(Handled::Rejected(
+                "the message names no worker account (user_id) the Engine knows".into(),
+            )),
+        };
+        match handled {
             // Acknowledge only now: the handler's transaction has committed.
             Ok(Handled::Processed | Handled::Duplicate) => {
                 delivery.ack(BasicAckOptions::default()).await?;
@@ -401,6 +413,12 @@ async fn session(
     shutdown: &CancellationToken,
 ) -> Result<(), lapin::Error> {
     let connection = connect(&settings.amqp_url).await?;
+    // The Engine's own account, as RabbitMQ will stamp it on messages the Engine publishes.
+    let engine_user = settings
+        .amqp_url
+        .parse::<lapin::uri::AMQPUri>()
+        .map(|uri| uri.authority.userinfo.username)
+        .unwrap_or_default();
     let topology = &settings.topology;
     declare_topology(&connection.create_channel().await?, topology).await?;
 
@@ -418,6 +436,7 @@ async fn session(
             topology.physical(&queue.name),
             pool.clone(),
             settings.policy,
+            engine_user.clone(),
             shutdown.clone(),
         ));
     }

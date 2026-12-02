@@ -37,13 +37,80 @@ pub enum Handled {
     Rejected(String),
 }
 
-/// Processes one message body from `engine.events`.
+/// Who published an event, as RabbitMQ verified it (the message's `user_id`, which the broker
+/// refuses to deliver unless it is the publishing connection's own account).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender<'a> {
+    /// The Engine's own account (the end-to-end tests run workers with it). It may already do
+    /// everything in the vhost, so its events are not limited to one adapter.
+    Engine,
+    /// A worker's account `adapter-<key>`: it may only report on jobs of that adapter.
+    Adapter(&'a str),
+}
+
+/// The account name of an adapter's worker; see `infrastructure/worker-accounts.sh`.
+pub const ADAPTER_ACCOUNT_PREFIX: &str = "adapter-";
+
+impl<'a> Sender<'a> {
+    /// Maps a message's `user_id` to a sender; `None` for a message that names no account, or
+    /// one that is neither the Engine's nor an adapter's.
+    pub fn from_user_id(user_id: Option<&'a str>, engine_user: &str) -> Option<Sender<'a>> {
+        let user = user_id?;
+        if user == engine_user {
+            return Some(Sender::Engine);
+        }
+        let key = user.strip_prefix(ADAPTER_ACCOUNT_PREFIX)?;
+        let valid = (1..=50).contains(&key.len())
+            && key.starts_with(|c: char| c.is_ascii_lowercase())
+            && key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        valid.then_some(Sender::Adapter(key))
+    }
+}
+
+/// Whether `sender` may report on the event's job: an adapter only on jobs of its own provider,
+/// and only in its own name.
+async fn sender_may_report(
+    conn: &mut PgConnection,
+    sender: Sender<'_>,
+    event: &IncomingEvent,
+) -> Result<Result<(), String>, sqlx::Error> {
+    let Sender::Adapter(key) = sender else {
+        return Ok(Ok(()));
+    };
+    if event.adapter_key() != key {
+        return Ok(Err(format!(
+            "sent by the account of adapter {key} in the name of another adapter"
+        )));
+    }
+    let owns: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tracking_jobs j
+                          JOIN shipments s ON s.id = j.shipment_id
+                          JOIN adapters a ON a.provider_id = s.provider_id
+                         WHERE j.id = $1 AND a.key = $2)",
+    )
+    .bind(event.job_id())
+    .bind(key)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(if owns {
+        Ok(())
+    } else {
+        Err(format!(
+            "adapter {key} reported on a job that is not its own"
+        ))
+    })
+}
+
+/// Processes one message body from `engine.events`, sent by `sender`.
 ///
 /// `Err` means a transient problem (database unavailable, deadlock): nothing was committed
 /// and the delivery should be requeued.
 pub async fn handle_event(
     pool: &PgPool,
     body: &[u8],
+    sender: Sender<'_>,
     policy: RetryPolicy,
 ) -> Result<Handled, sqlx::Error> {
     let event = match parse_incoming_event(body) {
@@ -52,6 +119,11 @@ pub async fn handle_event(
     };
 
     let mut tx = pool.begin().await?;
+    // Before the inbox: a refused message must not take up the id of a genuine one.
+    if let Err(reason) = sender_may_report(&mut tx, sender, &event).await? {
+        tx.rollback().await?;
+        return Ok(Handled::Rejected(reason));
+    }
     if !record_in_inbox(&mut tx, CONSUMER, event.message_id()).await? {
         return Ok(Handled::Duplicate);
     }

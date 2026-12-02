@@ -677,13 +677,29 @@ class _AmqpDelivery:
         await self._message.reject(requeue=False)
 
 
+def broker_user(amqp_url: str) -> str | None:
+    """The user name in an AMQP URL (``amqp://user:password@host/vhost``), never the password."""
+    from urllib.parse import unquote, urlsplit
+
+    name = urlsplit(amqp_url).username
+    return unquote(name) if name else None
+
+
 class AmqpPublisher:
     """Publishes worker events on a channel with publisher confirms."""
 
     def __init__(
-        self, exchange: aio_pika.abc.AbstractExchange, routes: WorkerRoutes, timeout_s: float = 10.0
+        self,
+        exchange: aio_pika.abc.AbstractExchange,
+        routes: WorkerRoutes,
+        timeout_s: float = 10.0,
+        user: str | None = None,
     ) -> None:
         self._exchange = exchange
+        # The broker account this worker connected with. Every event carries it as user_id;
+        # RabbitMQ refuses a message whose user_id is not the connection's own, and the Engine
+        # accepts an event only from the account of the adapter the job belongs to.
+        self._user = user
         self._keys = {
             JOB_STARTED: routes.started_routing_key,
             JOB_RESULT: routes.result_routing_key,
@@ -699,6 +715,7 @@ class AmqpPublisher:
             message_id=message_id,
             correlation_id=correlation_id,
             type=message_type,
+            user_id=self._user,
         )
         # mandatory + confirms: returns only when the broker has routed and stored the message.
         await self._exchange.publish(
@@ -791,7 +808,9 @@ class WorkerProcess:
             worker = Worker(
                 self.adapter,
                 self.settings,
-                AmqpPublisher(exchange, self.routes),
+                AmqpPublisher(
+                    exchange, self.routes, user=broker_user(self.settings.worker_amqp_url.get_secret_value())
+                ),
                 resolver=self.resolver,
                 sessions=self.sessions,
                 exit_process=self._exit_process,

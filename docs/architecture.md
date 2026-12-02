@@ -229,7 +229,7 @@ Each restart consumes a job attempt, and `max_challenges` caps how many OTPs a u
 - **Resolve API:** internal port only, per-worker token, checks the job is `PROCESSING` for that adapter and attempt, audited.
 - **API keys:** `ctk_<prefix>_<secret>`; only the SHA-256 hash and prefix are stored; constant-time comparison.
 - **Intervention tokens:** 256-bit random, hashed, single use, expiring; submission is rate-limited.
-- **Broker accounts:** the worker account can only consume adapter queues and publish to `courier.events`.
+- **Broker accounts:** each worker has its own account `adapter-<key>` (S3, [safety.md](safety.md)): it can only consume its adapter's queues and publish the three worker events to `courier.events`, and the Engine accepts an event only from the account of the adapter whose job it is.
 - **Logs:** a redaction layer in both Rust and Python removes tokens, cookies, OTPs and phone numbers.
 - **Input validation** at every boundary: Axum extractors on HTTP, schema validation on every consumed message.
 

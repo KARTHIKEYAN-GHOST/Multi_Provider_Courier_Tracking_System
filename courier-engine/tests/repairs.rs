@@ -10,7 +10,7 @@ use courier_engine::{
     db,
     services::{
         close_attempt::RetryPolicy,
-        events::handle_event,
+        events::{Sender, handle_event},
         polling::poll_due,
         repairs::{self, Finish, NewProvider, RequestError},
         worker_tokens,
@@ -61,7 +61,9 @@ async fn fail(pool: &PgPool, job_id: Uuid, version: &str, class: &str, evidence:
         "producer": "adapter-dummy@0.1.0", "payload": payload,
     })
     .to_string();
-    handle_event(pool, body.as_bytes(), POLICY).await.unwrap();
+    handle_event(pool, body.as_bytes(), Sender::Engine, POLICY)
+        .await
+        .unwrap();
 }
 
 /// `count` lookups that all end with an unreadable answer.
@@ -528,7 +530,9 @@ async fn report(pool: &PgPool, job_id: Uuid, outcome: &str, class: Option<&str>)
         "producer": "adapter-dummy@0.1.0", "payload": payload,
     })
     .to_string();
-    handle_event(pool, body.as_bytes(), POLICY).await.unwrap();
+    handle_event(pool, body.as_bytes(), Sender::Engine, POLICY)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

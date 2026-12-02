@@ -183,8 +183,6 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     if f"  adapter-{spec.code}:" in text:
         raise ScaffoldError(f"the Compose file already has a worker for '{spec.code}'")
     lines = [
-        "      WORKER_AMQP_URL: amqp://${RABBITMQ_WORKER_USER}:${RABBITMQ_WORKER_PASSWORD}"
-        "@rabbitmq:5672/${RABBITMQ_VHOST}",
         f"      WORKER_CONCURRENCY: ${{{spec.code.upper()}_WORKER_CONCURRENCY:-2}}",
         # Where the worker reaches the courier, if not at the adapter's own address (a test
         # courier on this machine is "demo-site" inside Docker). Empty: the adapter's own.
@@ -206,9 +204,13 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     restart: unless-stopped
     stop_grace_period: 40s
 """
+        # Its own broker account (infrastructure/worker-accounts.sh, run by make deploy).
+        + f"""    env_file:
+      - path: ./worker-accounts/{spec.code}.env   # its broker account (make worker-accounts)
+        required: false   # without it the worker does not start
+"""
         + (
-            f"""    env_file:
-      - path: ./worker-tokens/{spec.code}.env
+            f"""      - path: ./worker-tokens/{spec.code}.env
         required: false
 """
             if spec.needs_credential

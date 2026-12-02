@@ -33,9 +33,13 @@ verify-deps: env ## Check databases, RabbitMQ vhost, users and permissions
 	bash infrastructure/verify-deps.sh "$(DOCKER)"
 
 up: env ## Build and start the stack: PostgreSQL, RabbitMQ, Redis, Engine, dummy + demo-site workers, demo courier website, human interface
+	$(MAKE) up-deps
+	$(MAKE) worker-accounts
 	$(COMPOSE) up -d --build --wait
 
 up-ai: env ## Additionally start the AI repair service with its agent in a container (see docs/phase-10.md)
+	$(MAKE) up-deps
+	$(MAKE) worker-accounts
 	$(COMPOSE) --profile ai up -d --build --wait
 
 check-ai: ## Check the running AI repair container without any model: sandbox and browser (needs make up-ai)
@@ -149,6 +153,9 @@ test-e2e: env ## End-to-end: real Engine + worker processes on a private databas
 
 test: test-contracts test-engine test-adapters test-human-interface test-ai-repair test-e2e ## Run every test suite
 
+worker-accounts: env ## Give every adapter worker its own RabbitMQ account (password in infrastructure/worker-accounts/, never printed); needs RabbitMQ running
+	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh
+
 worker-tokens: env ## Give the workers of AI-written adapters their tokens (in infrastructure/worker-tokens/, never printed)
 	COMPOSE="$(COMPOSE)" infrastructure/worker-tokens.sh
 
@@ -161,6 +168,7 @@ check-update: env ## What the automatic update checks before deploying: contract
 	$(MAKE) test-contracts
 	cd courier-adapters && uv sync --frozen --quiet
 	$(MAKE) up-deps
+	$(MAKE) worker-accounts
 	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
 	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate check ..
 

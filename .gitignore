@@ -1,6 +1,7 @@
 # Secrets and local configuration
 .env
 infrastructure/worker-tokens/
+infrastructure/worker-accounts/
 .env.*
 !.env.example
 
