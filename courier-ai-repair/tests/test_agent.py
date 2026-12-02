@@ -41,18 +41,15 @@ from .test_service import (
 @contextlib.contextmanager
 def patch_resolution(names: dict[str, str]) -> Iterator[None]:
     """Name resolution answering from ``names``, for the duration of the block."""
-    from ai_repair.agent.net import _resolves_local
 
     def fake(host: str, *args: object, **kwargs: object) -> list[tuple[Any, ...]]:
         if host not in names:
             raise socket.gaierror("unknown")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names[host], 0))]
 
-    _resolves_local.cache_clear()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(socket, "getaddrinfo", fake)
         yield
-    _resolves_local.cache_clear()
 
 
 def act(name: str, /, **arguments: object) -> str:

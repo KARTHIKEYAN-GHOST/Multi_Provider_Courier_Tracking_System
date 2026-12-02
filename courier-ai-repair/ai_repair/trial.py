@@ -32,7 +32,7 @@ from typing import Any
 
 import httpx
 
-from .agent.net import Net, NetRefused
+from .agent.net import Net, NetRefused, checked_transport
 from .sandbox import Sandbox
 
 HARNESS = Path(__file__).with_name("trial_harness.py")
@@ -103,8 +103,10 @@ class Trial:
             return report
         net = self._new_net()
         refused: list[str] = []
+        # Every connection goes to the address the net checked when connecting (DNS rebinding).
+        transport = self._transport or checked_transport(net)
         with httpx.Client(
-            timeout=30.0, follow_redirects=False, trust_env=False, transport=self._transport
+            timeout=30.0, follow_redirects=False, trust_env=False, transport=transport
         ) as client:
 
             def answer(request: dict[str, Any]) -> dict[str, Any]:
@@ -177,6 +179,10 @@ class Trial:
             return {"refused": "not reached"}
         try:
             response = client.request(str(request["method"]), url, headers=headers, content=body or None)
+        except NetRefused:
+            # The name led inside when the connection was made, though not when it was asked.
+            refused.append(urllib.parse.urlsplit(url)._replace(query="").geturl())
+            return {"refused": "not reached"}
         except httpx.HTTPError as error:
             return {"refused": f"the courier could not be reached ({type(error).__name__})"}
         content = response.content[:_MAX_BODY]

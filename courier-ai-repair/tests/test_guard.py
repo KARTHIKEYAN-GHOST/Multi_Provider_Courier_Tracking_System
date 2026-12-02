@@ -312,3 +312,66 @@ def test_the_recorded_answer_may_be_named_without_its_ending_and_new_test_files_
             [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(repairs.path, "import shutil\n" + repairs.content)],  # noqa: E501
             KEY, HOSTS, before=before, fixtures=["unreadable_1.json"],
         )  # fmt: skip
+
+
+# ------------------------------------------- S2: ways around the rules found by the review
+
+
+@pytest.mark.parametrize(
+    ("line", "reason"),
+    [
+        # A module that an allowed module imported, e.g. os or sys through typing.
+        ("x = typing.sys.modules['os']", "is a module"),
+        ("import typing as t\nx = t.sys", "is a module"),
+        ("from typing import sys", "is a module"),
+        ("x = re.enum", "is a module"),
+        ("x = json.decoder.scanstring", "is a module"),
+        ("x = httpx._transports", "private"),
+        ("x = dataclasses._create_fn", "private"),
+        ("from httpx import _client", "private"),
+        ("from typing import *", "import \\*"),
+        # Evaluating text as code.
+        ("x = typing.get_type_hints(object)", "evaluates text"),
+        ("from typing import get_type_hints", "evaluates text"),
+        ("x = typing.ForwardRef('1')", "evaluates text"),
+        ("x = dataclasses.make_dataclass('X', [])", "evaluates text"),
+        # Changing what other code relies on.
+        ("courier_adapter_sdk.http.new_client = None", "assigned"),
+        ("del httpx.AsyncClient", "assigned"),
+        ("httpx.AsyncClient.send = None", "assigned"),
+        # A client of its own, which the worker's fence would not know of.
+        ("client = httpx.AsyncClient()", "ctx.http"),
+        ("response = httpx.get(URL)", "ctx.http"),
+        ("from httpx import AsyncClient\nclient = AsyncClient()", "ctx.http"),
+        ("from httpx import post as send\nx = send(URL)", "ctx.http"),
+        ("make = httpx.AsyncHTTPTransport", "ctx.http"),
+        ("client = courier_adapter_sdk.http.new_client()", "ctx.http"),
+        ("from courier_adapter_sdk.http import new_client", "ctx.http"),
+        ("def f(c: object) -> object:\n    return type(c)()", "'type'"),
+    ],
+)
+def test_ways_around_the_module_rules_are_refused(line: str, reason: str) -> None:
+    imports = "import typing\nimport re\nimport json\nimport dataclasses\nimport httpx\n"
+    imports += "import courier_adapter_sdk.http\n"
+    adapter = GOOD_ADAPTER.replace('URL = "https', f'{imports}{line}\nURL = "https', 1)
+    with pytest.raises(Rejected, match=reason):
+        check(adapter=adapter)
+
+
+def test_public_names_and_annotations_stay_allowed() -> None:
+    lines = (
+        "import datetime\nimport httpx\nimport courier_adapter_sdk.http\n"
+        "from datetime import UTC, datetime as moment\n"
+        "STAMP = datetime.datetime.now(datetime.UTC)\n"
+        "check = courier_adapter_sdk.http.check_status\n"
+        "async def sign_in(client: httpx.AsyncClient) -> httpx.Response:\n"
+        "    return await client.get(URL)\n"
+        "LATE: httpx.TimeoutException | None = None\n"
+    )
+    check(adapter=GOOD_ADAPTER.replace('URL = "https', f'{lines}URL = "https', 1))
+
+
+def test_a_test_may_bring_its_own_mock_transport() -> None:
+    """Tests run in the sandbox without network; their transports are stand-ins."""
+    test = GOOD_TEST + "\nT = httpx.MockTransport(lambda request: httpx.Response(200))\n"
+    check(test=test)

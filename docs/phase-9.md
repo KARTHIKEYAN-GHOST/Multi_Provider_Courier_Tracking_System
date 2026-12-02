@@ -93,6 +93,13 @@ Fixed rules, applied to the proposed files before one of them is written to disk
   `tests/test_guard.py` proves that every existing adapter could be repaired within the rules.
 - **No escape hatches.** `eval`, `exec`, `open`, `getattr`, `__import__`, attributes that
   start with two underscores, file writing, starting programs.
+- **Modules only by their public names** (since S2, [safety.md](safety.md)). No module an
+  allowed module imported itself (`typing.sys`), no private name (`httpx._transports`),
+  nothing that evaluates text (`typing.get_type_hints`, `ForwardRef`), nothing assigned to
+  or deleted from a module or what it holds, no `import *`.
+- **Requests only through `ctx.http()`.** An adapter makes no HTTP client of its own
+  (`httpx.AsyncClient()`, `httpx.get`, `new_client`, `type(client)()`); the worker's fence
+  applies to the clients `ctx.http()` makes.
 - **Hosts.** Every web address written in the code must belong to the adapter's existing
   hosts (repair) or to the hosts the operator named (new provider). The endpoint addresses
   stay in the adapters, as before; the model cannot add one.
@@ -340,11 +347,12 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
   wrongly. The tests are written by the same model. Watch `make repairs` and the commits on
   GitHub.
 - **The guard is not a proof.** It stops the direct routes: forbidden imports, other files,
-  foreign hosts written as text. Python is flexible enough that a determined author could
-  assemble an address from pieces at run time. Provider answers are untrusted and could
-  contain text aimed at the model. The sandbox contains such code while it is tested; once
-  it is on `main` and a worker runs it, it has what a worker has: network access and, for
-  an API provider, that provider's credential. If that risk is not acceptable, set
+  foreign hosts written as text. An address assembled from pieces at run time is caught
+  by the worker's fence instead (S2): a running adapter reaches only the hosts written in
+  its code and the ones the operator set, checked when connecting. Provider answers are
+  untrusted and could contain text aimed at the model. The sandbox contains such code while
+  it is tested; once it is on `main` and a worker runs it, it has what a worker has: its
+  courier's hosts and, for an API provider, that provider's credential. If that risk is not acceptable, set
   `AI_REPAIR_PUSH_BRANCH` to a branch and review before merging.
 - **Data leaves the system.** The unreadable answers are sent to OpenRouter and to the
   model's provider, and are committed to the repository as test fixtures. The scrubber

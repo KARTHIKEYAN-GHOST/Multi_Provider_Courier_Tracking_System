@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from . import fence
 from .contracts import utc_now
 from .errors import AuthInvalid, Blocked, ProviderServerError, RateLimited
 
@@ -24,7 +25,8 @@ def new_client(**options: Any) -> httpx.AsyncClient:
     # Redirects are not followed: a tracking endpoint that redirects (usually to a login or
     # block page) is something the adapter should see and classify.
     options.setdefault("follow_redirects", False)
-    return httpx.AsyncClient(headers=headers, **options)
+    # In a running worker the fence decides where its requests may go (see fence.py).
+    return httpx.AsyncClient(headers=headers, **fence.apply(options))
 
 
 def retry_after_ms(response: httpx.Response) -> int | None:

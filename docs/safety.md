@@ -125,3 +125,138 @@ as long as the checks passed.
   that stronger.
 - `make deploy` builds images from the merged tree on the host. Docker builds run the
   Dockerfiles, which the AI cannot change, and not the adapter code.
+
+## S2: the guard, the agent's network and the sandbox hold
+
+The review found five holes (findings 3, 4 and 5, and two medium ones). Each one was shown to
+work first, then closed.
+
+### The guard could be talked around (finding 3)
+
+- **Through modules.** `typing.sys.modules['os']` reached a forbidden module through an
+  allowed one. Now, of an imported module, only its public names may be used:
+  - nothing that is itself a module (`typing.sys`, `re.enum`, `json.decoder`), unless that
+    module may be imported directly;
+  - no private name (`httpx._transports`, `from httpx import _client`) and no `import *`;
+  - nothing that evaluates text as code (`typing.get_type_hints`, `typing.ForwardRef`,
+    `dataclasses.make_dataclass`);
+  - nothing assigned to or deleted from a module or what it holds
+    (`httpx.AsyncClient.send = ...`).
+
+  For `os`, `re`, `typing`, `datetime`, `json`, `dataclasses`, `base64`, `pathlib`,
+  `urllib.parse` and `httpx`, the guard imports the module itself to see whether a name is a
+  module. For `bs4`, the SDK and the adapters it goes by a list of module names.
+- **Through an address put together at run time** (`"https://" + "evil" + ".example"`).
+  Reading the code cannot catch this, so it is now caught where the request is made:
+  - an adapter may make no HTTP client of its own (`httpx.AsyncClient()`, `httpx.get`,
+    `new_client`, `type(client)()`; naming a class in a type annotation is fine). Its
+    requests all go through `ctx.http()`;
+  - in a running worker, every client `ctx.http()` makes obeys **the fence**
+    (`courier_adapter_sdk/fence.py`, installed by `run()`). It allows only:
+    - the hosts written in the adapter's own files, which are the hosts the guard approved;
+    - the hosts the operator set in `<KEY>_BASE_URL` and other `<KEY>_...` addresses, such as
+      `demo-site` in Docker.
+
+    Anything else raises `AddressRefused` (error class `INTERNAL`, not retried). Client
+    options that would go around the fence (`proxy`, `mounts`, `uds`) are refused, and a
+    transport the adapter brings is checked too. The fence cannot be swapped once installed,
+    and adapter code cannot reach it: the guard allows no private name, no assignment to a
+    module, and not the module itself.
+
+### The browser did not check redirect hops (finding 4)
+
+Playwright's request filter sees only the first address of a navigation. A test showed that
+Chromium follows a redirect without asking it, even when the redirect is answered through the
+filter. So a courier page could redirect the agent's browser to the Engine's internal API, the
+broker or a cloud metadata address.
+
+Now Chromium is started with a proxy on this machine (`FenceProxy` in
+`ai_repair/agent/net.py`), and **every connection** the browser makes goes through it:
+redirect hops, WebSockets, and this machine's own addresses (Playwright adds `<-loopback>`).
+The proxy refuses anything inside this machine or a private network, except the exact local
+origin the operator approved. What it refused is shown to the agent like other refused
+requests.
+
+### DNS rebinding, and a lookup cached for the life of the process (finding 5)
+
+`_resolves_local` asked the name server once and cached the answer for good, and the request
+then resolved the name again. A name could answer with a public address when checked and
+`127.0.0.1` when connected to. Now:
+- nothing is cached;
+- `Net.connect_address` resolves the name **when connecting**, refuses it if any of its
+  addresses is inside, and the connection goes to exactly the address that was checked. TLS
+  still checks the certificate against the name.
+
+The agent's HTTP client and the trial run (`checked_transport`), the browser's proxy and the
+worker's fence all connect this way.
+
+### A login over 60 characters reached the model
+
+The page description cut each form field to 60 characters (addresses to 160 or 300, a form
+post to 1,500) *before* login values were replaced by their placeholders, so the cut-off part
+of a long login no longer matched and went to the model. Now:
+- `hide` also replaces every piece of a login value 6 characters or longer, wherever a
+  shortened line cut it;
+- a password field never shows its content to the model, only "(filled in)".
+
+### The sandbox had no limits
+
+Everything the sandbox runs now starts under `prlimit`:
+- 4 GiB of memory per process;
+- 256 MiB as the largest file written;
+- 1,024 open files;
+- no core dumps;
+- at most 1,024 new processes and threads beyond what the user runs already, so a fork bomb
+  stops there.
+
+`/tmp` (512 MiB), `/home` (64 MiB) and `/run` (16 MiB) are memory file systems of a fixed
+size. Without `prlimit`, the sandbox refuses to run anything.
+
+### Tested
+
+- **Guard** (`tests/test_guard.py`): 24 ways around the module rules are refused, while public
+  names and type annotations stay allowed and a test may still use `httpx.MockTransport`. All
+  56 files of the adapters that exist today pass as repairs under the new rules.
+- **Worker fence** (`courier-adapters/tests/test_fence.py`, 9 tests, against a real local
+  server):
+  - the adapter's own local origin is reached; another local port and the metadata address
+    are refused;
+  - an address put together at run time is refused;
+  - a name that is public when looked at and local when connected to is refused (it was
+    resolved again at connecting);
+  - the operator's `demo-site` is reached;
+  - a transport the adapter brings is checked, and `proxy=` is refused;
+  - the fence cannot be replaced.
+- **Agent network** (`courier-ai-repair/tests/test_net_fence.py`, 8 tests):
+  - DNS rebinding is refused for the HTTP client and for the agent's `http` action;
+  - in the real browser, redirects to another local port, to `localhost` and to
+    `169.254.169.254` are refused at the hop, and the internal page never appears;
+  - the proxy refuses what the net refuses;
+  - a 184-character token cut at 60, at 300 and in the middle leaves no 6-character piece.
+- **Sandbox** (`tests/test_sandbox_limits.py`, 6 tests, in the real sandbox):
+  - memory, file size, `/tmp` size, processes (a thread bomb stops) and open files each hit
+    their limit;
+  - without `prlimit` the sandbox refuses to run.
+- **Suites:**
+  - AI service: 244 passed;
+  - adapters: 465 passed;
+  - end-to-end: 53 passed, with real workers started through `run()`, so with the fence in
+    force.
+  Nothing was skipped.
+- **On the owner's Docker stack**, rebuilt with S2:
+  - one lookup per courier through the public API: all eleven answered (DELIVERED),
+    including the three behind a login and the two API couriers;
+  - inside the demosite worker container, the fence reached `demo-site` and refused
+    `engine:8081`, `rabbitmq:15672`, `169.254.169.254` and `example.com`;
+  - `make check-ai` in the rebuilt AI container passed: the sandbox under its limits, and the
+    browser through the proxy. The container is still in dry-run.
+
+### Limits
+
+- The AI container still runs with `seccomp=unconfined` and `apparmor=unconfined`, which
+  bubblewrap needs to create its namespaces inside Docker. A custom seccomp profile that
+  allows only those calls would be tighter. Not done yet.
+- The fence holds adapter *code* to its hosts; it does not stop a worker container from
+  being reached by others on the Compose network. Per-adapter broker accounts come in S3.
+- Static parts of a page (scripts, styles, pictures) may still come from public hosts the
+  courier did not name. That is how ordinary pages load, and it never reaches inside.

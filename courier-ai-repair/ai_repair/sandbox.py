@@ -8,7 +8,10 @@ bubblewrap sandbox:
   * an empty environment: none of the service's tokens, no ``.env``;
   * the file system is not there, except system libraries, the Python installation and the
     clone, read-only while tests run; ``/tmp`` and ``/home`` are empty and private;
-  * a time limit, and the whole process group is killed when it is over.
+  * a time limit, and the whole process group is killed when it is over;
+  * limits (``prlimit``): memory per process, the size of a file it writes, open files, no
+    core dumps, and a cap on new processes, so a fork bomb ends there; ``/tmp``, ``/home``
+    and ``/run`` are small, fixed-size memory file systems.
 
 If bubblewrap is not available the service refuses to run anything. There is no unsafe mode.
 """
@@ -73,6 +76,41 @@ def python_roots(venv: Path) -> list[Path]:
     return roots
 
 
+#: Address space of one process: plenty for pytest and mypy, not for eating the machine.
+MEMORY_BYTES = 4 * 1024**3
+#: The largest file a process inside may write (the formatter writes the clone's files).
+FILE_BYTES = 256 * 1024**2
+OPEN_FILES = 1024
+#: New processes and threads beyond what this user runs already.
+MORE_TASKS = 1024
+#: Sizes of the private memory file systems.
+TMPFS_BYTES = {"/tmp": 512 * 1024**2, "/home": 64 * 1024**2, "/run": 16 * 1024**2}
+
+
+def _tasks_of_this_user() -> int:
+    """Processes and threads this user runs now (what the process limit counts)."""
+    uid, count = os.getuid(), 0
+    for entry in os.scandir("/proc"):
+        if entry.name.isdigit():
+            try:
+                if entry.stat().st_uid == uid:
+                    count += len(os.listdir(f"/proc/{entry.name}/task"))
+            except OSError:
+                continue
+    return count
+
+
+def limits() -> list[str]:
+    """The ``prlimit`` command that sets the limits for what runs after it."""
+    program = shutil.which("prlimit")
+    if program is None:
+        raise SandboxUnavailable("prlimit (util-linux) is not installed")
+    return [
+        program, f"--as={MEMORY_BYTES}", f"--fsize={FILE_BYTES}", f"--nofile={OPEN_FILES}",
+        "--core=0", f"--nproc={_tasks_of_this_user() + MORE_TASKS}", "--",
+    ]  # fmt: skip
+
+
 class Bubblewrap:
     def __init__(self, readonly: list[Path] | None = None, *, proc: bool | None = None) -> None:
         program = shutil.which("bwrap")
@@ -92,6 +130,7 @@ class Bubblewrap:
 
         if not works():
             raise SandboxUnavailable("bubblewrap cannot create a sandbox on this machine")
+        limits()  # refuses to start without prlimit: there is no sandbox without limits
         #: Inside a container the kernel refuses a new /proc (the container's own is partly
         #: covered). The sandbox then has none at all: the outer /proc is never shown to it.
         self.proc = works("--proc", "/proc") if proc is None else proc
@@ -100,8 +139,9 @@ class Bubblewrap:
         arguments = [
             self._program, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", *(("--proc", "/proc") if self.proc else ()), "--dev", "/dev",
-            "--tmpfs", "/tmp", "--tmpfs", "/home", "--tmpfs", "/run",
         ]  # fmt: skip
+        for mount, size in TMPFS_BYTES.items():
+            arguments += ["--size", str(size), "--tmpfs", mount]
         for name in ("bin", "sbin", "lib", "lib32", "lib64"):
             path = Path("/") / name
             if path.is_symlink():
@@ -127,7 +167,7 @@ class Bubblewrap:
     ) -> Run:
         try:
             done = subprocess.run(
-                [*self._arguments(repo, cwd, writable), *command],
+                [*limits(), *self._arguments(repo, cwd, writable), *command],
                 capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False,
                 env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, start_new_session=True,
             )  # fmt: skip
@@ -155,7 +195,7 @@ class Bubblewrap:
         """
         settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
         process = subprocess.Popen(
-            [*self._arguments(repo, cwd, False), *settings, *command],
+            [*limits(), *self._arguments(repo, cwd, False), *settings, *command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
         )  # fmt: skip

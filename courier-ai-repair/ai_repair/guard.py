@@ -9,6 +9,11 @@ Rules, in short:
   * only an approved list of modules may be imported;
   * nothing that executes text, opens files, starts programs or reaches into Python's
     internals may be used;
+  * of an imported module only its public names, never a module it imported itself
+    (``typing.sys``) and never by assignment; nothing that evaluates text as code;
+  * an adapter makes its requests with ``ctx.http()`` only, never with a client of its own:
+    the worker's fence (courier_adapter_sdk/fence.py) applies to those, so an address the
+    code puts together at run time is still held to the approved hosts;
   * every web address written in the code must belong to the provider's approved hosts;
   * environment variables may be read only if they are named after the adapter.
 
@@ -18,7 +23,10 @@ This is defence in depth, not a proof: see docs/phase-9.md for what it does not 
 from __future__ import annotations
 
 import ast
+import importlib
 import re
+import sys
+import types
 from dataclasses import dataclass
 
 ADAPTERS = "courier-adapters/adapters"
@@ -43,6 +51,33 @@ _BANNED_ATTRIBUTES = frozenset(
     {"write_text", "write_bytes", "unlink", "rmdir", "rmtree", "chmod", "symlink_to", "hardlink_to",
      "touch", "mkdir", "rename", "system", "popen", "spawn", "fork", "kill", "putenv", "environb",
      "open", "walk", "glob", "rglob", "iterdir", "home", "expanduser"}
+)  # fmt: skip
+#: Modules the guard imports itself to see what they hold (all of them harmless to import).
+_LOOK_INSIDE = frozenset(
+    {"os", "re", "typing", "datetime", "json", "dataclasses", "base64", "pathlib", "urllib.parse", "httpx"}
+)
+#: Names that are modules, for packages the guard cannot import (bs4, the SDK, adapters).
+_MODULE_NAMES = frozenset(sys.stdlib_module_names) | {
+    "httpx", "httpcore", "h11", "h2", "anyio", "sniffio", "certifi", "idna", "bs4", "soupsieve",
+    "courier_adapter_sdk", "adapters", "tests", "pytest", "structlog", "pydantic", "aio_pika",
+    "aiormq", "redis", "yaml", "jsonschema", "referencing", "playwright",
+    # bs4's and the SDK's own modules
+    "element", "builder", "dammit", "formatter", "filter", "css", "diagnose", "exceptions",
+    "http", "contracts", "credentials", "context", "fence", "worker", "runner", "sessions",
+    "testing", "topology", "interventions", "errors", "base", "config", "adapter", "parser",
+    "india", "tables", "adapter_support",
+}  # fmt: skip
+#: Public names that evaluate text as code, or build classes from text.
+_EVALUATING = frozenset(
+    {("typing", "get_type_hints"), ("typing", "ForwardRef"), ("typing", "evaluate_forward_ref"),
+     ("typing", "get_overloads"), ("dataclasses", "make_dataclass")}
+)  # fmt: skip
+#: What would let an adapter send requests around the worker's fence.
+_OWN_CLIENTS = frozenset(
+    {("httpx", name) for name in ("AsyncClient", "Client", "HTTPTransport", "AsyncHTTPTransport",
+     "MockTransport", "WSGITransport", "ASGITransport", "request", "get", "post", "put", "patch",
+     "delete", "head", "options", "stream")}
+    | {("courier_adapter_sdk.http", "new_client"), ("courier_adapter_sdk", "new_client")}
 )  # fmt: skip
 #: Hosts a test may name besides the provider's own: reserved names that lead nowhere.
 _TEST_ONLY_HOSTS = ("example", "example.com", "example.org", "example.net", "test", "invalid", "localhost")
@@ -101,6 +136,110 @@ def _host_allowed(host: str, allowed: set[str], kind: str) -> bool:
     return kind == "test" and (host in _TEST_ONLY_HOSTS or host.endswith((".example", ".test", ".invalid")))
 
 
+def _is_module(module: str, name: str) -> bool:
+    """Whether ``module.name`` is itself a module (``typing.sys``: yes)."""
+    if module in _LOOK_INSIDE:
+        try:
+            return isinstance(getattr(importlib.import_module(module), name, None), types.ModuleType)
+        except ImportError:
+            pass
+    return name in _MODULE_NAMES
+
+
+def _annotation_nodes(tree: ast.AST) -> set[int]:
+    """The ids of every node inside a type annotation: naming a class there calls nothing."""
+    roots: list[ast.expr] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            every = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+            every += [a for a in (arguments.vararg, arguments.kwarg) if a is not None]
+            roots += [a.annotation for a in every if a.annotation is not None]
+            if node.returns is not None:
+                roots.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            roots.append(node.annotation)
+    return {id(inner) for root in roots for inner in ast.walk(root)}
+
+
+def _check_module_use(tree: ast.AST, path: str, allowed: frozenset[str], kind: str) -> None:
+    """Of an imported module, only its public names; no module it holds, unless that module may
+    be imported itself; nothing that evaluates text; nothing assigned to it; and an adapter
+    makes no HTTP client of its own."""
+    modules: dict[str, str] = {}  # local name -> module
+    names: dict[str, tuple[str, str]] = {}  # local name -> (module, name) taken from it
+    for node in ast.walk(tree):
+        where = f"{path}:{getattr(node, 'lineno', '?')}"
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    modules[alias.asname] = alias.name
+                else:
+                    modules[alias.name.split(".")[0]] = alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    raise Rejected(f"{where}: 'import *' may not be used")
+                if alias.name.startswith("_") and node.module != "__future__":
+                    raise Rejected(f"{where}: '{alias.name}' is private to {node.module}")
+                dotted = f"{node.module}.{alias.name}"
+                local = alias.asname or alias.name
+                if dotted in allowed:
+                    modules[local] = dotted
+                elif _is_module(node.module, alias.name):
+                    raise Rejected(
+                        f"{where}: '{alias.name}' is a module; it may not be taken from {node.module}"
+                    )
+                elif (node.module, alias.name) in _EVALUATING:
+                    raise Rejected(f"{where}: '{alias.name}' evaluates text as code")
+                elif kind == "adapter" and alias.name == "new_client":
+                    raise Rejected(f"{where}: an adapter makes its requests with ctx.http(), not new_client")
+                else:
+                    names[local] = (node.module, alias.name)
+
+    def module_of(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return modules.get(node.id)
+        if isinstance(node, ast.Attribute):
+            base = module_of(node.value)
+            if base is not None and f"{base}.{node.attr}" in allowed:
+                return f"{base}.{node.attr}"
+        return None
+
+    def root(node: ast.expr) -> ast.expr:
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        return node
+
+    in_annotation = _annotation_nodes(tree)
+    for node in ast.walk(tree):
+        where = f"{path}:{getattr(node, 'lineno', '?')}"
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
+            # Patching a library (httpx.AsyncClient.send = ...) changes what the SDK relies on.
+            base = root(node)
+            if isinstance(base, ast.Name) and (base.id in modules or base.id in names):
+                raise Rejected(f"{where}: nothing may be assigned to or deleted from what {base.id} holds")
+        used: tuple[str, str] | None = None
+        if isinstance(node, ast.Attribute) and (module := module_of(node.value)) is not None:
+            if not isinstance(node.ctx, ast.Load):
+                raise Rejected(f"{where}: nothing may be assigned to or deleted from {module}")
+            if node.attr.startswith("_"):
+                raise Rejected(f"{where}: '{module}.{node.attr}' is private")
+            if f"{module}.{node.attr}" not in allowed and _is_module(module, node.attr):
+                raise Rejected(f"{where}: '{module}.{node.attr}' is a module that may not be used")
+            used = (module, node.attr)
+        elif isinstance(node, ast.Name) and node.id in names:
+            used = names[node.id]
+        if used is None:
+            continue
+        if used in _EVALUATING:
+            raise Rejected(f"{where}: '{used[0]}.{used[1]}' evaluates text as code")
+        if kind == "adapter" and used in _OWN_CLIENTS and id(node) not in in_annotation:
+            raise Rejected(
+                f"{where}: an adapter makes its requests with ctx.http(), not with {used[0]}.{used[1]}"
+            )
+
+
 def imported_modules(source: str) -> frozenset[str]:
     """Absolute module names a piece of code imports ("" when it cannot be parsed)."""
     try:
@@ -156,8 +295,12 @@ def check_python(
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.attr == "environ"
     }
 
+    _check_module_use(tree, file.path, imports, kind)
     for node in ast.walk(tree):
         where = f"{file.path}:{getattr(node, 'lineno', '?')}"
+        if kind == "adapter" and isinstance(node, ast.Name) and node.id == "type":
+            # type(client)(...) would make a client the fence does not know of.
+            raise Rejected(f"{where}: 'type' may not be used in an adapter")
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if not _module_allowed(alias.name, imports, key, kind):

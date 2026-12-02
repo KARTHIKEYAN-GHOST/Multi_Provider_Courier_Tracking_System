@@ -24,7 +24,7 @@ from ..guard import TESTS
 from ..scrub import scrub
 from .actions import Action, BadAction
 from .browser import Browser, BrowserUnavailable
-from .net import Net, NetRefused
+from .net import Net, NetRefused, checked_transport
 
 _FIXTURE_NAME = re.compile(r"[a-z0-9][a-z0-9_]{0,39}")
 _MAX_FIXTURES, _MAX_FIXTURE_CHARS, _MAX_FILE_CHARS = 5, 400_000, 60_000
@@ -36,6 +36,10 @@ _LOGIN_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
 _PLACEHOLDER = re.compile(r"\{\{login\.([A-Za-z0-9_]{1,40})\}\}")
 #: Values shorter than this are not hidden in answers: they would blot out ordinary text.
 _MIN_HIDDEN = 4
+#: Pieces of a login value at least this long are hidden too: a line shortened for the model
+#: (a form field to 60 characters, an address to 300) can cut a value, and the cut-off part
+#: no longer matches the whole value.
+_PIECE = 6
 
 DESCRIPTION = """\
 open_page    {"url": "..."}                      open an approved address in the browser
@@ -111,7 +115,17 @@ class Toolbox:
         #: The courier's login, filled into placeholders. Never part of what the model reads.
         self._login = {str(k): str(v) for k, v in (login or {}).items() if isinstance(v, (str, int))}
         self._hidden = self._variants()
-        self._http = httpx.Client(timeout=30.0, follow_redirects=False, transport=transport, trust_env=False)
+        self._pieces: dict[str, str] = {}
+        for value, shown in self._hidden:
+            for start in range(len(value) - _PIECE + 1):
+                self._pieces.setdefault(value[start : start + _PIECE], shown)
+        # Connections go only to the address the net checked when connecting (DNS rebinding).
+        self._http = httpx.Client(
+            timeout=30.0,
+            follow_redirects=False,
+            transport=transport or checked_transport(net),
+            trust_env=False,
+        )
         self._last_http: tuple[str, str] | None = None  # content type, body
         #: Fixtures saved by the agent: file name -> path. They are part of the work.
         self.fixtures: dict[str, str] = {}
@@ -171,10 +185,32 @@ class Toolbox:
         return sorted(found.items(), key=lambda item: -len(item[0]))
 
     def hide(self, text: str) -> str:
-        """``text`` with every login value replaced by its placeholder."""
+        """``text`` with every login value replaced by its placeholder, and every piece of one
+        (``_PIECE`` characters or more) that a shortened line left over."""
         for value, shown in self._hidden:
             text = text.replace(value, shown)
-        return text
+        if not self._pieces:
+            return text
+        covered: list[str | None] = [None] * len(text)
+        for start in range(len(text) - _PIECE + 1):
+            found = self._pieces.get(text[start : start + _PIECE])
+            if found is not None:
+                for at in range(start, start + _PIECE):
+                    covered[at] = covered[at] or found
+        if not any(covered):
+            return text
+        out: list[str] = []
+        at = 0
+        while at < len(text):
+            mark = covered[at]
+            if mark is None:
+                out.append(text[at])
+                at += 1
+                continue
+            out.append(mark)
+            while at < len(text) and covered[at] is not None:
+                at += 1
+        return "".join(out)
 
     def fill(self, text: str) -> str:
         """``text`` with each placeholder replaced by the login value (for the trial run)."""

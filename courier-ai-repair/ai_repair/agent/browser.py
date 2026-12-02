@@ -2,6 +2,9 @@
 
 Every request a page makes passes ``_gate``: documents, form posts and scripted calls only
 to approved addresses, static parts (scripts, styles, pictures) also from public hosts.
+The gate does not see the hops of a redirect, nor WebSockets, so every connection the
+browser makes also goes through ``FenceProxy``: nothing inside this machine or a private
+network is reached, whatever a page redirects to, and names are checked when connecting.
 Requests to approved addresses are noted down, because what the agent is after is exactly
 that: which request, with which fields, brings the tracking answer. The adapter it writes
 repeats that request without a browser.
@@ -15,13 +18,15 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
-from .net import Net, NetRefused
+from .net import FenceProxy, Net, NetRefused
 
 _DESCRIBE = """() => {
   const cut = (s, n) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, n);
   const field = (e) => ({
     tag: e.tagName.toLowerCase(), type: e.getAttribute('type') || '', name: e.getAttribute('name') || '',
-    id: e.id || '', value: cut(e.value, 60), placeholder: cut(e.getAttribute('placeholder'), 40),
+    id: e.id || '', placeholder: cut(e.getAttribute('placeholder'), 40),
+    // A password field never shows what is in it, typed by the agent or filled by the site.
+    value: e.type === 'password' ? (e.value ? '(filled in)' : '') : cut(e.value, 60),
     text: cut(e.innerText, 40),
   });
   const forms = [...document.forms].slice(0, 8).map((f) => ({
@@ -60,6 +65,7 @@ class Browser:
         self._page: Any = None
         self._requests: list[str] = []
         self._refused: list[str] = []
+        self._proxy: FenceProxy | None = None
 
     # ------------------------------------------------------------------ start and stop
 
@@ -71,8 +77,13 @@ class Browser:
         except ImportError:
             raise BrowserUnavailable("the playwright package is not installed (run: uv sync)") from None
         try:
+            self._proxy = FenceProxy(self._net)
             self._playwright = sync_playwright().start()
-            self._browser = self._playwright.chromium.launch(headless=True, env={})
+            # Playwright also sends this machine's own addresses through the proxy
+            # (it adds <-loopback> to the bypass rules), so nothing goes around it.
+            self._browser = self._playwright.chromium.launch(
+                headless=True, env={}, proxy={"server": self._proxy.url}
+            )
         except Error as error:
             self.close()
             raise BrowserUnavailable(
@@ -87,11 +98,11 @@ class Browser:
         return self._page
 
     def close(self) -> None:
-        for thing, method in ((self._browser, "close"), (self._playwright, "stop")):
+        for thing, method in ((self._browser, "close"), (self._playwright, "stop"), (self._proxy, "close")):
             if thing is not None:
                 with contextlib.suppress(Exception):
                     getattr(thing, method)()
-        self._playwright = self._browser = self._page = None
+        self._playwright = self._browser = self._page = self._proxy = None
 
     # ------------------------------------------------------------------ the fence
 
@@ -206,6 +217,8 @@ class Browser:
             lines += ["", "Requests the browser made to the approved addresses since the last look:"]
             lines += ["  " + line for line in self._requests[-25:]]
             self._requests.clear()
+        if self._proxy is not None:
+            self._refused += self._proxy.refused()
         if self._refused:
             lines += ["", "Refused (not approved addresses): " + "; ".join(self._refused[:8])]
             self._refused.clear()

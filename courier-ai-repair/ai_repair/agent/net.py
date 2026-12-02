@@ -5,16 +5,30 @@ fixed here in code: the approved hosts of the adapter it works on, nothing else.
 address on this machine or in a private network is reachable only with the exact port the
 adapter itself names; otherwise "127.0.0.1" being approved for the demo site would open
 every local service (the Engine's internal API, the database, the broker).
+
+Names are checked when the connection is made, not only before: ``connect_address`` resolves
+a name once, refuses it if any of its addresses is inside, and the connection goes to exactly
+the address that was checked. A name that answers with a public address first and a local one
+later (DNS rebinding) gains nothing. The agent's HTTP client (``checked_transport``) and the
+browser (through ``FenceProxy``, which every connection of the browser passes, redirect hops
+and WebSockets included) connect only this way.
 """
 
 from __future__ import annotations
 
-import functools
+import contextlib
 import ipaddress
 import re
+import selectors
 import socket
+import socketserver
+import threading
 import time
+from typing import Any
 from urllib.parse import urlsplit
+
+import httpcore
+import httpx
 
 _ORIGIN = re.compile(r"https?://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?")
 #: Page parts a site may load from other public hosts (libraries, fonts, pictures).
@@ -40,15 +54,20 @@ def _local(host: str) -> bool:
     return not address.is_global
 
 
-@functools.lru_cache(maxsize=256)
+def _addresses(host: str) -> list[str]:
+    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    return [str(info[4][0]).split("%")[0] for info in infos]
+
+
 def _resolves_local(host: str) -> bool:
     """Whether a host name points into this machine or a private network (a public-looking
-    name can). A name that does not resolve is not refused here: the request fails anyway."""
+    name can). A name that does not resolve is not refused here: the request fails anyway.
+    Asked afresh every time; the connection itself is checked again (``connect_address``)."""
     try:
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        addresses = _addresses(host)
     except (OSError, UnicodeError):
         return False
-    return any(not ipaddress.ip_address(str(info[4][0]).split("%")[0]).is_global for info in infos)
+    return any(not ipaddress.ip_address(address).is_global for address in addresses)
 
 
 def _inside(host: str) -> bool:
@@ -87,6 +106,31 @@ class Net:
         # API can register such a name for a courier.
         return _local(host) and (host, port) in self._origins
 
+    def _origin_named(self, host: str, port: int) -> bool:
+        return (host, port) in self._origins or (port in (80, 443) and (host, None) in self._origins)
+
+    def connect_address(self, host: str, port: int) -> str:
+        """The one address a connection to ``host:port`` may go to, checked now.
+
+        An address written as a local one (an IP address, localhost) only with the exact
+        origin the adapter names; a name only if every address it resolves to is public.
+        """
+        host = host.lower().strip("[]")
+        if _local(host):
+            if not self._origin_named(host, port):
+                raise NetRefused(f"not an approved address: {host}:{port}")
+            try:
+                return _addresses(host)[0]
+            except (OSError, UnicodeError, IndexError):
+                raise NetRefused(f"{host} cannot be resolved") from None
+        try:
+            addresses = _addresses(host)
+        except (OSError, UnicodeError):
+            raise NetRefused(f"{host} cannot be resolved") from None
+        if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
+            raise NetRefused(f"{host} leads into this machine or a private network")
+        return addresses[0]
+
     def static_allowed(self, url: str, kind: str) -> bool:
         """May a page load this part? Approved hosts, and static parts from public hosts."""
         if self.allowed(url):
@@ -110,3 +154,138 @@ class Net:
         if wait > 0 and not _local(host):
             time.sleep(wait)
         self._last = time.monotonic()
+
+
+# ------------------------------------------------------------------ connecting only as checked
+
+
+class _CheckedBackend(httpcore.SyncBackend):
+    """Connects to the address ``Net.connect_address`` checked, never to a name."""
+
+    def __init__(self, net: Net) -> None:
+        self._net = net
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        # TLS still names the host (server_hostname is the request's), so certificates hold.
+        address = self._net.connect_address(host, port)
+        return super().connect_tcp(address, port, timeout, local_address, socket_options)
+
+
+def checked_transport(net: Net) -> httpx.HTTPTransport:
+    """An HTTP transport whose every connection goes through ``Net.connect_address``."""
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool = httpcore.ConnectionPool(
+        ssl_context=httpx.create_ssl_context(), network_backend=_CheckedBackend(net)
+    )
+    return transport
+
+
+class _ProxyHandler(socketserver.BaseRequestHandler):
+    server: _ProxyServer
+
+    def handle(self) -> None:
+        client: socket.socket = self.request
+        client.settimeout(30)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = client.recv(65536)
+            if not chunk or len(head) > 65536:
+                return
+            head += chunk
+        head, _, rest = head.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        try:
+            method, target, version = lines[0].split(" ", 2)
+            if method == "CONNECT":
+                host, _, port_text = target.rpartition(":")
+                port = int(port_text)
+            else:
+                parts = urlsplit(target)
+                if parts.scheme != "http" or not parts.hostname:
+                    raise ValueError(target)
+                host, port = parts.hostname, parts.port or 80
+            address = self.server.net.connect_address(host, port)
+            upstream = socket.create_connection((address, port), timeout=15)
+        except (NetRefused, ValueError, OSError) as error:
+            if len(self.server.refused) < 50:
+                self.server.refused.append(f"{lines[0][:160]} ({error})"[:300])
+            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        with upstream:
+            if method == "CONNECT":
+                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                path = parts.path or "/"
+                path += f"?{parts.query}" if parts.query else ""
+                headers = [
+                    line for line in lines[1:]
+                    if line.split(":", 1)[0].strip().lower() not in ("proxy-connection", "connection")
+                ]  # fmt: skip
+                request = "\r\n".join([f"{method} {path} {version}", *headers, "Connection: close", "", ""])
+                upstream.sendall(request.encode("latin-1") + rest)
+            _pipe(client, upstream)
+
+
+def _pipe(one: socket.socket, other: socket.socket) -> None:
+    """Copies bytes both ways until either side closes or is idle for a minute."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(one, selectors.EVENT_READ, other)
+        selector.register(other, selectors.EVENT_READ, one)
+        while True:
+            ready = selector.select(timeout=60)
+            if not ready:
+                return
+            for key, _ in ready:
+                source: socket.socket = key.fileobj  # type: ignore[assignment]
+                try:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    key.data.sendall(data)
+                except OSError:
+                    return
+
+
+class _ProxyServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, net: Net) -> None:
+        super().__init__(("127.0.0.1", 0), _ProxyHandler)
+        self.net = net
+        self.refused: list[str] = []
+
+
+class FenceProxy:
+    """A proxy on this machine that the browser must use for every connection.
+
+    The browser's own request filter sees only the first address of a navigation: the hops
+    of a redirect and WebSockets never reach it. Here every connection is checked, with the
+    address resolved and checked once (``Net.connect_address``).
+    """
+
+    def __init__(self, net: Net) -> None:
+        self._server = _ProxyServer(net)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def refused(self) -> list[str]:
+        """What was refused since the last call."""
+        found, self._server.refused[:] = list(self._server.refused), []
+        return found
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._server.shutdown()
+            self._server.server_close()
