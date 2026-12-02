@@ -71,8 +71,9 @@ def test_an_unreadable_date_is_a_parse_error_that_does_not_quote_the_value() -> 
         ("Arrived at Salem hub", "in-transit"),
         ("Dispatched to Coimbatore", "in-transit"),
         ("Waybill reached final destination", "in-transit"),
-        ("RTO initiated", "returned"),
         ("Returned to shipper", "returned"),
+        ("Delivery failed, returned to origin", "returned"),
+        ("RTO delivered", "returned"),
     ],
 )
 def test_recognized_wording_becomes_one_of_seven_codes(text: str, code: str) -> None:
@@ -113,6 +114,24 @@ def test_a_negation_never_reads_as_delivered(text: str, code: str) -> None:
     ["Shipment not picked up", "Not dispatched", "Booking not confirmed", "Not received at Salem hub"],
 )
 def test_other_negated_wording_is_left_for_a_person(text: str) -> None:
+    assert status_code(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # RETURNED is final (bug fixes 2, item 5): a return that has not ended, or one that
+        # did not happen, is left for a person, never read as "returned" or "delivered".
+        "RTO initiated",
+        "Return requested by consignee",
+        "RTO in transit",
+        "Returned to hub",
+        "Shipment not returned to shipper",
+        "Could not be returned to origin",
+        "RTO out for delivery",
+    ],
+)
+def test_a_return_that_has_not_ended_is_left_for_a_person(text: str) -> None:
     assert status_code(text) == text
 
 
@@ -163,6 +182,41 @@ def test_a_table_without_a_time_or_place_column_still_yields_events() -> None:
     )
     (event,) = history_events(page)
     assert (event.raw_status, event.location) == ("in-transit", None)
+
+
+def test_of_several_dated_tables_the_one_with_the_most_rows_is_the_history() -> None:
+    # A booking summary with a date and a status sits above the scans (bug fixes 2, item 5).
+    page = (
+        "<table><tr><th>Booking Date</th><th>Status</th></tr>"
+        "<tr><td>24/11/2026</td><td>Booked</td></tr></table>"
+        "<table><tr><th>Date</th><th>Activity</th><th>Location</th></tr>"
+        "<tr><td>24/11/2026</td><td>Picked up</td><td>Tirupur</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td><td>Salem</td></tr>"
+        "<tr><td>26/11/2026</td><td>Delivered</td><td>Chennai</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["picked-up", "in-transit", "delivered"]
+
+
+def test_a_newest_first_page_keeps_the_real_order_of_scans_of_the_same_day() -> None:
+    # The page shows only dates, newest first: the delivery of that day comes after the
+    # "out for delivery" of the same day, not before it (bug fixes 2, item 5).
+    page = (
+        "<table><tr><th>Date</th><th>Status</th></tr>"
+        "<tr><td>26/11/2026</td><td>Delivered</td></tr>"
+        "<tr><td>26/11/2026</td><td>Out for delivery</td></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["in-transit", "out-for-delivery", "delivered"]
+
+
+def test_an_unreadable_summary_table_does_not_hide_the_history() -> None:
+    page = (
+        "<table><tr><th>Expected date</th><th>Status</th></tr>"
+        "<tr><td>soon</td><td>Booked</td></tr></table>"
+        "<table><tr><th>Date</th><th>Status</th></tr>"
+        "<tr><td>25/11/2026</td><td>In transit</td></tr></table>"
+    )
+    assert [e.raw_status for e in history_events(page)] == ["in-transit"]
 
 
 @pytest.mark.parametrize(

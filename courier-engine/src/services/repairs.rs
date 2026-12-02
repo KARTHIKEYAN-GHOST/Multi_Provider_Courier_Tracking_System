@@ -34,6 +34,10 @@ pub const MAX_REPAIRS_PER_DAY: i64 = 3;
 pub const FOUND_BEFORE_DAYS: i32 = 30;
 /// A claimed task whose service went silent is handed out again after this long.
 pub const CLAIM_TIMEOUT_HOURS: i32 = 2;
+/// A task is handed out at most this often. One that keeps going silent (it crashes the
+/// service, or its result never arrives) fails instead of being worked on every two hours for
+/// ever (bug fixes 2, item 9).
+pub const MAX_CLAIMS: i32 = 3;
 /// Samples kept per adapter, and handed to the repair service with a task.
 const SAMPLES_KEPT: i64 = 10;
 const SAMPLES_PER_TASK: i64 = 3;
@@ -184,6 +188,10 @@ const TRIAL_NUMBERS: i64 = 3;
 #[derive(Debug, Serialize)]
 pub struct ClaimedTask {
     pub id: Uuid,
+    /// This claim's token. Only its holder may report the result or fetch the login: a task
+    /// handed out again after its service went silent must not take a late result from the
+    /// first claim (bug fixes 2, item 9).
+    pub claim_token: Uuid,
     pub kind: String,
     pub adapter_key: String,
     pub adapter_version: Option<String>,
@@ -193,22 +201,55 @@ pub struct ClaimedTask {
     pub trial_numbers: Vec<TrialNumber>,
 }
 
+/// id, claim_token, kind, adapter_key, adapter_version, attempts, request
+type ClaimRow = (Uuid, Uuid, String, String, Option<String>, i32, Value);
+
 /// Hands out the oldest waiting task (or one whose service went silent) and marks it running.
 pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let row: Option<(Uuid, String, String, Option<String>, i32, Value)> = sqlx::query_as(
+    // Handed out MAX_CLAIMS times and silent again: it fails instead.
+    let given_up: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "UPDATE repair_tasks SET status = 'failed', finished_at = now(), updated_at = now(),
+                claim_token = NULL,
+                failure_reason = 'handed out ' || attempts || ' times without a result from the repair service'
+          WHERE status = 'running' AND claimed_at < now() - make_interval(hours => $1)
+            AND attempts >= $2
+         RETURNING id, adapter_key, kind",
+    )
+    .bind(CLAIM_TIMEOUT_HOURS)
+    .bind(MAX_CLAIMS)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (task_id, adapter_key, _kind) in given_up {
+        tracing::warn!(%task_id, adapter = %adapter_key, "repair task handed out too often without a result; failed");
+        // A failed new-provider task counts as one failed try in `onboarding::open_build_tasks`.
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "engine",
+                action: "repair.given_up",
+                allowed: false,
+                reason: Some("too_many_claims"),
+                details: Some(json!({ "task_id": task_id, "adapter_key": adapter_key })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+    }
+    let row: Option<ClaimRow> = sqlx::query_as(
         "UPDATE repair_tasks SET status = 'running', claimed_at = now(), updated_at = now(),
-                                 attempts = attempts + 1
+                                 attempts = attempts + 1, claim_token = gen_random_uuid()
           WHERE id = (SELECT id FROM repair_tasks
                        WHERE status = 'pending'
                           OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1))
                        ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
-         RETURNING id, kind, adapter_key, adapter_version, attempts, request",
+         RETURNING id, claim_token, kind, adapter_key, adapter_version, attempts, request",
     )
     .bind(CLAIM_TIMEOUT_HOURS)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, kind, adapter_key, adapter_version, attempts, request)) = row else {
+    let Some((id, claim_token, kind, adapter_key, adapter_version, attempts, request)) = row else {
+        tx.commit().await?;
         return Ok(None);
     };
     let samples = sqlx::query_as::<_, Sample>(
@@ -236,6 +277,7 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
     tx.commit().await?;
     Ok(Some(ClaimedTask {
         id,
+        claim_token,
         kind,
         adapter_key,
         adapter_version,
@@ -308,8 +350,14 @@ pub enum Finish {
 pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; store a new \
      login for it and the adapter is built again by itself";
 
-/// Closes a running task. Returns false when there is no such running task.
-pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, sqlx::Error> {
+/// Closes a running task. Returns false when there is no such running task, or when it is
+/// held by another claim than `claim_token` (bug fixes 2, item 9).
+pub async fn finish(
+    pool: &PgPool,
+    id: Uuid,
+    claim_token: Uuid,
+    outcome: &Finish,
+) -> Result<bool, sqlx::Error> {
     let (status, commit_sha, summary, reason) = match outcome {
         Finish::Published {
             commit_sha,
@@ -325,14 +373,15 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
     let mut tx = pool.begin().await?;
     let task: Option<(String, String)> = sqlx::query_as(
         "UPDATE repair_tasks SET status = $2, commit_sha = $3, summary = $4, failure_reason = $5,
-                                 finished_at = now(), updated_at = now()
-          WHERE id = $1 AND status = 'running' RETURNING adapter_key, kind",
+                                 finished_at = now(), updated_at = now(), claim_token = NULL
+          WHERE id = $1 AND status = 'running' AND claim_token = $6 RETURNING adapter_key, kind",
     )
     .bind(id)
     .bind(status)
     .bind(&commit_sha)
     .bind(&summary)
     .bind(&reason)
+    .bind(claim_token)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((adapter_key, kind)) = task else {
@@ -361,6 +410,43 @@ pub async fn finish(pool: &PgPool, id: Uuid, outcome: &Finish) -> Result<bool, s
     )
     .await?;
     tx.commit().await?;
+    Ok(true)
+}
+
+/// A pull request of a published task was merged (bug fixes 2, items 3 and 4): the fix is on
+/// its way into service. Lookups held for a repair start again
+/// `providers::DEPLOY_GRACE_MINUTES` later; a courier still being built fails if its adapter
+/// is not deployed within `onboarding::DEPLOY_WAIT_HOURS`. Returns false when there is no such
+/// published task or it was reported merged already, so telling it again is harmless.
+pub async fn merged(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let task: Option<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE repair_tasks SET merged_at = now(), updated_at = now()
+          WHERE id = $1 AND status = 'published' AND merged_at IS NULL
+         RETURNING adapter_key, commit_sha",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((adapter_key, commit_sha)) = task else {
+        return Ok(false);
+    };
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "worker",
+            actor_id: Some("ai-repair".into()),
+            action: "repair.merged",
+            allowed: true,
+            details: Some(
+                json!({ "task_id": id, "adapter_key": adapter_key, "commit_sha": commit_sha }),
+            ),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(repair_task_id = %id, adapter = %adapter_key, "the AI's pull request was merged");
     Ok(true)
 }
 

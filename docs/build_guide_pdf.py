@@ -825,7 +825,31 @@ M("service.py: _propose; github.py: GitHub.open_pull_request", "AI-written code 
 M("__main__.py: report_closed_pull_requests; repairs::not_merged", "A pull request a person closes must not leave its courier waiting for good.",
   "Every 5 minutes the service lists its closed, unmerged pull requests and tells the Engine (repair token only). The task becomes failed, a courier being built from it becomes failed (admin retry-provider starts again), and the pause before another repair counts from the close. While a pull request is open, a courier waits without a time limit (the 6-hour limit of B3 was removed).")
 M("deploy_gate.py: not_merged; auto-update.sh", "This machine must not pull a commit nobody merged, even if the token could push to main.",
-  "Before pulling, every new commit on main must belong to a pull request merged into main, and not by the AI's own account (AUTO_UPDATE_AI_LOGIN). A direct push waits for auto-update.sh --approve; if GitHub cannot be asked, the update tries again later. The gate and the sandboxed checks still follow. On GitHub the owner must also require pull requests on main and give the AI's token only Contents and Pull requests rights.")
+  "Before pulling, every new commit on main must belong to a pull request merged into main, and not by the AI's own account (AUTO_UPDATE_AI_LOGIN, required; same-as-owner when the AI uses the owner's account). A direct push waits for auto-update.sh --approve; if GitHub cannot be asked, the update tries again later. The gate and the sandboxed checks still follow. On GitHub the owner must also require pull requests on main and give the AI's token only Contents and Pull requests rights.")
+H2("Bug fixes 2: the open findings of the first review")
+P("Twelve findings of the first review were checked again after S4; these changes close them. Details, tests and limits: docs/safety.md.")
+M("courier_adapter_sdk/credentials.py: CredentialDenied", "1: our own errors (a rejected worker token, a worker not set up) were reported as AUTH_INVALID, which makes the Engine mark the user's login refused and stop every lookup with it.",
+  "They are INTERNAL now. Only an adapter's AuthInvalid, the courier saying no, is AUTH_INVALID.")
+M("retry_scheduler.rs: open_one; interventions.rs: submit", "2: a retry or a resumed lookup signed in again with a login the courier had refused meanwhile, or ran for a courier switched off.",
+  "They get the checks of a new lookup: closed as FAILED (no sign-in), held while the adapter is under repair, and an answer that cannot continue is refused with 409.")
+M("db/providers.rs: under_repair; repairs::merged; onboarding.rs", "3 and 4: the repair pause ended when the pull request was opened, and a courier whose adapter was merged but never deployed waited for ever.",
+  "Lookups stay held while the AI's pull request waits for review (no time limit) and until 15 minutes after its merge. The service reports merges; a new courier not deployed 6 hours after the merge is marked failed with a hint, and goes live if the adapter arrives later.")
+M("tracking_event_key (migration 0033); adapters/tables.py; adapters/india.py", "5: two scans at the same time were stored as one, same-day scans of newest-first pages came out reversed, and 'RTO initiated' counted as RETURNED, which is final.",
+  "Events are told apart by status, time, description and place. Newest-first pages are reversed before sorting; the table with the most dated rows is the history. RETURNED only for a return that ended; anything else about a return is left for a person to map.")
+M("context.py: MAX_EVIDENCE_BYTES; worker.py: _publish_result", "6: evidence was cut by characters and an oversized SUCCESS lost its events.",
+  "Evidence is cut by its encoded size; an oversized result drops the page and keeps its events, and fails only if the events alone are too large.")
+M("worker.py: AmqpPublisher, AnswerAlreadyUsed", "7: one failed publish tore down every running job, a resume could submit a one-time code twice, and a closed consume channel went unnoticed.",
+  "A publish is retried on a fresh channel and, if refused again, only that job is rejected. An answer is marked used before the courier gets it, so a later copy asks for a new code instead. A closed consume channel reconnects.")
+M("retry and polling schedulers; messaging/relay.rs", "8: one bad job undid a whole batch, two schedulers could deadlock, and an unroutable message held the relay for ever.",
+  "Each job runs in its own savepoint; provider rows are locked in one order; the relay claims rows with a lease, carries on past an unroutable message and parks it after 5 tries (parked_outbox in /readyz).")
+M("repairs::claim (claim_token, MAX_CLAIMS); __main__.py", "9: a repair could run twice and a late result of an old claim was accepted.",
+  "Results and logins need the current claim's token; a task is handed out at most 3 times; the service retries its report and, when claimed again, reports its existing pull request instead of redoing the work.")
+M("credentials::login_for_repair", "10: the AI could be given any organization's login for a courier.",
+  "Only the platform's login, the adding organization's (new courier) or that of an organization whose lookups failed (repair).")
+M("worker.py (NOT_FOUND); demolocker and demosite parsers", "11: an adapter that misread a changed page as 'not found' or 'try later' was never repaired.",
+  "NOT_FOUND carries its page; error words count only in a page's message area, 'not found' only in its result area, and an unexpected 400 is schema drift with the page.")
+M("deploy_gate.py: ai_login_problem", "12: without AUTO_UPDATE_AI_LOGIN a merge by the AI counted as a person's.",
+  "The gate refuses to pull until it is set. The AI's token here is the owner's own account, so it is same-as-owner, with a warning on every run; main must require pull requests with 'Do not allow bypassing the above settings' on.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

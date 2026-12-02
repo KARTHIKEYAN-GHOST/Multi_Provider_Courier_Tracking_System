@@ -55,6 +55,7 @@ fn golden_job_track() -> String {
         credential_id: None,
         credential_refused: false,
         under_repair: false,
+        enabled: true,
     };
     let message = dispatch::job_track_message(
         fixed_uuid(0x10),

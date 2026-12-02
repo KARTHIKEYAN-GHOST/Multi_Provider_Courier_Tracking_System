@@ -34,7 +34,9 @@
 #   AUTO_UPDATE_GITHUB_TOKEN  read-only token for GitHub's API, to see who merged what
 #                           (needed for a private repository; environment or .env)
 #   AUTO_UPDATE_AI_LOGIN    GitHub account of the AI repair service's token; a pull request
-#                           that account merged itself does not count (empty: not checked)
+#                           that account merged itself does not count. Required while step 0
+#                           is on; "same-as-owner" when that token is your own account (then
+#                           a warning on every run; nothing is pulled while it is unset)
 #   AUTO_UPDATE_REQUIRE_PULL_REQUEST  false = skip step 0 (a repository not on GitHub)
 #   AUTO_UPDATE_DEPLOY      command that puts the new code into service
 #                           (default: make deploy: the stack, worker tokens for new adapters,
@@ -91,6 +93,8 @@ update_once() {
             case $? in
                 0) ;;
                 3)  say "GitHub could not say how these commits arrived; trying again later"
+                    return 1 ;;
+                4)  say "NOT CONFIGURED: set AUTO_UPDATE_AI_LOGIN in .env (above says how); nothing was pulled"
                     return 1 ;;
                 *)  echo "$there" >"$GATED"
                     say "REFUSED: a commit did not come through a merged pull request, or a commit of the"

@@ -31,6 +31,8 @@ class PullRequest:
     number: int
     url: str
     head: str
+    #: The commit the branch points at (empty when GitHub did not say).
+    sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,23 +95,42 @@ class GitHub:
     def close_pull_request(self, number: int) -> None:
         self._call("PATCH", f"/pulls/{int(number)}", json={"state": "closed"})
 
-    def closed_unmerged(self, head_prefix: str, *, pages: int = 2) -> list[PullRequest]:
-        """Pull requests from branches starting with ``head_prefix`` that were closed without
-        being merged, most recently changed first."""
+    def _listed(self, state: str, head_prefix: str, pages: int) -> list[tuple[PullRequest, bool]]:
+        """Pull requests in ``state`` from branches starting with ``head_prefix``, most recently
+        changed first, each with whether it was merged."""
         found = []
         for page in range(1, pages + 1):
             data = self._call(
                 "GET", "/pulls",
-                params={"state": "closed", "sort": "updated", "direction": "desc",
+                params={"state": state, "sort": "updated", "direction": "desc",
                         "per_page": 50, "page": page},
             )  # fmt: skip
             for pull in data:
-                head = str(pull.get("head", {}).get("ref", ""))
-                if head.startswith(head_prefix) and not pull.get("merged_at"):
-                    found.append(PullRequest(int(pull["number"]), str(pull["html_url"]), head))
+                head = pull.get("head") or {}
+                ref = str(head.get("ref", ""))
+                if ref.startswith(head_prefix):
+                    listed = PullRequest(
+                        int(pull["number"]), str(pull["html_url"]), ref, str(head.get("sha") or "")
+                    )
+                    found.append((listed, bool(pull.get("merged_at"))))
             if len(data) < 50:
                 break
         return found
+
+    def closed_unmerged(self, head_prefix: str, *, pages: int = 2) -> list[PullRequest]:
+        """Pull requests from branches starting with ``head_prefix`` that were closed without
+        being merged, most recently changed first."""
+        return [pull for pull, merged in self._listed("closed", head_prefix, pages) if not merged]
+
+    def closed_merged(self, head_prefix: str, *, pages: int = 2) -> list[PullRequest]:
+        """Pull requests from branches starting with ``head_prefix`` that were merged, most
+        recently changed first (bug fixes 2, item 4)."""
+        return [pull for pull, merged in self._listed("closed", head_prefix, pages) if merged]
+
+    def open_from(self, head_prefix: str, *, pages: int = 2) -> PullRequest | None:
+        """The open pull request from a branch starting with ``head_prefix``, if there is one
+        (bug fixes 2, item 9: the work of an earlier claim of the same task)."""
+        return next((pull for pull, _ in self._listed("open", head_prefix, pages)), None)
 
     def merged_pull_request(self, sha: str, base: str) -> Merged | None:
         """The merged pull request into ``base`` that brought commit ``sha``, or ``None``."""

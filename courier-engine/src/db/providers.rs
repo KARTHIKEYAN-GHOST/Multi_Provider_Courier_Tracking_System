@@ -44,9 +44,14 @@ pub struct DispatchTarget {
     /// again, and repeated failed sign-ins can lock the account, so the provider waits for a
     /// new login (migration 0024).
     pub credential_refused: bool,
-    /// A repair of the adapter is waiting or under way. Its lookups would fail one by one,
-    /// so no new lookup is started until the repair has ended (see `REPAIR_PAUSE_HOURS`).
+    /// A repair of the adapter is waiting, under way, or proposed in a pull request that is
+    /// not merged yet (or was merged less than `DEPLOY_GRACE_MINUTES` ago). Its lookups would
+    /// fail one by one on the broken adapter, so no lookup is started until the fix can be in
+    /// service (see `REPAIR_PAUSE_HOURS`).
     pub under_repair: bool,
+    /// The provider and the adapter are switched on. Always true for a target found by code
+    /// or provider; a job that already exists may point at one switched off since.
+    pub enabled: bool,
 }
 
 impl DispatchTarget {
@@ -150,10 +155,16 @@ pub async fn state_by_code(
     .await
 }
 
-/// A repair pauses its provider for at most this long. A task nobody works on (the repair
-/// service is not running) must not keep a courier switched off for ever. The same number
-/// is written in `dispatch_target_select`.
+/// A repair waiting for or in the hands of the repair service pauses its provider for at most
+/// this long: a task nobody works on (the service is not running) must not keep a courier
+/// switched off for ever. A repair proposed in a pull request pauses it until the pull request
+/// is merged or closed, however long the review takes (the owner's choice, bug fixes 2). The
+/// same numbers are written in `dispatch_target_select`.
 pub const REPAIR_PAUSE_HOURS: i64 = 6;
+/// After its pull request is merged, the fix is given this long to be deployed (the automatic
+/// update looks every 2 minutes) before lookups start again. The Engine does not see the new
+/// version until a lookup runs with it.
+pub const DEPLOY_GRACE_MINUTES: i64 = 15;
 
 // Every SQL string in the Engine is a compile-time constant; shared fragments use macros.
 macro_rules! dispatch_target_select {
@@ -164,8 +175,13 @@ macro_rules! dispatch_target_select {
                 c.id AS credential_id, c.refused_at IS NOT NULL AS credential_refused,
                 EXISTS (SELECT 1 FROM repair_tasks t
                         WHERE t.adapter_key = a.key AND t.kind = 'repair'
-                          AND t.status IN ('pending', 'running')
-                          AND t.created_at > clock_timestamp() - interval '6 hours') AS under_repair
+                          AND ((t.status IN ('pending', 'running')
+                                AND t.created_at > clock_timestamp() - interval '6 hours')
+                            OR (t.status = 'published'
+                                AND (t.merged_at IS NULL
+                                     OR t.merged_at > clock_timestamp() - interval '15 minutes'))))
+                    AS under_repair,
+                p.enabled AND a.enabled AS enabled
          FROM providers p
          JOIN adapters a ON a.provider_id = p.id
          LEFT JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
@@ -199,8 +215,9 @@ pub async fn dispatch_target_by_id(
     .await
 }
 
-/// The target of a job that already exists (used for retries). The job keeps the adapter it
-/// was created with, even if the provider has been disabled since.
+/// The target of a job that already exists (retries and resumes). The job keeps the adapter
+/// it was created with, even if the provider has been disabled since: `enabled` says so, and
+/// the caller must check it and `blocked_reason` as a new lookup would (bug fixes 2, item 2).
 pub async fn dispatch_target_by_adapter(
     conn: &mut PgConnection,
     adapter_id: Uuid,
@@ -209,6 +226,24 @@ pub async fn dispatch_target_by_adapter(
         .bind(adapter_id)
         .fetch_optional(conn)
         .await
+}
+
+/// Locks the rate-limit rows of these providers, always in the order of their IDs, for the
+/// rest of the transaction. A scheduler batch calls it before handling any job: batches that
+/// reserved dispatch slots in job order locked providers in different orders and could
+/// deadlock each other (bug fixes 2, item 8). Providers without a rate limit are not locked.
+pub async fn lock_in_order(conn: &mut PgConnection, providers: &[Uuid]) -> Result<(), sqlx::Error> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT 1 FROM providers WHERE id = ANY($1) AND min_dispatch_interval_ms > 0
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(providers)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Rate limiting: reserves the next free dispatch slot of a provider and returns it.

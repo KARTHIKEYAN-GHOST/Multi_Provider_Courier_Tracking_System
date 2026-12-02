@@ -25,6 +25,11 @@ use super::repairs::{self, NewProvider, RequestError, valid_code, valid_host};
 
 /// Tries per round before a courier is marked failed.
 pub const MAX_BUILD_TRIES: i64 = 3;
+/// A courier whose adapter's pull request was merged but which no worker has registered this
+/// long after is marked failed: the automatic update is most likely not running (bug fixes 2,
+/// item 4). It still goes live by itself if the adapter arrives later. There is no limit while
+/// the pull request waits for review.
+pub const DEPLOY_WAIT_HOURS: i32 = 6;
 /// After a failed try the next one waits this long (the site may be down for a moment).
 pub const RETRY_AFTER_MINUTES: i32 = 10;
 /// New couriers one organization may add per day. Admins are not limited.
@@ -289,8 +294,9 @@ pub async fn add_courier<S: SecretStore>(
         },
     )
     .await?;
-    tx.commit().await?;
-
+    // The login is stored in the same transaction: committed as 'building' without it, the
+    // background loop could open the build task in between and tell the AI there is no
+    // login (found by the end-to-end test while doing bug fixes 2).
     if let (Some(login), Some(store)) = (&input.login, store) {
         let organization = if adder.is_admin {
             None
@@ -298,9 +304,10 @@ pub async fn add_courier<S: SecretStore>(
             adder.organization_id
         };
         let actor = if adder.is_admin { "admin" } else { "user" };
-        credentials::set_credential_for(pool, store, &code, "login", login, organization, actor)
+        credentials::set_credential_in(&mut tx, store, &code, "login", login, organization, actor)
             .await?;
     }
+    tx.commit().await?;
     open_build_tasks(pool).await?;
     Ok(Added { code, provider_id })
 }
@@ -327,12 +334,38 @@ struct Building {
 /// many tasks it opened. Safe to run from several Engine instances at once.
 pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     // An adapter that arrived without setting the status (an older migration) still counts.
+    // A courier marked failed because its merged adapter was not deployed in time goes live
+    // too, once it is.
     sqlx::query(
         "UPDATE providers p SET status = 'live', build_failure = NULL, updated_at = now()
-          WHERE p.status = 'building' AND EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
+          WHERE (p.status = 'building'
+                 OR (p.status = 'failed'
+                     AND EXISTS (SELECT 1 FROM repair_tasks t
+                                  WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+                                    AND t.status = 'published' AND t.merged_at IS NOT NULL)))
+            AND EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
     )
     .execute(pool)
     .await?;
+    let undeployed: Vec<(Uuid, String)> = sqlx::query_as(
+        "UPDATE providers p SET status = 'failed', updated_at = now(),
+                build_failure = 'the adapter was merged ' || $1 || ' hours ago but no worker has '
+                    || 'registered it: check that the automatic update (make auto-update) is running. '
+                    || 'The courier goes live by itself once the adapter is deployed.'
+          WHERE p.status = 'building'
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
+            AND EXISTS (SELECT 1 FROM repair_tasks t
+                         WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+                           AND t.status = 'published'
+                           AND t.merged_at < now() - make_interval(hours => $1))
+         RETURNING p.id, p.code",
+    )
+    .bind(DEPLOY_WAIT_HOURS)
+    .fetch_all(pool)
+    .await?;
+    for (provider_id, code) in undeployed {
+        tracing::warn!(%provider_id, courier = %code, "merged adapter not deployed in time; courier marked failed");
+    }
 
     let due = sqlx::query_as::<_, Building>(
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,

@@ -19,7 +19,7 @@ from courier_adapter_sdk import (
     TrackingResult,
     TrackRequest,
 )
-from courier_adapter_sdk.context import MAX_EVIDENCE_CHARS
+from courier_adapter_sdk.context import MAX_EVIDENCE_BYTES
 from courier_adapter_sdk.worker import Worker
 
 from .adapter_support import job_ctx
@@ -66,13 +66,28 @@ async def test_an_unreadable_answer_is_sent_with_the_failure(failure: Exception)
     assert "events" not in payload or payload["events"] in (None, [])
 
 
-@pytest.mark.parametrize(
-    "failure", [ProviderServerError("HTTP 500"), RuntimeError("bug"), ShipmentNotFound()]
-)
-async def test_other_outcomes_carry_no_evidence(failure: Exception) -> None:
+@pytest.mark.parametrize("failure", [ProviderServerError("HTTP 500"), RuntimeError("bug")])
+async def test_other_failures_carry_no_evidence(failure: Exception) -> None:
     payload = await result_of(Site(failure))
-    assert payload["outcome"] in ("FAILURE", "NOT_FOUND")
+    assert payload["outcome"] == "FAILURE"
     assert payload.get("raw_response") is None
+
+
+async def test_not_found_carries_the_page_that_said_so() -> None:
+    # An adapter that misreads a changed page as "not found" can only be repaired against
+    # that page (bug fixes 2, item 11).
+    payload = await result_of(Site(ShipmentNotFound()))
+    assert payload["outcome"] == "NOT_FOUND"
+    assert payload["raw_response"] == {"content_type": "text/html", "body": PAGE}
+
+
+async def test_evidence_is_cut_by_its_encoded_size() -> None:
+    ctx = job_ctx()
+    # Each control character is six bytes once JSON encoded.
+    ctx.keep_evidence(httpx.Response(200, text="\x01" * 50_000))
+    assert ctx.evidence is not None
+    encoded = len(json.dumps(ctx.evidence.body, ensure_ascii=False).encode())
+    assert MAX_EVIDENCE_BYTES - 6 < encoded <= MAX_EVIDENCE_BYTES
 
 
 async def test_an_adapter_that_kept_nothing_fails_as_before() -> None:
@@ -89,9 +104,10 @@ def test_json_is_kept_as_json_and_a_huge_answer_is_cut() -> None:
     ctx = job_ctx()
     ctx.keep_evidence(httpx.Response(200, json={"shipments": "none"}))
     assert ctx.evidence == RawResponse(content_type="application/json", body={"shipments": "none"})
-    ctx.keep_evidence(httpx.Response(200, text="x" * (MAX_EVIDENCE_CHARS + 50)))
+    ctx.keep_evidence(httpx.Response(200, text="x" * (MAX_EVIDENCE_BYTES + 50)))
     assert ctx.evidence is not None
-    assert (ctx.evidence.content_type, len(ctx.evidence.body)) == ("text/plain", MAX_EVIDENCE_CHARS)
+    # Cut by the encoded size: the two quotes of the JSON string count.
+    assert (ctx.evidence.content_type, len(ctx.evidence.body)) == ("text/plain", MAX_EVIDENCE_BYTES - 2)
     ctx.keep_evidence(httpx.Response(200, headers={"content-type": "application/json"}, text="{not json"))
     assert ctx.evidence.body == "{not json"
     assert len(json.dumps(ctx.evidence.body)) < 100

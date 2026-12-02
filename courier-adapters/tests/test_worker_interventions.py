@@ -242,13 +242,11 @@ async def test_an_answer_the_engine_refuses_fails_the_execution() -> None:
     await rig.deliver(track)
     await rig.deliver(resume_message(track, rig.challenges[0]["session_ref"]))
     (outcome,) = rig.results
-    assert outcome["error"]["class"] == "AUTH_INVALID"
+    assert outcome["error"]["class"] == "INTERNAL", "the Engine said no, not the courier"
     assert outcome["error"]["retryable"] is False
 
 
-async def test_a_redelivered_resume_can_run_again_because_the_session_is_removed_only_after_reporting() -> (
-    None
-):
+async def test_a_redelivered_resume_does_not_give_the_same_answer_twice() -> None:
     rig, track = Rig(), job_message()
     await rig.deliver(track)
     session_ref = rig.challenges[0]["session_ref"]
@@ -260,10 +258,13 @@ async def test_a_redelivered_resume_can_run_again_because_the_session_is_removed
     assert rig.worker.session_lost.is_set()
     assert await rig.sessions.load(session_ref) is not None
 
+    # The provider already has the answer: the copy reports that instead of giving it again
+    # (bug fixes 2, item 7). The Engine starts the lookup again, with a fresh challenge.
     rig.publisher.fail.clear()
     again = await rig.deliver(resume, delivery_count=1)
     assert again.acked
-    assert rig.results[0]["outcome"] == "SUCCESS"
+    assert (rig.results[0]["outcome"], rig.results[0]["error"]["class"]) == ("FAILURE", "SESSION_LOST")
+    assert len(rig.adapter.resumed) == 1  # type: ignore[attr-defined]
     assert await rig.sessions.load(session_ref) is None
 
 

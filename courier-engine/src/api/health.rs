@@ -28,11 +28,20 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         }
         None => ("not_configured", None),
     };
-    // Parked events do not make the Engine unready (everything else keeps working), but they
-    // are shown here so that a refused worker does not go unnoticed.
+    // Messages no queue takes (bug fixes 2, item 8), parked by the outbox relay.
+    let parked_outbox = crate::messaging::relay::parked_count(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "readiness check failed: database");
+            ApiError::Unavailable("database")
+        })?;
+    // Parked events and messages do not make the Engine unready (everything else keeps
+    // working), but they are shown here so that a refused worker or a missing queue does not
+    // go unnoticed.
     Ok(Json(json!({
         "status": "ready",
         "checks": { "database": "ok", "broker": broker },
         "parked_events": parked,
+        "parked_outbox": parked_outbox,
     })))
 }

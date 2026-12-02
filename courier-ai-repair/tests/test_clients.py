@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_repair.engine import EngineClient, EngineUnavailable
+from ai_repair.engine import EngineClient, EngineUnavailable, Task
 from ai_repair.llm import ModelError, OpenRouterModel
 
 TOKEN = "repair-token-0123456789-0123456789-abcdef"
@@ -19,7 +19,7 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     seen: list[httpx.Request] = []
     task = {
         "id": "t1", "kind": "repair", "adapter_key": "demosite", "adapter_version": "0.1.0", "attempts": 1,
-        "request": {},
+        "request": {}, "claim_token": "claim-1",
         "samples": [{"id": "s1", "adapter_version": "0.1.0", "error_class": "SCHEMA_DRIFT",
                      "error_message": "no table", "tracking_number": "LR1", "content_type": "text/html",
                      "body": "<html/>"}],
@@ -33,16 +33,19 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     claimed = engine.claim()
     assert claimed is not None
     assert (claimed.adapter_key, claimed.samples[0].body) == ("demosite", "<html/>")
-    engine.published("t1", "abc", "fixed")
-    engine.failed("t1", "x" * 5000)
+    engine.published(claimed, "abc", "fixed")
+    engine.failed(claimed, "x" * 5000)
     assert [r.url.path for r in seen] == [
         "/internal/v1/repairs/claim", "/internal/v1/repairs/t1/result", "/internal/v1/repairs/t1/result",
     ]  # fmt: skip
     assert all(r.headers["authorization"] == f"Bearer {TOKEN}" for r in seen)
+    # Bug fixes 2, item 9: the results go with this claim's token; the claim itself does not.
+    assert [r.headers.get("x-claim-token") for r in seen] == [None, "claim-1", "claim-1"]
+    assert "claim-1" not in repr(claimed), "the token is not shown when a task is printed"
     assert json.loads(seen[1].content) == {"status": "published", "commit_sha": "abc", "summary": "fixed"}
     assert len(json.loads(seen[2].content)["reason"]) == 2000
     assert "login_refused" not in json.loads(seen[2].content)
-    engine.failed("t1", "the courier refused the stored login", login_refused=True)
+    engine.failed(claimed, "the courier refused the stored login", login_refused=True)
     assert json.loads(seen[3].content) == {
         "status": "failed", "reason": "the courier refused the stored login", "login_refused": True,
     }  # fmt: skip
@@ -74,8 +77,11 @@ def test_the_login_of_a_task_is_fetched_by_the_task_id() -> None:
         return httpx.Response(204)
 
     engine = EngineClient("http://e", TOKEN, transport=httpx.MockTransport(handler))
-    assert engine.login("t1") == {"email": "a@b.example", "password": "pw"}
-    assert engine.login("t2") is None
+    task = Task(id="t1", kind="repair", adapter_key="x", adapter_version=None, attempts=1, request={},
+                claim_token="claim-1")  # fmt: skip
+    assert engine.login(task) == {"email": "a@b.example", "password": "pw"}
+    other = Task(id="t2", kind="repair", adapter_key="x", adapter_version=None, attempts=1, request={})
+    assert engine.login(other) is None
 
 
 def test_the_model_is_asked_through_openrouter_and_nothing_about_the_installation_is_sent() -> None:
@@ -220,10 +226,10 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
                 id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
-            self.reported.append((task_id, reason))
+        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+            self.reported.append((task.id, reason))
 
-        def login(self, task_id: str) -> None:
+        def login(self, task: Task) -> None:
             return None
 
     class Stopped:
@@ -263,10 +269,10 @@ def test_a_refused_login_is_reported_as_such() -> None:
                 id="t1", kind="new_provider", adapter_key="acme", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
+        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
             self.reported.append((reason, login_refused))
 
-        def login(self, task_id: str) -> dict[str, str]:
+        def login(self, task: Task) -> dict[str, str]:
             return {"password": "pw"}
 
     class Refused:
@@ -276,3 +282,38 @@ def test_a_refused_login_is_reported_as_such() -> None:
     engine = Engine()
     run_once(engine, Refused())  # type: ignore[arg-type]
     assert engine.reported == [("the courier refused the stored login: wrong password", True)]
+
+
+def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Bug fixes 2, item 9: the pull request exists; a lost report would leave it unknown.
+    import ai_repair.__main__ as main
+    from ai_repair.service import Published
+
+    monkeypatch.setattr(main, "REPORT_WAITS_S", (0.0, 0.0, 0.0))
+
+    class Engine:
+        def __init__(self) -> None:
+            self.tries = 0
+
+        def claim(self) -> Task:
+            return Task(
+                id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
+            )
+
+        def login(self, task: Task) -> None:
+            return None
+
+        def published(self, task: Task, sha: str, summary: str) -> None:
+            self.tries += 1
+            if self.tries < 3:
+                raise EngineUnavailable("the Engine answered HTTP 502")
+
+    class Done:
+        def process(self, task: Task, *, login: object = None) -> Published:
+            return Published("abc", "fixed", [], pushed=True, pull_request="https://github.com/o/r/pull/1")
+
+    engine = Engine()
+    main.run_once(engine, Done())  # type: ignore[arg-type]
+    assert engine.tries == 3

@@ -12,7 +12,7 @@ from pathlib import Path
 import structlog
 
 from .config import Settings
-from .engine import EngineClient, EngineUnavailable
+from .engine import EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError
 from .llm import build_model
 from .sandbox import Bubblewrap, SandboxUnavailable, keep_to_itself, python_roots
@@ -25,6 +25,25 @@ def _stop(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
+#: Waits before each try to report a published task. Its pull request exists by then; a report
+#: the Engine never gets leaves the task to be claimed again, which then finds the pull request
+#: (bug fixes 2, item 9).
+REPORT_WAITS_S = (0.0, 2.0, 10.0)
+
+
+def _report_published(engine: EngineClient, task: Task, commit_sha: str, summary: str) -> None:
+    for wait in REPORT_WAITS_S:
+        time.sleep(wait)
+        try:
+            engine.published(task, commit_sha, summary)
+            return
+        except EngineUnavailable as error:
+            log.warning("published_not_reported", task=task.id, reason=str(error))
+    log.error(
+        "published_never_reported", task=task.id, note="the next claim of the task finds its pull request"
+    )
+
+
 def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     """Claims and does one task. Returns False when there was none."""
     task = engine.claim()
@@ -33,27 +52,27 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     try:
         # The courier's login, if one is stored: the agent may log in with it, through
         # placeholders; it is never shown to the model, written to Git or logged.
-        login = engine.login(task.id)
+        login = engine.login(task)
         done = repairer.process(task, login=login)
     except KeyboardInterrupt:
         # Stopped by hand or by the container: hand the task back, so that the adapter's
         # lookups are not held back for a task nobody works on.
         log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
         with contextlib.suppress(EngineUnavailable):
-            engine.failed(task.id, "the repair service was stopped while working on this task")
+            engine.failed(task, "the repair service was stopped while working on this task")
         raise
     except TaskFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
-        engine.failed(task.id, str(error), login_refused=error.login_refused)
+        engine.failed(task, str(error), login_refused=error.login_refused)
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
         log.error("task_crashed", task=task.id, error=type(error).__name__)
-        engine.failed(task.id, f"unexpected error in the repair service ({type(error).__name__})")
+        engine.failed(task, f"unexpected error in the repair service ({type(error).__name__})")
     else:
         if done.pushed:
-            engine.published(task.id, done.commit_sha, done.summary)
+            _report_published(engine, task, done.commit_sha, done.summary)
         else:
-            engine.failed(task.id, "dry run: checked and committed locally, not pushed")
+            engine.failed(task, "dry run: checked and committed locally, not pushed")
     return True
 
 
@@ -61,14 +80,21 @@ _TASK_IN_BRANCH = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 
 def report_closed_pull_requests(engine: EngineClient, github: GitHub, prefix: str) -> int:
-    """Tells the Engine about the service's pull requests that a person closed without merging
-    (S4): their tasks failed, and a courier being built for one stops waiting. Returns how many
-    were new to the Engine; telling it twice does nothing."""
+    """Tells the Engine about the service's pull requests that a person closed: without merging
+    (S4: their tasks failed, and a courier being built for one stops waiting), or merged (bug
+    fixes 2, item 4: held lookups start again once the fix is deployed, and a new courier whose
+    adapter is not deployed in time is marked failed). Returns how many were new to the
+    Engine; telling it twice does nothing."""
     told = 0
     for pull in github.closed_unmerged(prefix):
         match = _TASK_IN_BRANCH.search(pull.head.removeprefix(prefix))
         if match and engine.not_merged(match.group(1), pull.url):
             log.info("pull_request_not_merged", task=match.group(1), pull_request=pull.url)
+            told += 1
+    for pull in github.closed_merged(prefix):
+        match = _TASK_IN_BRANCH.search(pull.head.removeprefix(prefix))
+        if match and engine.merged(match.group(1)):
+            log.info("pull_request_merged", task=match.group(1), pull_request=pull.url)
             told += 1
     return told
 

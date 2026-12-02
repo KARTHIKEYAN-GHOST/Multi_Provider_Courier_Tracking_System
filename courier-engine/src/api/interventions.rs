@@ -121,6 +121,10 @@ pub async fn respond(
             message: "too many invalid answers were submitted for this challenge",
         }),
         Err(SubmitError::Invalid(problem)) => Err(ApiError::validation("response", problem)),
+        Err(SubmitError::Unavailable(reason)) => Err(ApiError::Conflict {
+            code: "lookup_cannot_continue",
+            message: reason,
+        }),
         Err(SubmitError::Database(e)) => Err(e.into()),
     }
 }

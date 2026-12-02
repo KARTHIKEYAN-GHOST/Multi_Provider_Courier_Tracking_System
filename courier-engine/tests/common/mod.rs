@@ -102,7 +102,22 @@ pub async fn call(
     key: Option<&str>,
     body: Option<Value>,
 ) -> Reply {
+    call_with_claim(app, method, path, key, None, body).await
+}
+
+/// `call` for the repair service's routes, with the task's claim token (`X-Claim-Token`).
+pub async fn call_with_claim(
+    app: &Router,
+    method: Method,
+    path: &str,
+    key: Option<&str>,
+    claim: Option<&str>,
+    body: Option<Value>,
+) -> Reply {
     let mut builder = Request::builder().method(method).uri(path);
+    if let Some(claim) = claim {
+        builder = builder.header("x-claim-token", claim);
+    }
     if let Some(key) = key {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
     }

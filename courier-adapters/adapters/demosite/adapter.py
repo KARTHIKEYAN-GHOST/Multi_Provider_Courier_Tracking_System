@@ -31,7 +31,7 @@ from courier_adapter_sdk import (
 from courier_adapter_sdk.contracts import IMAGE_TYPES, MAX_IMAGE_BYTES
 from courier_adapter_sdk.http import check_status
 
-from .parser import Verification, find_verification, parse_tracking_page
+from .parser import Verification, find_verification, is_expired_verification, parse_tracking_page
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8090"
 #: The site's verification step stays open for about this long.
@@ -68,8 +68,13 @@ class DemoSiteAdapter(Adapter):
         client = ctx.http(transport=self._transport)
         page = await client.post(f"{self.base_url}/verify", data={"token": token, "answer": response})
         if page.status_code == 400:
-            # The site no longer knows the verification step (it expired there).
-            raise SavedSessionLost("the site's verification step has expired")
+            if is_expired_verification(page.text):
+                # The site no longer knows the verification step (it expired there).
+                raise SavedSessionLost("the site's verification step has expired")
+            # Any other refusal is a site that changed how it takes the answer: a repair is
+            # needed, and it is written against this page (bug fixes 2, item 11).
+            ctx.keep_evidence(page)
+            raise SchemaDrift("the site refused the verification answer (HTTP 400)")
         check_status(page)
         ctx.keep_evidence(page)
         return await self._answer(page.text, ctx)

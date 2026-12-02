@@ -14,10 +14,14 @@ Per-job sequence
     publish ``job.result`` (confirmed) → acknowledge.
 
 When the result cannot be published
-    The message is left unacknowledged and the broker session is ended. RabbitMQ then returns
-    the message and counts the failed delivery, so the queue's delivery limit bounds the
-    loop. (An explicit nack-with-requeue is NOT counted by RabbitMQ 4 quorum queues and would
-    loop forever; this module never uses it.)
+    The publish is tried once more on a fresh channel. If the broker still refuses it while
+    the connection is up, only this job's message is rejected: it goes to the dead-letter
+    queue, where the Engine applies its retry policy, and the other running jobs carry on
+    (bug fixes 2, item 7). If the connection is gone, the message is left unacknowledged and
+    the broker session is ended. RabbitMQ then returns the message and counts the failed
+    delivery, so the queue's delivery limit bounds the loop. (An explicit nack-with-requeue
+    is NOT counted by RabbitMQ 4 quorum queues and would loop forever; this module never
+    uses it.)
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ import os
 import secrets
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NoReturn, Protocol
@@ -68,7 +72,7 @@ from .contracts import (
     utc_now,
 )
 from .credentials import CredentialDenied, CredentialResolver, HttpCredentialResolver
-from .errors import SavedSessionLost, ShipmentNotFound, describe
+from .errors import AdapterError, SavedSessionLost, ShipmentNotFound, describe
 from .interventions import Challenge, NeedsHuman
 from .logging import get_logger
 from .sessions import RedisSessionStore, SessionStore, SessionStoreUnavailable
@@ -120,6 +124,26 @@ class EventPublisher(Protocol):
 
 class SessionLost(Exception):
     """The broker session must be torn down (a result could not be published)."""
+
+
+class PublishRefused(Exception):
+    """The broker is reachable but refused a message even on a fresh channel. Raised by the
+    publisher; the job's own message is handed back (rejected), the session is kept."""
+
+
+class _HandBack(Exception):
+    """This job's outcome could not be reported, but the session is fine: reject only its
+    message (the Engine's dead-letter handling retries it)."""
+
+
+class AnswerAlreadyUsed(AdapterError):
+    """This resume's answer was already given to the provider by an earlier execution whose
+    outcome never reached the Engine. A one-time code is not submitted twice (a courier may
+    lock the account); the Engine starts the lookup again, which leads to a fresh challenge
+    (bug fixes 2, item 7)."""
+
+    error_class = ErrorClass.SESSION_LOST
+    retryable = True
 
 
 class _AlreadyReported(Exception):
@@ -284,6 +308,13 @@ class Worker:
             if lease is not None and self.sessions is not None:
                 # Reported and acknowledged: the session this execution continued is used up.
                 await self.sessions.delete(lease.session_ref)
+        except _HandBack:
+            execution.log.error("job_handed_back", reason="the broker refused its outcome")
+            try:
+                await delivery.reject()
+            except Exception as settle:
+                execution.log.error("job_not_settled", error_type=type(settle).__name__)
+                self.session_lost.set()
         except SessionLost:
             # Not acknowledged. The session owner drops the connection, RabbitMQ returns the
             # message and counts the failed delivery.
@@ -470,7 +501,10 @@ class Worker:
                 execution.log.error("challenge_not_saved", error_type=type(error).__name__)
                 return False, _Outcome(Outcome.FAILURE, error=describe(error))
         except ShipmentNotFound:
-            return False, _Outcome(Outcome.NOT_FOUND)
+            # The page that said "not found" travels with it: if the adapter misreads a changed
+            # page as "not found", that page is what a repair is written against (bug fixes 2,
+            # item 11; the contract allows raw_response on NOT_FOUND).
+            return False, _Outcome(Outcome.NOT_FOUND, evidence=ctx.evidence)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -495,9 +529,14 @@ class Worker:
         session = await self.sessions.load(job.session_ref)
         if session is None:
             raise SavedSessionLost("the session saved for this lookup has expired or is gone")
+        if await self.sessions.was_answer_used(job.session_ref):
+            raise AnswerAlreadyUsed("an earlier execution already gave this answer to the provider")
         response = await self.resolver.intervention_response(
             job.intervention_id, job.session_ref, job.job_id, job.attempt
         )
+        # Marked before the provider sees the answer: a copy of this resume that runs after
+        # an unreported outcome must not submit it again.
+        await self.sessions.mark_answer_used(job.session_ref, self.settings.worker_session_ttl_s)
         return await self.adapter.resume(request, ctx, session, response)
 
     async def _pause(self, challenge: Challenge) -> _Outcome:
@@ -598,6 +637,9 @@ class Worker:
             await self.publisher.publish(
                 JOB_INTERVENTION_REQUIRED, body, message.message_id, message.correlation_id
             )
+        except PublishRefused as error:
+            execution.log.error("intervention_not_published", error=repr(error))
+            raise _HandBack from error
         except Exception as error:
             execution.log.error("intervention_not_published", error=repr(error))
             raise SessionLost from error
@@ -632,8 +674,25 @@ class Worker:
             {**self._envelope(execution, JOB_RESULT), "payload": payload}
         )
         body = message.to_bytes()
+        if len(body) > MAX_MESSAGE_BYTES and payload.raw_response is not None:
+            # Too large with the provider's page: the events (or the outcome) matter more than
+            # the page (bug fixes 2, item 6). SUCCESS must carry a raw_response, so it gets a
+            # short note instead of the page.
+            execution.log.warning("raw_response_dropped", size=len(body))
+            note = None
+            if payload.outcome is Outcome.SUCCESS:
+                note = RawResponse(
+                    content_type="application/json",
+                    body={"omitted": f"the provider's answer made the result {len(body)} bytes, "
+                          "over the message size limit; it was not kept"},
+                )  # fmt: skip
+            payload = payload.model_copy(update={"raw_response": note})
+            message = JobResultEnvelope.model_validate(
+                {**self._envelope(execution, JOB_RESULT), "payload": payload}
+            )
+            body = message.to_bytes()
         if len(body) > MAX_MESSAGE_BYTES:
-            # The answer is too large for the contract. Report that instead of sending it.
+            # Too large even without the page. Report that instead of sending it.
             execution.log.error("result_too_large", size=len(body))
             payload = payload.model_copy(
                 update={
@@ -654,6 +713,9 @@ class Worker:
         try:
             for _ in range(2 if duplicate else 1):
                 await self.publisher.publish(JOB_RESULT, body, message.message_id, message.correlation_id)
+        except PublishRefused as error:
+            execution.log.error("job_result_not_published", error=repr(error))
+            raise _HandBack from error
         except Exception as error:
             execution.log.error("job_result_not_published", error=repr(error))
             raise SessionLost from error
@@ -731,8 +793,11 @@ class AmqpPublisher:
         routes: WorkerRoutes,
         timeout_s: float = 10.0,
         user: str | None = None,
+        reopen: Callable[[], Awaitable[aio_pika.abc.AbstractExchange]] | None = None,
     ) -> None:
         self._exchange = exchange
+        # Opens a fresh publishing channel on the same connection (bug fixes 2, item 7).
+        self._reopen = reopen
         # The broker account this worker connected with. Every event carries it as user_id;
         # RabbitMQ refuses a message whose user_id is not the connection's own, and the Engine
         # accepts an event only from the account of the adapter the job belongs to.
@@ -755,9 +820,28 @@ class AmqpPublisher:
             user_id=self._user,
         )
         # mandatory + confirms: returns only when the broker has routed and stored the message.
-        await self._exchange.publish(
-            message, self._keys[message_type], mandatory=True, timeout=self._timeout_s
-        )
+        try:
+            await self._exchange.publish(
+                message, self._keys[message_type], mandatory=True, timeout=self._timeout_s
+            )
+            return
+        except Exception as error:
+            if self._reopen is None:
+                raise
+            first = error
+        # Once more on a fresh channel: a channel the broker closed (or one stuck after an
+        # error) is the usual cause. If the connection is gone, that fails too and the
+        # session is rebuilt.
+        try:
+            self._exchange = await self._reopen()
+        except Exception:
+            raise first from None
+        try:
+            await self._exchange.publish(
+                message, self._keys[message_type], mandatory=True, timeout=self._timeout_s
+            )
+        except Exception as error:
+            raise PublishRefused(f"the broker refused the message twice ({type(error).__name__})") from error
 
 
 class WorkerProcess:
@@ -840,13 +924,20 @@ class WorkerProcess:
     async def _session(self) -> None:
         connection = await aio_pika.connect(self.settings.worker_amqp_url.get_secret_value(), timeout=10)
         try:
-            publish_channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
-            exchange = await publish_channel.get_exchange(self.routes.events_exchange, ensure=False)
+
+            async def publishing_exchange() -> aio_pika.abc.AbstractExchange:
+                channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+                return await channel.get_exchange(self.routes.events_exchange, ensure=False)
+
+            exchange = await publishing_exchange()
             worker = Worker(
                 self.adapter,
                 self.settings,
                 AmqpPublisher(
-                    exchange, self.routes, user=broker_user(self.settings.worker_amqp_url.get_secret_value())
+                    exchange,
+                    self.routes,
+                    user=broker_user(self.settings.worker_amqp_url.get_secret_value()),
+                    reopen=publishing_exchange,
                 ),
                 resolver=self.resolver,
                 sessions=self.sessions,
@@ -876,13 +967,18 @@ class WorkerProcess:
                 asyncio.ensure_future(self._stopping.wait()),
                 asyncio.ensure_future(worker.session_lost.wait()),
                 asyncio.ensure_future(connection.closed()),
+                # A consume channel the broker closed delivers nothing more: reconnect as for
+                # a lost connection (bug fixes 2, item 7).
+                asyncio.ensure_future(consume_channel.closed()),
             ]
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             for waiter in waiters:
                 waiter.cancel()
             self.consuming.clear()
 
-            if self._stopping.is_set() and not connection.is_closed:
+            if consume_channel.is_closed and not self._stopping.is_set():
+                self.log.error("consume_channel_closed")
+            if self._stopping.is_set() and not connection.is_closed and not consume_channel.is_closed:
                 # Graceful: stop taking new jobs, let the running ones finish and report.
                 await queue.cancel(consumer_tag)
                 await worker.drain(self.settings.worker_shutdown_grace_s)

@@ -264,8 +264,38 @@ pub async fn set_credential_for(
     organization: Option<Uuid>,
     actor_type: &str,
 ) -> Result<Uuid, CredentialError> {
-    validate_secret(secret)?;
     let mut tx = pool.begin().await?;
+    let (credential_id, resumed) = set_credential_in(
+        &mut tx,
+        store,
+        provider_code,
+        label,
+        secret,
+        organization,
+        actor_type,
+    )
+    .await?;
+    tx.commit().await?;
+    if resumed && let Err(error) = super::onboarding::open_build_tasks(pool).await {
+        // The background loop opens it within a minute anyway.
+        tracing::warn!(%error, "could not open the build task right away");
+    }
+    Ok(credential_id)
+}
+
+/// `set_credential_for` inside the caller's transaction. Returns the credential and whether a
+/// courier build that waited for a login may go on. Adding a courier stores its login in the
+/// same transaction as the courier, so a build task is never opened in between without it.
+pub(crate) async fn set_credential_in(
+    tx: &mut PgConnection,
+    store: &impl SecretStore,
+    provider_code: &str,
+    label: &str,
+    secret: &SecretFields,
+    organization: Option<Uuid>,
+    actor_type: &str,
+) -> Result<(Uuid, bool), CredentialError> {
+    validate_secret(secret)?;
     // Locking the provider row serializes two simultaneous replacements.
     let provider_id =
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM providers WHERE code = $1 FOR UPDATE")
@@ -284,7 +314,7 @@ pub async fn set_credential_for(
     let credential_id = Uuid::now_v7();
     store
         .put(
-            &mut tx,
+            &mut *tx,
             credential_id,
             provider_id,
             organization,
@@ -293,7 +323,7 @@ pub async fn set_credential_for(
         )
         .await?;
     audit(
-        &mut tx,
+        &mut *tx,
         Audit {
             actor_type,
             action: "credential.set",
@@ -308,13 +338,8 @@ pub async fn set_credential_for(
         },
     )
     .await?;
-    let resumed = super::onboarding::resume_after_login(&mut tx, provider_id).await?;
-    tx.commit().await?;
-    if resumed && let Err(error) = super::onboarding::open_build_tasks(pool).await {
-        // The background loop opens it within a minute anyway.
-        tracing::warn!(%error, "could not open the build task right away");
-    }
-    Ok(credential_id)
+    let resumed = super::onboarding::resume_after_login(&mut *tx, provider_id).await?;
+    Ok((credential_id, resumed))
 }
 
 /// Revokes the provider's credential in use. Returns whether there was one.
@@ -405,14 +430,20 @@ pub async fn mark_refused(
 }
 
 /// The login the AI repair service may use while it builds or repairs an adapter: only for a
-/// task that is running, and audited each time. The service fills it into the agent's
-/// requests and never shows it to the model (Phase 12). The platform's login is preferred,
-/// then the one of the organization that added the courier, then any organization's.
-/// `Ok(None)`: no running task with this ID, or no login stored for its courier.
+/// task that is running under the claim `claim_token`, and audited each time. The service fills
+/// it into the agent's requests and never shows it to the model (Phase 12).
+///
+/// Only a login that already belongs to the work is used (bug fixes 2, item 10): the platform's
+/// own login; for a new courier, the login of the organization that added it; for a repair,
+/// the login of an organization whose lookups failed with the broken adapter (the failure
+/// samples of the last `repairs::WINDOW_HOURS` before the task). Another organization's login
+/// is never used for work it did not ask for. `Ok(None)`: no such running claim, or no such
+/// login stored.
 pub async fn login_for_repair(
     pool: &PgPool,
     store: &impl SecretStore,
     task_id: Uuid,
+    claim_token: Uuid,
 ) -> Result<Option<SecretFields>, CredentialError> {
     let mut conn = pool.acquire().await?;
     let found: Option<(Uuid, Uuid)> = sqlx::query_as(
@@ -422,13 +453,22 @@ pub async fn login_for_repair(
                                                (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
            JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
                                        AND c.refused_at IS NULL
-          WHERE t.id = $1 AND t.status = 'running'
-          ORDER BY (c.organization_id IS NULL) DESC,
-                   (c.organization_id IS NOT DISTINCT FROM p.added_by_organization) DESC,
-                   c.created_at DESC
+          WHERE t.id = $1 AND t.status = 'running' AND t.claim_token = $2
+            AND (c.organization_id IS NULL
+                 OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
+                 OR (t.kind = 'repair' AND ('org:' || c.organization_id::text) IN (
+                        SELECT s.access_scope FROM adapter_failure_samples f
+                          JOIN tracking_jobs j ON j.id = f.job_id
+                          JOIN shipments s ON s.id = j.shipment_id
+                         WHERE f.adapter_key = t.adapter_key
+                           AND f.created_at <= t.created_at
+                           AND f.created_at > t.created_at - make_interval(hours => $3))))
+          ORDER BY (c.organization_id IS NULL) DESC, c.created_at DESC
           LIMIT 1",
     )
     .bind(task_id)
+    .bind(claim_token)
+    .bind(super::repairs::WINDOW_HOURS)
     .fetch_optional(&mut *conn)
     .await?;
     let Some((provider_id, credential_id)) = found else {

@@ -21,12 +21,11 @@ from harness import REPO, Stack, User, wait_until
 PASSWORD = f"pw-{secrets.token_hex(8)}-MUST-NOT-LEAK"
 
 
-def repair_api(stack: Stack, path: str) -> httpx.Response:
-    return httpx.post(
-        f"{stack.internal_url}/internal/v1/repairs{path}",
-        headers={"Authorization": f"Bearer {stack.repair_token}"},
-        timeout=10,
-    )
+def repair_api(stack: Stack, path: str, claim: str | None = None) -> httpx.Response:
+    headers = {"Authorization": f"Bearer {stack.repair_token}"}
+    if claim is not None:
+        headers["X-Claim-Token"] = claim
+    return httpx.post(f"{stack.internal_url}/internal/v1/repairs{path}", headers=headers, timeout=10)
 
 
 def task_of(stack: Stack, code: str) -> dict[str, Any] | None:
@@ -87,13 +86,16 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
     assert task["request"]["login"] is True
     assert task["request"]["method"] is None, "the AI finds out"
     assert PASSWORD not in str(task["request"])
-    assert repair_api(stack, f"/{task['id']}/login").status_code == 204, "not before it is claimed"
+    assert repair_api(stack, f"/{task['id']}/login").status_code == 403, "only with a claim's token"
+    stranger = "00000000-0000-4000-8000-000000000000"
+    assert repair_api(stack, f"/{task['id']}/login", stranger).status_code == 204, "not before it is claimed"
     claimed = repair_api(stack, "/claim")
     assert claimed.status_code == 200, claimed.text
     assert claimed.json()["id"] == task["id"]
     assert PASSWORD not in claimed.text, "the task itself never carries the login"
     # ... and may fetch the login while it works on it.
-    login = repair_api(stack, f"/{task['id']}/login")
+    claim = claimed.json()["claim_token"]
+    login = repair_api(stack, f"/{task['id']}/login", claim)
     assert login.status_code == 200
     assert login.json()["login"]["password"] == PASSWORD
     assert login.headers["cache-control"] == "no-store"
@@ -104,7 +106,7 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
         connection.execute(migration.encode())  # several statements: the simple protocol
     finished = httpx.post(
         f"{stack.internal_url}/internal/v1/repairs/{task['id']}/result",
-        headers={"Authorization": f"Bearer {stack.repair_token}"},
+        headers={"Authorization": f"Bearer {stack.repair_token}", "X-Claim-Token": claim},
         json={"status": "published", "commit_sha": "0" * 40, "summary": "new adapter"},
         timeout=10,
     )

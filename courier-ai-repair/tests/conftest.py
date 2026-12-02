@@ -85,6 +85,8 @@ class PullRequests:
         self.opened: list[dict[str, object]] = []
         #: An HTTP status to refuse new pull requests with (e.g. a token without the right).
         self.refuse: int | None = None
+        #: Every pull request as GitHub lists it; a test may close or merge one.
+        self.listed: list[dict[str, object]] = []
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/repos/owner/courier/pulls":
@@ -96,9 +98,16 @@ class PullRequests:
             self.opened.append(body)
             number = len(self.opened)
             url = f"https://github.com/owner/courier/pull/{number}"
+            self.listed.append(
+                {"number": number, "html_url": url, "head": {"ref": body["head"], "sha": "f" * 40},
+                 "state": "open", "merged_at": None}
+            )  # fmt: skip
             return httpx.Response(
                 201, json={"number": number, "html_url": url, "head": {"ref": body["head"]}}
             )
+        if request.method == "GET" and request.url.path == "/repos/owner/courier/pulls":
+            state = request.url.params.get("state")
+            return httpx.Response(200, json=[p for p in self.listed if p["state"] == state])
         return httpx.Response(404, json={"message": "Not Found"})
 
 

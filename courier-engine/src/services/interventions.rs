@@ -303,6 +303,10 @@ pub enum SubmitError {
     TooManyAttempts,
     #[error("{0}")]
     Invalid(&'static str),
+    /// The lookup cannot continue: its courier was switched off, or the courier refused the
+    /// stored login meanwhile. The answer is not stored; the challenge expires as usual.
+    #[error("{0}")]
+    Unavailable(&'static str),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -430,6 +434,23 @@ pub async fn submit(
         return Err(SubmitError::Invalid(problem));
     }
 
+    // A resume gets the checks a new lookup gets (bug fixes 2, item 2): it must not sign in
+    // again with a login the courier refused meanwhile, nor run for a courier switched off.
+    let target = db::providers::dispatch_target_by_adapter(&mut tx, job.adapter_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let target = db::providers::scoped(&mut tx, target, job.shipment_id).await?;
+    if !target.enabled {
+        return Err(SubmitError::Unavailable(
+            "the courier has been switched off; this lookup cannot continue",
+        ));
+    }
+    if target.login_refused() {
+        return Err(SubmitError::Unavailable(
+            "the courier refused the stored login meanwhile; store a new login, then look the shipment up again",
+        ));
+    }
+
     let sealed = master.seal(response.as_bytes(), &binding(intervention_id, job_id));
     sqlx::query(
         "UPDATE human_interventions SET
@@ -449,10 +470,6 @@ pub async fn submit(
 
     // The lookup continues on the same attempt. It is QUEUED again, so the ordinary
     // queue-wait deadline (and the reaper) covers a resume that no worker picks up.
-    let target = db::providers::dispatch_target_by_adapter(&mut tx, job.adapter_id)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
-    let target = db::providers::scoped(&mut tx, target, job.shipment_id).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;

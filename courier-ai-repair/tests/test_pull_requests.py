@@ -92,6 +92,11 @@ class Engine:
         self.told.append((task_id, pull_request))
         return first
 
+    def merged(self, task_id: str) -> bool:
+        first = (task_id, "merged") not in self.told
+        self.told.append((task_id, "merged"))
+        return first
+
 
 def test_the_engine_is_told_about_each_closed_pull_request_of_a_task() -> None:
     pulls = [
@@ -104,6 +109,33 @@ def test_the_engine_is_told_about_each_closed_pull_request_of_a_task() -> None:
     assert report_closed_pull_requests(engine, github, "ai-repair/") == 1  # type: ignore[arg-type]
     assert engine.told == [(TASK, "https://github.com/owner/courier/pull/7")]
     assert report_closed_pull_requests(engine, github, "ai-repair/") == 0, "told twice: nothing new"  # type: ignore[arg-type]
+
+
+def test_the_engine_is_told_about_each_merged_pull_request_of_a_task() -> None:
+    # Bug fixes 2, item 4: held lookups start once the fix is deployed; a new courier whose
+    # adapter is not deployed in time is marked failed.
+    pulls = [
+        closed(f"ai-repair/{TASK}-1764660000", 7, merged=True),
+        closed("ai-repair/merged-one-1", 8, merged=True),
+    ]
+    github = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=pulls)))
+    engine = Engine()
+    assert report_closed_pull_requests(engine, github, "ai-repair/") == 1  # type: ignore[arg-type]
+    assert engine.told == [(TASK, "merged")]
+    assert report_closed_pull_requests(engine, github, "ai-repair/") == 0  # type: ignore[arg-type]
+
+
+def test_the_engine_client_reports_a_merge() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(204 if len(sent) == 1 else 404)
+
+    engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
+    assert engine.merged(TASK)
+    assert not engine.merged(TASK), "told already"
+    assert sent[0].url.path == f"/internal/v1/repairs/{TASK}/merged"
 
 
 def test_the_engine_client_says_which_pull_request_was_closed() -> None:
@@ -184,8 +216,8 @@ def test_commits_merged_by_a_person_pass_and_anything_else_is_named(source: Path
     assert len(deploy_gate.not_merged(source, start, "HEAD", merges.github(), "main")) == 2
 
 
-def use(monkeypatch: pytest.MonkeyPatch, merges: Merges) -> None:
-    monkeypatch.setattr(deploy_gate, "_github_for", lambda repo: (merges.github(), "main", ""))
+def use(monkeypatch: pytest.MonkeyPatch, merges: Merges, ai_login: str = "courier-ai-bot") -> None:
+    monkeypatch.setattr(deploy_gate, "_github_for", lambda repo: (merges.github(), "main", ai_login))
 
 
 def test_the_gate_command_refuses_an_unreviewed_commit_and_passes_a_merged_one(
@@ -202,13 +234,43 @@ def test_the_gate_command_refuses_an_unreviewed_commit_and_passes_a_merged_one(
     assert "every new commit came through a pull request merged into main" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("ai_login", ["", "   ", "not a login!", "-x"])
+def test_without_the_ais_login_the_gate_takes_nothing(
+    source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ai_login: str
+) -> None:
+    # Bug fixes 2, item 12: unset, a merge by the AI's account would count as a person's.
+    start = git(source, "rev-parse", "HEAD")
+    merges = Merges()
+    use(monkeypatch, merges, ai_login)
+    merges.by_commit[commit(source, "a-change")] = (7, "courier-ai-bot", "main")
+    assert deploy_gate.main(["gate", str(source), start, "HEAD"]) == 4
+    out = capsys.readouterr().out
+    assert "NOT CONFIGURED" in out
+    assert "AUTO_UPDATE_AI_LOGIN" in out
+    assert merges.asked == 0, "GitHub is not even asked"
+
+
+def test_the_owners_own_account_is_accepted_with_a_warning_on_every_run(
+    source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    start = git(source, "rev-parse", "HEAD")
+    merges = Merges()
+    use(monkeypatch, merges, "Same-As-Owner")
+    merges.by_commit[commit(source, "a-change")] = (7, "the-owner", "main")
+    for _ in range(2):
+        assert deploy_gate.main(["gate", str(source), start, "HEAD"]) == 0
+        out = capsys.readouterr().out
+        assert "WARNING the AI repair service uses your own GitHub account" in out
+        assert "Do not allow bypassing" in out
+
+
 def test_when_github_cannot_be_asked_the_gate_says_try_again_later(
     source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     start = git(source, "rev-parse", "HEAD")
     commit(source, "a-change")
     down = GitHub("owner/courier", transport=httpx.MockTransport(lambda r: httpx.Response(503, json={})))
-    monkeypatch.setattr(deploy_gate, "_github_for", lambda repo: (down, "main", ""))
+    monkeypatch.setattr(deploy_gate, "_github_for", lambda repo: (down, "main", "courier-ai-bot"))
     assert deploy_gate.main(["gate", str(source), start, "HEAD"]) == 3
     assert "GitHub could not be asked" in capsys.readouterr().out
 

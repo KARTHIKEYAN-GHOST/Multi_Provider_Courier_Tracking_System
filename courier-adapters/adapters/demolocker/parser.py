@@ -30,6 +30,7 @@ from courier_adapter_sdk import (
 )
 
 from ..india import local_time, place, status_code
+from ..tables import in_time_order
 
 _MAX_ROWS = 500
 _FORM_TOKEN = re.compile(r"^[0-9A-Za-z_-]{8,128}$")
@@ -42,13 +43,31 @@ _SERVER_ERROR = re.compile(
 )
 
 
-def _page_text(page: BeautifulSoup) -> str:
-    return re.sub(r"\s+", " ", page.get_text(" ")).lower()
+#: A page with no more text than this is a bare message page: all of it is its message.
+_BARE_PAGE_CHARS = 300
+_MESSAGE_CLASS = re.compile(r"error|alert|message|notice|empty|banner|warning")
+
+
+def _text(node: Tag | BeautifulSoup) -> str:
+    return re.sub(r"\s+", " ", node.get_text(" ")).strip().lower()
+
+
+def _message_text(page: BeautifulSoup) -> str:
+    """The text of the page's message area only: its title, headings and elements marked as a
+    message, or all of a bare page. An error word anywhere else (a footer, a scan, a help
+    text) must not turn a changed page into a "try later" for ever, which would keep the
+    adapter from ever being repaired (bug fixes 2, item 11)."""
+    whole = _text(page)
+    if len(whole) <= _BARE_PAGE_CHARS:
+        return whole
+    parts = [_text(tag) for tag in page.find_all(["title", "h1", "h2", "h3"]) if isinstance(tag, Tag)]
+    parts += [_text(tag) for tag in page.find_all(class_=_MESSAGE_CLASS) if isinstance(tag, Tag)]
+    return " | ".join(parts)
 
 
 def _not_about_the_shipment(page: BeautifulSoup) -> None:
     """Raises the matching exception when the page is a rate-limit, block or error page."""
-    text = _page_text(page)
+    text = _message_text(page)
     if _RATE_LIMITED.search(text):
         raise RateLimited("the courier says there are too many requests")
     if _BLOCKED.search(text):
@@ -124,4 +143,5 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
                 location=place(loc),
             )
         )
-    return sorted(events, key=lambda event: event.occurred_at)
+    # Newest first on the page: same-minute scans keep their real order (bug fixes 2, item 5).
+    return in_time_order(events)

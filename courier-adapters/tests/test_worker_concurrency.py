@@ -9,12 +9,20 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, NoReturn
 
 import pytest
 
 from adapters.dummy import DummyAdapter
-from courier_adapter_sdk import Adapter, JobContext, RawResponse, TrackingResult, TrackRequest
+from courier_adapter_sdk import (
+    Adapter,
+    JobContext,
+    RawResponse,
+    TrackingEvent,
+    TrackingResult,
+    TrackRequest,
+)
 from courier_adapter_sdk.worker import CRASH_EXIT_CODE, Worker
 
 from .conftest import FakeDelivery, FakePublisher, job_message, make_settings, schema_errors, until
@@ -309,14 +317,40 @@ async def test_an_unexpected_adapter_exception_is_reported_as_internal_without_i
     assert "secret provider text" not in json.dumps(publisher.sent)
 
 
-async def test_an_oversized_result_is_replaced_by_a_failure() -> None:
+async def test_an_oversized_page_is_left_out_and_the_events_are_kept() -> None:
+    # Bug fixes 2, item 6: the events matter more than the page.
     class Huge(GateAdapter):
         async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
-            return TrackingResult(RawResponse(content_type="text/html", body="x" * 300_000), [])
+            event = TrackingEvent(raw_status="IN_TRANSIT", occurred_at=datetime(2026, 11, 24, tzinfo=UTC))
+            return TrackingResult(RawResponse(content_type="text/html", body="x" * 300_000), [event])
 
     worker, _, publisher = make_worker(Huge())
     delivery = FakeDelivery(job_message("X"))
     await worker.submit(delivery)
+    await publisher.wait_for_results(1)
+    result = publisher.results[0]
+    assert len(publisher.bodies[-1]) < 262_144
+    assert schema_errors(result) == []
+    assert result["payload"]["outcome"] == "SUCCESS"
+    assert [e["raw_status"] for e in result["payload"]["events"]] == ["IN_TRANSIT"]
+    assert "omitted" in result["payload"]["raw_response"]["body"]
+
+
+async def test_a_result_too_large_even_without_the_page_is_replaced_by_a_failure() -> None:
+    class Huge(GateAdapter):
+        async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+            events = [
+                TrackingEvent(
+                    raw_status="IN_TRANSIT",
+                    raw_description="d" * 2000,
+                    occurred_at=datetime(2026, 11, 24, tzinfo=UTC) + timedelta(minutes=n),
+                )
+                for n in range(200)
+            ]
+            return TrackingResult(RawResponse(content_type="text/html", body="x"), events)
+
+    worker, _, publisher = make_worker(Huge())
+    await worker.submit(FakeDelivery(job_message("X")))
     await publisher.wait_for_results(1)
     result = publisher.results[0]
     assert len(publisher.bodies[-1]) < 262_144

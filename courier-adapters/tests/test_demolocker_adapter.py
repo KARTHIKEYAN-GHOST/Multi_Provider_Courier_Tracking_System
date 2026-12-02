@@ -121,6 +121,45 @@ def test_pages_not_about_the_shipment_get_their_own_exception(html: str, error: 
         parse_tracking_page(html)
 
 
+def test_scans_of_the_same_minute_keep_their_order_on_a_newest_first_page() -> None:
+    # Bug fixes 2, item 5: newest first on the page, so the later of two same-minute scans
+    # is listed first.
+    def scan(when: str, desc: str) -> str:
+        return f'<li class="scan"><span class="ts">{when}</span><span class="desc">{desc}</span></li>'
+
+    html = (
+        '<ol class="scans">'
+        + scan("26-11-2026 10:15", "Delivered")
+        + scan("26-11-2026 10:15", "Out for delivery")
+        + scan("25-11-2026 09:00", "In transit")
+        + "</ol>"
+    )
+    assert [e.raw_status for e in parse_tracking_page(html)] == [
+        "in-transit",
+        "out-for-delivery",
+        "delivered",
+    ]
+
+
+def test_an_error_word_outside_the_message_area_is_still_schema_drift() -> None:
+    # A changed page whose footer says "try again later" is a page the adapter no longer
+    # reads, to be repaired, not a maintenance page for ever (bug fixes 2, item 11).
+    help_text = "If tracking does not load, please try again later. " * 10
+    html = (
+        "<html><body><div class='new-layout'>Shipment on its way</div>"
+        f"<footer>{help_text}</footer></body></html>"
+    )
+    with pytest.raises(SchemaDrift):
+        parse_tracking_page(html)
+
+
+def test_a_long_page_with_an_error_message_is_still_recognized() -> None:
+    filler = "<p>About us. Our network covers the whole country.</p>" * 10
+    html = f"<html><body>{filler}<div class='alert'>Too many requests</div></body></html>"
+    with pytest.raises(RateLimited):
+        parse_tracking_page(html)
+
+
 def test_the_form_token_is_read_from_the_sign_in_page() -> None:
     assert login_form_token(LOGIN_PAGE.format(error="")) == TOKEN
 

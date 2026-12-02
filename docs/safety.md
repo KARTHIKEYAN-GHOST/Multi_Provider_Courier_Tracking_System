@@ -695,3 +695,102 @@ Tested:
 - `auto-update.sh --once` against a stand-in GitHub API and a local "GitHub" repository: a
   direct push is refused and nothing is pulled; GitHub down means "try again later"; a merge
   by the AI's account is refused; a merge by a person is pulled and deployed.
+
+## Bug fixes 2: the open findings of the first review
+
+The first review (items 1 to 12) was checked against the code after S4; these were still
+open or had come back.
+
+1. **Our own errors locked users' logins.** The SDK reported every refusal by the Engine
+   (worker token rejected, no resolver, no credential reference, an answer fetch refused) as
+   `AUTH_INVALID`, and the Engine marks a login refused on `AUTH_INVALID`, which stops every
+   lookup with it until a new login is stored. `CredentialDenied` is now `INTERNAL`; only an
+   adapter's own `AuthInvalid` (the courier said no) is `AUTH_INVALID`.
+2. **Retries and resumes skipped the checks of a new lookup.** The retry scheduler
+   (`retry_scheduler::open_one`) now closes a job as FAILED when its courier or adapter was
+   switched off (`INTERNAL`), or the courier refused the stored login meanwhile
+   (`AUTH_INVALID`, without signing in again); it holds a retry while the adapter is under
+   repair. An answer to a challenge for such a lookup is refused with 409
+   `lookup_cannot_continue` and not stored (`interventions::submit`).
+3. **The repair pause lifted when the pull request was opened.** A repair proposed in a pull
+   request now pauses its courier's lookups until the pull request is merged (plus
+   `DEPLOY_GRACE_MINUTES`, 15, for the update to deploy it) or closed. There is no limit while
+   it waits for review (owner's choice); a task nobody works on still pauses at most 6 hours.
+4. **A merged but never deployed courier waited for ever.** The service now also reports
+   merged pull requests (`POST /internal/v1/repairs/{id}/merged`); the Engine records
+   `merged_at`. A courier still `building` 6 hours (`onboarding::DEPLOY_WAIT_HOURS`) after the
+   merge is marked `failed` with a hint to check `make auto-update`; it goes live by itself
+   if the adapter arrives later.
+5. **Adapter results.** An event is identified by status, time, description and location
+   (`tracking_event_key`, computed in SQL for every insert; migration 0033 recomputes the
+   stored keys the same way), so two scans at the same time at two hubs are both kept. Pages
+   that list the newest scan first are reversed before sorting (`tables.in_time_order`, also
+   demolocker), so same-day scans keep their order. Of several dated tables the one with the
+   most rows is the history. "Returned" (final) is read only for a return that ended ("returned
+   to shipper/origin/sender/consignor", "RTO delivered") and not after a negation in the same
+   clause; any other mention of a return or RTO is passed on as written, for a person to map.
+6. **Size.** Evidence is cut by its JSON-encoded size (`MAX_EVIDENCE_BYTES`), not characters.
+   A result over the message limit first drops the page (a SUCCESS keeps a short note, as the
+   contract requires a raw_response) and keeps its events; only if it is still too large is it
+   replaced by a FAILURE.
+7. **Worker robustness.** A failed publish is tried once more on a fresh channel. If the
+   broker refuses again while the connection is up, only that job's message is rejected (to
+   the dead-letter queue, where the Engine's retry policy applies) and the other jobs go on;
+   a lost connection still rebuilds the session. Before a resume hands the user's answer to
+   the courier it is marked used in the session store: a later copy of the same resume reports
+   `SESSION_LOST` (the Engine asks again) instead of submitting a one-time code twice. A consume
+   channel the broker closed is handled like a lost connection.
+8. **Engine schedulers.** The retry and polling schedulers handle each job in its own
+   savepoint: one that fails is looked at again later and does not undo or block the batch.
+   They lock the providers' rate-limit rows in one order first (`providers::lock_in_order`),
+   so they cannot deadlock each other. The outbox relay claims rows with a 60-second lease
+   instead of holding row locks while it waits for the broker; an unroutable message (no queue
+   bound) no longer ends the batch and is parked after 5 tries (`status = 'parked'`, counted in
+   `/readyz` as `parked_outbox`, logged). Once the cause is fixed, set them back to `pending`.
+9. **Repairs ran twice.** Each claim gets a token (`claim_token`); the result and the login
+   are accepted only with the current claim's `X-Claim-Token`, so a late result of a claim that
+   went silent is refused. A task is handed out at most 3 times (`MAX_CLAIMS`), then fails.
+   The service retries the "published" report, and a task claimed again first looks for its
+   own pull request (`ai-repair/<task>-…`): an open or merged one is reported instead of doing
+   the work again; one a person closed fails the task.
+10. **The repair login.** `credentials::login_for_repair` uses only the platform's login; for
+   a new courier the login of the organization that added it; for a repair the login of an
+   organization whose lookups failed with the broken adapter (its failure samples in the 24
+   hours before the task). Another organization's login is never used for work it did not ask
+   for. An operator's `admin request-repair` without such samples gets only the platform login.
+11. **Broken adapters that were never repaired.** NOT_FOUND now carries the page that said so
+   (the Engine keeps it as a repair sample when the shipment was found before). demolocker
+   looks for "try again later", "blocked" and the like only in the page's message area (title,
+   headings, elements marked as a message, or a bare page), and demosite for "not found" only
+   in the result area: a word elsewhere on a changed page no longer hides the change. A 400
+   from demosite's `/verify` is a lost session only for the site's "expired" page; any other
+   is SCHEMA_DRIFT with the page.
+12. **A merge by the AI counted as a person's.** With the pull-request check on, the gate
+   requires `AUTO_UPDATE_AI_LOGIN`: unset or malformed, it exits 4 and nothing is pulled. The
+   AI service's token here is the owner's own account, so the setting is `same-as-owner`: the
+   gate then cannot tell the AI's merge from the owner's and says so on every run. Setting a
+   bot account's login later gives the strict check.
+
+What the owner must do:
+
+- add `AUTO_UPDATE_AI_LOGIN=same-as-owner` to `.env` (the automatic update pulls nothing
+  until it is set);
+- on GitHub, in the rule for `main`: require a pull request before merging and turn on **Do
+  not allow bypassing the above settings**, so that an admin's token (yours, which the AI
+  service uses) cannot push to `main` or merge without the rule.
+
+Tested (each fails without its fix; the key Engine ones were checked by undoing the fix):
+`tests/lifecycle.rs` (refused login and switched-off courier on retry, a held retry, one bad
+retry or poll in a batch, two events at one time, the relay's lease and parking, `/readyz`),
+`tests/interventions.rs` (409 for an answer that cannot continue), `tests/repairs.rs` (the
+pause through review, merge and deploy; claim tokens and the 3-claim cap; the repair login of
+the right organization), `tests/onboarding.rs` (merged and not deployed: failed, then live),
+the SDK (`test_credentials.py`, `test_evidence.py`, `test_worker_concurrency.py`,
+`test_worker_interventions.py`, `test_resume_lease.py`, `test_worker_integration.py`), the
+adapters (`test_india_helpers.py`, `test_demolocker_adapter.py`, `test_demosite_adapter.py`)
+and the AI service (`test_clients.py`, `test_pull_requests.py`, `test_service.py`).
+
+Limits: the pause after a merge assumes the update deploys within 15 minutes; the Engine does
+not see the new adapter version before a lookup runs with it. Parked outbox messages are only
+counted and logged, nobody is alerted. A repair task's login is found through failure samples,
+which are kept for 10 per adapter.

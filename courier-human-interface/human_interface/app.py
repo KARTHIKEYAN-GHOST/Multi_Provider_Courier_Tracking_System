@@ -47,6 +47,11 @@ _NOTICES = {
     "sent": ("Your answer was sent. The lookup continues.", "ok"),
     "invalid": ("That answer does not have the expected form. Please check it and try again.", "error"),
     "already_answered": ("This request has already been answered.", "info"),
+    "cannot_continue": (
+        "This lookup cannot continue: the courier was switched off, or it refused the stored login "
+        "meanwhile. Your answer was not sent.",
+        "error",
+    ),
     "expired": ("This request is no longer open.", "error"),
     "signed_out": ("You are signed out.", "info"),
     "bad_key": ("That API key was not accepted.", "error"),

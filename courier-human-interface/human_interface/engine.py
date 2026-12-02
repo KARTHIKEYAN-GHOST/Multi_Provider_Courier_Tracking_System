@@ -22,8 +22,16 @@ class EngineUnavailable(Exception):
 
 @dataclass(frozen=True)
 class Submitted:
-    #: accepted | invalid | already_answered | expired | not_found
+    #: accepted | invalid | already_answered | cannot_continue | expired | not_found
     outcome: str
+
+
+def _error_code(response: httpx.Response) -> str:
+    try:
+        error = response.json().get("error")
+    except ValueError:
+        return ""
+    return str(error.get("code", "")) if isinstance(error, dict) else ""
 
 
 class EngineClient:
@@ -77,4 +85,8 @@ class EngineClient:
         }
         if response.status_code not in outcomes:
             raise EngineUnavailable(f"HTTP {response.status_code}")
+        if response.status_code == 409 and _error_code(response) == "lookup_cannot_continue":
+            # The courier was switched off or refused the stored login meanwhile: the answer
+            # was not stored (bug fixes 2, item 2).
+            return Submitted("cannot_continue")
         return Submitted(outcomes[response.status_code])

@@ -59,6 +59,11 @@ class Verification:
     retry: bool
 
 
+def is_expired_verification(html: str) -> bool:
+    """The site's page for a verification step it no longer knows."""
+    return BeautifulSoup(html, "html.parser").find(class_="verify-expired") is not None
+
+
 def find_verification(html: str) -> Verification | None:
     """The verification step, if the page is one instead of a tracking page.
 
@@ -143,7 +148,11 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
     when the structure is right but a value cannot be understood.
     """
     page = BeautifulSoup(html, "html.parser")
-    if page.find(class_="not-found") is not None:
+    # Only a "not found" in the result area counts: one anywhere else (a template, a help
+    # box) on a page this parser no longer reads would hide the change from repair for ever
+    # (bug fixes 2, item 11). A bare page without a result area is all message.
+    area = page.find(id="shipment") or page.find("main") or page
+    if isinstance(area, Tag) and area.find(class_="not-found") is not None:
         raise ShipmentNotFound
     table = page.find("table", id="history")
     if isinstance(table, Tag):

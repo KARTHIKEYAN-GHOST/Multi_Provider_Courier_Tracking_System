@@ -81,6 +81,13 @@ class SessionStore(Protocol):
 
     async def was_reported(self, session_ref: str) -> bool: ...
 
+    async def mark_answer_used(self, session_ref: str, ttl_s: int) -> None:
+        """Before a resume hands the user's answer to the provider: a later copy of the same
+        resume must not hand it over again."""
+        ...
+
+    async def was_answer_used(self, session_ref: str) -> bool: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -142,6 +149,7 @@ class RedisSessionStore:
         self._prefix = prefix
         self._lease = control_prefix + "lease:"
         self._done = control_prefix + "done:"
+        self._used = control_prefix + "used:"
 
     async def acquire_lease(self, session_ref: str, ttl_s: float) -> str | None:
         owner = secrets.token_hex(16)
@@ -171,6 +179,18 @@ class RedisSessionStore:
     async def was_reported(self, session_ref: str) -> bool:
         try:
             return bool(await self._redis.exists(self._done + session_ref))
+        except (RedisError, OSError) as error:
+            raise _unreachable(error) from None
+
+    async def mark_answer_used(self, session_ref: str, ttl_s: int) -> None:
+        try:
+            await self._redis.set(self._used + session_ref, b"1", ex=max(1, ttl_s))
+        except (RedisError, OSError) as error:
+            raise _unreachable(error) from None
+
+    async def was_answer_used(self, session_ref: str) -> bool:
+        try:
+            return bool(await self._redis.exists(self._used + session_ref))
         except (RedisError, OSError) as error:
             raise _unreachable(error) from None
 
@@ -205,6 +225,7 @@ class MemorySessionStore:
         self._sessions: dict[str, tuple[float, str]] = {}
         self._leases: dict[str, tuple[float, str]] = {}
         self._reported: dict[str, float] = {}
+        self._used: dict[str, float] = {}
 
     async def acquire_lease(self, session_ref: str, ttl_s: float) -> str | None:
         held = self._leases.get(session_ref)
@@ -227,6 +248,12 @@ class MemorySessionStore:
     async def was_reported(self, session_ref: str) -> bool:
         return self._reported.get(session_ref, 0.0) > self._clock()
 
+    async def mark_answer_used(self, session_ref: str, ttl_s: int) -> None:
+        self._used[session_ref] = self._clock() + ttl_s
+
+    async def was_answer_used(self, session_ref: str) -> bool:
+        return self._used.get(session_ref, 0.0) > self._clock()
+
     async def save(self, session_ref: str, data: dict[str, Any], ttl_s: int) -> None:
         self._sessions[session_ref] = (self._clock() + ttl_s, json.dumps(data))
 
@@ -245,6 +272,7 @@ class MemorySessionStore:
         self._sessions.clear()
         self._leases.clear()
         self._reported.clear()
+        self._used.clear()
 
     def __len__(self) -> int:
         return len(self._sessions)

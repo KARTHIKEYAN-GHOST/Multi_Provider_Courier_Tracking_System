@@ -3,6 +3,7 @@ running the real adapter tests, and a stand-in for the model that drives the age
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -552,6 +553,28 @@ def test_main_moving_meanwhile_does_not_matter_the_pull_request_is_merged_by_a_p
     assert git(remote, "log", "-1", "--format=%s", "main") == "pushed meanwhile", "main is the person's"
     assert git(remote, "rev-parse", "main~1") == before
     assert git(remote, "rev-parse", proposed(remote, pull_requests)) == done.commit_sha
+
+
+def test_a_task_claimed_again_reports_the_pull_request_of_its_earlier_claim(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # Bug fixes 2, item 9: the first claim opened a pull request, but the Engine never heard
+    # of it. The second claim reports that one instead of doing the work again.
+    first = Repairer(settings, good_repair(source), sandbox).process(repair_task())
+    again = dataclasses.replace(repair_task(), attempts=2)
+    asked_nothing = ScriptedModel([])
+    done = Repairer(settings, asked_nothing, sandbox).process(again)
+    assert asked_nothing.asked == [], "the model was not asked again"
+    assert len(pull_requests.opened) == 1, "no second pull request"
+    assert done.pull_request == first.pull_request
+    assert done.pushed
+    assert first.pull_request in done.summary
+
+    # A person closed it without merging meanwhile: the task fails, nothing is redone.
+    pull_requests.listed[0]["state"] = "closed"
+    with pytest.raises(TaskFailed, match="closed without being merged"):
+        Repairer(settings, asked_nothing, sandbox).process(dataclasses.replace(repair_task(), attempts=3))
+    assert len(pull_requests.opened) == 1
 
 
 def test_the_models_summary_is_shown_as_plain_text_in_the_pull_request(

@@ -10,6 +10,13 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
            ``auto-update.sh --approve``. ``AUTO_UPDATE_REQUIRE_PULL_REQUEST=false`` switches
            this check off (for a repository that is not on GitHub).
 
+           ``AUTO_UPDATE_AI_LOGIN`` must be set while the check is on (bug fixes 2, item 12):
+           the GitHub login of the AI service's token, or ``same-as-owner`` when that token is
+           the owner's own account. Then a merge by the AI cannot be told from the owner's;
+           the gate says so on every run, and the protection rests on the service never
+           merging and on GitHub's branch protection. Unset or malformed: exit 4, nothing is
+           pulled.
+
            Then every commit the AI repair service made may change
            only what the service is allowed to change. That is one adapter's modules, its two
            test files and its fixtures; for a new courier also the three scaffolded files (its
@@ -392,6 +399,22 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
     return None
 
 
+SAME_AS_OWNER = "same-as-owner"
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$")
+
+
+def ai_login_problem(ai_login: str) -> str | None:
+    """Why ``AUTO_UPDATE_AI_LOGIN`` cannot be used, or ``None``."""
+    if not ai_login.strip():
+        return (
+            "AUTO_UPDATE_AI_LOGIN is not set. Set it to the GitHub login of the AI repair service's "
+            f"token, or to {SAME_AS_OWNER} if that token is your own account (docs/safety.md)"
+        )
+    if ai_login.strip().lower() != SAME_AS_OWNER and not _LOGIN.match(ai_login.strip()):
+        return f"AUTO_UPDATE_AI_LOGIN is not a GitHub login (or {SAME_AS_OWNER})"
+    return None
+
+
 def main(arguments: list[str]) -> int:
     if len(arguments) == 4 and arguments[0] == "gate":
         repo = Path(arguments[1]).resolve()
@@ -402,6 +425,19 @@ def main(arguments: list[str]) -> int:
                 refusals = []
             else:
                 github, base, ai_login = reviewed
+                problem = ai_login_problem(ai_login)
+                if problem is not None:
+                    github.close()
+                    print(f"NOT CONFIGURED {problem}")
+                    return 4
+                if ai_login.strip().lower() == SAME_AS_OWNER:
+                    print(
+                        "WARNING the AI repair service uses your own GitHub account: a pull request it "
+                        "merged itself cannot be told from one you merged. Keep main protected (pull "
+                        "requests required, 'Do not allow bypassing the above settings' on) and give "
+                        "the service its own account when you can (docs/safety.md)."
+                    )
+                    ai_login = ""
                 try:
                     refusals = not_merged(repo, arguments[2], arguments[3], github, base, ai_login)
                 finally:

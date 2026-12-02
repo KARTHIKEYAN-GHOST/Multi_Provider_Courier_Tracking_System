@@ -3,7 +3,7 @@
 mod common;
 
 use axum::{Router, http::Method};
-use common::{app, call, count, get};
+use common::{app, call, call_with_claim, count, get};
 use courier_engine::{
     api,
     config::Config,
@@ -658,9 +658,20 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
     let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
     let path = format!("/internal/v1/repairs/{task}/login");
 
-    // Pending: not yet.
-    let reply = call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None).await;
+    // Pending: not yet. Without a claim token: refused.
+    let stranger = Uuid::now_v7().to_string();
+    let reply = call_with_claim(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(&stranger),
+        None,
+    )
+    .await;
     assert_eq!(reply.status, 204);
+    let reply = call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None).await;
+    assert_eq!(reply.status, 403);
 
     // Running: yes, and the hand-out is audited (without the value).
     let claimed = call(
@@ -672,7 +683,27 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
     )
     .await;
     assert_eq!(claimed.status, 200);
-    let reply = call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None).await;
+    let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
+    // Another claim's token gets nothing (bug fixes 2, item 9).
+    let reply = call_with_claim(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(&stranger),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 204);
+    let reply = call_with_claim(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(&claim),
+        None,
+    )
+    .await;
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body["login"]["password"], PASSWORD);
     assert_eq!(reply.headers["cache-control"], "no-store");
@@ -698,7 +729,15 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
         .execute(&pool)
         .await
         .unwrap();
-    let reply = call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None).await;
+    let reply = call_with_claim(
+        &internal,
+        Method::POST,
+        &path,
+        Some(REPAIR_TOKEN),
+        Some(&claim),
+        None,
+    )
+    .await;
     assert_eq!(reply.status, 204);
 }
 
@@ -720,14 +759,31 @@ async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_sto
     let mut config = Config::for_tests();
     config.engine_repair_token = Some(REPAIR_TOKEN.into());
     let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
+    let claimed = call(
+        &internal,
+        Method::POST,
+        "/internal/v1/repairs/claim",
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(claimed.status, 200);
+    let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
     let post = |path: String, body: Option<Value>| {
         let internal = internal.clone();
-        async move { call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), body).await }
+        let claim = claim.clone();
+        async move {
+            call_with_claim(
+                &internal,
+                Method::POST,
+                &path,
+                Some(REPAIR_TOKEN),
+                Some(&claim),
+                body,
+            )
+            .await
+        }
     };
-    assert_eq!(
-        post("/internal/v1/repairs/claim".into(), None).await.status,
-        200
-    );
     assert_eq!(
         post(format!("/internal/v1/repairs/{task}/login"), None)
             .await
@@ -808,11 +864,13 @@ async fn a_refused_login_is_never_given_to_the_agent(pool: PgPool) {
     )
     .await;
     let task = claimed.body["id"].as_str().unwrap().to_string();
-    let reply = call(
+    let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
+    let reply = call_with_claim(
         &internal,
         Method::POST,
         &format!("/internal/v1/repairs/{task}/login"),
         Some(REPAIR_TOKEN),
+        Some(&claim),
         None,
     )
     .await;
@@ -928,4 +986,73 @@ async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is
     // The courier's adapter is deployed after all (merged by hand later): it goes live.
     adapter_arrives(&pool, "lostcourier").await;
     assert_eq!(status(&pool, "lostcourier").await, "live");
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_it_arrives(
+    pool: PgPool,
+) {
+    let (_, key) = common::user(&pool, "a@example.com").await;
+    let app = app(&pool);
+    assert_eq!(add(&app, &key, courier("Slow Courier")).await.status, 202);
+    publish_open_task(&pool, "slowcourier", 1).await;
+    let task: Uuid = sqlx::query_scalar("SELECT id FROM repair_tasks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Bug fixes 2, item 4: the service reports the merge; the Engine records when.
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config));
+    let path = format!("/internal/v1/repairs/{task}/merged");
+    assert_eq!(
+        call(&internal, Method::POST, &path, None, None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None)
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        call(&internal, Method::POST, &path, Some(REPAIR_TOKEN), None)
+            .await
+            .status,
+        404,
+        "reported once"
+    );
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(
+        status(&pool, "slowcourier").await,
+        "building",
+        "just merged"
+    );
+
+    // No worker has registered the adapter six hours after the merge.
+    sqlx::query("UPDATE repair_tasks SET merged_at = now() - interval '7 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(status(&pool, "slowcourier").await, "failed");
+    let failure: String =
+        sqlx::query_scalar("SELECT build_failure FROM providers WHERE code = 'slowcourier'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(failure.contains("make auto-update"), "{failure}");
+    assert_eq!(
+        onboarding::open_build_tasks(&pool).await.unwrap(),
+        0,
+        "no new build: the adapter exists, it is only not deployed"
+    );
+
+    // It is deployed after all: the courier goes live.
+    adapter_arrives(&pool, "slowcourier").await;
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(status(&pool, "slowcourier").await, "live");
 }

@@ -396,12 +396,39 @@ class Repairer:
             ) from None
         return pull.url
 
+    def earlier_proposal(self, task: Task) -> Published | None:
+        """The pull request an earlier claim of this task opened, if the Engine never heard of
+        it (the service stopped, or the Engine was unreachable, after it was opened). The task
+        is then reported with it instead of being done a second time (bug fixes 2, item 9).
+        Raises ``TaskFailed`` when a person already closed that pull request without merging,
+        or when GitHub cannot be asked (doing the work again could open a second one)."""
+        if task.attempts <= 1 or self._settings.ai_repair_dry_run:
+            return None
+        prefix = f"{self._settings.ai_repair_branch_prefix}{task.id}-"
+        try:
+            github = self.github()
+            pull = github.open_from(prefix) or next(iter(github.closed_merged(prefix)), None)
+            if pull is None and github.closed_unmerged(prefix):
+                raise TaskFailed(
+                    "a pull request of an earlier attempt at this task was closed without being merged"
+                )
+        except GitHubError as error:
+            raise TaskFailed(f"GitHub could not be asked about earlier work on this task: {error}") from None
+        if pull is None:
+            return None
+        log.info("earlier_pull_request_found", task=task.id, pull_request=pull.url)
+        summary = f"Proposed by an earlier attempt at this task.\n\nPull request: {pull.url}"
+        return Published(pull.sha or "unknown", summary, [], pushed=True, pull_request=pull.url)
+
     def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
         if not guard.valid_key(task.adapter_key):
             raise TaskFailed("the task names an adapter key that is not valid")
         if task.adapter_key in guard.PROTECTED:
             raise TaskFailed(f"the '{task.adapter_key}' adapter is maintained by people, not by the AI")
+        earlier = self.earlier_proposal(task)
+        if earlier is not None:
+            return earlier
         settings = self._settings
         ws = Workspace(
             settings.repo_url(),

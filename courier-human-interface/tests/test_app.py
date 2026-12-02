@@ -47,6 +47,7 @@ class FakeEngine:
         self.items = {OTP_ID: challenge(OTP_ID, "otp"), CAPTCHA_ID: challenge(CAPTCHA_ID, "captcha")}
         self.answers: list[tuple[str, str]] = []
         self.answer_status = 202
+        self.answer_code = ""
         self.down = False
         self.revoked = False
         self.demoted = False
@@ -74,7 +75,7 @@ class FakeEngine:
         self.answers.append((intervention_id, json.loads(request.content)["response"]))
         if self.answer_status == 202:
             mine[intervention_id]["status"] = "answered"
-        return httpx.Response(self.answer_status, json={})
+        return httpx.Response(self.answer_status, json={"error": {"code": self.answer_code}})
 
 
 @pytest.fixture
@@ -187,15 +188,19 @@ def test_an_answer_is_forwarded_once_and_never_shown_again(site: TestClient, eng
 
 
 @pytest.mark.parametrize(
-    ("status", "location"),
-    [(409, "/interventions?notice=already_answered"), (410, "/interventions?notice=expired")],
+    ("status", "code", "location"),
+    [
+        (409, "already_answered", "/interventions?notice=already_answered"),
+        (409, "lookup_cannot_continue", "/interventions?notice=cannot_continue"),
+        (410, "intervention_expired", "/interventions?notice=expired"),
+    ],
 )
 def test_engine_refusals_are_explained(
-    site: TestClient, engine: FakeEngine, status: int, location: str
+    site: TestClient, engine: FakeEngine, status: int, code: str, location: str
 ) -> None:
     sign_in(site)
     token = csrf(site)
-    engine.answer_status = status
+    engine.answer_status, engine.answer_code = status, code
     response = site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token})
     assert response.headers["location"] == location
     assert site.get(location).status_code == 200

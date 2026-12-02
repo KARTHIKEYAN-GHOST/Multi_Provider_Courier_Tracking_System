@@ -3,7 +3,7 @@
 mod common;
 
 use axum::{Router, http::Method};
-use common::{app, call, track, user};
+use common::{app, call, call_with_claim, track, user};
 use courier_engine::{
     api,
     config::Config,
@@ -72,6 +72,16 @@ async fn drift(pool: &PgPool, prefix: &str, version: &str, count: usize) {
         let job_id = new_job(pool, &format!("{prefix}-{i}")).await;
         fail(pool, job_id, version, "SCHEMA_DRIFT", Some(PAGE)).await;
     }
+}
+
+/// Every merged fix was merged long enough ago to be deployed.
+async fn deployed(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE repair_tasks SET merged_at = now() - interval '1 hour' WHERE merged_at IS NOT NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn samples(pool: &PgPool) -> i64 {
@@ -191,11 +201,20 @@ async fn a_published_repair_is_not_reopened_by_workers_still_running_the_old_ver
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
-    assert!(repairs::finish(&pool, task.id, &done).await.unwrap());
     assert!(
-        !repairs::finish(&pool, task.id, &done).await.unwrap(),
+        repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap(),
         "only once"
     );
+    // The pull request is merged and the fix deployed (bug fixes 2, item 3): lookups resume.
+    assert!(repairs::merged(&pool, task.id).await.unwrap());
+    deployed(&pool).await;
 
     drift(&pool, "DUMMY-B", "0.1.0", 4).await;
     assert_eq!(
@@ -219,7 +238,11 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         reason: "tests did not pass".into(),
         login_refused: false,
     };
-    assert!(repairs::finish(&pool, task.id, &failed).await.unwrap());
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &failed)
+            .await
+            .unwrap()
+    );
     drift(&pool, "DUMMY-B", "0.1.0", 3).await;
     assert_eq!(tasks(&pool).await.len(), 1, "not again right away");
 
@@ -250,7 +273,11 @@ async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
-    assert!(repairs::finish(&pool, task.id, &done).await.unwrap());
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap()
+    );
     // Published long ago, and the pull request waited for review all that time.
     sqlx::query("UPDATE repair_tasks SET finished_at = now() - interval '30 days'")
         .execute(&pool)
@@ -410,26 +437,56 @@ async fn the_repair_endpoints_accept_the_repair_token_and_nothing_else(pool: PgP
         "/internal/v1/repairs/{}/result",
         claimed.body["id"].as_str().unwrap()
     );
-    let bad = call(
+    let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
+    let bad = call_with_claim(
         &api,
         Method::POST,
         &path,
         Some(TOKEN),
+        Some(&claim),
         Some(json!({ "status": "merged" })),
     )
     .await;
     assert!(bad.status.is_client_error());
     let done = json!({ "status": "published", "commit_sha": "abc123", "summary": "fixed" });
+    // Bug fixes 2, item 9: only the current claim may report the result.
+    let unclaimed = call(&api, Method::POST, &path, Some(TOKEN), Some(done.clone())).await;
+    assert_eq!(unclaimed.status, 403, "{:?}", unclaimed.body);
+    let stranger = Uuid::now_v7().to_string();
+    let other = call_with_claim(
+        &api,
+        Method::POST,
+        &path,
+        Some(TOKEN),
+        Some(&stranger),
+        Some(done.clone()),
+    )
+    .await;
+    assert_eq!(other.status, 404, "another claim's result is not taken");
     assert_eq!(
-        call(&api, Method::POST, &path, Some(TOKEN), Some(done.clone()))
-            .await
-            .status,
+        call_with_claim(
+            &api,
+            Method::POST,
+            &path,
+            Some(TOKEN),
+            Some(&claim),
+            Some(done.clone())
+        )
+        .await
+        .status,
         204
     );
     assert_eq!(
-        call(&api, Method::POST, &path, Some(TOKEN), Some(done))
-            .await
-            .status,
+        call_with_claim(
+            &api,
+            Method::POST,
+            &path,
+            Some(TOKEN),
+            Some(&claim),
+            Some(done)
+        )
+        .await
+        .status,
         404
     );
 
@@ -504,13 +561,40 @@ async fn a_provider_under_repair_starts_no_lookup_until_the_repair_has_ended(poo
         .unwrap();
     assert_eq!(jobs_now, jobs_before, "no lookup was started meanwhile");
 
-    // The repair ends: the held lookup starts by itself.
+    // The fix is proposed in a pull request: still held while it waits for review, however
+    // long that takes (bug fixes 2, item 3), and just after the merge, until it is deployed.
     let task = repairs::claim(&pool).await.unwrap().expect("the open task");
     let done = Finish::Published {
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
-    assert!(repairs::finish(&pool, task.id, &done).await.unwrap());
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE repair_tasks SET created_at = now() - interval '30 days', finished_at = now() - interval '29 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(due).execute(&pool).await.unwrap();
+    let stats = poll_due(&pool, 10).await.unwrap();
+    assert_eq!((stats.started, stats.postponed), (0, 1), "in review");
+    assert!(repairs::merged(&pool, task.id).await.unwrap());
+    assert!(
+        !repairs::merged(&pool, task.id).await.unwrap(),
+        "reported once"
+    );
+    sqlx::query(due).execute(&pool).await.unwrap();
+    let stats = poll_due(&pool, 10).await.unwrap();
+    assert_eq!(
+        (stats.started, stats.postponed),
+        (0, 1),
+        "merged, not yet deployed"
+    );
+
+    // Deployed: the held lookup starts by itself.
+    deployed(&pool).await;
     sqlx::query(due).execute(&pool).await.unwrap();
     let stats = poll_due(&pool, 10).await.unwrap();
     assert_eq!((stats.started, stats.postponed), (1, 0));
@@ -752,8 +836,8 @@ async fn an_adapter_gets_at_most_three_repairs_a_day(pool: PgPool) {
     // Three repairs today already (each published a new version that broke again).
     for version in ["0.0.7", "0.0.8", "0.0.9"] {
         sqlx::query(
-            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status, finished_at)
-             VALUES ($1, 'repair', 'dummy', $2, 'published', now())",
+            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status, finished_at, merged_at)
+             VALUES ($1, 'repair', 'dummy', $2, 'published', now(), now() - interval '1 hour')",
         )
         .bind(Uuid::now_v7())
         .bind(version)
@@ -845,4 +929,116 @@ async fn a_repair_task_carries_numbers_the_adapter_read_before_for_its_trial_run
     assert_eq!(numbers, vec![("DUMMY-GOOD-1", "found", 1)]);
     let shown = serde_json::to_value(&task).unwrap();
     assert_eq!(shown["trial_numbers"][0]["expect"], "found");
+}
+
+// ----------------------------------------------------------------------------- bug fixes 2
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_task_handed_out_three_times_without_a_result_fails(pool: PgPool) {
+    drift(&pool, "DUMMY-A", "0.1.0", 3).await;
+    let first = repairs::claim(&pool).await.unwrap().unwrap();
+    let silent = "UPDATE repair_tasks SET claimed_at = now() - interval '3 hours'";
+    let mut tokens = vec![first.claim_token];
+    for _ in 1..repairs::MAX_CLAIMS {
+        sqlx::query(silent).execute(&pool).await.unwrap();
+        let again = repairs::claim(&pool)
+            .await
+            .unwrap()
+            .expect("handed out again");
+        assert_eq!(again.id, first.id);
+        tokens.push(again.claim_token);
+    }
+    tokens.dedup();
+    assert_eq!(tokens.len(), 3, "a new token for each claim");
+
+    // An earlier claim's late result is not taken.
+    let done = Finish::Published {
+        commit_sha: "0123abc".into(),
+        summary: "late".into(),
+    };
+    assert!(
+        !repairs::finish(&pool, first.id, tokens[0], &done)
+            .await
+            .unwrap()
+    );
+
+    sqlx::query(silent).execute(&pool).await.unwrap();
+    assert!(
+        repairs::claim(&pool).await.unwrap().is_none(),
+        "not a fourth time"
+    );
+    let (status, reason): (String, String) =
+        sqlx::query_as("SELECT status, failure_reason FROM repair_tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert!(reason.contains("3 times"), "{reason}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_uses_only_the_login_of_an_organization_whose_lookups_failed(pool: PgPool) {
+    use courier_engine::services::credentials::{login_for_repair, set_credential_for};
+    let store = test_store();
+    let (_, key_a) = common::user_of(&pool, "a@a.example.com", "Org A").await;
+    let org_a = common::organization(&pool, "Org A").await;
+    let org_b = common::organization(&pool, "Org B").await;
+    let login = |password: &str| json!({ "password": password }).as_object().unwrap().clone();
+    set_credential_for(
+        &pool,
+        &store,
+        "dummy",
+        "a",
+        &login("org-a-secret"),
+        Some(org_a),
+        "user",
+    )
+    .await
+    .unwrap();
+
+    // Org A's lookups fail with the broken adapter.
+    for i in 0..3 {
+        let reply = track(&app(&pool), &key_a, &format!("DUMMY-A-{i}")).await;
+        let job = Uuid::parse_str(reply.body["latest_job"]["id"].as_str().unwrap()).unwrap();
+        fail(&pool, job, "0.1.0", "SCHEMA_DRIFT", Some(PAGE)).await;
+    }
+    // Org B stores a login later; it asked for nothing.
+    set_credential_for(
+        &pool,
+        &store,
+        "dummy",
+        "b",
+        &login("org-b-secret"),
+        Some(org_b),
+        "user",
+    )
+    .await
+    .unwrap();
+
+    let task = repairs::claim(&pool).await.unwrap().expect("a repair task");
+    let used = login_for_repair(&pool, &store, task.id, task.claim_token)
+        .await
+        .unwrap()
+        .expect("org A's login");
+    assert_eq!(used["password"], "org-a-secret");
+    assert!(
+        login_for_repair(&pool, &store, task.id, Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_none(),
+        "another claim gets nothing"
+    );
+
+    // Without org A's login there is none to use: org B's is never taken.
+    sqlx::query("UPDATE provider_credentials SET revoked_at = now() WHERE organization_id = $1")
+        .bind(org_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        login_for_repair(&pool, &store, task.id, task.claim_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

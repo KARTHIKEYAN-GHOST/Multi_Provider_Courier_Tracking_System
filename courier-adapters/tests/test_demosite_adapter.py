@@ -264,6 +264,34 @@ async def test_a_verification_the_site_no_longer_knows_is_a_lost_session(site: s
         await resume(site, "DEMO-OTP-7", {}, "123456")
 
 
+async def test_another_refusal_of_the_answer_is_schema_drift_with_the_page() -> None:
+    # Only the site's "expired" page is a lost session; any other 400 means the site changed
+    # how it takes the answer, and a repair needs that page (bug fixes 2, item 11).
+    refusal = "<html><body><main><p class='error'>Field 'answer' renamed to 'code'</p></main></body></html>"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text=refusal, headers={"content-type": "text/html"})
+
+    ctx = JobContext(new_id(), 1, new_id(), 0, new_id(), get_logger())
+    adapter = DemoSiteAdapter(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(answer))
+    try:
+        with pytest.raises(SchemaDrift):
+            await adapter.resume(TrackRequest("demosite", "DEMO-OTP-1"), ctx, {"token": "t" * 16}, "123456")
+    finally:
+        await ctx._close(1.0)
+    assert ctx.evidence is not None
+    assert ctx.evidence.body == refusal
+
+
+def test_a_not_found_outside_the_result_area_is_not_trusted() -> None:
+    html = (
+        "<html><body><main><div class='new-layout'>Shipment on its way</div></main>"
+        "<template><p class='not-found'>No shipment found</p></template></body></html>"
+    )
+    with pytest.raises(SchemaDrift):
+        parse_tracking_page(html)
+
+
 @pytest.mark.parametrize(
     "section",
     [

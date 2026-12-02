@@ -349,12 +349,18 @@ async def test_a_deferred_delivery_takes_over_when_the_first_execution_could_not
     assert fleet.workers[0].session_lost.is_set()
     assert not first.settled, "unreported: its message returns to the broker"
 
-    # Nothing was lost: the waiting copy ran, with the session that was deliberately kept.
+    # The waiting copy runs, but the answer was already given to the provider: a one-time
+    # code is not submitted twice (bug fixes 2, item 7). The Engine starts the lookup again,
+    # which asks for a fresh code.
     assert second.acked
-    assert [r["outcome"] for r in fleet.results] == ["SUCCESS"]
-    assert fleet.results[0]["worker_id"] == "worker-b"
-    assert fleet.provider.submissions == 2, "at-least-once: the answer was submitted again"
-    assert fleet.provider.most_at_once == 1, "but never by two executions at the same time"
+    (outcome,) = fleet.results
+    assert (outcome["outcome"], outcome["error"]["class"], outcome["error"]["retryable"]) == (
+        "FAILURE",
+        "SESSION_LOST",
+        True,
+    )
+    assert outcome["worker_id"] == "worker-b"
+    assert fleet.provider.submissions == 1, "the answer was not submitted again"
     assert await fleet.store.load(session_of(resume)) is None
 
 
@@ -460,7 +466,9 @@ async def test_shutdown_in_the_middle_of_a_resume_leaves_no_lease_and_no_acknowl
     await fleet.finish()
     assert time.monotonic() - began < 1.0
     assert again.acked
-    assert [r["outcome"] for r in fleet.results] == ["SUCCESS"]
+    # The first execution had already handed the answer over: not again (bug fixes 2, item 7).
+    assert [(r["outcome"], r["error"]["class"]) for r in fleet.results] == [("FAILURE", "SESSION_LOST")]
+    assert fleet.provider.submissions == 1
 
 
 async def test_shutdown_while_waiting_for_the_lease_leaves_the_holder_undisturbed() -> None:

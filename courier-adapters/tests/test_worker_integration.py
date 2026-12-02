@@ -268,9 +268,9 @@ async def test_stopping_the_worker_finishes_the_running_job_first(broker: Broker
 async def test_a_result_that_cannot_be_published_ends_in_the_dead_letter_queue_not_in_a_loop(
     broker: Broker,
 ) -> None:
-    """With nowhere to route results, every execution fails to report. The worker must drop its
-    session each time so RabbitMQ counts the delivery; after the limit the job is dead-lettered
-    and the Engine's dead-letter handler takes over."""
+    """With nowhere to route results, the execution cannot report. The broker is reachable, so
+    after one more try on a fresh channel the worker rejects only this job's message (bug fixes
+    2, item 7): it is dead-lettered at once and the Engine's dead-letter handler takes over."""
     await broker.queues["engine.events"].unbind(broker.prefix + "courier.events", "job.result.v1")
     process = WorkerProcess(DummyAdapter(), settings_for(broker))
     running = asyncio.create_task(process.run())
@@ -279,14 +279,12 @@ async def test_a_result_that_cannot_be_published_ends_in_the_dead_letter_queue_n
         await broker.send_job(job)
         (dead,) = await broker.take("adapter.dummy.jobs.dlq", 1, timeout_s=40)
         assert json.loads(dead.body)["payload"]["job_id"] == job["payload"]["job_id"]
-        assert dead.headers["x-first-death-reason"] == "delivery_limit"
+        assert dead.headers["x-first-death-reason"] == "rejected"
 
-        limit = TOPOLOGY["queues"][0]["arguments"]["x-delivery-limit"]
-        started = await broker.events(limit + 1)
-        assert [e["type"] for e in started] == ["job.started"] * (limit + 1)
-        assert [e["payload"]["delivery_count"] for e in started] == list(range(limit + 1))
-        assert len({e["payload"]["execution_id"] for e in started}) == limit + 1
+        started = await broker.events(1)
+        assert [e["type"] for e in started] == ["job.started"]
         assert await broker.peek("adapter.dummy.jobs") is None
+        assert process.consuming.is_set(), "the session was kept for the other jobs"
     finally:
         process.stop()
         await asyncio.wait_for(running, 15)

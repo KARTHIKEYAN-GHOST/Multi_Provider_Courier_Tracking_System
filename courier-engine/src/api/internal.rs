@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router {
             "/internal/v1/repairs/{id}/not-merged",
             post(repair_not_merged),
         )
+        .route("/internal/v1/repairs/{id}/merged", post(repair_merged))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_repair_token,
@@ -214,17 +215,32 @@ async fn claim_repair(State(state): State<AppState>) -> Result<Response, ApiErro
     })
 }
 
-/// POST /internal/v1/repairs/{id}/result
+/// The claim a request acts for (`X-Claim-Token`). Bug fixes 2, item 9: a task handed out
+/// again after its service went silent takes results and logins only from its current claim.
+fn claim_token(headers: &axum::http::HeaderMap) -> Result<Uuid, ApiError> {
+    headers
+        .get("x-claim-token")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v.trim()).ok())
+        .ok_or(ApiError::Forbidden {
+            code: "claim_token_required",
+            message: "the X-Claim-Token header of the task's current claim is required",
+        })
+}
+
+/// POST /internal/v1/repairs/{id}/login
 /// The login for a running task's courier, for the agent's requests (Phase 12). 204 when
-/// there is none. Never cached.
+/// there is none or the claim is not the task's current one. Never cached.
 async fn repair_login(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
     let Some(store) = state.secrets.as_deref() else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    match credentials::login_for_repair(&state.pool, store, id).await {
+    match credentials::login_for_repair(&state.pool, store, id, token).await {
         Ok(Some(login)) => {
             let mut response = Json(json!({ "login": login })).into_response();
             response
@@ -241,12 +257,16 @@ async fn repair_login(
     }
 }
 
+/// POST /internal/v1/repairs/{id}/result
+/// 404 when the task is not running or is held by another claim.
 async fn finish_repair(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
+    headers: axum::http::HeaderMap,
     ApiJson(outcome): ApiJson<Finish>,
 ) -> Result<Response, ApiError> {
-    if repairs::finish(&state.pool, id, &outcome).await? {
+    let token = claim_token(&headers)?;
+    if repairs::finish(&state.pool, id, token, &outcome).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("repair task"))
@@ -271,5 +291,20 @@ async fn repair_not_merged(
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("published repair task"))
+    }
+}
+
+/// POST /internal/v1/repairs/{id}/merged
+/// The AI's pull request for a published task was merged (bug fixes 2, items 3 and 4). 404
+/// when there is no such published task or it was reported already, so telling it again is
+/// harmless.
+async fn repair_merged(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Response, ApiError> {
+    if repairs::merged(&state.pool, id).await? {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::NotFound("unmerged published repair task"))
     }
 }

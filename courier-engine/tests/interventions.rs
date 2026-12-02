@@ -826,3 +826,64 @@ async fn an_admin_sees_and_answers_every_organizations_challenges(pool: PgPool) 
     assert_eq!(left.body["items"].as_array().unwrap().len(), 1);
     assert_eq!(left.body["items"][0]["tracking_number"], "DUMMY-OK-2");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resume(pool: PgPool) {
+    // Bug fixes 2, item 2: a resume gets the checks a new lookup gets.
+    let (key, _, id) = waiting_job(&pool, json!({})).await;
+    exec(
+        &pool,
+        "UPDATE providers SET enabled = false WHERE code = 'dummy'",
+    )
+    .await;
+    let reply = answer(&pool, &key, &id, ANSWER).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "lookup_cannot_continue");
+
+    exec(
+        &pool,
+        "UPDATE providers SET enabled = true WHERE code = 'dummy'",
+    )
+    .await;
+    let store = courier_engine::services::credentials::PgSecretStore::new(master());
+    courier_engine::services::credentials::set_credential(
+        &pool,
+        &store,
+        "dummy",
+        "t",
+        json!({ "password": "pw" }).as_object().unwrap(),
+    )
+    .await
+    .unwrap();
+    exec(
+        &pool,
+        "UPDATE providers SET requires_credential = true WHERE code = 'dummy'",
+    )
+    .await;
+    exec(&pool, "UPDATE provider_credentials SET refused_at = now()").await;
+    let reply = answer(&pool, &key, &id, ANSWER).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+
+    assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM outbox_messages WHERE message_type = 'job.resume'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM human_interventions WHERE ciphertext IS NOT NULL"
+        )
+        .await,
+        0,
+        "the answer is not stored"
+    );
+
+    // Once the courier accepts logins again, the same answer goes through.
+    exec(&pool, "UPDATE provider_credentials SET refused_at = NULL").await;
+    assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
+}

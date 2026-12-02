@@ -18,6 +18,7 @@ use courier_engine::{
         close_attempt::RetryPolicy,
         dead_letter::{DeadLetterHandled, handle_dead_letter},
         events::{Handled, Sender, handle_event},
+        polling::poll_due,
         reaper::reap_expired,
         retry_scheduler::open_due_attempts,
     },
@@ -1356,6 +1357,14 @@ async fn a_relay_that_dies_after_the_confirm_publishes_again_with_the_same_messa
     );
 
     *broker.panic_after_publish.lock().unwrap() = false;
+    // The dead relay's claim is a lease (bug fixes 2, item 8): no other relay publishes the
+    // row until it runs out.
+    assert_eq!(relay_once(&pool, &broker, 50).await.unwrap().sent, 0);
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET available_at = clock_timestamp() - interval '1 second'",
+    )
+    .await;
     assert_eq!(relay_once(&pool, &broker, 50).await.unwrap().sent, 1);
     let published = broker.published();
     assert_eq!(published.len(), 2, "published twice");
@@ -1510,4 +1519,288 @@ fn a_message_names_a_known_account_or_is_refused() {
     }
     let long = format!("adapter-{}", "a".repeat(51));
     assert_eq!(Sender::from_user_id(Some(&long), "engine"), None);
+}
+
+// ----------------------------------------------------------------------------- bug fixes 2
+
+/// A job whose first attempt failed and may be retried.
+async fn retrying_job(pool: &PgPool, tracking_number: &str) -> Uuid {
+    let job_id = new_job(pool, tracking_number).await;
+    handle(pool, &failure(job_id, 1, Uuid::now_v7(), "HTTP_5XX", true)).await;
+    assert_eq!(job(pool, job_id).await.status, "RETRYING");
+    job_id
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_retry_never_signs_in_with_a_login_the_courier_refused_meanwhile(pool: PgPool) {
+    let job_id = retrying_job(&pool, "DUMMY-FAIL-1").await;
+    let store = courier_engine::services::credentials::PgSecretStore::new(
+        courier_engine::services::crypto::MasterKey::from_hex(&"5a".repeat(32), 1).unwrap(),
+    );
+    courier_engine::services::credentials::set_credential(
+        &pool,
+        &store,
+        "dummy",
+        "t",
+        json!({ "password": "pw" }).as_object().unwrap(),
+    )
+    .await
+    .unwrap();
+    exec(
+        &pool,
+        "UPDATE providers SET requires_credential = true WHERE code = 'dummy'",
+    )
+    .await;
+    exec(&pool, "UPDATE provider_credentials SET refused_at = now()").await;
+
+    assert_eq!(run_due_retries(&pool).await, 0);
+    let state = job(&pool, job_id).await;
+    assert_eq!(
+        (state.status.as_str(), state.attempt, state.error.as_deref()),
+        ("FAILED", 1, Some("AUTH_INVALID"))
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM outbox_messages").await,
+        1,
+        "no second sign-in"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_retry_for_a_switched_off_courier_is_closed_and_one_under_repair_waits(pool: PgPool) {
+    let off = retrying_job(&pool, "DUMMY-FAIL-1").await;
+    let held = retrying_job(&pool, "DUMMY-FAIL-2").await;
+    exec(
+        &pool,
+        "UPDATE providers SET enabled = false WHERE code = 'dummy'",
+    )
+    .await;
+    sqlx::query("UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(off)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open_due_attempts(&pool, 100).await.unwrap(), 0);
+    assert_eq!(job(&pool, off).await.status, "FAILED");
+    exec(
+        &pool,
+        "UPDATE providers SET enabled = true WHERE code = 'dummy'",
+    )
+    .await;
+
+    exec(&pool, "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version) VALUES (gen_random_uuid(), 'repair', 'dummy', '0.1.0')").await;
+    assert_eq!(run_due_retries(&pool).await, 0);
+    let state = job(&pool, held).await;
+    assert_eq!((state.status.as_str(), state.attempt), ("RETRYING", 1));
+    assert!(
+        state.retry_in_ms.unwrap() > 200_000.0,
+        "looked at again in five minutes"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn one_retry_that_cannot_be_opened_does_not_hold_up_the_others(pool: PgPool) {
+    let bad = retrying_job(&pool, "DUMMY-FAIL-BAD").await;
+    let good = retrying_job(&pool, "DUMMY-FAIL-GOOD").await;
+    exec(
+        &pool,
+        "CREATE FUNCTION refuse_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+                         WHERE j.id = NEW.job_id AND s.tracking_number = 'DUMMY-FAIL-BAD') THEN
+                 RAISE EXCEPTION 'cannot open this attempt';
+             END IF;
+             RETURN NEW;
+         END $$",
+    )
+    .await;
+    exec(&pool, "CREATE TRIGGER refuse_attempt BEFORE INSERT ON job_attempts FOR EACH ROW EXECUTE FUNCTION refuse_attempt()").await;
+
+    assert_eq!(run_due_retries(&pool).await, 1);
+    assert_eq!(job(&pool, good).await.status, "QUEUED");
+    let state = job(&pool, bad).await;
+    assert_eq!(
+        (state.status.as_str(), state.attempt),
+        ("RETRYING", 1),
+        "untouched"
+    );
+    assert!(
+        state.retry_in_ms.unwrap() > 200_000.0,
+        "and looked at later"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn one_poll_that_cannot_be_started_does_not_hold_up_the_others(pool: PgPool) {
+    for number in ["DUMMY-OK-BAD", "DUMMY-OK-GOOD"] {
+        let job_id = new_job(&pool, number).await;
+        let e = Uuid::now_v7();
+        handle(&pool, &started(job_id, 1, e)).await;
+        handle(
+            &pool,
+            &success(
+                job_id,
+                1,
+                e,
+                vec![event("PKG_IN_TRANSIT", "2026-11-23T02:30:00Z")],
+            ),
+        )
+        .await;
+    }
+    exec(
+        &pool,
+        "CREATE FUNCTION refuse_job() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM shipments s WHERE s.id = NEW.shipment_id
+                         AND s.tracking_number = 'DUMMY-OK-BAD') THEN
+                 RAISE EXCEPTION 'cannot start this lookup';
+             END IF;
+             RETURN NEW;
+         END $$",
+    )
+    .await;
+    exec(&pool, "CREATE TRIGGER refuse_job BEFORE INSERT ON tracking_jobs FOR EACH ROW EXECUTE FUNCTION refuse_job()").await;
+    exec(
+        &pool,
+        "UPDATE shipments SET next_poll_at = clock_timestamp() - interval '1 second'",
+    )
+    .await;
+
+    let stats = poll_due(&pool, 10).await.unwrap();
+    assert_eq!((stats.started, stats.postponed), (1, 1));
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM shipments WHERE tracking_number = 'DUMMY-OK-BAD' AND next_poll_at > clock_timestamp()").await,
+        1,
+        "looked at again later"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn two_different_events_at_the_same_time_are_both_kept(pool: PgPool) {
+    let job_id = new_job(&pool, "DUMMY-OK-1").await;
+    let at = "2026-11-23T02:30:00Z";
+    let scan = |city: &str, description: &str| {
+        json!({ "raw_status": "PKG_IN_TRANSIT", "raw_description": description, "occurred_at": at,
+                "location": { "city": city, "country": "IN" } })
+    };
+    let e1 = Uuid::now_v7();
+    handle(&pool, &started(job_id, 1, e1)).await;
+    handle(
+        &pool,
+        &success(
+            job_id,
+            1,
+            e1,
+            vec![
+                scan("Chennai", "Arrived at hub"),
+                scan("Madurai", "Arrived at hub"),
+                scan("Chennai", "Left hub"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM tracking_events").await,
+        3
+    );
+
+    // The same events again, the location's keys in another order: nothing new.
+    let job_2 = {
+        exec(&pool, "UPDATE tracking_jobs SET status = 'COMPLETED'").await;
+        new_job(&pool, "DUMMY-OK-1").await
+    };
+    let again = |city: &str, description: &str| {
+        json!({ "raw_status": "PKG_IN_TRANSIT", "raw_description": description, "occurred_at": at,
+                "location": { "country": "IN", "city": city } })
+    };
+    let e2 = Uuid::now_v7();
+    let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM tracking_jobs WHERE id = $1")
+        .bind(job_2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    handle(&pool, &started(job_2, attempt, e2)).await;
+    handle(
+        &pool,
+        &success(
+            job_2,
+            attempt,
+            e2,
+            vec![
+                again("Madurai", "Arrived at hub"),
+                again("Chennai", "Left hub"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM tracking_events").await,
+        3
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM tracking_events WHERE dedupe_key <> tracking_event_key(raw_status, occurred_at, raw_description, location)").await,
+        0
+    );
+}
+
+/// Refuses one message as unroutable (no queue bound), publishes the others.
+#[derive(Clone, Default)]
+struct NoQueueFor {
+    unroutable: Arc<Mutex<Option<Uuid>>>,
+    published: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl Publish for NoQueueFor {
+    async fn publish(&self, message: &OutboxMessage) -> Result<(), String> {
+        let mut unroutable = self.unroutable.lock().unwrap();
+        if unroutable.is_none() {
+            *unroutable = Some(message.message_id);
+        }
+        if *unroutable == Some(message.message_id) {
+            return Err("unroutable: NO_ROUTE".into());
+        }
+        self.published.lock().unwrap().push(message.message_id);
+        Ok(())
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_unroutable_message_is_parked_after_a_few_tries_and_holds_up_nothing(pool: PgPool) {
+    new_job(&pool, "DUMMY-OK-1").await;
+    new_job(&pool, "DUMMY-OK-2").await;
+    let broker = NoQueueFor::default();
+    let stats = relay_once(&pool, &broker, 50).await.unwrap();
+    assert_eq!((stats.sent, stats.failed), (1, 1), "the batch went on");
+
+    for _ in 1..courier_engine::messaging::relay::PARK_UNROUTABLE_AFTER {
+        exec(&pool, "UPDATE outbox_messages SET available_at = clock_timestamp() - interval '1 second' WHERE status = 'pending'").await;
+        relay_once(&pool, &broker, 50).await.unwrap();
+    }
+    assert_eq!(
+        text(
+            &pool,
+            "SELECT string_agg(status::text, ',' ORDER BY status::text) FROM outbox_messages"
+        )
+        .await,
+        "parked,sent"
+    );
+    exec(
+        &pool,
+        "UPDATE outbox_messages SET available_at = clock_timestamp() - interval '1 second'",
+    )
+    .await;
+    assert_eq!(
+        relay_once(&pool, &broker, 50).await.unwrap(),
+        Default::default(),
+        "parked: not tried again"
+    );
+    assert_eq!(
+        courier_engine::messaging::relay::parked_count(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let ready = common::call(&app(&pool), axum::http::Method::GET, "/readyz", None, None).await;
+    assert_eq!(ready.body["parked_outbox"], 1, "{:?}", ready.body);
 }

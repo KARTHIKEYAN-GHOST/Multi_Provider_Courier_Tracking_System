@@ -16,8 +16,29 @@ from .contracts import RawResponse
 from .credentials import CredentialDenied, CredentialResolver, Secret
 from .http import new_client
 
-#: A provider answer kept as evidence is cut to this many characters.
-MAX_EVIDENCE_CHARS = 100_000
+#: A provider answer kept as evidence is cut to this many bytes, measured as it travels (JSON
+#: encoded): a page full of characters JSON escapes (``"``, ``<`` in some encoders, control
+#: characters, non-ASCII) is several times longer on the wire than in characters, and used to
+#: push the result over the message size limit (bug fixes 2, item 6).
+MAX_EVIDENCE_BYTES = 100_000
+
+
+def _encoded_size(body: Any) -> int:
+    return len(json.dumps(body, ensure_ascii=False).encode())
+
+
+def cut_to_encoded_bytes(text: str, limit: int = MAX_EVIDENCE_BYTES) -> str:
+    """The longest start of ``text`` whose JSON encoding is at most ``limit`` bytes."""
+    if _encoded_size(text) <= limit:
+        return text
+    low, high = 0, min(len(text), limit)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _encoded_size(text[:middle]) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
 
 
 @dataclass
@@ -52,13 +73,16 @@ class JobContext:
         answer that carries a secret (a login or token answer).
         """
         content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-        text = response.text[:MAX_EVIDENCE_CHARS]
-        body: Any = text
-        if "json" in content_type and len(response.text) <= MAX_EVIDENCE_CHARS:
+        body: Any = None
+        if "json" in content_type:
             try:
-                body = json.loads(text)
+                body = json.loads(response.text)
             except ValueError:
-                body = text
+                body = None
+            if body is not None and _encoded_size(body) > MAX_EVIDENCE_BYTES:
+                body = None  # too large as a document: kept as cut text below
+        if body is None:
+            body = cut_to_encoded_bytes(response.text)
         self.evidence = RawResponse(content_type=content_type[:200] or "text/plain", body=body)
 
     async def credentials(self) -> Secret:

@@ -154,65 +154,88 @@ pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Erro
     .fetch_all(&mut *tx)
     .await?;
 
+    let providers: Vec<Uuid> = due.iter().map(|shipment| shipment.provider_id).collect();
+    db::providers::lock_in_order(&mut tx, &providers).await?;
+
     let mut stats = PollStats::default();
     for shipment in due {
-        // Polling continues only while somebody is subscribed and the shipment can still change.
-        if shipment.current_status.is_terminal() || !shipment.has_subscriber || shipment.gave_up {
-            sqlx::query("UPDATE shipments SET next_poll_at = NULL WHERE id = $1")
-                .bind(shipment.id)
-                .execute(&mut *tx)
-                .await?;
-            stats.stopped += 1;
-            continue;
-        }
-        let target = db::providers::dispatch_target_by_id(&mut tx, shipment.provider_id).await?;
-        if target.is_none() && shipment.provider_status == "building" {
-            // The adapter is still being built: look again shortly.
-            defer_for_build(&mut tx, shipment.id).await?;
-            stats.postponed += 1;
-            continue;
-        }
-        let target = match target {
-            Some(target) => Some(db::providers::scoped(&mut tx, target, shipment.id).await?),
-            None => None,
-        };
-        if target
-            .as_ref()
-            .is_some_and(|t| t.blocked_reason().is_none() && t.under_repair)
-        {
-            defer_for_repair(&mut tx, shipment.id).await?;
-            stats.postponed += 1;
-            continue;
-        }
-        let job_id = match target {
-            // A disabled provider, a missing credential or withdrawn scraping permission
-            // pauses polling; it resumes by itself once the provider is available again.
-            Some(target) if target.blocked_reason().is_none() => {
-                dispatch::ensure_job(
-                    &mut tx,
-                    &target,
-                    shipment.id,
-                    &shipment.tracking_number,
-                    JobTrigger::Poll,
-                    Uuid::now_v7(),
-                    None,
-                )
-                .await?
-            }
-            _ => None,
-        };
-        match job_id {
-            Some(job_id) => {
-                tracing::debug!(shipment_id = %shipment.id, %job_id, "poll started");
-                stats.started += 1;
-            }
-            None => {
-                // `ensure_job` schedules the next lookup only when it creates a job.
-                schedule_next_poll(&mut tx, shipment.id).await?;
+        // Each shipment in its own savepoint: one that cannot be handled is looked at again
+        // later instead of undoing (and blocking) the whole batch (bug fixes 2, item 8).
+        let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
+        match poll_one(&mut savepoint, &shipment, &mut stats).await {
+            Ok(()) => savepoint.commit().await?,
+            Err(error) => {
+                savepoint.rollback().await?;
+                tracing::error!(shipment_id = %shipment.id, %error, "poll could not be started; looked at again later");
+                defer_for_repair(&mut tx, shipment.id).await?;
                 stats.postponed += 1;
             }
         }
     }
     tx.commit().await?;
     Ok(stats)
+}
+
+async fn poll_one(
+    conn: &mut PgConnection,
+    shipment: &Due,
+    stats: &mut PollStats,
+) -> Result<(), sqlx::Error> {
+    // Polling continues only while somebody is subscribed and the shipment can still change.
+    if shipment.current_status.is_terminal() || !shipment.has_subscriber || shipment.gave_up {
+        sqlx::query("UPDATE shipments SET next_poll_at = NULL WHERE id = $1")
+            .bind(shipment.id)
+            .execute(&mut *conn)
+            .await?;
+        stats.stopped += 1;
+        return Ok(());
+    }
+    let target = db::providers::dispatch_target_by_id(conn, shipment.provider_id).await?;
+    if target.is_none() && shipment.provider_status == "building" {
+        // The adapter is still being built: look again shortly.
+        defer_for_build(conn, shipment.id).await?;
+        stats.postponed += 1;
+        return Ok(());
+    }
+    let target = match target {
+        Some(target) => Some(db::providers::scoped(conn, target, shipment.id).await?),
+        None => None,
+    };
+    if target
+        .as_ref()
+        .is_some_and(|t| t.blocked_reason().is_none() && t.under_repair)
+    {
+        defer_for_repair(conn, shipment.id).await?;
+        stats.postponed += 1;
+        return Ok(());
+    }
+    let job_id = match target {
+        // A disabled provider, a missing credential or a refused login pauses polling; it
+        // resumes by itself once the provider is available again.
+        Some(target) if target.blocked_reason().is_none() => {
+            dispatch::ensure_job(
+                conn,
+                &target,
+                shipment.id,
+                &shipment.tracking_number,
+                JobTrigger::Poll,
+                Uuid::now_v7(),
+                None,
+            )
+            .await?
+        }
+        _ => None,
+    };
+    match job_id {
+        Some(job_id) => {
+            tracing::debug!(shipment_id = %shipment.id, %job_id, "poll started");
+            stats.started += 1;
+        }
+        None => {
+            // `ensure_job` schedules the next lookup only when it creates a job.
+            schedule_next_poll(conn, shipment.id).await?;
+            stats.postponed += 1;
+        }
+    }
+    Ok(())
 }

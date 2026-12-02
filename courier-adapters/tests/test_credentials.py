@@ -173,8 +173,10 @@ async def test_the_worker_resolves_with_the_jobs_own_identity_and_the_secret_lea
     ("failure", "error_class", "retryable"),
     [
         (
+            # Our own set-up, not the courier: never AUTH_INVALID, which makes the Engine mark
+            # the login refused (bug fixes 2, item 1).
             CredentialDenied("the Engine refused the credential: not permitted for this job"),
-            "AUTH_INVALID",
+            "INTERNAL",
             False,
         ),
         (CredentialServiceUnavailable("the Engine's internal API is unreachable"), "INTERNAL", True),
@@ -194,7 +196,7 @@ async def test_a_job_whose_provider_has_no_credential_fails_without_asking_the_e
     resolver = RecordingResolver(Secret({"api_key": API_KEY}))
     publisher, _, _ = await run_job(resolver, capfd, None)
     assert resolver.calls == []
-    assert publisher.results[0]["payload"]["error"]["class"] == "AUTH_INVALID"
+    assert publisher.results[0]["payload"]["error"]["class"] == "INTERNAL"
 
 
 # ----------------------------------------------------------------------------- answers to challenges

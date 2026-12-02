@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::close_attempt::{ClosedBy, Closure, RetryPolicy, close_attempt};
 use crate::domain::{ErrorClass, JobOutcome};
 use crate::messaging::contracts::{
-    Envelope, IncomingEvent, JobResult, JobStarted, ProviderEvent, parse_incoming_event,
+    Envelope, IncomingEvent, JobResult, JobStarted, parse_incoming_event,
 };
 
 /// Inbox name of the event consumer.
@@ -441,7 +441,7 @@ async fn store_answer(
              VALUES ($1, $2, $3, $4, $5,
                      COALESCE((SELECT m.normalized_status FROM provider_status_mappings m
                                WHERE m.provider_id = $6 AND m.raw_status = $4), 'UNKNOWN'),
-                     $7, $8, $9)
+                     $7, $8, tracking_event_key($4, $7, $5, $8))
              ON CONFLICT (shipment_id, dedupe_key) DO NOTHING",
         )
         .bind(Uuid::now_v7())
@@ -452,7 +452,6 @@ async fn store_answer(
         .bind(provider_id)
         .bind(event.occurred_at)
         .bind(&event.location)
-        .bind(dedupe_key(event))
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -521,14 +520,4 @@ pub async fn recompute_shipment_status(
     .bind(shipment_id)
     .fetch_one(conn)
     .await
-}
-
-/// Identifies an event within a shipment, so the same event reported by a later lookup is
-/// not stored twice.
-fn dedupe_key(event: &ProviderEvent) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(event.raw_status.as_bytes());
-    hasher.update([0x1f]);
-    hasher.update(event.occurred_at.timestamp_micros().to_be_bytes());
-    hex::encode(hasher.finalize())
 }

@@ -45,6 +45,9 @@ class Task:
     request: dict[str, Any]
     samples: list[Sample] = field(default_factory=list)
     trial_numbers: list[TrialNumber] = field(default_factory=list)
+    #: This claim's token: the Engine takes the result and hands out the login only with it
+    #: (bug fixes 2, item 9). Never logged.
+    claim_token: str = field(default="", repr=False)
 
 
 class EngineClient:
@@ -56,9 +59,12 @@ class EngineClient:
             transport=transport,
         )
 
-    def _post(self, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
+    def _post(
+        self, path: str, body: dict[str, Any] | None = None, *, claim_token: str | None = None
+    ) -> httpx.Response:
+        headers = {"X-Claim-Token": claim_token} if claim_token else None
         try:
-            response = self._client.post(path, json=body)
+            response = self._client.post(path, json=body, headers=headers)
         except httpx.HTTPError as error:
             # Only the kind of failure: the exception text can contain the address.
             raise EngineUnavailable(f"the Engine could not be reached ({type(error).__name__})") from None
@@ -90,6 +96,7 @@ class EngineClient:
         ]
         return Task(
             id=str(data["id"]),
+            claim_token=str(data.get("claim_token") or ""),
             kind=str(data["kind"]),
             adapter_key=str(data["adapter_key"]),
             adapter_version=data.get("adapter_version"),
@@ -107,9 +114,9 @@ class EngineClient:
             ],
         )
 
-    def login(self, task_id: str) -> dict[str, str] | None:
+    def login(self, task: Task) -> dict[str, str] | None:
         """The courier's login for a task being worked on, or ``None``. Kept only in memory."""
-        response = self._post(f"/internal/v1/repairs/{task_id}/login")
+        response = self._post(f"/internal/v1/repairs/{task.id}/login", claim_token=task.claim_token)
         if response.status_code in (204, 404):
             return None
         if response.status_code != 200:
@@ -119,14 +126,25 @@ class EngineClient:
             return None
         return {str(k): str(v) for k, v in login.items() if isinstance(v, (str, int))}
 
-    def published(self, task_id: str, commit_sha: str, summary: str) -> None:
-        self._finish(task_id, {"status": "published", "commit_sha": commit_sha, "summary": summary})
+    def published(self, task: Task, commit_sha: str, summary: str) -> None:
+        self._finish(task, {"status": "published", "commit_sha": commit_sha, "summary": summary})
 
-    def failed(self, task_id: str, reason: str, *, login_refused: bool = False) -> None:
+    def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason[:2000]}
         if login_refused:
             body["login_refused"] = True
-        self._finish(task_id, body)
+        self._finish(task, body)
+
+    def merged(self, task_id: str) -> bool:
+        """A pull request of a published task was merged (bug fixes 2, items 3 and 4): the
+        Engine lets the held lookups start once the fix is deployed. False when the Engine has
+        no such unmerged published task (told already)."""
+        response = self._post(f"/internal/v1/repairs/{task_id}/merged")
+        if response.status_code not in (204, 404):
+            raise EngineUnavailable(
+                f"unexpected answer to a merged pull request (HTTP {response.status_code})"
+            )
+        return response.status_code == 204
 
     def not_merged(self, task_id: str, pull_request: str) -> bool:
         """A pull request of a published task was closed without being merged (S4): the task
@@ -141,8 +159,8 @@ class EngineClient:
             )
         return response.status_code == 204
 
-    def _finish(self, task_id: str, body: dict[str, Any]) -> None:
-        response = self._post(f"/internal/v1/repairs/{task_id}/result", body)
+    def _finish(self, task: Task, body: dict[str, Any]) -> None:
+        response = self._post(f"/internal/v1/repairs/{task.id}/result", body, claim_token=task.claim_token)
         if response.status_code not in (204, 404):
             raise EngineUnavailable(f"unexpected answer to a result (HTTP {response.status_code})")
 

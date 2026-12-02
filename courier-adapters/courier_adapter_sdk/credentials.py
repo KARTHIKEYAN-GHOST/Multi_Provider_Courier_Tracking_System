@@ -22,9 +22,13 @@ from .errors import AdapterError
 
 class CredentialDenied(AdapterError):
     """The Engine refused the credential, or this worker is not set up to ask for one.
-    Trying again will not help until an operator has fixed the cause."""
+    Trying again will not help until an operator has fixed the cause.
 
-    error_class = ErrorClass.AUTH_INVALID
+    INTERNAL, not AUTH_INVALID (bug fixes 2, item 1): the Engine marks a login refused, and
+    stops every lookup with it, on AUTH_INVALID. That is for the courier saying no
+    (``errors.AuthInvalid``), never for our own token or set-up being wrong."""
+
+    error_class = ErrorClass.INTERNAL
     retryable = False
 
 

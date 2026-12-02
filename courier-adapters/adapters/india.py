@@ -71,8 +71,25 @@ _YET = re.compile(r"\b(not yet|yet to be|to be) delivered\b")
 
 # Checked in this order: "un-delivered" and "out for delivery" both contain "deliver", and a
 # shipment that is "yet to be delivered" is on its way, not undelivered.
+#: A return that has ended: back with the sender. RETURNED is final and stops all lookups,
+#: so only this wording counts (bug fixes 2, item 5); "return initiated", "RTO in transit" or
+#: "returned to hub" are not the end.
+_RETURNED = re.compile(
+    r"\breturn(ed)?\W+(back\W+)?to\W+(the\W+)?(shipper|origin|sender|consignor|seller|vendor)\b"
+    r"|\b(rto|return)\W+(delivered|completed|received by (shipper|sender|consignor|seller))\b"
+    r"|\bdelivered\W+(back\W+)?to\W+(the\W+)?(shipper|origin|sender|consignor|seller|vendor)\b"
+)
+#: Any other mention of a return: passed on as written, for a person to map.
+_RETURN_MENTIONED = re.compile(r"\brto\b|\breturn")
+#: A negation shortly before the return, in the same clause ("not returned to shipper",
+#: "could not be returned"; not "delivery failed, returned to origin").
+_RETURN_NEGATED = re.compile(
+    r"\b(not|never|cannot|can ?t|couldn ?t|could not|wasn ?t|isn ?t|unable|failed)\b"
+    r"( +\w+){0,2}? +(return|rto)"
+)
+
 _VOCABULARY: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("returned", re.compile(r"\brto\b|\breturn")),
+    ("returned", _RETURNED),
     ("in-transit", _YET),
     (
         "undelivered",
@@ -114,6 +131,10 @@ def status_code(text: str) -> str:
     """
     words = re.sub(r"[-_]+", " ", text.lower()).replace("'", "").replace("\u2019", "")
     negated = _NEGATION.search(words) is not None
+    if _RETURN_MENTIONED.search(words) and (
+        _RETURNED.search(words) is None or _RETURN_NEGATED.search(words) is not None
+    ):
+        return text[:200]
     for code, pattern in _VOCABULARY:
         if pattern.search(words):
             trusted = code in _READS_NEGATION or pattern is _YET
