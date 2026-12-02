@@ -253,10 +253,112 @@ size. Without `prlimit`, the sandbox refuses to run anything.
 
 ### Limits
 
-- The AI container still runs with `seccomp=unconfined` and `apparmor=unconfined`, which
-  bubblewrap needs to create its namespaces inside Docker. A custom seccomp profile that
-  allows only those calls would be tighter. Not done yet.
+- The AI container ran with `seccomp=unconfined` and `apparmor=unconfined`, which
+  bubblewrap needs to create its namespaces inside Docker. Tightened in S2b, below.
 - The fence holds adapter *code* to its hosts; it does not stop a worker container from
   being reached by others on the Compose network. Per-adapter broker accounts come in S3.
 - Static parts of a page (scripts, styles, pictures) may still come from public hosts the
   courier did not name. That is how ordinary pages load, and it never reaches inside.
+
+## S2b: what runs untrusted gets a kernel filter, and the AI container a profile
+
+After S2 the AI container still ran with Docker's seccomp filter switched off
+(`seccomp=unconfined`) so that bubblewrap could create its namespaces. Looking closer found
+three more things:
+
+- **Chromium's own sandbox was never on.** Playwright starts Chromium with `--no-sandbox`. Its
+  sandbox cannot be switched on here: it fails on this host (Ubuntu's AppArmor restricts user
+  namespaces) and inside the container alike. So pages from courier websites were rendered
+  with no filter at all. (An earlier answer of mine said Chromium filtered its renderers
+  itself. That was wrong.)
+- **Any process of the container's user could read the service's tokens** in
+  `/proc/1/environ`: a browser taken over by a page, for example. A private `/proc` for the
+  sandbox was impossible inside Docker.
+- **No init in the container.** Orphaned `bwrap`, `git` and `chrome-headless` processes stayed
+  behind as zombies under the service (18 after a few checks). With the new process limit they
+  would one day have stopped the service from starting anything.
+
+### What changed
+
+1. **A seccomp filter of our own** (`courier-ai-repair/ai_repair/seccomp.py`), built as a
+   classic BPF program, so no library is needed. It refuses, with "Operation not permitted":
+   - reading or steering other processes (`ptrace`, `process_vm_readv`/`writev`, `kcmp`,
+     `pidfd_getfd`);
+   - kernel keyrings, BPF, `userfaultfd`, `perf_event_open`, `io_uring`;
+   - new namespaces and mounts (`unshare`, `setns`, `mount`, `pivot_root`, `chroot`, the new
+     mount API, and `clone` with namespace flags);
+   - kernel modules, `kexec`, reboot, clock, swap, quotas, `syslog`, `personality`, and other
+     administration.
+
+   `clone3` gets "not implemented", so the C library falls back to `clone`, which is checked.
+   A call of another architecture (32-bit on a 64-bit machine, x32) kills the process; that
+   is the classic way around such filters. The syscall numbers for x86_64 and aarch64 are
+   checked against the kernel headers in the tests.
+2. **The sandbox applies it** (`bwrap --seccomp`), after building the sandbox and before
+   starting the AI's code, for that code and everything it starts. Ruff, mypy, pytest,
+   threads and subprocesses all work under it.
+3. **The browser runs inside bubblewrap too** (`contained_chromium` in `agent/browser.py`):
+   - under the same filter;
+   - with the file system read-only, except `/tmp` (its profile) and `/dev`;
+   - with the home folder hidden (only the browser's own folder is put back);
+   - in a PID namespace with a `/proc` of its own, so it sees neither the service nor the
+     Playwright driver nor their environment.
+
+   The network is shared, so every connection still goes through `FenceProxy`.
+4. **The service keeps to itself.** At start it makes itself non-dumpable
+   (`PR_SET_DUMPABLE 0`, `keep_to_itself` in `sandbox.py`). The kernel then refuses other
+   processes of the same user access to its memory and `/proc/<pid>/environ`.
+5. **The AI container** (`infrastructure/docker-compose.yml`):
+   - `seccomp=./seccomp/ai-repair.json`: Docker's default profile plus exactly the calls
+     bubblewrap needs (`clone` with namespace flags, `unshare`, `mount`, `umount2`,
+     `pivot_root`). Everything else the default refuses stays refused. It is generated from
+     a vendored copy of Docker's profile by `infrastructure/seccomp/make_ai_profile.py`
+     (see the README there);
+   - `systempaths=unconfined`: Docker's masks over parts of `/proc` stop any new `/proc`
+     from being mounted. Without them, bubblewrap gives the sandbox and the browser their
+     own. The unmasked kernel files are root-only, and the container's user has no
+     capabilities;
+   - `init: true`: Docker's small init (tini) reaps orphaned processes;
+   - `mem_limit: 6g` and `pids_limit: 1024` (`AI_REPAIR_MEM_LIMIT`, `AI_REPAIR_PIDS_LIMIT`).
+
+### Tested
+
+- `courier-ai-repair/tests/test_seccomp.py`, 9 tests:
+  - the syscall numbers match the kernel headers, for x86_64 and aarch64;
+  - a small BPF interpreter runs the filter. Ordinary calls and threads are allowed; the
+    listed calls get EPERM; `clone3` gets ENOSYS; `clone` with `CLONE_NEWUSER` or
+    `CLONE_NEWPID` gets EPERM; an i386 call or an x32 call is killed;
+  - in the real sandbox: `keyctl`, `io_uring_setup`, `bpf`, `userfaultfd`, `ptrace`,
+    `perf_event_open` and `unshare` are refused, while threads and subprocesses work;
+  - a non-dumpable process's environment cannot be read by another process of the same
+    user;
+  - the browser renders a page with JavaScript, every Chromium process is under the filter
+    and in its own PID namespace, and nothing is left running afterwards;
+  - the container's profile differs from Docker's only by the one added rule, refuses
+    `keyctl`, `bpf`, `io_uring_setup`, `userfaultfd`, `kexec_load`, `init_module` and
+    `setns`, and is exactly what the script writes.
+- **Suites:** AI service 253 passed, none skipped. `make check-update` passed (it runs the
+  adapters' checks in the filtered sandbox).
+- **On the owner's Docker stack**, with the AI container rebuilt and restarted:
+  - Docker applied the profile (seccomp mode 2; it was 0 before) with the memory and
+    process limits;
+  - `/proc/1/environ` of the service could no longer be read by another process of its
+    user;
+  - with the profile, bubblewrap works, while `keyctl` and `io_uring_setup` are refused at
+    container level;
+  - all 8 Chromium processes ran under the filter, in their own PID namespace; the sandbox
+    has its own `/proc`;
+  - `make check-ai` passed: sandbox, browser, GitHub and model;
+  - no zombie processes remained afterwards.
+
+### Limits
+
+- **AppArmor stays `unconfined`** for the AI container. Docker's default AppArmor profile
+  forbids every mount, so bubblewrap cannot work under it. A profile of our own would have to
+  be loaded into the host's kernel with `sudo apparmor_parser`, which this project does not
+  do on its own. The seccomp profile, the filter inside and the dropped capabilities are the
+  defences instead.
+- **The host kernel is still the boundary.** Every layer here narrows what code can ask of
+  it, but a bug in an allowed call stays exploitable. Keep the host's kernel updated.
+- The `bwrap` parent of the browser runs without the inner filter; it only starts Chromium
+  and waits. It is under the container's profile.

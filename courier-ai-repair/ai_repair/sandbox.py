@@ -9,6 +9,8 @@ bubblewrap sandbox:
   * the file system is not there, except system libraries, the Python installation and the
     clone, read-only while tests run; ``/tmp`` and ``/home`` are empty and private;
   * a time limit, and the whole process group is killed when it is over;
+  * a seccomp filter (``seccomp.py``): no calls into the kernel that tests never need but
+    exploits start with (keyrings, BPF, io_uring, ptrace, new namespaces, mounts, ...);
   * limits (``prlimit``): memory per process, the size of a file it writes, open files, no
     core dumps, and a cap on new processes, so a fork bomb ends there; ``/tmp``, ``/home``
     and ``/run`` are small, fixed-size memory file systems.
@@ -25,10 +27,13 @@ import shutil
 import signal
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+
+from . import seccomp
 
 
 class SandboxUnavailable(Exception):
@@ -111,6 +116,33 @@ def limits() -> list[str]:
     ]  # fmt: skip
 
 
+def keep_to_itself() -> bool:
+    """Makes this process non-dumpable: then no other process of the same user (a browser a
+    page took over, code that left its sandbox) may read its memory or ``/proc/<pid>/environ``,
+    where the service's tokens are. Returns whether it worked (Linux only)."""
+    try:
+        import ctypes
+
+        done: int = ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
+        return done == 0
+    except (OSError, AttributeError):
+        return False
+
+
+@contextmanager
+def _filter() -> Iterator[int]:
+    """The seccomp filter on a pipe, for ``bwrap --seccomp FD`` (it reads it once)."""
+    read, write = os.pipe()
+    try:
+        os.write(write, seccomp.program())
+    finally:
+        os.close(write)
+    try:
+        yield read
+    finally:
+        os.close(read)
+
+
 class Bubblewrap:
     def __init__(self, readonly: list[Path] | None = None, *, proc: bool | None = None) -> None:
         program = shutil.which("bwrap")
@@ -131,11 +163,15 @@ class Bubblewrap:
         if not works():
             raise SandboxUnavailable("bubblewrap cannot create a sandbox on this machine")
         limits()  # refuses to start without prlimit: there is no sandbox without limits
+        try:
+            seccomp.program()
+        except seccomp.SeccompUnavailable as error:
+            raise SandboxUnavailable(str(error)) from None
         #: Inside a container the kernel refuses a new /proc (the container's own is partly
         #: covered). The sandbox then has none at all: the outer /proc is never shown to it.
         self.proc = works("--proc", "/proc") if proc is None else proc
 
-    def _arguments(self, repo: Path, cwd: Path, writable: bool) -> list[str]:
+    def _arguments(self, repo: Path, cwd: Path, writable: bool, filter_fd: int) -> list[str]:
         arguments = [
             self._program, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", *(("--proc", "/proc") if self.proc else ()), "--dev", "/dev",
@@ -158,7 +194,7 @@ class Bubblewrap:
         arguments += [
             "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "PYTHONHASHSEED", "0",
-            "--chdir", str(cwd.resolve()),
+            "--chdir", str(cwd.resolve()), "--seccomp", str(filter_fd),
         ]  # fmt: skip
         return arguments
 
@@ -166,11 +202,13 @@ class Bubblewrap:
         self, command: list[str], *, repo: Path, cwd: Path, timeout_s: float, writable: bool = False
     ) -> Run:
         try:
-            done = subprocess.run(
-                [*limits(), *self._arguments(repo, cwd, writable), *command],
-                capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False,
-                env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, start_new_session=True,
-            )  # fmt: skip
+            with _filter() as filter_fd:
+                done = subprocess.run(
+                    [*limits(), *self._arguments(repo, cwd, writable, filter_fd), *command],
+                    capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False,
+                    env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, start_new_session=True,
+                    pass_fds=(filter_fd,),
+                )  # fmt: skip
         except subprocess.TimeoutExpired:
             return Run(False, f"the check did not finish within {int(timeout_s)} seconds")
         return Run(done.returncode == 0, (done.stdout + done.stderr).strip())
@@ -194,11 +232,12 @@ class Bubblewrap:
         inside (never a secret: the environment stays empty otherwise).
         """
         settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
-        process = subprocess.Popen(
-            [*limits(), *self._arguments(repo, cwd, False), *settings, *command],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
-        )  # fmt: skip
+        with _filter() as filter_fd:
+            process = subprocess.Popen(
+                [*limits(), *self._arguments(repo, cwd, False, filter_fd), *settings, *command],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={"PATH": "/usr/bin:/bin"}, start_new_session=True, pass_fds=(filter_fd,),
+            )  # fmt: skip
         assert process.stdin is not None
         assert process.stdout is not None
         assert process.stderr is not None

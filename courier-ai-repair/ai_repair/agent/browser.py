@@ -11,13 +11,27 @@ repeats that request without a browser.
 
 The browser process is started with an empty environment and a fresh profile, so no
 secret of the service and nothing from an earlier task is within its reach.
+
+Chromium's own sandbox cannot be used here (it needs user namespaces the way neither this
+host's AppArmor nor a container allows them), so Playwright starts it with --no-sandbox.
+Instead the whole browser runs inside bubblewrap (``contained_chromium``): under the seccomp
+filter of ``ai_repair/seccomp.py``, with the file system read-only except ``/tmp`` and
+``/dev``, the home folder hidden, and a PID namespace and ``/proc`` of its own, so that a page
+that took over the browser could neither see the service's processes (nor their
+environment, which holds its tokens) nor call into the kernel beyond what a browser needs.
 """
 
 from __future__ import annotations
 
 import contextlib
+import glob
+import os
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Any
 
+from .. import seccomp
 from .net import FenceProxy, Net, NetRefused
 
 _DESCRIBE = """() => {
@@ -57,6 +71,49 @@ def _field_line(field: dict[str, str]) -> str:
     return "    " + " ".join(parts)
 
 
+def _headless_shell() -> Path:
+    """Playwright's headless Chromium (the program ``launch(headless=True)`` would start)."""
+    root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright")
+    found = sorted(
+        glob.glob(f"{root}/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell")
+    )
+    if not found:
+        raise BrowserUnavailable(
+            "the headless browser is not installed (run: uv run playwright install chromium-headless-shell)"
+        )
+    return Path(found[-1])
+
+
+def contained_chromium(work: Path) -> Path:
+    """A program that starts the headless Chromium inside bubblewrap; see the module text.
+
+    Playwright speaks with the browser over file descriptors 3 and 4, so the filter is handed
+    to bubblewrap on descriptor 9. The network is shared: every connection still goes through
+    ``FenceProxy``.
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise BrowserUnavailable("bubblewrap (bwrap) is not installed; the browser runs only inside it")
+    try:
+        program = seccomp.write_program(work)
+    except seccomp.SeccompUnavailable as error:
+        raise BrowserUnavailable(str(error)) from None
+    shell = _headless_shell()
+    browsers = shell.parents[2]
+    home = Path(os.path.expanduser("~"))
+    hide_home = ["--tmpfs", str(home)] if home.is_dir() and home != Path("/") else []
+    arguments = [
+        bwrap, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp",
+        *hide_home, "--ro-bind", str(browsers), str(browsers),
+        "--unshare-pid", "--proc", "/proc", "--die-with-parent", "--seccomp", "9", "--", str(shell),
+    ]  # fmt: skip
+    quoted = " ".join("'" + part.replace("'", "'\\''") + "'" for part in arguments)
+    wrapper = work / "chromium"
+    wrapper.write_text(f"#!/bin/sh\nexec 9< '{program}'\nexec {quoted} \"$@\"\n")
+    wrapper.chmod(0o700)
+    return wrapper
+
+
 class Browser:
     def __init__(self, net: Net, *, timeout_s: float = 30.0) -> None:
         self._net, self._timeout_ms = net, int(timeout_s * 1000)
@@ -66,6 +123,7 @@ class Browser:
         self._requests: list[str] = []
         self._refused: list[str] = []
         self._proxy: FenceProxy | None = None
+        self._work: Path | None = None
 
     # ------------------------------------------------------------------ start and stop
 
@@ -77,13 +135,18 @@ class Browser:
         except ImportError:
             raise BrowserUnavailable("the playwright package is not installed (run: uv sync)") from None
         try:
+            self._work = Path(tempfile.mkdtemp(prefix="agent-browser-"))
+            chromium = contained_chromium(self._work)
             self._proxy = FenceProxy(self._net)
             self._playwright = sync_playwright().start()
             # Playwright also sends this machine's own addresses through the proxy
             # (it adds <-loopback> to the bypass rules), so nothing goes around it.
             self._browser = self._playwright.chromium.launch(
-                headless=True, env={}, proxy={"server": self._proxy.url}
+                headless=True, env={}, proxy={"server": self._proxy.url}, executable_path=str(chromium)
             )
+        except BrowserUnavailable:
+            self.close()
+            raise
         except Error as error:
             self.close()
             raise BrowserUnavailable(
@@ -103,6 +166,9 @@ class Browser:
                 with contextlib.suppress(Exception):
                     getattr(thing, method)()
         self._playwright = self._browser = self._page = self._proxy = None
+        if self._work is not None:
+            shutil.rmtree(self._work, ignore_errors=True)
+            self._work = None
 
     # ------------------------------------------------------------------ the fence
 

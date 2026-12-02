@@ -245,13 +245,26 @@ services:
       AI_REPAIR_GITHUB_REPO: ${AI_REPAIR_GITHUB_REPO:-}
       AI_REPAIR_GITHUB_TOKEN: ${AI_REPAIR_GITHUB_TOKEN:-}
       AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-true}
-    # The sandbox for generated code (bubblewrap) and the browser's own sandbox create user
-    # namespaces, which Docker's default system-call filter refuses. The container runs as
-    # an unprivileged user without any capability.
+    # The container runs as an unprivileged user without any capability. Generated code and
+    # the browser run inside bubblewrap, which creates user, PID and mount namespaces:
+    # - seccomp: Docker's default profile plus only those calls (seccomp/ai-repair.json,
+    #   made by seccomp/make_ai_profile.py); inside, ai_repair/seccomp.py narrows it again;
+    # - apparmor: Docker's default AppArmor profile forbids every mount, so bubblewrap cannot
+    #   work under it; a profile of our own would have to be loaded on the host (with sudo);
+    # - systempaths: lets bubblewrap give the sandbox and the browser a /proc of their own,
+    #   so they cannot see the service's processes (Docker's masks prevent a new /proc).
     security_opt:
-      - seccomp=unconfined
+      - seccomp=./seccomp/ai-repair.json
       - apparmor=unconfined
+      - systempaths=unconfined
     cap_drop: ["ALL"]
+    # bubblewrap and git leave orphaned processes behind; a small init (tini) reaps them.
+    # Without it they stayed as zombies under the service (process 1) and would one day use
+    # up the process limit below.
+    init: true
+    # A runaway browser or check cannot take the machine's memory or processes.
+    mem_limit: ${AI_REPAIR_MEM_LIMIT:-6g}
+    pids_limit: ${AI_REPAIR_PIDS_LIMIT:-1024}
     depends_on:
       engine:
         condition: service_healthy

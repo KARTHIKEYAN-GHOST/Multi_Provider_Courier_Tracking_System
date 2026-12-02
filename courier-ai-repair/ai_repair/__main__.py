@@ -13,7 +13,7 @@ import structlog
 from .config import Settings
 from .engine import EngineClient, EngineUnavailable
 from .llm import build_model
-from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
+from .sandbox import Bubblewrap, SandboxUnavailable, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
 
 log = structlog.get_logger()
@@ -56,6 +56,9 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
 
 
 def main() -> int:
+    # Before the tokens are read: no other process of this user may read them out of us.
+    if not keep_to_itself():
+        log.warning("not_protected", reason="the process could not be made non-dumpable")
     settings = Settings()
     missing = settings.missing()
     if missing:

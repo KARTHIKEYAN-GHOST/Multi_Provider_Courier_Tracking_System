@@ -177,9 +177,11 @@ the adapters with the checking tools. The container receives exactly these setti
 repository and token, and dry run. It gets no database, broker or Redis password and
 no master key, and it reaches the Engine only through the internal API.
 
-It runs as an unprivileged user with every capability dropped. It needs Docker's
-system-call filter switched off (`seccomp=unconfined`), because the sandbox for generated
-code and the browser's own sandbox create user namespaces, which the default filter refuses.
+It runs as an unprivileged user with every capability dropped. Since S2b
+([safety.md](safety.md)) its seccomp profile is Docker's default plus only the calls
+bubblewrap needs for its namespaces (`infrastructure/seccomp/ai-repair.json`), with a memory
+and process limit and a small init that reaps finished processes. Generated code and the
+browser both run inside bubblewrap under a stricter filter of the service's own.
 
 **Not verified:** the image has not been built or run; the Compose file validates. On the
 first `make up-ai`, check the log (`sudo docker logs courier-ai-repair-1`): the service
