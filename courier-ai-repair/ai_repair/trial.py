@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -54,6 +55,8 @@ _SLOW_S = 10.0
 #: Answers that make "the courier could not be asked" believable.
 #: A redirect too: the SDK's check_status calls one "blocked" (a login or block page).
 _TROUBLED_STATUS = frozenset({403, 408, 425, 429}) | frozenset(range(300, 400)) | frozenset(range(500, 600))
+#: An HTTP method or header name (RFC 9110 "token"): anything else is the adapter's mistake.
+_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _UNREACHABLE = "the courier could not be reached"
 #: Request headers the sandbox may not set (cookies are kept on this side).
 _NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
@@ -194,8 +197,23 @@ class Trial:
             return {"refused": "not reached"}
         headers: list[tuple[str, str]] = []
         kind = ""
-        for name, value in request.get("headers", []):
+        # From inside the sandbox: whatever its shape, a malformed request is refused, never an
+        # error that ends the run without stopping the sandbox (bug fixes 4b).
+        given = request.get("headers", [])
+        if not isinstance(given, list) or not all(
+            isinstance(pair, list) and len(pair) == 2 for pair in given
+        ):
+            return {"refused": "not reached"}
+        if not _TOKEN.match(str(request.get("method", ""))):
+            return {"refused": "not reached"}
+        for name, value in given:
             name, value = str(name), str(value)
+            if not _TOKEN.match(name):
+                return {"refused": "not reached"}
+            # A control character would fail the connection, which counts as the courier's
+            # trouble: refused here instead, as the adapter's fault (bug fixes 4b).
+            if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in name + value):
+                return {"refused": "not reached"}
             if name.lower() in _NOT_SENT:
                 continue
             if name.lower() == "content-type":
@@ -211,8 +229,14 @@ class Trial:
             # The name led inside when the connection was made, though not when it was asked.
             refused.append(urllib.parse.urlsplit(url)._replace(query="").geturl())
             return {"refused": "not reached"}
+        except httpx.LocalProtocolError:
+            # A header name or method that is no token: the adapter's request, not the courier.
+            return {"refused": "not reached"}
         except httpx.HTTPError as error:
             return {"refused": f"{_UNREACHABLE} ({type(error).__name__})"}
+        except (httpx.InvalidURL, ValueError, TypeError):
+            # A bad address or header (control characters): the adapter's fault, not the courier's.
+            return {"refused": "not reached"}
         content = response.content[:_MAX_BODY]
         kind = response.headers.get("content-type", "").lower()
         if any(part in kind for part in _TEXT):

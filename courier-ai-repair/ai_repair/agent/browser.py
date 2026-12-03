@@ -114,6 +114,16 @@ def contained_chromium(work: Path) -> Path:
     return wrapper
 
 
+#: WebRTC sends UDP straight from the browser, never through the proxy: a page reached a local
+#: UDP port that way (verified). Chromium then sends no UDP that is not proxied, and QUIC is off
+#: (bug fixes 4b).
+NO_UDP = (
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+)
+
+
 class Browser:
     def __init__(self, net: Net, *, timeout_s: float = 30.0) -> None:
         self._net, self._timeout_ms = net, int(timeout_s * 1000)
@@ -142,7 +152,11 @@ class Browser:
             # Playwright also sends this machine's own addresses through the proxy
             # (it adds <-loopback> to the bypass rules), so nothing goes around it.
             self._browser = self._playwright.chromium.launch(
-                headless=True, env={}, proxy={"server": self._proxy.url}, executable_path=str(chromium)
+                headless=True,
+                env={},
+                proxy={"server": self._proxy.url},
+                executable_path=str(chromium),
+                args=list(NO_UDP),
             )
         except BrowserUnavailable:
             self.close()

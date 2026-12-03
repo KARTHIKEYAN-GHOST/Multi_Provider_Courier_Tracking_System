@@ -17,6 +17,7 @@ The order matters and is the safety design:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -111,6 +112,8 @@ class Repairer:
         self.trial_transport: httpx.BaseTransport | None = None
         #: For a new courier: "api" or "scrape", as the agent said when its work was accepted.
         self._built_method: str | None = None
+        #: The task whose work has been pushed: a pull request may exist for it (bug fixes 4b).
+        self.pushed_task: str | None = None
 
     # ------------------------------------------------------------------ the checks
 
@@ -367,6 +370,9 @@ class Repairer:
         the pull request's address."""
         settings = self._settings
         branch = f"{settings.ai_repair_branch_prefix}{task.id}-{int(time.time())}"
+        # From here a pull request may exist: a stop must not report the task failed, or the
+        # pull request is never reported. Left claimed, the next claim finds it (bug fixes 4b).
+        self.pushed_task = task.id
         ws.push(branch)
         # The model's words are shown as plain text: in a code block GitHub renders no
         # mention (which would notify someone), link or image (which would load from outside).
@@ -391,6 +397,12 @@ class Repairer:
                 head=branch, base=settings.ai_repair_push_branch, title=title, body=body
             )
         except GitHubError as error:
+            # GitHub may have opened it before the answer was lost (a timeout): then it is
+            # reported, not left without a task (bug fixes 4b).
+            with contextlib.suppress(GitHubError):
+                opened = self.github().open_from(branch)
+                if opened is not None:
+                    return opened.url
             raise TaskFailed(
                 f"the work was pushed to {branch}, but no pull request could be opened: {error}"
             ) from None
@@ -425,6 +437,7 @@ class Repairer:
 
     def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
+        self.pushed_task = None
         if not guard.valid_key(task.adapter_key):
             raise TaskFailed("the task names an adapter key that is not valid")
         if task.adapter_key in guard.PROTECTED:

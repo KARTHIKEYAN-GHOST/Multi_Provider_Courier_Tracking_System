@@ -20,6 +20,7 @@ If bubblewrap is not available the service refuses to run anything. There is no 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import selectors
@@ -89,7 +90,12 @@ OPEN_FILES = 1024
 #: New processes and threads beyond what this user runs already.
 MORE_TASKS = 1024
 #: Sizes of the private memory file systems.
-TMPFS_BYTES = {"/tmp": 512 * 1024**2, "/home": 64 * 1024**2, "/run": 16 * 1024**2}
+#: /dev itself is read-only (bubblewrap's --dev made a writable one with no size limit: 3.5G of
+#: the container's memory); its /dev/shm is one of these (bug fixes 4b).
+TMPFS_BYTES = {"/tmp": 512 * 1024**2, "/home": 64 * 1024**2, "/run": 16 * 1024**2, "/dev/shm": 16 * 1024**2}
+#: What is kept of a run's output: the end of it. All of it stayed in memory before, however
+#: much a test printed (bug fixes 4b).
+MAX_OUTPUT_BYTES = 1024**2
 
 
 def _tasks_of_this_user() -> int:
@@ -175,6 +181,7 @@ class Bubblewrap:
         arguments = [
             self._program, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", *(("--proc", "/proc") if self.proc else ()), "--dev", "/dev",
+            "--remount-ro", "/dev",
         ]  # fmt: skip
         for mount, size in TMPFS_BYTES.items():
             arguments += ["--size", str(size), "--tmpfs", mount]
@@ -201,17 +208,34 @@ class Bubblewrap:
     def run(
         self, command: list[str], *, repo: Path, cwd: Path, timeout_s: float, writable: bool = False
     ) -> Run:
+        with _filter() as filter_fd:
+            process = subprocess.Popen(
+                [*limits(), *self._arguments(repo, cwd, writable, filter_fd), *command],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin"}, start_new_session=True, pass_fds=(filter_fd,),
+            )  # fmt: skip
+        assert process.stdout is not None
+        output = bytearray()
+        deadline = time.monotonic() + timeout_s
         try:
-            with _filter() as filter_fd:
-                done = subprocess.run(
-                    [*limits(), *self._arguments(repo, cwd, writable, filter_fd), *command],
-                    capture_output=True, text=True, errors="replace", timeout=timeout_s, check=False,
-                    env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, start_new_session=True,
-                    pass_fds=(filter_fd,),
-                )  # fmt: skip
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while selector.get_map():
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return Run(False, f"the check did not finish within {int(timeout_s)} seconds")
+                    for key, _ in selector.select(min(left, 1.0)):
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                        output += data
+                        del output[:-MAX_OUTPUT_BYTES]
+            process.wait(timeout=max(deadline - time.monotonic(), 1.0))
         except subprocess.TimeoutExpired:
             return Run(False, f"the check did not finish within {int(timeout_s)} seconds")
-        return Run(done.returncode == 0, (done.stdout + done.stderr).strip())
+        finally:
+            _end(process)
+        return Run(process.returncode == 0, output.decode(errors="replace").strip())
 
     def converse(
         self,
@@ -246,11 +270,13 @@ class Bubblewrap:
         selector.register(process.stderr, selectors.EVENT_READ)
         deadline = time.monotonic() + timeout_s
         pending, errors, result = b"", bytearray(), None
+        # Replies are written as the program takes them: a program that stops reading cannot
+        # block the service past the deadline (bug fixes 4b).
+        outbox = bytearray()
+        os.set_blocking(process.stdin.fileno(), False)
 
         def stop(why: str) -> tuple[Run, Any]:
-            with _quiet():
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            _end(process)
             return Run(False, f"{why}\n{errors.decode(errors='replace')[-5000:]}".strip()), result
 
         try:
@@ -258,7 +284,21 @@ class Bubblewrap:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return stop(f"the run did not finish within {int(timeout_s)} seconds")
+                if outbox and process.stdin.fileno() not in {k.fd for k in selector.get_map().values()}:
+                    selector.register(process.stdin, selectors.EVENT_WRITE)
                 for key, _ in selector.select(min(left, 1.0)):
+                    if key.fileobj is process.stdin:
+                        try:
+                            written = os.write(key.fd, outbox[:65536])
+                        except BrokenPipeError:
+                            # The program ended without taking its answer: how it ended counts.
+                            outbox.clear()
+                            selector.unregister(process.stdin)
+                            continue
+                        del outbox[:written]
+                        if not outbox:
+                            selector.unregister(process.stdin)
+                        continue
                     data = os.read(key.fd, 65536)
                     if not data:
                         selector.unregister(key.fileobj)
@@ -277,13 +317,24 @@ class Bubblewrap:
                         except ValueError:
                             return stop("the run sent something that is not a message")
                         if isinstance(message, dict) and "request" in message:
-                            reply = answer(message["request"])
-                            process.stdin.write(json.dumps(reply).encode() + b"\n")
-                            process.stdin.flush()
+                            if not isinstance(message["request"], dict):
+                                return stop("the run sent a request that is not one")
+                            try:
+                                reply = answer(message["request"])
+                            except Exception as error:
+                                # Never an error that leaves the sandboxed program running.
+                                kind = type(error).__name__
+                                return stop(f"the run sent a request that could not be answered ({kind})")
+                            outbox += json.dumps(reply).encode() + b"\n"
+                            if len(outbox) > _MAX_LINE * 2:
+                                return stop("the run does not read its answers")
                         elif isinstance(message, dict) and "result" in message:
                             result = message["result"]
         except (BrokenPipeError, OSError) as error:
             return stop(f"the run stopped talking ({type(error).__name__})")
+        except BaseException:
+            _end(process)
+            raise
         finally:
             selector.close()
         try:
@@ -291,6 +342,16 @@ class Bubblewrap:
         except subprocess.TimeoutExpired:
             return stop("the run did not end")
         return Run(process.returncode == 0, errors.decode(errors="replace")[-5000:].strip()), result
+
+
+def _end(process: subprocess.Popen[bytes]) -> None:
+    """Kills the program's whole process group, if it still runs, and reaps it."""
+    if process.poll() is None:
+        with _quiet():
+            os.killpg(process.pid, signal.SIGKILL)
+    # Killed above; should it not be gone in ten seconds, the service still goes on.
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=10)
 
 
 class _quiet:

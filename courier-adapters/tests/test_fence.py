@@ -155,3 +155,13 @@ def test_what_follows_a_question_mark_is_not_the_host() -> None:
     # httpx ends the address's first part at "/", "?" or "#" (bug fixes 4b).
     for url in ("http://track.example?x@evil.example/", "http://track.example#x@evil.example/"):
         assert origins_in(url) == {("track.example", None)}
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::7f00:1", "::127.0.0.1", "::ffff:10.0.0.1", "2002:7f00:1::"])
+def test_an_ipv4_address_inside_written_as_ipv6_is_refused(address: str) -> None:
+    # Python calls 64:ff9b::7f00:1 and ::127.0.0.1 global; they lead to 127.0.0.1 (bug fixes 4b).
+    # Named with port 80: an address inside is reached on that port only.
+    fence = Fence({(address, 80)})
+    fence.check_url(httpx.URL(f"http://[{address}]/"))
+    with pytest.raises(AddressRefused):
+        fence.check_url(httpx.URL(f"http://[{address}]:8090/"))

@@ -317,3 +317,79 @@ def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
     engine = Engine()
     main.run_once(engine, Done())  # type: ignore[arg-type]
     assert engine.tries == 3
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["not json", "[]", "null", '{"kind": "repair"}',
+     '{"id": "t", "kind": "repair", "adapter_key": "a", "attempts": null}',
+     '{"id": "t", "kind": "repair", "adapter_key": "a", "samples": [1]}'],
+)  # fmt: skip
+def test_a_claim_answer_that_cannot_be_read_is_an_outage_not_a_crash(body: str) -> None:
+    # It ended the service, again at every later claim of the task (bug fixes 4b).
+    engine = EngineClient(
+        "http://e", TOKEN, transport=httpx.MockTransport(lambda r: httpx.Response(200, text=body))
+    )
+    with pytest.raises(EngineUnavailable, match="could not be read"):
+        engine.claim()
+
+
+def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
+    # A pull request may exist: reported failed, it would never be reported (bug fixes 4b).
+    from ai_repair.__main__ import run_once
+
+    class Engine:
+        def __init__(self) -> None:
+            self.reported: list[str] = []
+
+        def claim(self) -> Task:
+            return Task(
+                id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
+            )
+
+        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+            self.reported.append(reason)
+
+        def login(self, task: Task) -> None:
+            return None
+
+    class Pushed:
+        pushed_task: str | None = None
+
+        def process(self, task: Task, *, login: object = None) -> None:
+            self.pushed_task = task.id
+            raise KeyboardInterrupt
+
+    engine = Engine()
+    with pytest.raises(KeyboardInterrupt):
+        run_once(engine, Pushed())  # type: ignore[arg-type]
+    assert engine.reported == []
+
+
+def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
+    # Stopped while fetching the login on a new claim of the same task: nothing was pushed
+    # for this claim, so the task is handed back (bug fixes 4b).
+    from ai_repair.__main__ import run_once
+
+    class Engine:
+        def __init__(self) -> None:
+            self.reported: list[str] = []
+
+        def claim(self) -> Task:
+            return Task(
+                id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=2, request={}
+            )
+
+        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+            self.reported.append(reason)
+
+        def login(self, task: Task) -> None:
+            raise KeyboardInterrupt
+
+    class PushedBefore:
+        pushed_task: str | None = "t1"
+
+    engine = Engine()
+    with pytest.raises(KeyboardInterrupt):
+        run_once(engine, PushedBefore())  # type: ignore[arg-type]
+    assert engine.reported == ["the repair service was stopped while working on this task"]

@@ -87,6 +87,8 @@ class PullRequests:
         self.refuse: int | None = None
         #: Every pull request as GitHub lists it; a test may close or merge one.
         self.listed: list[dict[str, object]] = []
+        #: Open the pull request, then answer as if it timed out (the answer was lost).
+        self.lose_answer = False
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/repos/owner/courier/pulls":
@@ -103,6 +105,8 @@ class PullRequests:
                  "head": {"ref": body["head"], "sha": "f" * 40, "repo": {"full_name": "owner/courier"}},
                  "state": "open", "merged_at": None}
             )  # fmt: skip
+            if self.lose_answer:
+                return httpx.Response(504, json={"message": "Gateway Timeout"})
             return httpx.Response(
                 201, json={"number": number, "html_url": url, "head": {"ref": body["head"]}}
             )

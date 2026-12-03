@@ -46,6 +46,25 @@ def origins_in(text: str) -> set[tuple[str, int | None]]:
     return {(host.lower(), int(port) if port else None) for host, port in _ORIGIN.findall(text)}
 
 
+#: IPv6 forms that carry an IPv4 address: NAT64 (64:ff9b::/96 and the local 64:ff9b:1::/48)
+#: and the old IPv4-compatible ::/96. Python calls 64:ff9b::7f00:1 and ::127.0.0.1 global,
+#: though they lead to 127.0.0.1 (bug fixes 4b).
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+_COMPATIBLE = ipaddress.ip_network("::/96")
+
+
+def _leads_inside(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether an address leads inside (loopback, private, link-local …), also when it is an
+    IPv4 address written as IPv6 (mapped, 6to4, Teredo, NAT64, compatible)."""
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = address.ipv4_mapped or address.sixtofour or (address.teredo[1] if address.teredo else None)
+        if embedded is None and (any(address in net for net in _NAT64) or address in _COMPATIBLE):
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if embedded is not None and (not embedded.is_global or not address.is_global):
+            return True
+    return not address.is_global
+
+
 def _local(host: str) -> bool:
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
@@ -53,7 +72,7 @@ def _local(host: str) -> bool:
         address = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         return False
-    return not address.is_global
+    return _leads_inside(address)
 
 
 def _addresses(host: str) -> list[str]:
@@ -69,7 +88,7 @@ def _resolves_local(host: str) -> bool:
         addresses = _addresses(host)
     except (OSError, UnicodeError):
         return False
-    return any(not ipaddress.ip_address(address).is_global for address in addresses)
+    return any(_leads_inside(ipaddress.ip_address(address)) for address in addresses)
 
 
 def _inside(host: str) -> bool:
@@ -129,7 +148,7 @@ class Net:
             addresses = _addresses(host)
         except (OSError, UnicodeError):
             raise NetRefused(f"{host} cannot be resolved") from None
-        if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
+        if not addresses or any(_leads_inside(ipaddress.ip_address(a)) for a in addresses):
             raise NetRefused(f"{host} leads into this machine or a private network")
         return addresses[0]
 

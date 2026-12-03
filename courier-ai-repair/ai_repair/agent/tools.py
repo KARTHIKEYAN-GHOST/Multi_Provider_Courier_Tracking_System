@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import ast
 import html
+import html.entities
 import json
 import re
-import urllib.parse
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -34,12 +35,15 @@ _SENT_HEADERS = frozenset({"accept", "content-type", "x-requested-with", "refere
 #: the agent found somewhere (for example in a page's script).
 _LOGIN_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
 _PLACEHOLDER = re.compile(r"\{\{login\.([A-Za-z0-9_]{1,40})\}\}")
-#: Values shorter than this are not hidden in answers: they would blot out ordinary text.
+#: Values shorter than this are hidden only as whole words ("ops" in "password=ops&", not in
+#: "stops"): everywhere, they would blot out ordinary text (bug fixes 4b).
 _MIN_HIDDEN = 4
 #: Pieces of a login value at least this long are hidden too: a line shortened for the model
 #: (a form field to 60 characters, an address to 300) can cut a value, and the cut-off part
 #: no longer matches the whole value.
 _PIECE = 6
+#: Where a short value may begin: not inside a word, but after a %-escape (%3Dab is "=ab").
+_WORD_START = r"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{2}))"
 
 DESCRIPTION = """\
 open_page    {"url": "..."}                      open an approved address in the browser
@@ -89,8 +93,89 @@ class Files(Protocol):
     def write(self, path: str, content: str) -> None: ...
 
 
+def _percent(value: str, safe: str, space: str = "%20", lower: bool = False, encoding: str = "utf-8") -> str:
+    out = []
+    for byte in value.encode(encoding):
+        char = chr(byte)
+        if char.isascii() and (char.isalnum() or char in safe):
+            out.append(char)
+        elif char == " ":
+            out.append(space)
+        else:
+            out.append(f"%{byte:02x}" if lower else f"%{byte:02X}")
+    return "".join(out)
+
+
+def encodings(value: str) -> set[str]:
+    """``value`` as a page, a form or a request may write it. Browsers encode forms other than
+    Python does: Chrome keeps "*" and writes "~" as %7E, so a password with those leaked in
+    pieces (bug fixes 4b)."""
+    forms: set[str] = set()
+    written = {value, value.upper(), value.lower()}  # "Straße" is "STRASSE" in upper case
+    written |= {unicodedata.normalize(form, text) for text in set(written) for form in ("NFC", "NFD", "NFKC")}
+    for text in written:
+        forms |= _encodings(text)
+    # As an untrusted block shows it, should one be hidden after it was made.
+    forms |= {_inert(form) for form in forms}
+    return forms - {""}
+
+
+def _encodings(value: str) -> set[str]:
+    forms = {value, html.escape(value), html.escape(value, quote=False), value.replace("'", "\\'")}
+    # As a browser shows an address (only spaces encoded), and with character references:
+    # decimal (Go writes &#34; and &#43;), hexadecimal and named (PHP's htmlentities).
+    forms |= {value.replace(" ", "%20"), value.replace(" ", "+")}
+    special = [char for char in value if not char.isascii() or not char.isalnum()]
+    for reference in ("&#{0};", "&#x{0:x};", "&#x{0:X};", "named"):
+        text = value
+        for char in special:
+            if reference == "named":
+                name = html.entities.codepoint2name.get(ord(char))
+                written = f"&{name};" if name else char
+            else:
+                written = reference.format(ord(char))
+            text = text.replace(char, written)
+        forms.add(text)
+    # The apostrophe as PHP (&#039;), XML (&apos;) and others write it.
+    forms |= {form.replace("&#x27;", quote) for form in forms for quote in ("&#39;", "&#039;", "&apos;")}
+    for written in (json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
+        # PHP escapes "/" too; some write \u00E9 where Python writes \u00e9; Go writes <>& as \u003c.
+        upper = re.sub(r"\\u[0-9a-f]{4}", lambda m: "\\u" + m.group()[2:].upper(), written)
+        go = written.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        forms |= {written, written.replace("/", "\\/"), upper, go}
+    if not value.isascii() and all(ord(char) < 256 for char in value):
+        # An old page's form, sent in Latin-1 (%E7 for ç).
+        for lower in (False, True):
+            forms.add(_percent(value, "*-._", "+", lower=lower, encoding="latin-1"))
+            forms.add(_percent(value, "-._~", lower=lower, encoding="latin-1"))
+    for lower in (False, True):
+        quoted = {
+            _percent(value, "-._~", lower=lower),  # urllib.parse.quote(safe="")
+            _percent(value, "-._~", "+", lower=lower),  # quote_plus
+            _percent(value, "*-._", "+", lower=lower),  # an HTML form (Chrome, Firefox)
+            _percent(value, "-_.!~*'()", lower=lower),  # JavaScript's encodeURIComponent
+            _percent(value, "-_.!~*'();/?:@&=+$,#", lower=lower),  # JavaScript's encodeURI
+        }
+        # Encoded twice, as in a return address (next=...%2540...).
+        forms |= quoted | {_percent(form, "-._~", lower=lower) for form in quoted}
+    return forms
+
+
+def _by_placeholder(forms: dict[str, str]) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for form, shown in forms.items():
+        grouped.setdefault(shown, []).append(form)
+    return grouped
+
+
+def _inert(part: str) -> str:
+    return part.replace("<<<", "\u2039\u2039\u2039").replace(">>>", "\u203a\u203a\u203a")
+
+
 def untrusted(title: str, text: str) -> str:
-    return f"<<<UNTRUSTED DATA: {title}>>>\n{text}\n<<<END OF UNTRUSTED DATA>>>"
+    """A block of what a courier's server sent. Its own text cannot close the block: the
+    markers' brackets are replaced inside it (bug fixes 4b)."""
+    return f"<<<UNTRUSTED DATA: {_inert(title)}>>>\n{_inert(text)}\n<<<END OF UNTRUSTED DATA>>>"
 
 
 class Toolbox:
@@ -118,7 +203,7 @@ class Toolbox:
         self._pieces: dict[str, str] = {}
         for value, shown in self._hidden:
             for start in range(len(value) - _PIECE + 1):
-                self._pieces.setdefault(value[start : start + _PIECE], shown)
+                self._pieces.setdefault(value[start : start + _PIECE].lower(), shown)
         # Connections go only to the address the net checked when connecting (DNS rebinding).
         self._http = httpx.Client(
             timeout=30.0,
@@ -156,7 +241,7 @@ class Toolbox:
         except BadAction as error:
             raise BadAction(self.hide(str(error))) from None
         if action.name == "finish":
-            return result, result == ""
+            return self.hide(result), result == ""
         if action.name == "login_refused" and self.login_refused is not None:
             return "", True
         return self.hide(result), False
@@ -168,35 +253,74 @@ class Toolbox:
         return sorted(self._login)
 
     def _variants(self) -> list[tuple[str, str]]:
-        """Each login value as it may appear in an answer, longest first, with its placeholder."""
+        """Each login value as it may appear in an answer, longest first, with its placeholder.
+
+        ``hide`` finds them all, overlapping ones too, before it replaces anything, so neither
+        a value nor a placeholder can take characters the other needs (bug fixes 4b: a
+        placeholder matched first kept the value "}abc" in "{{login.pw}}abc"). A value shorter
+        than ``_MIN_HIDDEN`` is found only as a whole word, and a number of that size not as
+        part of a version such as HTTP/1.1. Longer values are found in any case."""
         found: dict[str, str] = {}
+        short: dict[str, str] = {}
         for name, value in self._login.items():
-            if len(value) < _MIN_HIDDEN:
+            if not value:
                 continue
             shown = f"{{{{login.{name}}}}}"
-            for form in (
-                value,
-                urllib.parse.quote(value, safe=""),
-                urllib.parse.quote_plus(value),
-                html.escape(value),
-                json.dumps(value)[1:-1],
-            ):
-                found.setdefault(form, shown)
+            for form in encodings(value):
+                (short if len(value) < _MIN_HIDDEN else found).setdefault(form, shown)
+        self._shown = {form.lower(): shown for form, shown in short.items()}
+        self._shown |= {form.lower(): shown for form, shown in found.items()}
+        parts: list[str] = []
+        for form in sorted({**short, **found}, key=len, reverse=True):
+            if form in found:
+                parts.append(f"(?i:{re.escape(form)})")
+            elif form.isdigit():
+                parts.append(rf"{_WORD_START}(?<!\d\.){re.escape(form)}(?!\w)(?!\.\d)")
+            else:
+                parts.append(rf"{_WORD_START}{re.escape(form)}(?!\w)")
+        # One pattern per field, for the rare match str.lower() does not find (_placeholder_of).
+        self._fields = [
+            (re.compile("|".join(f"(?i:{re.escape(form)})" for form in forms)), shown)
+            for shown, forms in _by_placeholder({**short, **found}).items()
+        ]
+        # Looked for at every position: overlapping values are all found.
+        self._finder = re.compile("(?=(" + "|".join(parts) + "))") if parts else None
+        names = sorted(self._login, key=len, reverse=True)
+        self._placeholders = (
+            re.compile(r"\{\{login\.(?:" + "|".join(map(re.escape, names)) + r")\}\}") if names else None
+        )
         return sorted(found.items(), key=lambda item: -len(item[0]))
 
     def hide(self, text: str) -> str:
         """``text`` with every login value replaced by its placeholder, and every piece of one
-        (``_PIECE`` characters or more) that a shortened line left over."""
-        for value, shown in self._hidden:
-            text = text.replace(value, shown)
-        if not self._pieces:
+        (``_PIECE`` characters or more) that a shortened line left over.
+
+        A match that lies wholly inside a placeholder of a real field is left alone (a field
+        named like a value); any other match is hidden, also where it overlaps a placeholder."""
+        if self._finder is None:
             return text
+        span = [0] * len(text)
+        if self._placeholders is not None:
+            for number, own in enumerate(self._placeholders.finditer(text), 1):
+                span[own.start() : own.end()] = [number] * (own.end() - own.start())
         covered: list[str | None] = [None] * len(text)
+
+        def cover(start: int, end: int, shown: str) -> None:
+            if span[start] and span[start] == span[end - 1]:
+                return
+            for at in range(start, end):
+                covered[at] = covered[at] or shown
+
+        known: dict[str, str] = {}
+        for match in self._finder.finditer(text):
+            matched = match.group(1)
+            if matched not in known:
+                known[matched] = self._placeholder_of(matched)
+            cover(match.start(1), match.end(1), known[matched])
         for start in range(len(text) - _PIECE + 1):
-            found = self._pieces.get(text[start : start + _PIECE])
-            if found is not None:
-                for at in range(start, start + _PIECE):
-                    covered[at] = covered[at] or found
+            piece = self._pieces.get(text[start : start + _PIECE].lower())
+            if piece is not None:
+                cover(start, start + _PIECE, piece)
         if not any(covered):
             return text
         out: list[str] = []
@@ -211,6 +335,22 @@ class Toolbox:
             while at < len(text) and covered[at] is not None:
                 at += 1
         return "".join(out)
+
+    def _placeholder_of(self, matched: str) -> str:
+        """The placeholder of what the finder matched. The matcher ignores case differently
+        from str.lower() (the long s, U+017F, matches "s"): those are looked for one by one (bug fixes 4b)."""
+        shown = self._shown.get(matched.lower())
+        if shown is not None:
+            return shown
+        for field, placeholder in self._fields:
+            if field.fullmatch(matched):
+                return placeholder
+        return next(iter(self._shown.values()))
+
+    def _untrusted(self, title: str, text: str) -> str:
+        """``untrusted`` of the hidden text: hidden first, as the markers' brackets are
+        replaced inside the block, which could change a value next to them (bug fixes 4b)."""
+        return untrusted(self.hide(title), self.hide(text))
 
     def fill(self, text: str) -> str:
         """``text`` with each placeholder replaced by the login value (for the trial run)."""
@@ -246,10 +386,10 @@ class Toolbox:
         return self._browser
 
     def _do_open_page(self, action: Action) -> str:
-        return untrusted("the page", self._need_browser().open(self._fill(action.text("url"))))
+        return self._untrusted("the page", self._need_browser().open(self._fill(action.text("url"))))
 
     def _do_click(self, action: Action) -> str:
-        return untrusted(
+        return self._untrusted(
             "the page after the click", self._need_browser().click(action.text("selector", limit=300))
         )
 
@@ -263,12 +403,12 @@ class Toolbox:
         )
 
     def _do_look(self, action: Action) -> str:
-        return untrusted("the page", self._need_browser().describe())
+        return self._untrusted("the page", self._need_browser().describe())
 
     def _do_page_html(self, action: Action) -> str:
         selector = action.args.get("selector")
         html = self._need_browser().html(selector if isinstance(selector, str) and selector.strip() else None)
-        return untrusted("HTML of the page", html)
+        return self._untrusted("HTML of the page", html)
 
     # ------------------------------------------------------------------ plain HTTP
 
@@ -294,7 +434,9 @@ class Toolbox:
                 data={str(k): str(v) for k, v in form.items()} if form else None,
                 json=body if body is not None and not form else None,
             )  # fmt: skip
-        except httpx.HTTPError as error:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+            # InvalidURL is no HTTPError, and a header that is not ASCII or JSON with NaN raise
+            # ValueError: each ended the whole task (bug fixes 4b).
             return f"The request failed: {type(error).__name__}"
         text = response.text
         self._last_http = (response.headers.get("content-type", ""), text)
@@ -304,7 +446,7 @@ class Toolbox:
         if "set-cookie" in response.headers:
             lines.append("the answer sets cookies: " + ", ".join(sorted(response.cookies.keys()))[:300])
         shown = text if len(text) <= 15_000 else text[:15_000] + "\n[... cut ...]"
-        return untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown)
+        return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown)
 
     # ------------------------------------------------------------------ fixtures
 

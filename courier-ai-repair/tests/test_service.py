@@ -704,3 +704,13 @@ def test_a_repair_that_fails_its_trial_run_is_sent_back_and_not_published(
     assert "the trial run against the courier failed" in told
     assert "says not found for a shipment it read before" in told
     assert GOOD not in json.dumps(model.asked)
+
+
+def test_a_pull_request_opened_while_githubs_answer_was_lost_is_reported(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # Reported failed, the pull request had no task any more (bug fixes 4b).
+    pull_requests.lose_answer = True
+    done = Repairer(settings, good_repair(source), sandbox).process(repair_task())
+    assert done.pull_request == "https://github.com/owner/courier/pull/1"
+    assert len(pull_requests.opened) == 1

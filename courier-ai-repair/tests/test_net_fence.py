@@ -170,3 +170,47 @@ def test_a_long_login_cut_by_a_shortened_line_stays_hidden() -> None:
         for start in range(len(token) - 5):
             assert token[start : start + 6] not in shown, shown
     assert tools.hide("nothing secret here") == "nothing secret here"
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["64:ff9b::7f00:1", "::127.0.0.1", "::ffff:10.0.0.1", "2002:7f00:1::", "64:ff9b:1::a00:1", "fe80::1"],
+)
+def test_an_ipv4_address_inside_written_as_ipv6_counts_as_inside(address: str) -> None:
+    # Python calls 64:ff9b::7f00:1 and ::127.0.0.1 global; they lead to 127.0.0.1 (bug fixes 4b).
+    import ipaddress
+
+    from ai_repair import guard
+    from ai_repair.agent.net import _leads_inside
+
+    assert _leads_inside(ipaddress.ip_address(address))
+    assert guard._local(address)
+
+
+def test_nat64_to_a_public_address_is_not_inside() -> None:
+    import ipaddress
+
+    from ai_repair.agent.net import _leads_inside
+
+    assert not _leads_inside(ipaddress.ip_address("64:ff9b::808:808"))  # 8.8.8.8 behind DNS64
+
+
+def test_a_page_sends_no_udp_around_the_proxy(browser: Browser, courier: int) -> None:
+    # WebRTC's UDP never passes the HTTP proxy: a page reached a local UDP port (bug fixes 4b).
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.settimeout(6)
+    port = listener.getsockname()[1]
+    try:
+        browser.open(f"http://127.0.0.1:{courier}/")
+    except BrowserUnavailable as error:
+        pytest.skip(str(error))
+    page = browser._start()
+    page.evaluate(
+        "port => { const pc = new RTCPeerConnection({iceServers: [{urls: `stun:127.0.0.1:${port}`}]});"
+        " pc.createDataChannel('x'); pc.createOffer().then(o => pc.setLocalDescription(o)); }",
+        port,
+    )
+    with pytest.raises(TimeoutError):
+        listener.recvfrom(2048)
+    listener.close()

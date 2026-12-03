@@ -1144,3 +1144,93 @@ then report the number as blocked; the review of the pull request is what catche
 test may read files the trial's sandbox shows it (`pathlib`); the sandbox holds no secret.
 Addresses put together at run time (`f"http://{host}"`) pass the guard; the worker's fence
 refuses them.
+
+## Bug fixes 4b2: the AI service and its sandbox
+
+1. **A login value reached the model in pieces.** The agent's tools replace the courier's
+   login with `{{login.…}}` placeholders before the model reads anything, but only in the
+   forms Python writes. A browser form keeps `*` and writes `~` as `%7E`, so six of ten
+   characters of such a password were shown. Now (`tools.encodings`) every form a browser,
+   JavaScript, PHP, Go or Python writes is hidden, in any Unicode form (NFC, NFD, NFKC):
+   form encoding (also in Latin-1), `encodeURIComponent`, `encodeURI`, a browser's address bar
+   (only spaces encoded), upper- and lower-case `%xx`, encoded twice, HTML character
+   references (decimal, hexadecimal, named; `&#34;`, `&#039;`, `&ccedil;`), `&apos;`, `\'`,
+   JSON with `\/`, with upper-case `\uXXXX` and with Go's `\u003c`. Values of four characters
+   or more, and their pieces, are found in any letter case (also where upper case changes the
+   length: `Straße`, `STRASSE`); a letter the matcher folds otherwise than Python's `lower()`
+   (`ſ`, `İ`) crashed the task in the first version of this (fourth review). Values shorter than four characters were not hidden at all; now
+   they are hidden as a whole word, also right after a `%xx` escape (`%3Dab`), and a number of
+   that size not inside a version such as `HTTP/1.1`.
+   `hide` first finds every occurrence, overlapping ones too, and only then replaces each
+   covered stretch. A match lying wholly inside the placeholder of a real field is the only
+   one left alone. Three reviews found leaks in the ways tried before this: replacing in
+   turn rewrote placeholders already written (`{{login.{{login.pw}}}}`); keeping placeholders
+   by matching them first let a page show a value inside a fake placeholder, or the value
+   `}abc` after a real one. Pages are hidden before the untrusted block is made, as the
+   block changes `<<<` (item 2), which could change a value next to it. What `finish` shows
+   is hidden too.
+2. **A page could close its own untrusted block.** What a courier sends is shown to the model
+   between `<<<UNTRUSTED DATA>>>` markers. A page that contained `<<<END OF UNTRUSTED DATA>>>`
+   ended the block early, and the text after it read as the service's own. Now
+   (`tools.untrusted`, used by the prompts too) `<<<` and `>>>` inside the block are replaced.
+3. **One bad request ended the whole task.** An address httpx cannot parse (`InvalidURL` is
+   not an `HTTPError`), a header that is not ASCII, or JSON with `NaN` raised out of the
+   agent's http tool. Now each is "The request failed", and the agent goes on.
+4. **The trial blamed the courier for the adapter's bad requests.** A request from the
+   sandbox with malformed headers, a header name or method that is no HTTP token, or a
+   control character stopped the run without stopping the sandboxed program, or counted as
+   "the courier could not be reached". Now (`Trial._forward`) such a request is refused as
+   not reached: the adapter's fault. A TAB in a header value is legal and is sent.
+5. **An unreadable claim crashed the service, again at every restart.** `claim()` read the
+   Engine's answer without checking it. Now an answer that is not the expected object is
+   `EngineUnavailable`: logged, and the service goes on.
+6. **A stop after the push orphaned the pull request.** On SIGTERM the service reported its
+   task failed, even when the work was already pushed and its pull request opened, so the
+   pull request had no task. Now (`Repairer.pushed_task`) a task stopped after its push stays
+   claimed, and the next claim finds its pull request (`earlier_proposal`). If GitHub opened
+   the pull request but its answer was lost (a timeout), the service looks for the pull
+   request from that exact branch and reports it.
+7. **IPv6 forms of an inside address were taken as public.** Python calls `64:ff9b::7f00:1`
+   (NAT64) and `::127.0.0.1` (IPv4-compatible) global, though they lead to 127.0.0.1. Now the
+   agent's net, the worker's fence and the guard judge each IPv4-in-IPv6 form (mapped, 6to4,
+   Teredo, NAT64, compatible) by the IPv4 address in it (`_leads_inside`).
+8. **A courier name could hold a NUL or invisible marks.** A NUL broke the migration
+   (PostgreSQL refuses it). A zero-width or right-to-left mark makes one name look like
+   another. Names with control, format or unassigned characters are now refused, and NUL is
+   dropped from the notes and the sample page. Names in any script still pass.
+9. **WebRTC went around the proxy.** The agent's browser sends its HTTP through the fence
+   proxy, but a page's WebRTC sends UDP directly (verified: a page reached a local UDP port).
+   Chromium now starts with UDP outside the proxy switched off (`browser.NO_UDP`).
+10. **The sandbox's `/dev` had no size limit.** bubblewrap's `--dev` makes a writable tmpfs
+    that a test could fill with the container's memory. `/dev` is now read-only, with a
+    16 MiB `/dev/shm` (verified inside the AI container too).
+11. **The sandbox could hang the service or keep a program alive.**
+    - `run()` kept all of a test's output in memory. Now only the last MiB is kept.
+    - `converse()` wrote each answer with a blocking write, so a program that stopped reading
+      blocked the service past every deadline. Answers now go through an outbox that is
+      written only when the program can take them.
+    - An answer that could not be made raised and left the program running. Now it ends the
+      run and kills the program's process group (`sandbox._end`).
+    - A program that ends without taking its last answer is judged by how it ended.
+
+Tested (each fails without its fix):
+- `tests/test_agent.py`: browser encodings, short values, placeholders and versions left
+  alone, the markers, requests that cannot be sent;
+- `tests/test_clients.py`: unreadable claims, a stop after a push;
+- `tests/test_service.py`: a pull request whose answer was lost;
+- `tests/test_net_fence.py`: IPv6 forms, and a real Chromium sending no UDP;
+- `courier-adapters/tests/test_fence.py`: the same IPv6 forms;
+- `tests/test_scaffold.py`: names;
+- `tests/test_trial.py`: malformed requests, TAB;
+- `tests/test_sandbox_limits.py`: `/dev`, `/dev/shm`, output cap, a program that stops
+  reading, an answer that fails, an unread last answer.
+
+Limits:
+- An interrupt between the push and opening the pull request leaves a branch without a
+  pull request. The next claim does the work again on a new branch, and the old branch stays
+  until a person deletes it.
+- A claim the service cannot read stays claimed until the Engine hands it out again.
+- A short login value is also hidden where it happens to be a whole word elsewhere (a
+  password `200` hides the status code 200, a value `in` the word "in"); the model then sees
+  less, never the value. A login sent as Basic authentication (Base64) is not hidden; the
+  tools do not show request headers.

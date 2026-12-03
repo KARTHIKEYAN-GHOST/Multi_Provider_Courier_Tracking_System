@@ -7,6 +7,7 @@ the same as for real checks.
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -80,3 +81,79 @@ def test_no_sandbox_without_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "prlimit" else "/x")
     with pytest.raises(sandbox_module.SandboxUnavailable, match="prlimit"):
         sandbox_module.limits()
+
+
+# ------------------------------------------------------------------ bug fixes 4b
+
+
+def test_dev_is_read_only_and_its_shm_small(sandbox: Bubblewrap, tmp_path: Path) -> None:
+    # bubblewrap's /dev had no size limit: 3.5G of the container's memory.
+    code = (
+        "import os\n"
+        "try:\n    open('/dev/filler', 'wb').write(b'x')\n    print('dev written')\n"
+        "except OSError as error:\n    print('dev refused', error.errno)\n"
+        "fd = os.open('/dev/shm/a', os.O_WRONLY | os.O_CREAT)\n"
+        "try:\n    [os.write(fd, b'x' * 1048576) for _ in range(64)]\n    print('shm written')\n"
+        "except OSError as error:\n    print('shm refused', error.errno)\n"
+        "print(len(open('/dev/urandom', 'rb').read(4)), open('/dev/null', 'w').write('x'))"
+    )
+    assert inside(sandbox, tmp_path, code).splitlines() == ["dev refused 30", "shm refused 28", "4 1"]
+
+
+def test_only_the_end_of_a_long_output_is_kept(
+    sandbox: Bubblewrap, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox_module, "MAX_OUTPUT_BYTES", 10_000)
+    code = "import sys\nfor i in range(200_000):\n    sys.stdout.write(f'line {i}\\n')\nprint('the end')"
+    output = inside(sandbox, tmp_path, code)
+    assert len(output) <= 10_000
+    assert output.endswith("the end")
+
+
+def test_a_run_that_stops_reading_its_answers_ends_at_the_deadline(
+    sandbox: Bubblewrap, tmp_path: Path
+) -> None:
+    # Writing a big answer to a program that never reads it blocked the service for ever.
+    code = (
+        "import json, sys, time\n"
+        "for i in range(3):\n    print(json.dumps({'request': {'n': i}}), flush=True)\n"
+        "time.sleep(600)"
+    )
+    began = time.monotonic()
+    run, _ = sandbox.converse(
+        [PYTHON, "-c", code], repo=tmp_path, cwd=tmp_path, timeout_s=5,
+        answer=lambda request: {"status": 200, "body": "x" * 1_000_000},
+    )  # fmt: skip
+    assert not run.ok
+    assert time.monotonic() - began < 30
+    assert "did not finish" in run.output
+
+
+def test_a_request_that_cannot_be_answered_ends_the_run_and_its_program(
+    sandbox: Bubblewrap, tmp_path: Path
+) -> None:
+    code = "import json, time\nprint(json.dumps({'request': {'bad': 1}}), flush=True)\ntime.sleep(600)"
+
+    def answer(request: dict[str, object]) -> dict[str, object]:
+        raise ValueError("malformed")
+
+    began = time.monotonic()
+    run, _ = sandbox.converse([PYTHON, "-c", code], repo=tmp_path, cwd=tmp_path, timeout_s=60, answer=answer)
+    assert not run.ok
+    assert "could not be answered (ValueError)" in run.output
+    assert time.monotonic() - began < 30
+
+
+def test_a_run_that_ends_without_taking_its_answer_counts_by_how_it_ended(
+    sandbox: Bubblewrap, tmp_path: Path
+) -> None:
+    code = (
+        "import json\nprint(json.dumps({'request': {}}), flush=True)\n"
+        "print(json.dumps({'result': 7}), flush=True)"
+    )
+    run, result = sandbox.converse(
+        [PYTHON, "-c", code], repo=tmp_path, cwd=tmp_path, timeout_s=60,
+        answer=lambda request: {"status": 200, "body": "x" * 2_000_000},
+    )  # fmt: skip
+    assert run.ok, run.output
+    assert result == 7

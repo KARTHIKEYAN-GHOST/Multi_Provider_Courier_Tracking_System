@@ -96,7 +96,19 @@ class EngineClient:
             return None
         if response.status_code != 200:
             raise EngineUnavailable(f"unexpected answer to a claim (HTTP {response.status_code})")
-        data = response.json()
+        try:
+            return self._task(response.json())
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            # An answer that cannot be read ended the service, again at every later claim of
+            # the task; now it is reported, and the service goes on (bug fixes 4b).
+            raise EngineUnavailable(
+                f"the answer to a claim could not be read ({type(error).__name__})"
+            ) from None
+
+    @staticmethod
+    def _task(data: Any) -> Task:
+        if not isinstance(data, dict):
+            raise TypeError("not an object")
         samples = [
             Sample(
                 id=str(s["id"]),

@@ -113,6 +113,11 @@ def test_without_a_method_the_migration_waits_for_the_agents_answer(source: Path
         {"code": "Fast"},
         {"name": "x'); DELETE FROM users; --"},
         {"name": "a\nb"},
+        # A NUL breaks the migration; invisible marks make a name look like another (bug fixes 4b).
+        {"name": "Fast\x00Ship"},
+        {"name": "Fast\u200bShip"},
+        {"name": "Fast\u202eShip"},
+        {"name": "Fast\x07Ship"},
         {"name": ""},
         {"method": "browser"},
         {"hosts": []},
@@ -151,3 +156,13 @@ def test_a_website_with_a_login_gets_a_token_file_like_an_api(source: Path) -> N
         {"path": "./worker-tokens/fastship.env", "required": False},
     ]
     assert worker["environment"]["WORKER_ENGINE_INTERNAL_URL"] == "http://engine:8081"
+
+
+def test_a_nul_in_the_notes_or_the_sample_is_dropped() -> None:
+    spec = ProviderSpec.from_request({**REQUEST, "notes": "a\x00b", "sample": "<p>x\x00y</p>"})
+    assert spec.notes == "ab"
+    assert spec.sample == "<p>xy</p>"
+
+
+def test_a_name_in_another_script_is_still_a_name() -> None:
+    assert ProviderSpec.from_request({**REQUEST, "name": "டெலிவரி Express"}).name == "டெலிவரி Express"

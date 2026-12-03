@@ -290,3 +290,31 @@ def test_blocked_after_a_redirect_stays_inconclusive(sandbox: Bubblewrap, source
 
     report = trial(sandbox, redirect).run(source, "liar", [Case(NUMBER, "found", 5)], [], new=False)
     assert report.ok, report.problems
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [{"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["a", "b", "c"]]},
+     {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": "x"},
+     {"method": "GET", "url": "http://127.0.0.1:8090/x\x7fy", "headers": []},
+     {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["x-a", "b\nc"]]},
+     {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["x a", "b"]]},
+     {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["", "b"]]},
+     {"method": "GE T", "url": "http://127.0.0.1:8090/x", "headers": []}],
+)  # fmt: skip
+def test_a_malformed_request_from_inside_is_refused_not_an_error(
+    sandbox: Bubblewrap, request_: dict[str, object]
+) -> None:
+    # An error here ended the run without stopping the sandboxed program (bug fixes 4b).
+    made = trial(sandbox, page("ok.html"))
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:  # type: ignore[arg-type]
+        assert made._forward(client, net, request_, []) == {"refused": "not reached"}
+
+
+def test_a_tab_in_a_header_value_is_sent(sandbox: Bubblewrap) -> None:
+    made = trial(sandbox, page("ok.html"))
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["x-a", "b\tc"]]}
+    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:  # type: ignore[arg-type]
+        assert made._forward(client, net, request_, [])["status"] == 200

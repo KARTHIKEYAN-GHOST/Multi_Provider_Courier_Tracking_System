@@ -12,6 +12,7 @@ stored, a website provider needs its owner's permission recorded.
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,13 @@ class ScaffoldError(Exception):
     """The request or the repository is not what the templates expect."""
 
 
+def _printable(text: str) -> bool:
+    """No control, format or unassigned characters: a NUL breaks the migration (PostgreSQL
+    refuses it), and a zero-width or right-to-left mark makes a name look like another
+    (bug fixes 4b)."""
+    return not any(unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs", "Cn") for char in text)
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     code: str
@@ -65,7 +73,7 @@ class ProviderSpec:
         sample = request.get("sample")
         if not valid_key(code):
             raise ScaffoldError("the provider code is not valid")
-        if not _NAME.match(name.strip()):
+        if not _NAME.match(name.strip()) or not _printable(name):
             raise ScaffoldError("the provider name is not valid")
         if method not in ("", "api", "scrape"):
             raise ScaffoldError("the method must be api or scrape, or not given")
@@ -78,8 +86,9 @@ class ProviderSpec:
             hosts=hosts,
             # A website may need a login too (Phase 12): the worker then gets it from the Engine.
             needs_credential=bool(request.get("needs_credential")) or bool(request.get("login")),
-            notes=str(request.get("notes", ""))[:4000],
-            sample=sample[:100_000] if isinstance(sample, str) and sample else None,
+            # A NUL is refused by PostgreSQL and cuts text short elsewhere (bug fixes 4b).
+            notes=str(request.get("notes", "")).replace("\x00", "")[:4000],
+            sample=sample.replace("\x00", "")[:100_000] if isinstance(sample, str) and sample else None,
             tracking_url=_tracking_url(request.get("tracking_url"), hosts),
         )
 

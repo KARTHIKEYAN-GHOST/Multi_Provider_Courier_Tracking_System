@@ -173,7 +173,7 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
-    {"_CookieCompatRequest", "_CookieCompatResponse", "_MutableMapping__marker", "_abc_impl",
+    {"_CookieCompatRequest", "_CookieCompatResponse", "_leads_inside", "_MutableMapping__marker", "_abc_impl",
      "_accept", "_aead", "_assign_requests_to_connections", "_auth", "_base_url", "_build_auth",
      "_build_redirect_request", "_build_request_auth", "_call_adapter", "_cipher", "_client", "_clock",
      "_close", "_close_connections", "_close_quietly", "_closing", "_connections", "_content",
@@ -327,14 +327,26 @@ def _module_allowed(module: str, allowed: frozenset[str], key: str, kind: str) -
     return module in allowed
 
 
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+_COMPATIBLE = ipaddress.ip_network("::/96")
+
+
 def _local(host: str) -> bool:
-    """As the fence decides it: a name or address inside (localhost, a private address …)."""
+    """As the fence decides it (courier_adapter_sdk.fence._local and _leads_inside): a name or
+    address inside (localhost, a private address, an IPv4 one written as IPv6 …)."""
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
     try:
-        return not ipaddress.ip_address(host).is_global
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = address.ipv4_mapped or address.sixtofour or (address.teredo[1] if address.teredo else None)
+        if embedded is None and (any(address in net for net in _NAT64) or address in _COMPATIBLE):
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if embedded is not None and (not embedded.is_global or not address.is_global):
+            return True
+    return not address.is_global
 
 
 def local_origins_in(source: str) -> set[tuple[str, int | None]]:

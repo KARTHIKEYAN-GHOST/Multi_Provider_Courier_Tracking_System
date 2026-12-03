@@ -48,6 +48,9 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     task = engine.claim()
     if task is None:
         return False
+    # Only a push for this claim leaves the task claimed when stopped.
+    if hasattr(repairer, "pushed_task"):
+        repairer.pushed_task = None
     try:
         # The courier's login, if one is stored: the agent may log in with it, through
         # placeholders; it is never shown to the model, written to Git or logged.
@@ -56,6 +59,11 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     except KeyboardInterrupt:
         # Stopped by hand or by the container: hand the task back, so that the adapter's
         # lookups are not held back for a task nobody works on.
+        if getattr(repairer, "pushed_task", None) == task.id:
+            # Its work may be in a pull request already: left claimed, the next claim of the
+            # task finds the pull request and reports it (Repairer.earlier_proposal).
+            log.warning("task_interrupted_after_push", task=task.id, adapter=task.adapter_key)
+            raise
         log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
         with contextlib.suppress(EngineUnavailable):
             engine.failed(task, "the repair service was stopped while working on this task")
