@@ -578,6 +578,41 @@ async fn an_organizations_login_makes_the_courier_need_one_only_when_it_says_so(
     assert_eq!(reply.status, 409);
 }
 
+/// Globex's own login for a courier, stored the way the API stores it. Since bug fixes 4c4 the
+/// API refuses it while another organization's courier is being built (Globex does not see
+/// it); stored anyway, the build must still not use it (bug fixes 4c1).
+async fn store_globex_login(pool: &PgPool, app: &Router, globex: &str, code: &str, secret: Value) {
+    let reply = call(
+        app,
+        Method::PUT,
+        &format!("/v1/providers/{code}/login"),
+        Some(globex),
+        Some(json!({ "login": secret.clone() })),
+    )
+    .await;
+    assert_eq!(reply.status, 404, "{:?}", reply.body);
+    let organization: Uuid =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE name = 'Globex'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let fields: credentials::SecretFields = serde_json::from_value(secret).unwrap();
+    credentials::set_credential_for(
+        pool,
+        &store(),
+        code,
+        "login",
+        &fields,
+        Some(organization),
+        credentials::Actor {
+            kind: "user",
+            user_id: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_build_is_told_of_a_login_only_if_it_may_use_it(pool: PgPool) {
     // Bug fixes 4c1: another organization's login is not the build's to use.
@@ -588,15 +623,14 @@ async fn the_build_is_told_of_a_login_only_if_it_may_use_it(pool: PgPool) {
         add(&app, &acme, courier("Portal Courier")).await.status,
         202
     );
-    let reply = call(
+    store_globex_login(
+        &pool,
         &app,
-        Method::PUT,
-        "/v1/providers/portalcourier/login",
-        Some(&globex),
-        Some(json!({ "login": { "api_key": "globex-key" } })),
+        &globex,
+        "portalcourier",
+        json!({ "api_key": "globex-key" }),
     )
     .await;
-    assert_eq!(reply.status, 204, "{:?}", reply.body);
     // The first try opened when the courier was added; the next one comes after it failed.
     fail_open_task(&pool, "portalcourier", "x").await;
     onboarding::open_build_tasks(&pool).await.unwrap();
@@ -1026,15 +1060,14 @@ async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_sto
     // Another organization's login does not restart the build: the build may not use it
     // (bug fixes 4c1).
     let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
-    let reply = call(
+    store_globex_login(
+        &pool,
         &app,
-        Method::PUT,
-        "/v1/providers/portalcourier/login",
-        Some(&globex),
-        Some(json!({ "login": { "email": "ops@globex.example.com", "password": "globex-pw" } })),
+        &globex,
+        "portalcourier",
+        json!({ "email": "ops@globex.example.com", "password": "globex-pw" }),
     )
     .await;
-    assert_eq!(reply.status, 204, "{:?}", reply.body);
     assert_eq!(status(&pool, "portalcourier").await, "failed");
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(tasks(&pool, "portalcourier").await.len(), 1);

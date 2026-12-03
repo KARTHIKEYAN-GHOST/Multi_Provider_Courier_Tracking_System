@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     ApiJson, CorrelationId,
-    dto::{CreateTrackingRequest, EventView, JobView, ListParams, TrackingRequestView},
+    dto::{CreateTrackingRequest, EventView, JobView, ListParams, TrackingRequestView, page},
 };
 use crate::{
     db::tracking,
@@ -46,8 +46,8 @@ impl From<DispatchError> for ApiError {
             },
             DispatchError::ProviderUnavailable => ApiError::Conflict {
                 code: "provider_unavailable",
-                message: "the provider cannot be used at the moment: it is disabled, not authorized \
-                          for scraping, or has no credential stored",
+                message: "the courier cannot be used at the moment: it is switched off, or it \
+                          needs a login and none is stored for it",
             },
             DispatchError::LoginRefused => ApiError::Conflict {
                 code: "login_refused",
@@ -115,6 +115,7 @@ pub async fn create(
         &NewTrackingRequest {
             user_id: caller.user_id,
             organization_id: caller.organization_id,
+            sees_everything: caller.is_admin(),
             provider_code: &body.provider_code,
             tracking_number: &body.tracking_number,
             reference,
@@ -140,22 +141,8 @@ pub async fn list(
     Extension(caller): Extension<Caller>,
     Query(params): Query<ListParams>,
 ) -> Result<Response, ApiError> {
-    let limit = match params.limit.as_deref() {
-        None => DEFAULT_PAGE_SIZE,
-        Some(raw) => raw
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (1..=MAX_PAGE_SIZE).contains(n))
-            .ok_or_else(|| ApiError::validation("limit", "must be a number between 1 and 200"))?,
-    };
-    let before = params
-        .cursor
-        .as_deref()
-        .map(|raw| {
-            Uuid::parse_str(raw)
-                .map_err(|_| ApiError::validation("cursor", "is not a valid cursor"))
-        })
-        .transpose()?;
+    let limit = params.page_size(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
+    let before = params.id_cursor()?;
 
     // One extra row tells us whether another page exists.
     let mut rows = tracking::list_requests(&state.pool, caller.user_id, before, limit + 1).await?;
@@ -188,17 +175,16 @@ pub async fn events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
+    Query(params): Query<ListParams>,
 ) -> Result<Response, ApiError> {
     let shipment_id =
         tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
             .await?
             .ok_or(NOT_FOUND)?;
-    let items: Vec<EventView> = tracking::list_events(&state.pool, shipment_id)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    Ok(Json(json!({ "items": items })).into_response())
+    let limit = params.page_size(MAX_PAGE_SIZE, MAX_PAGE_SIZE)?;
+    let rows =
+        tracking::list_events(&state.pool, shipment_id, params.id_cursor()?, limit + 1).await?;
+    Ok(Json(page(rows, limit, |r| json!(r.id), EventView::from)).into_response())
 }
 
 /// GET /v1/tracking-requests/{id}/jobs — lookup jobs for the shipment, newest first.
@@ -206,17 +192,16 @@ pub async fn jobs(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
+    Query(params): Query<ListParams>,
 ) -> Result<Response, ApiError> {
     let shipment_id =
         tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
             .await?
             .ok_or(NOT_FOUND)?;
-    let items: Vec<JobView> = tracking::list_jobs(&state.pool, shipment_id)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    Ok(Json(json!({ "items": items })).into_response())
+    let limit = params.page_size(MAX_PAGE_SIZE, MAX_PAGE_SIZE)?;
+    let rows =
+        tracking::list_jobs(&state.pool, shipment_id, params.id_cursor()?, limit + 1).await?;
+    Ok(Json(page(rows, limit, |r| json!(r.id), JobView::from)).into_response())
 }
 
 /// POST /v1/tracking-requests/{id}/refresh — an explicit, user-initiated lookup.

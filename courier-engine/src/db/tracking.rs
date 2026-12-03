@@ -310,17 +310,51 @@ pub struct EventRow {
     pub location: Option<Value>,
 }
 
-pub async fn list_events(pool: &PgPool, shipment_id: Uuid) -> Result<Vec<EventRow>, sqlx::Error> {
-    sqlx::query_as::<_, EventRow>(
-        "SELECT id, raw_status, raw_description, normalized_status, occurred_at, location
-         FROM tracking_events
-         WHERE shipment_id = $1
-         -- The order the status is chosen in (`events::recompute_shipment_status`).
-         ORDER BY CASE WHEN occurred_at > created_at + interval '1 day'
-                       THEN created_at ELSE occurred_at END,
-                  occurred_at, id",
-    )
+/// The order the status is chosen in (`events::recompute_shipment_status`), for alias `$a`.
+macro_rules! event_order {
+    ($a:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $a,
+            ".occurred_at > ",
+            $a,
+            ".created_at + interval '1 day' THEN ",
+            $a,
+            ".created_at ELSE ",
+            $a,
+            ".occurred_at END, ",
+            $a,
+            ".occurred_at, ",
+            $a,
+            ".id"
+        )
+    };
+}
+
+/// Oldest first, at most `limit`, after the event `after` (the last of the previous page;
+/// bug fixes 4c4: a shipment's whole history came in one answer).
+pub async fn list_events(
+    pool: &PgPool,
+    shipment_id: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<EventRow>, sqlx::Error> {
+    sqlx::query_as::<_, EventRow>(concat!(
+        "SELECT e.id, e.raw_status, e.raw_description, e.normalized_status, e.occurred_at, e.location
+         FROM tracking_events e
+         WHERE e.shipment_id = $1
+           AND ($2::uuid IS NULL OR (",
+        event_order!("e"),
+        ") > (SELECT ",
+        event_order!("c"),
+        " FROM tracking_events c WHERE c.id = $2 AND c.shipment_id = $1))
+         ORDER BY ",
+        event_order!("e"),
+        " LIMIT $3"
+    ))
     .bind(shipment_id)
+    .bind(after)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -349,12 +383,25 @@ macro_rules! job_select {
     };
 }
 
-pub async fn list_jobs(pool: &PgPool, shipment_id: Uuid) -> Result<Vec<JobRow>, sqlx::Error> {
+/// Newest first, at most `limit`, after the job `after` (the last of the previous page; bug
+/// fixes 4c4: a shipment polled for months has thousands).
+pub async fn list_jobs(
+    pool: &PgPool,
+    shipment_id: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<JobRow>, sqlx::Error> {
     sqlx::query_as::<_, JobRow>(concat!(
         job_select!(),
-        " WHERE j.shipment_id = $1 ORDER BY j.created_at DESC, j.id DESC"
+        " WHERE j.shipment_id = $1
+            AND ($2::uuid IS NULL
+                 OR (j.created_at, j.id) < (SELECT c.created_at, c.id FROM tracking_jobs c
+                                             WHERE c.id = $2 AND c.shipment_id = $1))
+          ORDER BY j.created_at DESC, j.id DESC LIMIT $3"
     ))
     .bind(shipment_id)
+    .bind(after)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }

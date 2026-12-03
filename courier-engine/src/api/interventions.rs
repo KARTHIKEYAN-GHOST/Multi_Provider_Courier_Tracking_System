@@ -57,12 +57,19 @@ fn view(row: &InterventionRow) -> Value {
 pub async fn list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    axum::extract::Query(params): axum::extract::Query<super::dto::ListParams>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&caller)?;
-    let rows = interventions::list_pending(&state.pool, caller.user_id).await?;
-    Ok(Json(
-        json!({ "items": rows.iter().map(view).collect::<Vec<_>>() }),
-    ))
+    let limit = params.page_size(super::MAX_LIST_PAGE, super::MAX_LIST_PAGE)?;
+    let rows =
+        interventions::list_pending(&state.pool, caller.user_id, params.id_cursor()?, limit + 1)
+            .await?;
+    Ok(Json(super::dto::page(
+        rows,
+        limit,
+        |r| json!(r.id),
+        |r| view(&r),
+    )))
 }
 
 /// GET /v1/interventions/{id} — one challenge, with its picture (base64) if it has one.

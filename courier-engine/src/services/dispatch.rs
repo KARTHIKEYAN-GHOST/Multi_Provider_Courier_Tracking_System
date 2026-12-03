@@ -52,6 +52,9 @@ pub struct NewTrackingRequest<'a> {
     /// The caller's organization (`None` for an admin): its own login, if it has one for the
     /// provider, is used, and such lookups are shared only inside the organization.
     pub organization_id: Option<Uuid>,
+    /// A platform admin: sees every courier switched on, another organization's being built
+    /// too (bug fixes 4c4).
+    pub sees_everything: bool,
     pub provider_code: &'a str,
     pub tracking_number: &'a str,
     pub reference: Option<&'a str>,
@@ -98,7 +101,11 @@ async fn try_create(
     else {
         // No adapter (yet). A courier whose adapter is being built accepts the request; the
         // lookup starts by itself once the adapter is live.
-        return match db::providers::state_by_code(&mut tx, input.provider_code).await? {
+        // Another organization's courier being built is not shown (bug fixes 4c4).
+        let state = db::providers::state_by_code(&mut tx, input.provider_code)
+            .await?
+            .filter(|p| input.sees_everything || p.visible_to(input.organization_id));
+        return match state {
             Some(p) if p.enabled && p.status == "building" => {
                 let subscribed = subscribe_waiting(&mut tx, input, number, p.id).await?;
                 tx.commit().await?;
@@ -112,6 +119,16 @@ async fn try_create(
             _ => Err(DispatchError::UnknownProvider),
         };
     };
+
+    // An adapter can be registered while its courier is still 'building' (until the
+    // background loop marks it live): it is not another organization's yet (bug fixes 4c4).
+    if !input.sees_everything
+        && !db::providers::state_by_code(&mut tx, input.provider_code)
+            .await?
+            .is_some_and(|p| p.visible_to(input.organization_id))
+    {
+        return Err(DispatchError::UnknownProvider);
+    }
 
     // 1. Shipment: find or create, and lock the row for the rest of this transaction.
     let scope =

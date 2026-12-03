@@ -151,19 +151,30 @@ pub async fn close_attempt(
         "UPDATE tracking_jobs j SET
              dead_letter_count = j.dead_letter_count + CASE WHEN $8 THEN 1 ELSE 0 END,
              status = CASE WHEN $3 THEN 'COMPLETED'::execution_status
-                           WHEN ", will_retry!(), " THEN 'RETRYING'::execution_status
+                           WHEN ",
+        will_retry!(),
+        " THEN 'RETRYING'::execution_status
                            ELSE 'FAILED'::execution_status END,
              outcome = CASE WHEN $3 THEN $4::job_outcome
-                            WHEN ", will_retry!(), " THEN NULL
+                            WHEN ",
+        will_retry!(),
+        " THEN NULL
                             ELSE 'FAILURE'::job_outcome END,
              last_error_class = $5::error_class,
              last_error_message = $6,
-             next_attempt_at = CASE WHEN ", will_retry!(), " THEN
+             next_attempt_at = CASE WHEN ",
+        will_retry!(),
+        " THEN
                  clock_timestamp() + GREATEST(
-                     LEAST(p.retry_max_ms::float8, p.retry_base_ms::float8 * power(2::float8, j.attempt - 1)) * $10,
+                     -- The jitter inside the cap (bug fixes 4c4: it could go 20 % past it); at
+                     -- the cap it spreads retries over 80-100 % of it, so they do not bunch.
+                     LEAST(p.retry_base_ms::float8 * power(2::float8, j.attempt - 1) * $10,
+                           p.retry_max_ms::float8 * ($10 + 0.8) / 2),
                      LEAST(COALESCE($11, 0), 3600000)::float8
                  ) * interval '1 millisecond' END,
-             completed_at = CASE WHEN ", will_retry!(), " THEN NULL ELSE clock_timestamp() END,
+             completed_at = CASE WHEN ",
+        will_retry!(),
+        " THEN NULL ELSE clock_timestamp() END,
              updated_at = clock_timestamp()
          FROM shipments s
          JOIN providers p ON p.id = s.provider_id

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -34,6 +35,10 @@ def _error_code(response: httpx.Response) -> str:
     return str(error.get("code", "")) if isinstance(error, dict) else ""
 
 
+#: Pages of open challenges read for one list: 2000 challenges, far more than can be open.
+MAX_PAGES = 10
+
+
 class EngineClient:
     def __init__(self, base_url: str, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=10.0, transport=transport)
@@ -57,11 +62,21 @@ class EngineClient:
         return response
 
     async def pending(self, api_key: str) -> list[dict[str, Any]]:
-        response = await self._call("GET", "/v1/interventions", api_key)
-        if response.status_code != 200:
-            raise EngineUnavailable(f"HTTP {response.status_code}")
-        items = response.json().get("items", [])
-        return [item for item in items if isinstance(item, dict)]
+        """Every open challenge. The Engine answers a page at a time (bug fixes 4c4); the pages
+        are followed, up to ``MAX_PAGES`` of them."""
+        found: list[dict[str, Any]] = []
+        path = "/v1/interventions"
+        for _ in range(MAX_PAGES):
+            response = await self._call("GET", path, api_key)
+            if response.status_code != 200:
+                raise EngineUnavailable(f"HTTP {response.status_code}")
+            body = response.json()
+            found.extend(item for item in body.get("items", []) if isinstance(item, dict))
+            cursor = body.get("next_cursor")
+            if not isinstance(cursor, str) or not cursor:
+                break
+            path = f"/v1/interventions?cursor={quote(cursor, safe='')}"
+        return found
 
     async def one(self, api_key: str, intervention_id: str) -> dict[str, Any] | None:
         response = await self._call("GET", f"/v1/interventions/{intervention_id}", api_key)

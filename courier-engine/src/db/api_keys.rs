@@ -51,23 +51,44 @@ pub async fn create_user(
 }
 
 /// Changes a user's role. Returns false when there is no user with this email.
+///
+/// A user who leaves an organization stops following its own shipments (those looked up with
+/// its login): their requests for them are cancelled (bug fixes 4c4: they kept seeing them).
+/// Shipments every organization shares stay.
 pub async fn set_membership(
     pool: &PgPool,
     email: &str,
     membership: Membership,
 ) -> Result<bool, sqlx::Error> {
     let (role, organization_id) = membership.parts();
-    let changed = sqlx::query(
+    let mut tx = pool.begin().await?;
+    let user: Option<Uuid> = sqlx::query_scalar(
         "UPDATE users SET role = $2, organization_id = $3, updated_at = now()
-         WHERE lower(email) = lower($1)",
+         WHERE lower(email) = lower($1)
+         RETURNING id",
     )
     .bind(email)
     .bind(role)
     .bind(organization_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(changed > 0)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE tracking_requests r
+            SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+           FROM shipments s
+          WHERE s.id = r.shipment_id AND r.user_id = $1 AND r.status = 'active'
+            AND s.access_scope <> 'public'
+            AND s.access_scope IS DISTINCT FROM 'org:' || $2::text",
+    )
+    .bind(user)
+    .bind(organization_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn create_organization(pool: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {

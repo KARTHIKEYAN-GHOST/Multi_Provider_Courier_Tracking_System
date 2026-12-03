@@ -144,6 +144,7 @@ pub(crate) fn public_host(host: &str) -> bool {
             .rsplit('.')
             .next()
             .is_some_and(|tld| tld.chars().any(|c| c.is_ascii_lowercase()))
+        && !names_an_address(host)
         && ![
             ".local",
             ".internal",
@@ -155,6 +156,36 @@ pub(crate) fn public_host(host: &str) -> bool {
         ]
         .iter()
         .any(|suffix| host.ends_with(suffix))
+}
+
+/// A name made to resolve to the address written in it (`127.0.0.1.nip.io`,
+/// `app-10-0-0-1.sslip.io`), or of a service that answers with this machine for any name
+/// (bug fixes 4c4). The adapters and the AI's fetches check every address they connect to;
+/// this refuses such a name when the courier is added, with a clear answer.
+fn names_an_address(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let octet = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit());
+    let dotted = labels.windows(4).any(|w| w.iter().all(|l| octet(l)));
+    let dashed = labels.iter().any(|label| {
+        let parts: Vec<&str> = label.split('-').collect();
+        parts.windows(4).any(|w| w.iter().all(|p| octet(p)))
+    });
+    const RESOLVE_ANYTHING: [&str; 9] = [
+        "nip.io",
+        "sslip.io",
+        "xip.io",
+        "traefik.me",
+        "localtest.me",
+        "lvh.me",
+        "vcap.me",
+        "localho.st",
+        "nip.direct",
+    ];
+    dotted
+        || dashed
+        || RESOLVE_ANYTHING
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
 /// The rules of the AI service's templates (`scaffold.valid_name`), which write the name into
@@ -302,7 +333,7 @@ pub async fn add_courier<S: SecretStore>(
         return Err(OnboardError::Exists(code));
     }
     let provider_id = Uuid::now_v7();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO providers
              (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
               max_attempts, retry_base_ms, retry_max_ms, requires_credential,
@@ -327,7 +358,17 @@ pub async fn add_courier<S: SecretStore>(
     .bind(adder.organization_id)
     .bind(&input.sample)
     .execute(&mut *tx)
-    .await?;
+    .await;
+    match inserted {
+        // Added by someone else at the same moment, after the check above (bug fixes 4c4:
+        // the unique code answered 500).
+        Err(error) if crate::db::is_unique_violation(&error) => {
+            return Err(OnboardError::Exists(code));
+        }
+        other => {
+            other?;
+        }
+    }
     audit(
         &mut tx,
         Audit {
@@ -368,7 +409,11 @@ pub async fn add_courier<S: SecretStore>(
         .await?;
     }
     tx.commit().await?;
-    open_build_tasks(pool).await?;
+    // The courier is added: a failure to ask for its build now must not answer 500 (bug fixes
+    // 4c4: the caller tried again and got 409). The background loop asks again shortly.
+    if let Err(error) = open_build_tasks(pool).await {
+        tracing::error!(%error, %code, "the build of an added courier is asked for later");
+    }
     Ok(Added { code, provider_id })
 }
 
@@ -612,7 +657,39 @@ async fn requeue_waiting(conn: &mut PgConnection, provider_id: Uuid) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{host_of, valid_name};
+    use super::{host_of, public_host, valid_name};
+
+    #[test]
+    fn a_name_that_resolves_to_the_address_in_it_is_not_public() {
+        // Bug fixes 4c4 (L10).
+        for host in [
+            "127.0.0.1.nip.io",
+            "app.10.0.0.1.nip.io",
+            "app-169-254-169-254.sslip.io",
+            "10-0-0-1.example.com",
+            "x.192.168.1.1.example.com",
+            "anything.nip.io",
+            "nip.io",
+            "foo.localtest.me",
+            "lvh.me",
+            "a.traefik.me",
+        ] {
+            assert!(!public_host(host), "{host}");
+        }
+        for host in [
+            "track.bluedart.com",
+            "api.delhivery.com",
+            "www.dtdc.in",
+            "shiprocket.co",
+            "v1.2.api.example.com",
+            "web-2024-01.example.com",
+            "1.2.3.example.com",
+            "notnip.io",
+            "status-10-20-30.example.com",
+        ] {
+            assert!(public_host(host), "{host}");
+        }
+    }
 
     #[test]
     fn a_name_with_a_line_break_or_an_odd_character_is_refused() {

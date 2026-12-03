@@ -251,15 +251,24 @@ macro_rules! intervention_select {
 }
 
 /// Every challenge that still waits for an answer, oldest first. Empty unless the caller is an admin.
+/// At most `limit`, after the challenge `after` (the last of the previous page; bug fixes 4c4).
 pub async fn list_pending(
     pool: &PgPool,
     user_id: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
 ) -> Result<Vec<InterventionRow>, sqlx::Error> {
     sqlx::query_as::<_, InterventionRow>(concat!(
         intervention_select!(),
-        " AND i.status = 'pending' AND i.expires_at > clock_timestamp() ORDER BY i.created_at, i.id"
+        " AND i.status = 'pending' AND i.expires_at > clock_timestamp()
+          AND ($2::uuid IS NULL
+               OR (i.created_at, i.id) > (SELECT c.created_at, c.id FROM human_interventions c
+                                           WHERE c.id = $2))
+          ORDER BY i.created_at, i.id LIMIT $3"
     ))
     .bind(user_id)
+    .bind(after)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }

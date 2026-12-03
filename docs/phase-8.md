@@ -149,9 +149,9 @@ It does **not** make the call to the provider exactly-once, and nothing on our s
 
 | Method & path | Behaviour |
 |---|---|
-| `GET /v1/interventions` | The caller's open challenges: `id`, `kind` (`otp` / `captcha`), `prompt`, `response_format`, `has_image`, `expires_at`, `tracking_request_id`, `provider_code`, `tracking_number` |
+| `GET /v1/interventions` | The caller's open challenges: `id`, `kind` (`otp` / `captcha`), `prompt`, `response_format`, `has_image`, `expires_at`, `tracking_request_id`, `provider_code`, `tracking_number`; oldest first, up to 200 per page (`limit`, `cursor` = the answer's `next_cursor`) |
 | `GET /v1/interventions/{id}` | One challenge, with `image` `{content_type, data}` (base64) for a CAPTCHA |
-| `POST /v1/interventions/{id}/response` | Body `{"response": "…"}`. 202 answered · 404 not yours / unknown · 409 `already_answered` · 410 `intervention_expired` or `too_many_invalid_answers` · 422 wrong form · 503 no answer store (no master key) |
+| `POST /v1/interventions/{id}/response` | Body `{"response": "…"}`. 202 answered · 404 not yours / unknown · 409 `already_answered`, `lookup_cannot_continue` or `lookup_held_for_repair` (the adapter is being repaired: the answer is not used, the lookup starts again by itself) · 410 `intervention_expired` or `too_many_invalid_answers` · 422 wrong form · 503 no answer store (no master key) |
 
 A waiting job shows as `WAITING_FOR_OTP` / `WAITING_FOR_CAPTCHA` in the tracking-request views.
 The answer is write-only: no endpoint returns it.

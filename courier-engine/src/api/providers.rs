@@ -26,9 +26,29 @@ use crate::{
     state::AppState,
 };
 
-pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let providers = db::providers::list_enabled(&state.pool).await?;
-    Ok(Json(json!({ "items": providers })))
+/// GET /v1/providers: the couriers the caller may use or wait for, by code, a page at a time
+/// (`limit`, and `cursor`: the code of the previous page's last). A courier another
+/// organization is still building (or failed to build) is not shown (bug fixes 4c4).
+pub async fn list(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Query(params): axum::extract::Query<super::dto::ListParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.page_size(super::MAX_LIST_PAGE, super::MAX_LIST_PAGE)?;
+    let rows = db::providers::list_visible(
+        &state.pool,
+        caller.organization_id,
+        caller.is_admin(),
+        params.cursor.as_deref(),
+        limit + 1,
+    )
+    .await?;
+    Ok(Json(super::dto::page(
+        rows,
+        limit,
+        |r| json!(r.code),
+        |r| r,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -153,6 +173,14 @@ pub async fn set_login(
     if code.contains('\0') {
         return Err(ApiError::NotFound("provider"));
     }
+    // A courier the caller does not see (switched off, or another organization's being built)
+    // is as unknown as one that does not exist, and takes no login (bug fixes 4c4). A platform
+    // admin may prepare one.
+    if !caller.is_admin()
+        && !db::providers::is_visible(&state.pool, &code, caller.organization_id).await?
+    {
+        return Err(ApiError::NotFound("provider"));
+    }
     let Some(store) = state.secrets.as_deref() else {
         return Err(ApiError::Unavailable("credential store"));
     };
@@ -200,7 +228,8 @@ pub async fn revoke_login(
         caller.organization_id
     };
     let actor = if caller.is_admin() { "admin" } else { "user" };
-    if credentials::revoke_credential_for(
+    // A courier that does not exist answers 404 `provider` from here.
+    let revoked = credentials::revoke_credential_for(
         &state.pool,
         &code,
         organization,
@@ -209,10 +238,16 @@ pub async fn revoke_login(
             user_id: Some(caller.user_id),
         },
     )
-    .await?
-    {
+    .await?;
+    if revoked {
+        // Its own login is always taken back, the courier switched off or not.
         Ok(StatusCode::NO_CONTENT)
-    } else {
+    } else if caller.is_admin()
+        || db::providers::is_visible(&state.pool, &code, caller.organization_id).await?
+    {
         Err(ApiError::NotFound("login"))
+    } else {
+        // "No login" would tell that the courier exists (bug fixes 4c4).
+        Err(ApiError::NotFound("provider"))
     }
 }

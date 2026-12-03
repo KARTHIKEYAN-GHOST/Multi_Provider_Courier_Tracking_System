@@ -15,11 +15,54 @@ pub struct ProviderView {
     pub status: String,
 }
 
-pub async fn list_enabled(pool: &PgPool) -> Result<Vec<ProviderView>, sqlx::Error> {
-    sqlx::query_as::<_, ProviderView>(
-        "SELECT code, name, tracking_method, status FROM providers WHERE enabled ORDER BY code",
-    )
+// Who sees a courier (bug fixes 4c4): a switched-off one, nobody (it is as unknown as one that
+// never existed); a live one, everybody; one being built or whose build failed, only the
+// organization that added it, and everybody when the platform added it. $1 is the
+// organization (NULL for none). A platform admin sees every courier switched on.
+macro_rules! visible_to {
+    () => {
+        "p.enabled AND (p.status = 'live' OR p.added_by_organization IS NULL
+                        OR p.added_by_organization = $1)"
+    };
+}
+
+/// The couriers `organization` sees (`everything`: a platform admin), by code, after `after`,
+/// at most `limit`.
+pub async fn list_visible(
+    pool: &PgPool,
+    organization: Option<Uuid>,
+    everything: bool,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ProviderView>, sqlx::Error> {
+    sqlx::query_as::<_, ProviderView>(concat!(
+        "SELECT p.code, p.name, p.tracking_method, p.status FROM providers p
+          WHERE (($4 AND p.enabled) OR ",
+        visible_to!(),
+        ") AND ($2::text IS NULL OR p.code > $2) ORDER BY p.code LIMIT $3"
+    ))
+    .bind(organization)
+    .bind(after)
+    .bind(limit)
+    .bind(everything)
     .fetch_all(pool)
+    .await
+}
+
+/// Whether `organization` sees the courier `code` (see `visible_to!`).
+pub async fn is_visible(
+    pool: &PgPool,
+    code: &str,
+    organization: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM providers p WHERE p.code = $2 AND ",
+        visible_to!(),
+        ")"
+    ))
+    .bind(organization)
+    .bind(code)
+    .fetch_one(pool)
     .await
 }
 
@@ -148,6 +191,18 @@ pub struct ProviderState {
     pub build_failure: Option<String>,
     /// Its build stopped because the courier refused the stored login (migration 0024).
     pub waiting_for_login: bool,
+    /// The organization that added it; none when the platform did.
+    pub added_by_organization: Option<Uuid>,
+}
+
+impl ProviderState {
+    /// Whether `organization` may see this courier while it has no adapter (`visible_to!`).
+    pub fn visible_to(&self, organization: Option<Uuid>) -> bool {
+        self.enabled
+            && (self.status == "live"
+                || self.added_by_organization.is_none()
+                || self.added_by_organization == organization)
+    }
 }
 
 pub async fn state_by_code(
@@ -155,7 +210,8 @@ pub async fn state_by_code(
     code: &str,
 ) -> Result<Option<ProviderState>, sqlx::Error> {
     sqlx::query_as::<_, ProviderState>(
-        "SELECT id, status, enabled, build_failure, waiting_for_login FROM providers WHERE code = $1",
+        "SELECT id, status, enabled, build_failure, waiting_for_login, added_by_organization
+           FROM providers WHERE code = $1",
     )
     .bind(code)
     .fetch_optional(conn)

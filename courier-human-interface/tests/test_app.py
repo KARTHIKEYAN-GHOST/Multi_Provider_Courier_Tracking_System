@@ -52,6 +52,7 @@ class FakeEngine:
         self.revoked = False
         self.demoted = False
         self.requests: list[httpx.Request] = []
+        self.page_size = 200
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -66,7 +67,12 @@ class FakeEngine:
         path = request.url.path
         if path == "/v1/interventions":
             listed = [{k: v for k, v in item.items() if k != "image"} for item in mine.values()]
-            return httpx.Response(200, json={"items": listed})
+            ids = [item["id"] for item in listed]
+            cursor = request.url.params.get("cursor")
+            start = ids.index(cursor) + 1 if cursor in ids else 0
+            page = listed[start : start + self.page_size]
+            more = start + self.page_size < len(listed)
+            return httpx.Response(200, json={"items": page, "next_cursor": page[-1]["id"] if more else None})
         intervention_id = path.split("/")[3]
         if intervention_id not in mine:
             return httpx.Response(404, json={"error": {"code": "not_found"}})
@@ -337,3 +343,14 @@ def test_sign_ins_expire_and_are_bounded() -> None:
     assert store.get(None) is None
     store.remove(first)
     assert store.get(first) is None
+
+
+def test_every_page_of_open_challenges_is_shown(site: TestClient, engine: FakeEngine) -> None:
+    # Bug fixes 4c4: the Engine answers a page at a time; only the first page was shown.
+    engine.page_size = 1
+    sign_in(site)
+    page = site.get("/interventions").text
+    assert OTP_ID in page
+    assert CAPTCHA_ID in page
+    listed = [r for r in engine.requests if r.url.path == "/v1/interventions"]
+    assert [r.url.params.get("cursor") for r in listed][-2:] == [None, OTP_ID]

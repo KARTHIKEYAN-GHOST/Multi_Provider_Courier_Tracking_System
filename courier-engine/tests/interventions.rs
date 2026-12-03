@@ -905,6 +905,46 @@ async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resum
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn open_challenges_come_a_page_at_a_time(pool: PgPool) {
+    // Bug fixes 4c4 (L2): every open challenge came in one answer.
+    let (_, key) = user(&pool, "owner@example.com").await;
+    let (_, admin_key) = admin(&pool, "admin@example.com").await;
+    for i in 1..=3 {
+        let reply = track(&app(&pool), &key, &format!("DUMMY-OK-{i}")).await;
+        let job_id = Uuid::parse_str(reply.body["latest_job"]["id"].as_str().unwrap()).unwrap();
+        let execution = Uuid::now_v7();
+        assert_eq!(
+            handle(&pool, &started(job_id, execution)).await,
+            Handled::Processed
+        );
+        assert_eq!(
+            handle(&pool, &challenge(job_id, execution, json!({}))).await,
+            Handled::Processed
+        );
+    }
+    let all = get(&app(&pool), "/v1/interventions", &admin_key).await;
+    let all: Vec<Value> = all.body["items"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 3);
+    let first = get(&app(&pool), "/v1/interventions?limit=2", &admin_key).await;
+    assert_eq!(first.body["items"].as_array().unwrap()[..], all[..2]);
+    let cursor = first.body["next_cursor"].as_str().unwrap();
+    let second = get(
+        &app(&pool),
+        &format!("/v1/interventions?limit=2&cursor={cursor}"),
+        &admin_key,
+    )
+    .await;
+    assert_eq!(second.body["items"].as_array().unwrap()[..], all[2..]);
+    assert_eq!(second.body["next_cursor"], Value::Null);
+    assert_eq!(
+        get(&app(&pool), "/v1/interventions?limit=0", &admin_key)
+            .await
+            .status,
+        422
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn the_resume_after_an_answer_waits_for_the_couriers_next_free_slot(pool: PgPool) {
     // Bug fixes 4c3: the resume asks the courier like any lookup; it was sent at once, past
     // the courier's rate limit.

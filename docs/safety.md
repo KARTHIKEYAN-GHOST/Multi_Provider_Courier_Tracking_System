@@ -1594,3 +1594,53 @@ repair holds the lookup, which runs again after the repair although it was on it
 and its only challenge; the resume waits for the courier's slot), `src/config.rs` (which
 tokens are a problem), `courier-human-interface/tests/test_app.py` (the new refusal is
 explained). Twenty-four mutations, all caught.
+
+## Bug fixes 4c4: the API
+
+Found by the audit after 4b2; each test below fails on the code before the fix.
+
+1. **The same courier added twice at once (L1)** answered 500 to the second (the unique code,
+   after both passed the check); now 409 `provider_exists`.
+2. **A courier added, and still 500 (L7).** Asking for its build right after could fail; the
+   courier was added, but the caller got 500 and on trying again 409. The failure is logged and
+   the answer is 202; the background loop asks for the build shortly.
+3. **Lists without a limit (L2).** `/v1/tracking-requests/{id}/events` and `/jobs`,
+   `/v1/providers` and `/v1/interventions` returned everything (a shipment polled for months
+   has thousands of jobs). Each now gives up to 200 (`limit` 1-200) with `next_cursor`, like
+   the tracking requests. The default is the maximum, so clients that read `items` see what
+   they saw before unless there are more than 200.
+4. **Who sees a courier (L6, L8).** A switched-off courier is unknown to users everywhere: it
+   is not listed, a tracking request gets 404 (as before), and now also storing or taking back
+   a login answers 404 `provider` (it stored a login, which told that it existed). A login an
+   organization stored before is still taken back (204). A platform admin may still store one.
+   A courier being built, or whose build failed, is shown and accepts requests only for the
+   organization that added it (or every organization when the platform added it); once live,
+   everybody's. This holds also while its adapter is registered and the courier is not yet
+   marked live. A platform admin sees and uses every courier switched on. (The code of such
+   a courier is still taken: adding it again is 409.) The human interface follows the pages
+   of open challenges.
+5. **A user moved to another organization (L9)** kept following the old one's own shipments
+   (looked up with its login). `admin set-role` now cancels their requests for shipments of
+   any organization but the new one; shared shipments stay.
+6. **Names that resolve to an address written in them (L10)**, such as `127.0.0.1.nip.io` or
+   `app-10-0-0-1.sslip.io`, and services that answer with this machine for any name
+   (`localtest.me`, `lvh.me`, ...), are refused as courier hosts. The adapters and the AI's
+   fetches already check every address they connect to; this refuses them when the courier
+   is added, with a clear answer.
+7. **The retry jitter (L16)** was applied after the courier's maximum delay, so a retry could
+   wait 20 % longer; it is applied inside it now, and retries at the cap are spread over
+   80-100 % of it instead of all waiting exactly the maximum.
+8. **An outdated message (L17).** `provider_unavailable` said "not authorized for scraping"
+   (Phase 13 removed that permission); it now says the courier is switched off or needs a login.
+
+Tested: `tests/bug_fixes_4c4.rs` (two additions at once; a build that cannot be asked for;
+visibility to the adding organization, another one and a platform admin, building, failed,
+live and switched off, for the list, requests and logins; pages of events, including one
+dated years ahead, jobs and couriers, and wrong limits and cursors; a user moved within and
+out of an organization; thirty retries within the maximum), `tests/interventions.rs` (pages
+of open challenges), `courier-human-interface/tests/test_app.py` (every page shown),
+`tests/onboarding.rs` (another organization's login for a courier being
+built is refused by the API, and still not used by the build when stored), `onboarding.rs`
+unit tests (hosts naming an address, and ordinary hosts that must pass). Twenty-three
+mutations caught; one (a redundant error branch) showed code that changed nothing and was
+removed.

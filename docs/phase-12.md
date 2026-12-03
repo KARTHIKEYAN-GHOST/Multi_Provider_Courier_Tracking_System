@@ -102,7 +102,9 @@ this machine or in a private network, so nobody can point the AI at the deployme
 | `sample` | no | an example answer (JSON or HTML), if you have one |
 
 An organization may add five couriers per day (admins: no limit). The answer never contains
-the login; `GET /v1/providers` lists every courier with its `status`.
+the login; `GET /v1/providers` lists the couriers with their `status`: the live ones, and those
+being built (or whose build failed) that the caller's organization or the platform added.
+Another organization's courier is shown, and usable, once it is live.
 
 ### A login later, or a new password
 

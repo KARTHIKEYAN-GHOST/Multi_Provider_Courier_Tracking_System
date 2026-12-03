@@ -81,6 +81,10 @@ pub fn router(state: AppState) -> Router {
 ///
 /// A caller may supply its own `X-Correlation-Id` (must be a UUID); otherwise one is generated.
 /// Request headers and bodies are never logged, so API keys cannot leak into logs.
+/// The largest page of the lists other than the tracking requests' own (bug fixes 4c4: they
+/// had no limit); also their default.
+pub(crate) const MAX_LIST_PAGE: i64 = 200;
+
 pub(crate) async fn request_context(
     State(state): State<AppState>,
     mut request: Request,

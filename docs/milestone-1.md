@@ -264,12 +264,12 @@ All `/v1` routes require `Authorization: Bearer <api-key>`. Every response carri
 |---|---|
 | `GET /healthz` | Process alive |
 | `GET /readyz` | Postgres and RabbitMQ reachable; also `parked_events`, the events the Engine refused and parked in `engine.events.dlq` (counted every minute, a warning is logged when it grows; see [safety.md](safety.md), S3 follow-up) |
-| `GET /v1/providers` | Enabled providers |
+| `GET /v1/providers` | Enabled providers the caller may see (see phase-12.md), by code, a page at a time (`limit`, up to 200, and `cursor`) |
 | `POST /v1/tracking-requests` | Body `{provider_code, tracking_number, reference?}`; transaction per 1.6. 201 for a new subscription, 200 if the caller already has one. 404 unknown provider, 422 invalid input |
 | `GET /v1/tracking-requests` | Caller's requests, cursor-paginated |
 | `GET /v1/tracking-requests/{id}` | Request + shipment status + latest job summary |
-| `GET /v1/tracking-requests/{id}/events` | Event history: raw status, normalized status, time, location |
-| `GET /v1/tracking-requests/{id}/jobs` | Jobs with status, attempt, error class, execution count |
+| `GET /v1/tracking-requests/{id}/events` | Event history, oldest first: raw status, normalized status, time, location; up to 200 per page (`limit`, `cursor` = `next_cursor`) |
+| `GET /v1/tracking-requests/{id}/jobs` | Jobs, newest first, with status, attempt, error class, execution count; paged like the events |
 | `POST /v1/tracking-requests/{id}/refresh` | Explicit lookup. 202 `result: job_created`; 200 `result: job_already_active` (that job is returned); 409 `shipment_archived`; 409 `provider_unavailable`. Body also carries `shipment_status` and `shipment_terminal`. Allowed for DELIVERED / RETURNED shipments |
 | `DELETE /v1/tracking-requests/{id}` | Cancels the caller's subscription only; 204 |
 

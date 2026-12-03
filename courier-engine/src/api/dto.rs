@@ -24,6 +24,56 @@ pub struct ListParams {
     pub cursor: Option<String>,
 }
 
+impl ListParams {
+    /// The page size asked for: `default` when not given, otherwise 1 to `max`.
+    pub fn page_size(&self, default: i64, max: i64) -> Result<i64, crate::error::ApiError> {
+        match self.limit.as_deref() {
+            None => Ok(default),
+            Some(raw) => raw
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| {
+                    crate::error::ApiError::validation(
+                        "limit",
+                        format!("must be a number between 1 and {max}"),
+                    )
+                }),
+        }
+    }
+
+    /// The cursor of a list whose cursors are ids.
+    pub fn id_cursor(&self) -> Result<Option<Uuid>, crate::error::ApiError> {
+        self.cursor
+            .as_deref()
+            .map(|raw| {
+                Uuid::parse_str(raw).map_err(|_| {
+                    crate::error::ApiError::validation("cursor", "is not a valid cursor")
+                })
+            })
+            .transpose()
+    }
+}
+
+/// One page: the items, and the cursor of the next page when there is one. `rows` holds one
+/// row more than `limit` when another page exists.
+pub fn page<R, V: Serialize>(
+    mut rows: Vec<R>,
+    limit: i64,
+    cursor: impl Fn(&R) -> serde_json::Value,
+    view: impl Fn(R) -> V,
+) -> serde_json::Value {
+    let has_more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next_cursor = if has_more {
+        rows.last().map(&cursor)
+    } else {
+        None
+    };
+    let items: Vec<V> = rows.into_iter().map(view).collect();
+    serde_json::json!({ "items": items, "next_cursor": next_cursor })
+}
+
 #[derive(Debug, Serialize)]
 pub struct JobView {
     pub id: Uuid,
