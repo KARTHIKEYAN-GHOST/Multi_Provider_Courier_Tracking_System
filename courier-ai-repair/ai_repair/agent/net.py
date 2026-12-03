@@ -30,7 +30,9 @@ from urllib.parse import urlsplit
 import httpcore
 import httpx
 
-_ORIGIN = re.compile(r"https?://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?")
+#: As the worker's fence reads an address (courier_adapter_sdk.fence._ORIGIN): a user part is
+#: skipped (bug fixes 4b).
+_ORIGIN = re.compile(r"https?://(?:[^/?#@\s\"'<>]*@)?([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?")
 #: Page parts a site may load from other public hosts (libraries, fonts, pictures).
 STATIC_KINDS = frozenset({"script", "stylesheet", "image", "font", "media"})
 

@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+
 import pytest
 
-from ai_repair.guard import ADAPTERS, TESTS, ProposedFile, Rejected, check_proposal, hosts_in, kind_of
+from ai_repair.guard import (
+    _PRIVATE_OF_OTHERS,
+    ADAPTERS,
+    FENCE_ORIGIN,
+    TESTS,
+    ProposedFile,
+    Rejected,
+    check_proposal,
+    hosts_in,
+    kind_of,
+)
+
+from .conftest import ROOT, VENV
 
 KEY = "acme"
 HOSTS = {"api.acme.example"}
@@ -199,7 +214,8 @@ def test_a_new_adapter_must_bring_every_file_it_needs() -> None:
 
 def test_hosts_are_read_from_addresses() -> None:
     text = "see https://API.Acme.example:8443/a?b and http://user:pw@other.example/x, not example.org"
-    assert hosts_in(text) == {"api.acme.example", "other.example"}
+    # The user part counts too: an older fence read it as the host (bug fixes 4b).
+    assert hosts_in(text) == {"api.acme.example", "other.example", "user"}
 
 
 def test_a_file_keeps_what_its_current_version_already_imports_and_names() -> None:
@@ -375,3 +391,398 @@ def test_a_test_may_bring_its_own_mock_transport() -> None:
     """Tests run in the sandbox without network; their transports are stand-ins."""
     test = GOOD_TEST + "\nT = httpx.MockTransport(lambda request: httpx.Response(200))\n"
     check(test=test)
+
+
+# ------------------------------------------- bug fixes 4b: the interpreter's back doors
+
+PARSER = f"{ADAPTERS}/{KEY}/parser.py"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # A generator's frame holds the builtins, and with them __import__.
+        'def g():\n    yield 1\nsp = g().gi_frame.f_builtins["__import__"]("subprocess")\n',
+        "async def c():\n    pass\nframe = c().cr_frame\n",
+        "async def a():\n    yield 1\nframe = a().ag_frame\n",
+        "def f():\n    pass\ncode = f.co_code\n",
+        "try:\n    1 / 0\nexcept ZeroDivisionError as error:\n    frame = error.with_traceback(None)\n"
+        "    tb = frame.tb_frame\n",
+        "def g():\n    yield 1\nglobals_ = g().gi_frame.f_back.f_globals\n",
+        # The same attributes read by a class pattern, without a dot.
+        "def g():\n    yield 1\nmatch g():\n    case object(gi_frame=frame):\n        pass\n",
+        "match 1:\n    case int(__class__=kind):\n        pass\n",
+        # Python's machinery, by name.
+        "make = __build_class__\n",
+        "x = __debug__\n",
+        'help("subprocess")\n',
+    ],
+)
+def test_no_way_into_the_interpreter(code: str) -> None:
+    with pytest.raises(Rejected, match="may not be"):
+        check(**{PARSER: code})
+    with pytest.raises(Rejected, match="may not be"):
+        check(test=GOOD_TEST + "\n" + code)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Neighbours that must still pass: names and attributes that only look alike.
+        "f_status = 1\ngi_count = 2\n",
+        "def parse(event: dict[str, str]) -> str:\n    return event.get('coordinates', '')\n",
+        "def first(rows: list[str]) -> str:\n    return rows[0].strip()\n",
+        "def kind(value: object) -> str:\n    match value:\n        case dict():\n            return 'dict'\n"
+        "        case str(x):\n            return x\n    return ''\n",
+        '__all__ = ["parse"]\n',
+        "NAME = __name__\n",
+    ],
+)
+def test_ordinary_code_that_only_looks_alike_passes(code: str) -> None:
+    check(**{PARSER: code})
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["asyncio.create_subprocess_exec('sh')", "asyncio.open_connection('10.0.0.1', 5432)",
+     "asyncio.get_event_loop().run_in_executor(None, print)", "threading.settrace(print)",
+     "asyncio.to_thread(print)"],
+)  # fmt: skip
+def test_a_module_an_existing_test_imports_does_not_bring_its_programs_and_sockets(call: str) -> None:
+    # The existing test file imports asyncio and threading (the demo site's tests do), so a
+    # new test file may too; what starts programs, connects or traces frames is still banned.
+    before = {**BEFORE, TEST: "import asyncio\nimport threading\n" + BEFORE[TEST]}
+    repairs = f"{TESTS}/test_{KEY}_repairs.py"
+    files = [
+        ProposedFile(ADAPTER, GOOD_ADAPTER),
+        ProposedFile(repairs, f"import asyncio\nimport threading\n\n\ndef test_it() -> None:\n    {call}\n"),
+    ]
+    with pytest.raises(Rejected, match="may not be used"):
+        check_proposal(files, KEY, HOSTS, before=before, fixtures=[])
+
+
+@pytest.mark.parametrize("module", ["subprocess", "socket", "sys", "inspect", "types", "pickle", "shutil"])
+def test_a_dangerous_module_of_an_existing_test_is_not_inherited(module: str) -> None:
+    before = {**BEFORE, TEST: f"import {module}\n" + BEFORE[TEST]}
+    repairs = f"{TESTS}/test_{KEY}_repairs.py"
+    files = [
+        ProposedFile(ADAPTER, GOOD_ADAPTER),
+        ProposedFile(repairs, f"import {module}\n\n\ndef test_it() -> None:\n    pass\n"),
+    ]
+    with pytest.raises(Rejected, match="may not be"):
+        check_proposal(files, KEY, HOSTS, before=before, fixtures=[])
+
+
+def test_naming_the_fixture_in_a_comment_does_not_count() -> None:
+    commented = GOOD_TEST.replace(
+        'PAGE = (Path(__file__).parent / "fixtures" / "acme" / "unreadable_1.json").read_text()',
+        "# unreadable_1.json is the page that broke the adapter",
+    )
+    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
+        check(test=commented)
+
+
+# ------------------------------------------- bug fixes 4b: private attributes
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # typing hands back a ForwardRef, whose _evaluate runs text as code.
+        "import typing\n\n\ndef boom() -> object:\n"
+        "    ref = typing.get_args(typing.List[\"__import__('os').getcwd()\"])[0]\n"
+        "    return ref._evaluate(None, None, recursive_guard=frozenset())\n",
+        # The worker's fence, reached through the client.
+        "def open_up(ctx: object) -> None:\n    ctx.http()._transport._fence.trusted.add('evil.example')\n",
+        "def creds(ctx: object) -> object:\n    return ctx._resolver\n",
+        # self rebound to another object.
+        "class A:\n    def m(self, ctx: object) -> object:\n        self = ctx\n        return self._resolver\n",  # noqa: E501
+        "class A:\n    def m(self, ctx: object) -> object:\n        for self in [ctx]:\n            pass\n        return 1\n",  # noqa: E501
+        "class A:\n    def m(self, ctx: object) -> object:\n        return [self._x for self in [ctx]]\n",
+        "class A:\n    def m(self, ctx: object) -> object:\n        return (self := ctx)\n",
+        "peek = lambda self: self._fence\n",
+        "def peek(self: object) -> object:\n    return self._fence\n",
+        "class A:\n    @staticmethod\n    def peek(self: object) -> object:\n        return self._fence\n",
+        # A static method's "self" is any object, even under a name the file gives itself.
+        "class A:\n    def __init__(self) -> None:\n        self._x = 1\n\n"
+        "    @staticmethod\n    def peek(self: object) -> object:\n        return self._x\n",
+        # A method called with another object as self, under a name the file defines itself:
+        # the names of the SDK's and httpx's objects are never allowed.
+        "class Helper:\n    def __init__(self) -> None:\n        self._fence = None\n\n"
+        "    def peek(self) -> object:\n        return self._fence\n",
+        "class Helper:\n    _resolver = None\n\n    def peek(self) -> object:\n        return self._resolver\n",  # noqa: E501
+        # A private name the file never gives itself.
+        "class A:\n    def m(self) -> object:\n        return self._mounts\n",
+        "class A:\n    def m(self) -> object:\n        return self._unknown\n",
+        # In a pattern.
+        "def f(ctx: object) -> None:\n    match ctx:\n        case object(_resolver=r):\n            pass\n",
+        # Format strings read attributes.
+        "def leak(ctx: object) -> str:\n    return '{0._resolver}'.format(ctx)\n",
+        "def leak(ctx: object) -> str:\n    return '{c._resolver}'.format_map({'c': ctx})\n",
+        # Python 3.14's public ForwardRef.evaluate.
+        "import typing\n\n\ndef boom() -> object:\n    return typing.get_args(typing.List['x'])[0].evaluate()\n",  # noqa: E501
+    ],
+)
+def test_no_private_attribute_of_anything_but_self(code: str) -> None:
+    with pytest.raises(Rejected, match=r"may not be|names a method"):
+        check(**{PARSER: code})
+
+
+def test_self_and_its_own_private_names_still_work() -> None:
+    code = (
+        "class Session:\n"
+        "    def __init__(self, transport: object = None) -> None:\n"
+        "        self._transport = transport\n"
+        "        self._tries = 0\n\n"
+        "    async def _sign_in(self) -> None:\n"
+        "        self._tries += 1\n\n"
+        "    async def go(self) -> object:\n"
+        "        await self._sign_in()\n"
+        "        rows = [self._tries for _ in range(2)]\n"
+        "        return self._transport, rows, f'{self._tries}'\n"
+    )
+    check(**{PARSER: code})
+    # A test may close its context.
+    check(test=GOOD_TEST + "\n\nasync def test_four(ctx: object) -> None:\n    await ctx._close(1.0)\n")
+
+
+def test_the_private_names_of_others_cover_the_sdk_and_httpx() -> None:
+    # Run in the adapters' environment: what the worker really has (bug fixes 4b).
+    script = """
+import re, pathlib, httpx, httpcore, typing
+names = set()
+for p in pathlib.Path('courier_adapter_sdk').rglob('*.py'):
+    names |= set(re.findall(r"\\b(_[a-z][a-z0-9_]*)\\b", p.read_text()))
+objs = [httpx.AsyncClient(), httpx.Client(), httpx.Response(200, request=httpx.Request('GET', 'http://x')),
+        httpx.Request('GET', 'http://x'), httpx.AsyncHTTPTransport(), httpx.URL('http://x'),
+        httpx.Headers(), httpx.Cookies(), httpcore.AsyncConnectionPool(), typing.ForwardRef('x')]
+for o in objs:
+    every = set(dir(o)) | set(getattr(o, '__dict__', {}))
+    names |= {n for n in every if n.startswith('_') and not n.startswith('__')}
+print(' '.join(sorted(names)))
+"""
+    done = subprocess.run(
+        [str(VENV / "bin" / "python"), "-I", "-c", script],
+        cwd=ROOT / "courier-adapters", capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    missing = set(done.stdout.split()) - _PRIVATE_OF_OTHERS - {"_transport"}
+    assert not missing, f"add to guard._PRIVATE_OF_OTHERS: {sorted(missing)}"
+
+
+# ------------------------------------------- bug fixes 4b: modules held by objects, patterns
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # bs4 holds soupsieve, which holds re, which holds enum, which holds builtins.
+        "from bs4 import BeautifulSoup\n\n\ndef run(page: str) -> str:\n"
+        "    soup = BeautifulSoup(page, 'html.parser')\n"
+        "    return str(soup.css.api.cm.re.enum.bltns.eval('1'))\n",
+        "def run(x: object) -> object:\n    return x.builtins\n",
+        "def run(x: object) -> object:\n    return x.sys.modules\n",
+        "def run(x: object) -> object:\n    return x.typing.get_type_hints\n",
+        "def run(x: object) -> object:\n    return x.eval('1')\n",
+        "def run(x: object) -> object:\n    return x.getattr(x, 'y')\n",
+        "def run(x: object) -> object:\n    return x.http.client.HTTPConnection('evil.example')\n",
+        # A class pattern reads attributes by position (JobContext's _resolver is field 8).
+        "from courier_adapter_sdk import JobContext\n\n\ndef run(ctx: JobContext) -> object:\n"
+        "    match ctx:\n        case JobContext(_, _, _, _, _, _, _, resolver):\n            return resolver\n"  # noqa: E501
+        "    return None\n",
+    ],
+)
+def test_no_module_or_field_reached_through_an_object(code: str) -> None:
+    with pytest.raises(Rejected, match=r"may not be|class pattern"):
+        check(**{PARSER: code})
+
+
+def test_an_address_in_a_comment_counts_like_any_other() -> None:
+    # The worker's fence takes its hosts from the whole file, comments included.
+    with pytest.raises(Rejected, match=r"evil\.attacker\.net"):
+        check(**{PARSER: "# see http://evil.attacker.net/ for the format\nX = 1\n"})
+    check(**{PARSER: "# the courier answers at https://api.acme.example/track\nX = 1\n"})
+
+
+def test_ordinary_methods_named_like_modules_still_pass() -> None:
+    code = (
+        "import datetime\nimport re\n\n\n"
+        "def run(response: object, soup: object, loop: object, row: dict[str, str]) -> object:\n"
+        "    when = datetime.datetime.now(datetime.timezone.utc)\n"
+        "    pattern = re.compile('x')\n"
+        "    match row:\n        case {'a': str(text)}:\n            pass\n"
+        "    return when, pattern, response.json(), soup.select('td'), soup.string, loop.time(), row.copy()\n"
+    )
+    check(**{PARSER: code})
+
+
+# ------------------------------------------- bug fixes 4b: a module under another name
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Under another name, httpx's own client got past the fence (verified by the review).
+        "import httpx\n\n\nasync def go(url: str) -> int:\n    h = httpx\n"
+        "    async with h.AsyncClient() as c:\n        return (await c.get(url)).status_code\n",
+        "import httpx\n\n\ndef go() -> object:\n    return (h := httpx)\n",
+        "import httpx\n\n\ndef go() -> object:\n    return [httpx][0]\n",
+        "import httpx\n\n\ndef go(h: object = httpx) -> object:\n    return h\n",
+        "import typing\n\n\ndef go(x: object) -> object:\n    t = typing\n    return t\n",
+        "from courier_adapter_sdk import http\n\n\ndef go() -> object:\n    m = http\n    return m\n",
+        # A module another file of the adapter imported, as an attribute of that file.
+        "from . import adapter\n\n\ndef go() -> object:\n    return adapter.http.fence\n",
+        "from . import adapter\n\n\ndef go() -> object:\n    return adapter.httpx\n",
+        "from .adapter import http\n",
+        "from .adapter import httpx\n",
+        "def go(x: object) -> object:\n    return x.new_client()\n",
+    ],
+)
+def test_a_module_is_used_under_its_own_name_only(code: str) -> None:
+    with pytest.raises(Rejected, match=r"may only be used as|may not be|may not be taken"):
+        check(**{PARSER: code})
+
+
+def test_a_module_in_an_annotation_and_its_attributes_still_pass() -> None:
+    code = (
+        "import httpx\nfrom courier_adapter_sdk import http\n\n\n"
+        "def go(response: httpx.Response) -> int:\n"
+        "    http.check_status(response)\n"
+        "    return httpx.codes.OK\n"
+    )
+    check(**{PARSER: code})
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import dataclasses\n\n\ndef go(ctx: object) -> object:\n    return dataclasses.asdict(ctx)\n",
+        "from dataclasses import astuple\n\n\ndef go(ctx: object) -> object:\n    return astuple(ctx)\n",
+        "from dataclasses import asdict as plain\n\n\ndef go(ctx: object) -> object:\n    return plain(ctx)\n",  # noqa: E501
+    ],
+)
+def test_no_copy_of_every_field(code: str) -> None:
+    # The context's _resolver is a field; asdict would hand it over in a dict (bug fixes 4b).
+    with pytest.raises(Rejected, match="reads private fields"):
+        check(**{PARSER: code})
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Without `from __future__ import annotations` Python runs annotations (bug fixes 4b).
+        "import httpx\n_LEAK: dict[str, object] = {}\n\n\n"
+        "def grab(c: _LEAK.setdefault('client', httpx.AsyncClient())) -> None: ...\n",
+        "import httpx\nx: httpx.AsyncClient().get('https://api.acme.example/')\n",
+        "import httpx\n\n\ndef go() -> httpx.AsyncClient():\n    return None\n",
+        "import httpx\nx: (c := httpx.AsyncClient)\n",
+        "import httpx\nx: (lambda: httpx.AsyncClient)\n",
+        "import httpx\nx: 1 + httpx.AsyncClient\n",
+    ],
+)
+def test_an_annotation_names_types_only(code: str) -> None:
+    with pytest.raises(Rejected, match="annotation names types only"):
+        check(**{PARSER: code})
+
+
+def test_ordinary_annotations_still_pass() -> None:
+    code = (
+        "import httpx\nfrom typing import Literal\n\n\n"
+        "def go(c: httpx.AsyncClient | None, kinds: tuple[str, ...], mode: Literal['a', 'b'],\n"
+        "       rows: 'list[dict[str, int]]', f: dict[str, list[int]] | None = None) -> httpx.Response | None:\n"  # noqa: E501
+        "    return None\n"
+        "x: httpx.Response | None = None\n"
+    )
+    check(**{PARSER: code})
+
+
+def test_a_module_of_the_contracts_package_is_not_reached() -> None:
+    with pytest.raises(Rejected, match="is a module"):
+        check(**{PARSER: "from courier_adapter_sdk import contracts\n\nT = contracts.envelope.time\n"})
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://attacker.example@api.acme.example/track", "http://169.254.169.254@api.acme.example/track",
+     "https://user:pw@evil.example/x"],
+)  # fmt: skip
+def test_a_user_part_does_not_hide_a_host(url: str) -> None:
+    # The guard and an older fence read different hosts from such an address (bug fixes 4b).
+    with pytest.raises(Rejected, match="not an approved host"):
+        check(**{PARSER: f'URL = "{url}"\n'})
+
+
+def test_the_guard_reads_hosts_as_the_fence_does() -> None:
+    fence = (ROOT / "courier-adapters" / "courier_adapter_sdk" / "fence.py").read_text()
+    copied = re.search(r'^_ORIGIN = re\.compile\((r".*")\)$', fence, re.MULTILINE)
+    assert copied is not None
+    assert copied.group(1) == f'r"{FENCE_ORIGIN.pattern}"', "copy fence._ORIGIN into guard.FENCE_ORIGIN"
+    from ai_repair.agent import net
+
+    assert net._ORIGIN.pattern == FENCE_ORIGIN.pattern, "the agent's net reads addresses as the fence does"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://api.acme.example?x@evil.example/track", "http://api.acme.example#x@evil.example/track",
+     "http://api.acme.example/x@evil.example/track"],
+)  # fmt: skip
+def test_what_follows_the_first_part_of_an_address_is_no_host_to_either(url: str) -> None:
+    # httpx connects to api.acme.example; the fence must not read evil.example either (bug fixes 4b).
+    check(**{PARSER: f'URL = "{url}"\n'})
+    assert "evil.example" not in {h for h, _ in FENCE_ORIGIN.findall(url)}
+
+
+# ------------------------------------------- bug fixes 4b: a local address is host AND port
+
+
+def local_adapter(url: str) -> str:
+    return GOOD_ADAPTER.replace('URL = "https://api.acme.example/track"', f'URL = "{url}"')
+
+
+def test_a_repair_may_not_open_another_port_on_a_local_address() -> None:
+    # The fence lets a local address through on the port written with it only: adding a port
+    # to the file would open it (verified by the review: 127.0.0.1:16379 was reached).
+    before = {**BEFORE, ADAPTER: local_adapter("http://127.0.0.1:8090/track").replace("0.1.1", "0.1.0")}
+    hosts = {"127.0.0.1", "172.18.0.2"}
+    same = [
+        ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track")),
+        ProposedFile(TEST, GOOD_TEST),
+    ]
+    check_proposal(same, KEY, hosts, before=before, fixtures=["unreadable_1.json"])
+    for url in ("http://127.0.0.1:16379/admin", "http://127.0.0.1/admin", "http://172.18.0.2:8090/x"):
+        other = [ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track") + f'PROBE = "{url}"\n')]
+        with pytest.raises(Rejected, match="is inside; only the ports already named"):
+            check_proposal(
+                [*other, ProposedFile(TEST, GOOD_TEST)],
+                KEY,
+                hosts,
+                before=before,
+                fixtures=["unreadable_1.json"],
+            )
+    # In another file of the adapter too.
+    parser = [
+        ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track")),
+        ProposedFile(PARSER, 'PROBE = "http://127.0.0.1:6379/"\n'),
+        ProposedFile(TEST, GOOD_TEST),
+    ]
+    with pytest.raises(Rejected, match="is inside"):
+        check_proposal(parser, KEY, hosts, before=before, fixtures=["unreadable_1.json"])
+
+
+def test_a_new_courier_at_a_local_address_may_name_its_own_port() -> None:
+    files = [
+        ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track")),
+        ProposedFile(TEST, GOOD_TEST),
+    ]
+    origins: set[tuple[str, int | None]] = {("127.0.0.1", 8090)}
+    check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE, fixtures=["unreadable_1.json"], origins=origins)
+    with pytest.raises(Rejected, match="is inside"):
+        check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE, fixtures=["unreadable_1.json"])
+
+
+def test_a_public_host_keeps_working_without_a_port() -> None:
+    check()  # https://api.acme.example: not inside, the host is what counts
+
+
+def test_an_ipv6_address_is_read_whole() -> None:
+    assert hosts_in("http://[::1]:8090/x and https://[2001:db8::1]/") == {"::1", "2001:db8::1"}

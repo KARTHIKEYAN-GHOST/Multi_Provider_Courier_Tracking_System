@@ -14,7 +14,10 @@ without cookies or login values: session cookies are kept on this side. So the a
 code never holds a secret, and the trial cannot reach anything the agent could not.
 
 A courier that is slow, down or rate-limiting makes a trial inconclusive, not failed: that is
-not the adapter's fault, and the work is published with a note. A crash, an unreadable answer,
+not the adapter's fault, and the work is published with a note. Only if the courier really
+answered so: the requests pass through here, and an adapter that says "blocked" or "rate
+limited" while every answer it got was an ordinary one fails the trial (bug fixes 4b).
+A crash, an unreadable answer,
 "not found" for a shipment that was found before, or an address outside the approved ones
 fail it: the agent is told why and must fix its work first.
 """
@@ -24,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -45,6 +49,12 @@ INCONCLUSIVE = frozenset(
 _HELD_BACK = frozenset(
     {"set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection"}
 )
+#: An answer that took longer than this makes a lookup's timeout believable.
+_SLOW_S = 10.0
+#: Answers that make "the courier could not be asked" believable.
+#: A redirect too: the SDK's check_status calls one "blocked" (a login or block page).
+_TROUBLED_STATUS = frozenset({403, 408, 425, 429}) | frozenset(range(300, 400)) | frozenset(range(500, 600))
+_UNREACHABLE = "the courier could not be reached"
 #: Request headers the sandbox may not set (cookies are kept on this side).
 _NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
 _TEXT = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
@@ -103,6 +113,8 @@ class Trial:
             return report
         net = self._new_net()
         refused: list[str] = []
+        #: Numbers (1, 2 …) whose requests went wrong, as seen here (not as the adapter says).
+        troubled: set[int] = set()
         # Every connection goes to the address the net checked when connecting (DNS rebinding).
         transport = self._transport or checked_transport(net)
         with httpx.Client(
@@ -110,7 +122,17 @@ class Trial:
         ) as client:
 
             def answer(request: dict[str, Any]) -> dict[str, Any]:
-                return self._forward(client, net, request, refused)
+                began = time.monotonic()
+                answered = self._forward(client, net, request, refused)
+                status = answered.get("status")
+                # Refused here (an address not approved, the allowance spent) is no trouble of
+                # the courier's: only its own answers, a failed connection or slowness count.
+                unreachable = str(answered.get("refused", "")).startswith(_UNREACHABLE)
+                slow = time.monotonic() - began > _SLOW_S  # several slow answers time a lookup out
+                if unreachable or (status is not None and int(status) in _TROUBLED_STATUS) or slow:
+                    case = request.get("case")
+                    troubled.add(case if isinstance(case, int) else 0)
+                return answered
 
             config = json.dumps({"numbers": [case.number for case in cases], "fields": fields})
             run, outcomes = self._sandbox.converse(
@@ -142,6 +164,12 @@ class Trial:
             seen_data |= outcome.get("outcome") in ("events", "person")
             report.lines.append(f"trial number {i}: {line}")
             report.inconclusive |= inconclusive
+            if inconclusive and i not in troubled:
+                problem = (
+                    f"the adapter reported {outcome.get('class')}, but every answer the courier gave "
+                    "for this number was an ordinary one (no redirect, 403, 429, 5xx, timeout or "
+                    "failed connection): read the answer instead of reporting the courier as unavailable"
+                )
             if problem:
                 report.problems.append(shown(f"trial number {i} ({_expected(case)}): {problem}"))
         if new and not seen_data and any(case.expect in ("found", "agent") for case in cases):
@@ -184,7 +212,7 @@ class Trial:
             refused.append(urllib.parse.urlsplit(url)._replace(query="").geturl())
             return {"refused": "not reached"}
         except httpx.HTTPError as error:
-            return {"refused": f"the courier could not be reached ({type(error).__name__})"}
+            return {"refused": f"{_UNREACHABLE} ({type(error).__name__})"}
         content = response.content[:_MAX_BODY]
         kind = response.headers.get("content-type", "").lower()
         if any(part in kind for part in _TEXT):

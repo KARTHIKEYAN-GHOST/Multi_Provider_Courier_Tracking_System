@@ -413,3 +413,29 @@ def test_a_container_removed_while_it_was_listed_does_not_fail_it(tmp_path: Path
     # docker inspect fails for the removed one and still lists the others.
     done = deployed_ok(tmp_path, [ENGINE, WORKER], [ENGINE, WORKER], inspect_fails=True)
     assert done.returncode == 0, done.stdout
+
+
+# --------------------------------------------------------------------- check-migrations.sh
+
+
+def test_check_migrations_refuses_two_migrations_with_one_number(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "infrastructure").mkdir(parents=True)
+    shutil.copy(ROOT / "infrastructure" / "check-migrations.sh", repo / "infrastructure")
+    migrations = repo / "courier-engine" / "migrations"
+    migrations.mkdir(parents=True)
+    (migrations / "0001_start.sql").write_text("SELECT 1;\n")
+    git(tmp_path, "init", "--quiet", "-b", "main", str(repo))
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "start")
+    base = git(repo, "rev-parse", "HEAD")
+    (migrations / "0002_provider_first.sql").write_text("SELECT 2;\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "first")
+    assert run("bash", "infrastructure/check-migrations.sh", base, cwd=repo).returncode == 0
+    (migrations / "0002_provider_second.sql").write_text("SELECT 3;\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "second")
+    done = run("bash", "infrastructure/check-migrations.sh", base, cwd=repo)
+    assert done.returncode == 1
+    assert "more than one migration is numbered 0002" in done.stdout

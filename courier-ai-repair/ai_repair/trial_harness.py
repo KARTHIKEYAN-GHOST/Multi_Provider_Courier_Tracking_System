@@ -48,9 +48,12 @@ def main() -> int:
 
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
     fields: list[str] = [str(f) for f in config.get("fields", [])]
+    #: Which number is being looked up: the service judges "the courier was unavailable" by
+    #: the answers to that number's own requests (bug fixes 4b).
+    current = [0]
 
     def ask(request: dict[str, Any]) -> dict[str, Any]:
-        channel.write(json.dumps({"request": request}) + "\n")
+        channel.write(json.dumps({"request": {**request, "case": current[0]}}) + "\n")
         line = sys.stdin.readline()
         if not line:
             raise ConnectionError("the repair service stopped answering")
@@ -141,7 +144,11 @@ def main() -> int:
         adapter = adapter_class()()
         await adapter.startup()
         try:
-            return [await look_up(adapter, str(number)) for number in config.get("numbers", [])]
+            outcomes = []
+            for i, number in enumerate(config.get("numbers", []), 1):
+                current[0] = i
+                outcomes.append(await look_up(adapter, str(number)))
+            return outcomes
         finally:
             await adapter.shutdown()
 

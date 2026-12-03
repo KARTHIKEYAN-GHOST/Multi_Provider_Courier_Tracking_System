@@ -448,3 +448,24 @@ def test_after_a_refused_ai_commit_the_next_ones_wait(repo: Path, tmp_path: Path
     assert len(reasons) == 2
     assert "were not checked" in reasons[1]
     assert not marker.exists()
+
+
+def test_two_migrations_with_one_number_are_refused(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Two new couriers' pull requests, each numbered above the branch they started from, both
+    # merged (bug fixes 4b): each passes on its own.
+    monkeypatch.setenv("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "false")
+    migrations = repo / "courier-engine" / "migrations"
+    numbers = sorted(int(p.name[:4]) for p in migrations.glob("[0-9]*_*.sql"))
+    start = git(repo, "rev-parse", "HEAD")
+    following = f"{numbers[-1] + 1:04d}"
+    (migrations / f"{following}_provider_first.sql").write_text("SELECT 1;\n")
+    git(repo, "add", "-A")
+    human_commit(repo, "first courier")
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 0
+    (migrations / f"{following}_provider_second.sql").write_text("SELECT 2;\n")
+    git(repo, "add", "-A")
+    human_commit(repo, "second courier")
+    assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 1
+    assert f"share the number {following}" in capsys.readouterr().out

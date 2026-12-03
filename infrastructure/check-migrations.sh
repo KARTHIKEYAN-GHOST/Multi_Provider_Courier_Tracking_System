@@ -26,7 +26,7 @@ while IFS=$'\t' read -r status path rest; do
            failed=1 ;;
     esac
 done < <(git diff --no-renames --name-status "$BASE" "$HEAD" -- "$DIR" | sed 's/^\([A-Z]\)[0-9]*/\1/')
-highest=$(git ls-tree --name-only "$BASE" "$DIR/" | sed -nE 's#.*/([0-9]{4})_.*\.sql#\1#p' | sort -n | tail -1)
+highest=$(git ls-tree --name-only "$BASE" "$DIR/" | sed -nE 's#.*/([0-9]{4})_.*\.sql$#\1#p' | sort -n | tail -1)
 for path in $(git diff --no-renames --name-only --diff-filter=A "$BASE" "$HEAD" -- "$DIR"); do
     number=$(basename "$path" | sed -nE 's/^([0-9]{4})_.*\.sql$/\1/p')
     if [ -z "$number" ]; then
@@ -34,6 +34,15 @@ for path in $(git diff --no-renames --name-only --diff-filter=A "$BASE" "$HEAD" 
     elif [ -n "$highest" ] && [ $((10#$number)) -le $((10#$highest)) ]; then
         echo "REFUSED: $path is numbered $number, not above $highest (the last migration at $BASE)"; failed=1
     fi
+done
+# Two branches can each add a migration numbered above BASE with the same number; each passes
+# on its own, and once both are merged the Engine has two migrations of one version (bug fixes
+# 4b). So the numbers at HEAD must all differ.
+duplicates=$(git ls-tree --name-only "$HEAD" "$DIR/" | sed -nE 's#.*/([0-9]{4})_.*\.sql$#\1#p' | sort | uniq -d)
+for number in $duplicates; do
+    echo "REFUSED: more than one migration is numbered $number:" \
+        "$(git ls-tree --name-only "$HEAD" "$DIR/" | grep "/${number}_" | xargs -n1 basename | tr '\n' ' ')"
+    failed=1
 done
 if [ "$failed" -ne 0 ]; then
     echo "Released migrations are never changed or removed; add a new migration instead." >&2

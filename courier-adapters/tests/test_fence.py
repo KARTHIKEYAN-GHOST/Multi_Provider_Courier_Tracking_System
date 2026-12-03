@@ -13,7 +13,7 @@ import pytest
 
 from adapters.demosite import DemoSiteAdapter
 from courier_adapter_sdk import fence
-from courier_adapter_sdk.fence import AddressRefused, Fence
+from courier_adapter_sdk.fence import AddressRefused, Fence, origins_in
 from courier_adapter_sdk.http import new_client
 
 
@@ -112,13 +112,20 @@ async def test_an_address_the_operator_set_is_reached_wherever_it_leads(
         assert (await client.get(f"http://demo-site:{port}/")).text == "reached"
 
 
-async def test_a_transport_the_adapter_brings_is_checked_too(installed: list[Fence]) -> None:
+def test_a_transport_the_adapter_brings_is_refused(installed: list[Fence]) -> None:
+    # It would get the host-name check only, not the one made when connecting (bug fixes 4b).
     installed.append(Fence({("track.example", None)}))
     mock = httpx.MockTransport(lambda request: httpx.Response(200, text="mock"))
-    async with new_client(transport=mock) as client:
-        assert (await client.get("https://track.example/x")).text == "mock"
+    with pytest.raises(AddressRefused, match="transport"):
+        new_client(transport=mock)
+
+
+async def test_no_transport_named_is_the_fenced_one(installed: list[Fence], port: int) -> None:
+    # What every adapter in the worker does: ctx.http(transport=self._transport), None there.
+    installed.append(Fence({("track.example", None)}))
+    async with new_client(transport=None) as client:
         with pytest.raises(AddressRefused):
-            await client.get("https://elsewhere.example/x")
+            await client.get(f"http://127.0.0.1:{port}/")
 
 
 def test_options_that_go_around_the_fence_are_refused(installed: list[Fence]) -> None:
@@ -136,3 +143,15 @@ def test_a_fence_cannot_be_replaced(installed: list[Fence]) -> None:
     fence.install(Fence(set()))
     with pytest.raises(RuntimeError):
         fence.install(Fence({("evil.example", None)}))
+
+
+def test_a_user_part_is_not_taken_for_the_host() -> None:
+    # httpx connects to what follows the user part, so that is the host (bug fixes 4b).
+    assert origins_in('URL = "http://169.254.169.254@api.acme.example/track"') == {("api.acme.example", None)}
+    assert origins_in("https://user:pw@track.example:8443/x") == {("track.example", 8443)}
+
+
+def test_what_follows_a_question_mark_is_not_the_host() -> None:
+    # httpx ends the address's first part at "/", "?" or "#" (bug fixes 4b).
+    for url in ("http://track.example?x@evil.example/", "http://track.example#x@evil.example/"):
+        assert origins_in(url) == {("track.example", None)}

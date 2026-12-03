@@ -34,7 +34,11 @@ import httpx
 from .contracts import ErrorClass
 from .errors import AdapterError
 
-_ORIGIN = re.compile(r"https?://([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?")
+#: A user part (``user@``) is skipped: the host is what follows it, as httpx reads the address
+#: (``http://other@courier.example`` names courier.example, not other). Like httpx, ``/``, ``?``
+#: and ``#`` end the address's first part, so ``http://courier.example?x@other`` names
+#: courier.example. courier-ai-repair's guard keeps a copy of this pattern (bug fixes 4b).
+_ORIGIN = re.compile(r"https?://(?:[^/?#@\s\"'<>]*@)?([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?")
 #: Client options that would send requests around the fence.
 _REFUSED_OPTIONS = ("proxy", "mounts", "uds")
 
@@ -181,6 +185,11 @@ def apply(options: dict[str, Any]) -> dict[str, Any]:
     if not _installed:
         return options
     refused = [name for name in _REFUSED_OPTIONS if name in options]
+    # A transport the adapter brings would only get the host-name check, not the one made when
+    # connecting (private addresses, DNS rebinding); in the worker none is needed (an adapter's
+    # tests bring one, and run without a fence). Bug fixes 4b.
+    if options.get("transport") is not None:
+        refused.append("transport")
     if refused:
         raise AddressRefused(f"the client options {refused} are not allowed for adapters")
-    return {**options, "transport": fenced_transport(_installed[0], options.get("transport"))}
+    return {**options, "transport": fenced_transport(_installed[0], None)}

@@ -264,6 +264,22 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         _check_scaffold(repo, parent, commit, key, scaffolded, workdir)
 
 
+def duplicate_migrations(repo: Path, commit: str) -> list[str]:
+    """Migrations at ``commit`` that share their number with another (bug fixes 4b). Two pull
+    requests for new couriers, each numbered above the branch they started from, can both be
+    merged; each passes on its own, and the Engine then has two migrations of one version."""
+    by_number: dict[str, list[str]] = {}
+    for path in _git(repo, "ls-tree", "--name-only", commit, f"{MIGRATIONS}/").splitlines():
+        name = path.rsplit("/", 1)[-1]
+        if re.match(r"^\d{4}_.*\.sql$", name):
+            by_number.setdefault(name[:4], []).append(name)
+    return [
+        f"migrations {', '.join(sorted(names))} share the number {number}: renumber the newer one"
+        for number, names in sorted(by_number.items())
+        if len(names) > 1
+    ]
+
+
 def _subject(repo: Path, commit: str) -> str:
     return f"{commit[:12]} ({_git(repo, 'show', '-s', '--format=%s', commit).strip()[:80]})"
 
@@ -512,6 +528,7 @@ def _main(arguments: list[str]) -> int:
                 print("     them, and not every commit came through a merged pull request")
             else:
                 refusals = gate(repo, arguments[2], arguments[3], ai_commits)
+            refusals += duplicate_migrations(repo, arguments[3])
         except GitHubError as error:
             print(f"GitHub could not be asked about the new commits: {error}")
             return 3

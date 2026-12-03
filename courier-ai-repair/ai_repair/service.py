@@ -187,12 +187,12 @@ class Repairer:
             required = [*fixtures, *saved]
             try:
                 files = [ProposedFile(path, ws.read(path) or "") for path in paths]
-                guard.check_proposal(files, key, hosts, before=before, fixtures=required)
+                guard.check_proposal(files, key, hosts, before=before, fixtures=required, origins=origins)
                 failed = self._checks(ws, key, paths)
                 if failed is None:
                     # The formatter rewrote the files: what is committed is checked once more.
                     final = [ProposedFile(path, ws.read(path) or "") for path in paths]
-                    guard.check_proposal(final, key, hosts, before=before, fixtures=required)
+                    guard.check_proposal(final, key, hosts, before=before, fixtures=required, origins=origins)
             except Rejected as error:
                 return f"rejected by the code rules: {error}"
             if failed is None:

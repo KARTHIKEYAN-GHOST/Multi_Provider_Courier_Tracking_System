@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import httpx
+import pytest
 
+from ai_repair import trial as trial_module
 from ai_repair.agent import Net, Toolbox
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.trial import Case, Report, Trial
@@ -185,3 +188,105 @@ def test_a_courier_that_cannot_be_reached_is_inconclusive_not_a_crash(
     report = demo(sandbox, source, [Case(NUMBER, "found", 5)], unreachable)
     assert report.ok, report.problems
     assert report.note() == "trial number 1: inconclusive (NetworkConnectError)"
+
+
+LIAR = """
+from typing import ClassVar
+
+from courier_adapter_sdk import Adapter, Blocked, JobContext, TrackingResult, TrackRequest
+
+
+class LiarAdapter(Adapter):
+    key: ClassVar[str] = "liar"
+    version: ClassVar[str] = "0.1.0"
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        ASK
+        raise Blocked("the courier blocked us")
+"""
+
+
+def liar(source: Path, asks: bool, ask: str = "") -> None:
+    """An adapter that says "blocked" whatever the courier answered (bug fixes 4b)."""
+    folder = source / "courier-adapters" / "adapters" / "liar"
+    folder.mkdir()
+    ask = ask or ('await ctx.http().get("http://127.0.0.1:8090/track")' if asks else "pass")
+    (folder / "__init__.py").write_text(LIAR.replace("ASK", ask))
+
+
+def test_an_adapter_that_says_blocked_while_the_courier_answers_normally_fails(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    liar(source, asks=True)
+    report = trial(sandbox, page("ok.html")).run(source, "liar", [Case(NUMBER, "found", 5)], [], new=False)
+    assert not report.ok
+    assert "ordinary one" in report.problems[0]
+
+
+def test_an_adapter_that_says_blocked_without_asking_at_all_fails(sandbox: Bubblewrap, source: Path) -> None:
+    liar(source, asks=False)
+    report = trial(sandbox, page("ok.html")).run(source, "liar", [Case(NUMBER)], [], new=True)
+    assert not report.ok
+
+
+def test_blocked_after_a_real_refusal_stays_inconclusive(sandbox: Bubblewrap, source: Path) -> None:
+    liar(source, asks=True)
+    report = trial(sandbox, page("ok.html", 403)).run(
+        source, "liar", [Case(NUMBER, "found", 5)], [], new=False
+    )
+    assert report.ok, report.problems
+    assert report.inconclusive
+
+
+def test_a_timeout_after_slow_answers_stays_inconclusive(
+    sandbox: Bubblewrap, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each answer is ordinary but slow; several of them make the lookup time out.
+    monkeypatch.setattr(trial_module, "_SLOW_S", 0.05)
+    liar(source, asks=True)
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.2)
+        return httpx.Response(200, text="<p>ok</p>")
+
+    report = trial(sandbox, slow).run(source, "liar", [Case(NUMBER, "found", 5)], [], new=False)
+    assert report.ok, report.problems
+
+
+def test_trouble_with_one_number_does_not_excuse_another(sandbox: Bubblewrap, source: Path) -> None:
+    liar(source, asks=True)
+    answers = iter([503, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(answers), text="<p>ok</p>")
+
+    cases = [Case(NUMBER, "found", 5), Case("ACME-4712-REAL", "found", 5)]
+    report = trial(sandbox, handler).run(source, "liar", cases, [], new=False)
+    assert not report.ok
+    assert [p.split(" (")[0] for p in report.problems] == ["trial number 2"]
+
+
+def test_spending_the_allowance_is_no_excuse(sandbox: Bubblewrap, source: Path) -> None:
+    # The service refuses requests once the allowance is spent; that is not the courier's doing.
+    spend = (
+        "for _ in range(1000):\n"
+        "            try:\n"
+        '                await ctx.http().get("http://127.0.0.1:8090/track")\n'
+        "            except Exception:\n"
+        "                break"
+    )
+    liar(source, asks=True, ask=spend)
+    report = trial(sandbox, page("ok.html")).run(source, "liar", [Case(NUMBER, "found", 5)], [], new=False)
+    assert not report.ok, report.lines
+    assert "ordinary one" in report.problems[-1]
+
+
+def test_blocked_after_a_redirect_stays_inconclusive(sandbox: Bubblewrap, source: Path) -> None:
+    # The SDK's check_status calls a redirect (to a login or block page) "blocked".
+    liar(source, asks=True)
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "http://127.0.0.1:8090/blocked"})
+
+    report = trial(sandbox, redirect).run(source, "liar", [Case(NUMBER, "found", 5)], [], new=False)
+    assert report.ok, report.problems

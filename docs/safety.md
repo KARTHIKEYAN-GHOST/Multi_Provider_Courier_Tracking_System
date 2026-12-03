@@ -1012,3 +1012,135 @@ Limits: an AI pull request is known by its branch; if a person renames the branc
 the AI's commits to a branch of their own and squash-merges it with the trailer removed, the
 gate takes it for theirs (only someone with write access can). A check that fails because of
 the machine (Docker down) waits for `--approve COMMIT` like a failing test.
+
+## Bug fixes 4b1: what the AI's code may do
+
+1. **The guard could be walked around through the interpreter.** It banned names and
+   attributes with double underscores, but a generator's frame (`gi_frame`) leads to the
+   builtins (`f_builtins`) and from there to `__import__`, so
+   `g().gi_frame.f_builtins["__import__"]("subprocess")` passed and ran a program. Now
+   (`guard._attribute_refused`): no attribute of the interpreter's frames, generators,
+   coroutines, tracebacks or code objects (`f_*`, `gi_*`, `cr_*`, `ag_*`, `tb_*`, `co_*`),
+   also not when read by a class pattern (`case object(gi_frame=f)`, which reads an
+   attribute without a dot); no name with double underscores except `__name__`, `__file__`,
+   `__all__` and `__doc__` (`__build_class__` and the like are the interpreter's machinery);
+   and not `help()`, which imports any module by name.
+2. **A new test file inherited every module the existing ones import** (except four), so a
+   test of the demo site's adapter could use `asyncio.create_subprocess_exec`. Now a list of
+   modules that start programs, open sockets or files, or reach the interpreter is never
+   inherited; `asyncio` and `threading` still are (the demo site's tests run its server in a
+   thread), but their functions that start programs, open connections, run code in other
+   threads or trace frames are banned by name.
+3. **Naming the recorded page in a comment satisfied the fixture rule.** The fixture's name
+   must now be in a string of the tests.
+4. **The trial run could be passed by saying "blocked".** An adapter that raised `Blocked`
+   (or `RateLimited`, a timeout …) for every number was inconclusive, not failed, and was
+   published. The requests pass through the trial, so it knows what the courier answered:
+   "the courier could not be asked" now counts only if, for that same number, the courier
+   really redirected, answered 403, 408, 425, 429 or 5xx, failed to connect, or took more than
+   10 seconds to answer. Requests the service itself refused (an address not approved, the
+   request allowance spent) do not count. Otherwise the trial fails and the agent is told to
+   read the answer.
+5. **Two new couriers could get the same migration number.** Each pull request numbers its
+   migration above the branch it started from; with both merged the Engine has two
+   migrations of one version. The automatic update's gate (`duplicate_migrations`, whatever
+   the merge method) and `check-migrations.sh` (CI) now refuse a tree where two migrations
+   share a number; a person renumbers the newer one.
+
+6. **Private attributes led anywhere.** The guard refused `__x` but not `_x`:
+   `typing.get_args(typing.List["…"])[0]._evaluate(…)` ran any text as code, and
+   `ctx.http()._transport._fence.trusted.add(…)` opened the worker's fence for the whole
+   process (both verified by the review). Now (`guard._check_private_use`) a private
+   attribute is allowed only as `self._name` inside a method, for a name the file gives itself
+   (`self._name = …`, `def _name`), and never one of the SDK's, httpx's, httpcore's or typing's
+   own private names (`_PRIVATE_OF_OTHERS`; a test recomputes them from the workers'
+   environment, so a new SDK or httpx version cannot slip past). `self` may name nothing but
+   a method's own object (no `self = ctx`, `for self in …`, lambdas or static methods with a
+   `self`). A test may also call `ctx._close`. `str.format` is not allowed in an adapter
+   (`"{0._resolver}".format(ctx)` reads attributes inside a string); f-strings are checked like
+   other code. `.evaluate` is refused too (Python 3.14's public `ForwardRef.evaluate`).
+
+7. **Modules held by objects.** The guard followed modules only where they were imported; an
+   object can hold one under a public name: `soup.css.api.cm.re.enum.bltns.eval(…)` reached the
+   builtins and ran code (verified by the review). Now no attribute may be named like a
+   standard module (`sys.stdlib_module_names`, except names that are ordinary methods too and
+   lead to harmless modules: `http`, `time`, `json`, `re`, `string`, `select`, `copy`, `token`,
+   `abc`, `datetime`), nor like a builtin that opens a door (`.eval`, `.exec`, `.getattr` …),
+   nor `HTTPConnection`/`urlopen`. A walk over every public attribute chain, six deep, from
+   what an adapter has (the context, its logger and client, pages, answers, `re`, `json`,
+   `datetime` …) then found no way to builtins, os, sys, subprocess, socket, typing, operator
+   or functools.
+8. **A class pattern read fields by position.** `case JobContext(_, …, resolver):` reads the
+   context's `_resolver` through `__match_args__`, with no private name written (verified).
+   Positional class patterns are now allowed only for builtin types (`str(x)`).
+9. **An address in a comment widened the fence.** The worker's fence takes its hosts from the
+   adapter's whole file, comments included, while the guard looked only at strings (verified:
+   a commented `http://127.0.0.1:6379` let the adapter reach that port). The guard now checks
+   every address anywhere in the text.
+
+10. **A module under another name escaped every module rule.** The guard knew a module only
+    by the name it was imported as: `h = httpx; h.AsyncClient()` made a client outside the
+    worker's fence (verified: it reached a local port the fence refuses), `m = http;
+    m.fence.Path(...)` read files, `t = typing; t.get_type_hints` evaluated text. Now a
+    module's name may only be used as `module.<name>` or in an annotation; no attribute is
+    named like an allowed package or an SDK module (`httpx`, `fence`, `worker` …, so one file's
+    imports are not reached as `parser.http.fence`), nor `new_client`; and a module may not be
+    imported from the adapter's own files (`from .parser import http`).
+
+11. **A transport the adapter brings, and copies of every field.** In the worker,
+    `ctx.http(transport=…)` wrapped the given transport in the host-name check only, not the
+    check made when connecting (private addresses, DNS rebinding). With a fence installed a
+    given transport is now refused (`fence.apply`); the adapters pass `self._transport`, which
+    is `None` in the worker and set only by their tests, which run without a fence.
+    `dataclasses.asdict`/`astuple` are refused in AI-written code: they copy private fields
+    (the context's `_resolver`) into a dict. Today the copy fails on a lock the logger holds,
+    but that is luck, not a rule.
+
+12. **Annotations run.** The guard let annotations name `httpx.AsyncClient` (naming a class
+    calls nothing), but without `from __future__ import annotations` Python evaluates them:
+    `x: httpx.AsyncClient().get(url)` made a client outside the fence at import (verified: a
+    request to the cloud metadata address was never refused). An annotation may now name types
+    only: names, attributes, subscripts, constants, tuples, lists and `|`. The SDK's
+    `contracts` submodules count as modules too.
+
+13. **The guard and the fence read different hosts.** In `http://attacker.example@api.acme.example/`
+    the guard took the host after the user part (the approved one) and the fence took
+    `attacker.example`, which it then let through for addresses put together at run time
+    (verified, with the cloud metadata address too). The fence now skips a user part as httpx
+    does (`fence._ORIGIN`; like httpx, `/`, `?` and `#` end that part, so
+    `http://courier.example?x@other/` names the courier only: the first version of this fix
+    let `other` in, found by the next review), and the guard counts every host either reading
+    finds, using a copy of the fence's own pattern (`guard.FENCE_ORIGIN`; a test fails when the
+    two differ), so a user part naming a host must be approved as well.
+
+14. **An approved local host was every port on it.** The guard approved host names; the fence
+    lets an address inside (127.0.0.1, a private address, `.internal` …) through on the port
+    written with it only, so a repair of a demo adapter at `127.0.0.1:8090` could add
+    `127.0.0.1:16379` and reach it (verified). Now, for addresses inside, the host and port
+    together must already be named by the adapter's files, or be the new courier's own
+    address (`guard.local_origins_in`, `check_proposal(origins=…)`). Public hosts are
+    unchanged (approved by name).
+
+The reviews also found that `dataclasses.replace(ctx, job_id=…)` or setting
+`ctx.credential_ref` is accepted. That gives nothing: the Engine chooses the login from the
+job's own provider and organization, only for a job of this adapter that is in flight, and
+the adapter sees each of those jobs' contexts anyway.
+
+Tested (each fails without its fix): `tests/test_guard.py` (eleven ways into the interpreter,
+in an adapter and in a test; neighbours that only look alike still pass; asyncio and
+threading functions in a new test file; modules not inherited; the fixture in a comment;
+twenty ways to a private attribute; self's own private names still work; modules held by
+objects, a positional class pattern, an address in a comment; ordinary methods named like
+modules still pass; a module under another name, from another file of the adapter),
+`tests/test_trial.py` (an adapter that says "blocked" while the courier answers normally, or
+without asking, or after spending the allowance; trouble with one number does not excuse
+another; a real 403, a redirect and slow answers stay inconclusive), `tests/test_deploy_gate.py`
+and `tests/test_auto_update.py` (two migrations with one number).
+
+Limits: the guard is still a list of what is refused, not a proof; the sandbox, the worker's
+fence and a person's review of the pull request stand behind it. An adapter could ask for an
+address the courier refuses (a 403, or a plain-http address that redirects) on purpose and
+then report the number as blocked; the review of the pull request is what catches that. A
+test may read files the trial's sandbox shows it (`pathlib`); the sandbox holds no secret.
+Addresses put together at run time (`f"http://{host}"`) pass the guard; the worker's fence
+refuses them.
