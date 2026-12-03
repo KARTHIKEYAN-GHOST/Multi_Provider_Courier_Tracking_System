@@ -128,7 +128,12 @@ pub async fn purge_due(
     Ok((shipments.len() as u64, events, raw))
 }
 
-/// Deletes old sent outbox rows and old inbox rows. Returns (outbox, inbox).
+/// A parked outbox message (no queue took it) is kept this long for an operator to look at,
+/// then deleted with the sent ones: its lookup was closed by the reaper long before, and
+/// nothing else ever removed it (bug fixes 4c2a).
+pub const PARKED_OUTBOX_DAYS: i32 = 30;
+
+/// Deletes old sent outbox rows, old parked ones and old inbox rows. Returns (outbox, inbox).
 ///
 /// Pending outbox rows are never deleted. Inbox rows only stop an identical message from
 /// being handled twice; after weeks no such duplicate can still be in flight, and the guarded
@@ -142,11 +147,14 @@ pub async fn clean_messages(
         outbox = sqlx::query(
             "DELETE FROM outbox_messages WHERE message_id IN (
                  SELECT message_id FROM outbox_messages
-                 WHERE status = 'sent' AND sent_at < clock_timestamp() - $1 * interval '1 day'
+                 WHERE (status = 'sent' AND sent_at < clock_timestamp() - $1 * interval '1 day')
+                    OR (status = 'parked'
+                        AND created_at < clock_timestamp() - GREATEST($1, $3) * interval '1 day')
                  LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
         .bind(settings.outbox_retention_days)
         .bind(settings.batch)
+        .bind(PARKED_OUTBOX_DAYS)
         .execute(pool)
         .await?
         .rows_affected();

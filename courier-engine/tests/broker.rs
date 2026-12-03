@@ -624,3 +624,244 @@ async fn messages_wait_in_the_outbox_while_the_broker_is_unreachable_and_flow_wh
     session.stop().await;
     broker.delete().await;
 }
+
+// ----------------------------------------------------------------------------- bug fixes 4c2a
+
+/// A pool for the Engine's session whose statements give up on a lock after 100 ms: a table
+/// the test locks then looks to the Engine like a database that is briefly unreachable.
+async fn impatient_pool(pool: &PgPool) -> PgPool {
+    use sqlx::Executor;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                connection.execute("SET lock_timeout = '100ms'").await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_result_waits_while_the_database_is_unreachable_and_is_not_lost(pool: PgPool) {
+    let broker = Broker::start().await;
+    let engine_pool = impatient_pool(&pool).await;
+    let session = Session::start(broker.settings(), &engine_pool).await;
+    new_job(&pool, "DUMMY-OK-WAIT").await;
+    let delivery = broker.take("adapter.dummy.jobs").await.unwrap();
+    let job: Value = serde_json::from_slice(&delivery.data).unwrap();
+    delivery.ack(BasicAckOptions::default()).await.unwrap();
+
+    // The inbox table is locked for eight seconds (longer than five tries a second apart):
+    // every try fails like a database outage.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE processed_messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let result = worker_message("job.result", &job, success_extra());
+    broker.publish_event("job.result.v1", &result).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(broker.depth("engine.events.dlq").await, 0, "not parked");
+    lock.rollback().await.unwrap();
+
+    eventually(&pool, "SELECT status::text FROM tracking_jobs", "COMPLETED").await;
+    assert_eq!(broker.depth("engine.events.dlq").await, 0);
+    session.stop().await;
+    broker.delete().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_result_waits_while_the_engine_has_no_database_connection_and_is_not_lost(pool: PgPool) {
+    // The Engine's pool has one connection, which the test holds: every try fails with
+    // PoolTimedOut, as when the database cannot be reached at all.
+    let broker = Broker::start().await;
+    let engine_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let session = Session::start(broker.settings(), &engine_pool).await;
+    new_job(&pool, "DUMMY-OK-NOPOOL").await;
+    let delivery = broker.take("adapter.dummy.jobs").await.unwrap();
+    let job: Value = serde_json::from_slice(&delivery.data).unwrap();
+    delivery.ack(BasicAckOptions::default()).await.unwrap();
+
+    let held = engine_pool.acquire().await.unwrap();
+    let result = worker_message("job.result", &job, success_extra());
+    broker.publish_event("job.result.v1", &result).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(broker.depth("engine.events.dlq").await, 0, "not parked");
+    drop(held);
+
+    eventually(&pool, "SELECT status::text FROM tracking_jobs", "COMPLETED").await;
+    assert_eq!(broker.depth("engine.events.dlq").await, 0);
+    session.stop().await;
+    broker.delete().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_event_that_always_fails_is_parked_after_a_few_tries(pool: PgPool) {
+    let broker = Broker::start().await;
+    let session = Session::start(broker.settings(), &pool).await;
+    new_job(&pool, "DUMMY-OK-POISON").await;
+    let delivery = broker.take("adapter.dummy.jobs").await.unwrap();
+    let job: Value = serde_json::from_slice(&delivery.data).unwrap();
+    delivery.ack(BasicAckOptions::default()).await.unwrap();
+
+    // Handling fails every time, for a reason that is not the database being away.
+    sqlx::query(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON processed_messages FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let result = worker_message("job.result", &job, success_extra());
+    broker.publish_event("job.result.v1", &result).await;
+    let mut parked = 0;
+    for _ in 0..150 {
+        parked = broker.depth("engine.events.dlq").await;
+        if parked == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(parked, 1, "parked, not tried for ever");
+    assert!(session.health.is_connected());
+    session.stop().await;
+    broker.delete().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dead_letter_that_cannot_be_recorded_is_dropped_after_a_few_tries(pool: PgPool) {
+    let broker = Broker::start().await;
+    let session = Session::start(broker.settings(), &pool).await;
+    new_job(&pool, "DUMMY-OK-DLQ").await;
+    let delivery = broker.take("adapter.dummy.jobs").await.unwrap();
+    let body = delivery.data.clone();
+    delivery.ack(BasicAckOptions::default()).await.unwrap();
+
+    sqlx::query(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON dead_letters FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // As if RabbitMQ had dead-lettered it.
+    broker
+        .channel
+        .basic_publish(
+            "".into(),
+            broker.name("adapter.dummy.jobs.dlq").into(),
+            BasicPublishOptions::default(),
+            &body,
+            BasicProperties::default().with_delivery_mode(2),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    // Five tries a second apart, then it is dropped: the job DLQs have no delivery limit.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    sqlx::query("DROP TRIGGER refuse ON dead_letters")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM dead_letters")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 0, "no longer tried after it was dropped");
+    assert_eq!(broker.depth("adapter.dummy.jobs.dlq").await, 0);
+    assert!(session.health.is_connected());
+    session.stop().await;
+    broker.delete().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_message_the_broker_refuses_does_not_stop_the_messages_behind_it(pool: PgPool) {
+    let broker = Broker::start().await;
+    let session = Session::start(broker.settings(), &pool).await;
+    // A message for an exchange that does not exist: RabbitMQ closes the publishing channel.
+    sqlx::query(
+        "INSERT INTO outbox_messages (message_id, message_type, exchange, routing_key, payload)
+         VALUES ($1, 'job.track', 'courier.nosuch', 'job.track.v1.dummy',
+                 jsonb_build_object('message_id', $1::text, 'type', 'job.track'))",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    new_job(&pool, "DUMMY-OK-BEHIND").await;
+    assert!(
+        broker.take("adapter.dummy.jobs").await.is_some(),
+        "the next message is still published"
+    );
+    eventually(
+        &pool,
+        "SELECT (last_error LIKE 'unroutable: the broker refused it%')::text FROM outbox_messages WHERE exchange = 'courier.nosuch'",
+        "true",
+    )
+    .await;
+    session.stop().await;
+    broker.delete().await;
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn only_errors_from_the_message_itself_are_permanent(pool: PgPool) {
+    async fn error_of(pool: &PgPool, sql: &'static str) -> sqlx::Error {
+        sqlx::query(sql).execute(pool).await.unwrap_err()
+    }
+    // From the message's data: tried a few times, then given up.
+    for sql in [
+        "SELECT 1/0",
+        "INSERT INTO organizations (id, name) VALUES (NULL, 'x')",
+        "DO $$ BEGIN RAISE EXCEPTION 'x'; END $$",
+    ] {
+        assert!(!broker::is_transient(&error_of(&pool, sql).await), "{sql}");
+    }
+    // A NUL in a value the message carries.
+    let nul = sqlx::query("SELECT $1::text")
+        .bind("a\0b")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(!broker::is_transient(&nul), "{nul}");
+    assert!(!broker::is_transient(&sqlx::Error::RowNotFound));
+    // Anything else says nothing about the message and must never lose it: a table or
+    // permission missing (an Engine ahead of its migration), a read-only database, no
+    // connection.
+    assert!(broker::is_transient(
+        &error_of(&pool, "SELECT * FROM no_such_table").await
+    ));
+    let mut read_only = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *read_only)
+        .await
+        .unwrap();
+    let error = sqlx::query("CREATE TABLE t (x int)")
+        .execute(&mut *read_only)
+        .await
+        .unwrap_err();
+    assert!(broker::is_transient(&error), "{error}");
+    assert!(broker::is_transient(&sqlx::Error::PoolTimedOut));
+}

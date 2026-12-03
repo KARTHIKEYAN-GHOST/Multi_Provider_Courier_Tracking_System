@@ -105,8 +105,9 @@ async fn sender_may_report(
 
 /// Processes one message body from `engine.events`, sent by `sender`.
 ///
-/// `Err` means a transient problem (database unavailable, deadlock): nothing was committed
-/// and the delivery should be requeued.
+/// `Err`: nothing was committed. The consumer gives the delivery back and tries it again if
+/// the error says nothing about the message (`broker::is_transient`: the database is away,
+/// a deadlock, ...), and parks it after a few tries if it comes from the message's data.
 pub async fn handle_event(
     pool: &PgPool,
     body: &[u8],

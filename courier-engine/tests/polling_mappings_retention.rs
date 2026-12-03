@@ -922,7 +922,7 @@ async fn retention_zero_keeps_everything(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn old_sent_messages_and_inbox_rows_are_deleted_but_pending_messages_never(pool: PgPool) {
     let (_, key) = user(&pool, "a@example.com").await;
-    for n in 0..6 {
+    for n in 0..8 {
         delivered_shipment(&pool, &key, &format!("DUMMY-{n}")).await; // one outbox + one inbox row each
     }
     let numbered = |column: &str| {
@@ -935,17 +935,26 @@ async fn old_sent_messages_and_inbox_rows_are_deleted_but_pending_messages_never
             }
         )
     };
-    // Outbox: 1-3 sent long ago, 4 sent yesterday, 5 pending and old, 6 pending.
+    // Outbox: 1-3 sent long ago, 4 sent yesterday, 5 pending and old, 6 pending, 7 parked 40
+    // days ago (deleted: bug fixes 4c2a), 8 parked 10 days ago (kept for an operator).
     exec(&pool, &format!("UPDATE outbox_messages o SET status = 'sent', sent_at = now() - interval '8 days' {} WHERE o.message_id = x.key AND x.n <= 3", numbered("message_id"))).await;
     exec(&pool, &format!("UPDATE outbox_messages o SET status = 'sent', sent_at = now() - interval '1 day' {} WHERE o.message_id = x.key AND x.n = 4", numbered("message_id"))).await;
     exec(&pool, &format!("UPDATE outbox_messages o SET created_at = now() - interval '1 year', available_at = now() - interval '1 year' {} WHERE o.message_id = x.key AND x.n = 5", numbered("message_id"))).await;
+    exec(&pool, &format!("UPDATE outbox_messages o SET status = 'parked', created_at = now() - interval '40 days' {} WHERE o.message_id = x.key AND x.n = 7", numbered("message_id"))).await;
+    exec(&pool, &format!("UPDATE outbox_messages o SET status = 'parked', created_at = now() - interval '10 days' {} WHERE o.message_id = x.key AND x.n = 8", numbered("message_id"))).await;
     exec(&pool, "UPDATE processed_messages SET processed_at = now() - interval '31 days' WHERE message_id IN (SELECT message_id FROM processed_messages ORDER BY message_id LIMIT 4)").await;
 
     let report = retention::run_maintenance(&pool, &SETTINGS).await.unwrap();
     assert_eq!(
         (report.outbox_rows_deleted, report.inbox_rows_deleted),
-        (3, 4)
+        (4, 4)
     );
+    let parked: i64 = scalar(
+        &pool,
+        "SELECT count(*) FROM outbox_messages WHERE status = 'parked'",
+    )
+    .await;
+    assert_eq!(parked, 1);
     let (sent, pending, inbox): (i64, i64, i64) = (
         scalar(
             &pool,
@@ -959,7 +968,7 @@ async fn old_sent_messages_and_inbox_rows_are_deleted_but_pending_messages_never
         .await,
         scalar(&pool, "SELECT count(*) FROM processed_messages").await,
     );
-    assert_eq!((sent, pending, inbox), (1, 2, 2));
+    assert_eq!((sent, pending, inbox), (1, 2, 4));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

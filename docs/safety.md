@@ -1434,3 +1434,52 @@ refused login is not sent), `tests/credentials.rs` (`credential_refused`),
 restarts nothing and is not offered to the build; taking back one's own login), the AI
 service's `tests/test_scaffold.py` (`login_optional`, the migration and the prompt). Every
 change was checked by breaking it on purpose (13 mutations, all caught).
+
+## Bug fixes 4c2a: messages
+
+Found by the audit after 4b2, checked on the real RabbitMQ before the fix (the new broker
+tests were run against the old code).
+
+1. **What the audit said, and what was true.** The audit said a database outage of a few
+   seconds lost results: five requeues 200 ms apart, then the parked queue. Not so: RabbitMQ
+   4 does not count a nack with requeue towards the delivery limit (noted in Phase 3), and on
+   the old code a result held back by a locked table for eight seconds was handled once the
+   table was free. The opposite was wrong: an event whose handling always failed (for a
+   reason other than the database) was requeued every 200 ms **for ever**, an error in the
+   log each time, and the same in the job dead-letter queues (M10).
+2. **Now** (`messaging/broker.rs`): `is_transient` says whether a handler error has nothing
+   to do with the message. Only errors from the message's data are permanent: data
+   exceptions (22xxx, e.g. a NUL), constraint violations (23xxx), an exception raised by a
+   trigger (P0001) and a row the message names that does not exist. Anything else (the
+   database away or restarting, read-only after a failover, refusing the Engine's password,
+   a table missing because the Engine is ahead of its migration, a deadlock, the pool
+   exhausted) gives the message back to its queue after a wait that grows per consumer (200
+   ms doubling to 10 s), with a nack-requeue RabbitMQ 4 does not count: it is tried until the
+   database is back and never lost, with one warning per outage in the log. A first version
+   held each message for up to 20 minutes instead; the review found that the deliveries
+   prefetched behind it (20) then reached RabbitMQ's 30-minute acknowledgement timeout, whose
+   redeliveries do count, and that a rotated password or a failover would have parked every
+   result. A permanent error is tried 5 times a second apart; then an event is parked in
+   `engine.events.dlq` (counted by `/readyz`) and a dead-letter is dropped with an error in
+   the log (its attempt is closed by the reaper). At shutdown a message being handled is
+   given back the same way, so restarts do not use up its deliveries.
+3. **A closed publishing channel stopped every message (L11).** After some refusals RabbitMQ
+   closes the channel, not the connection: a message for a missing exchange stopped every
+   message behind it for good. The relay now ends the session when its channel is closed (a
+   new one is built), and a message the broker refuses itself (`NOT_FOUND`,
+   `PRECONDITION_FAILED`, e.g. over its size limit) counts as unroutable, so it is parked after
+   5 tries instead of restarting the session for ever.
+4. **Parked outbox messages were never deleted (L13).** They are now deleted 30 days after
+   they were created (`PARKED_OUTBOX_DAYS`; not when retention is switched off); their lookups
+   were closed by the reaper long before.
+
+Tested: `tests/broker.rs` on the real broker (a result waits while its table is locked for
+eight seconds, and while the Engine cannot get a database connection, and is handled, not
+parked; which errors are permanent, checked on real database errors; an event that always fails is parked; a dead-letter
+that cannot be recorded is dropped after five tries; a message for a missing exchange does
+not stop the next one), `tests/polling_mappings_retention.rs` (old parked rows deleted, recent
+ones kept). Every change was broken on purpose once (12 mutations), and each was caught.
+
+Still open, for 4c2b: a result whose text holds a NUL fails every time (PostgreSQL refuses
+it); before it was tried for ever, now it is parked. 4c2b removes NULs from what workers
+send.

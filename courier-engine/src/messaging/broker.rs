@@ -36,6 +36,124 @@ use crate::services::{
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A message whose handling fails because of the message itself (`is_transient` false) is
+/// tried this often, a second apart, then given up: an event is parked in
+/// `engine.events.dlq`, a dead-letter is dropped (the job DLQs have no delivery limit; the
+/// reaper closes the attempt it concerns). Requeueing did not end it: RabbitMQ 4 does not
+/// count a nack with requeue towards the delivery limit, so such a message was tried every
+/// 200 ms for ever (bug fixes 4c2a).
+const HANDLING_TRIES: u32 = 5;
+/// The longest wait before a message is given back while the database is away.
+const MAX_OUTAGE_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether a database error says nothing about the message: the database is away, restarting,
+/// read-only after a failover, refusing the Engine's password, missing a table the Engine
+/// expects, or the transaction lost a race. Only errors that come from the message's data
+/// (data exceptions 22xxx, constraint violations 23xxx, an exception raised by a trigger
+/// P0001, a row the message names that does not exist) are not: anything else must never
+/// lose a message, however long it lasts (bug fixes 4c2a, after review).
+pub fn is_transient(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::RowNotFound => false,
+        sqlx::Error::Database(db) => !db.code().is_some_and(|code| {
+            code.starts_with("22") || code.starts_with("23") || code.as_ref() == "P0001"
+        }),
+        _ => true,
+    }
+}
+
+/// Errors that say nothing about the message, for one consumer: one warning while they
+/// last, and a wait that grows (200 ms doubling to 10 s). They are over only after
+/// `QUIET_AFTER` without one: a message that keeps failing while others succeed (a missing
+/// column for one kind of message) still waits the long delay and is not logged each time.
+#[derive(Default)]
+struct Outage {
+    since: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    delay: Duration,
+}
+
+const QUIET_AFTER: Duration = Duration::from_secs(30);
+
+impl Outage {
+    fn noticed(&mut self, error: &sqlx::Error) -> Duration {
+        let now = std::time::Instant::now();
+        if self.since.is_none() {
+            tracing::warn!(%error, "a database error that is not about the message; messages are given back to their queue and tried again");
+            self.since = Some(now);
+            self.delay = Duration::from_millis(200);
+        } else {
+            self.delay = (self.delay * 2).min(MAX_OUTAGE_WAIT);
+        }
+        self.last = Some(now);
+        self.delay
+    }
+
+    /// After a message was handled: the errors are over once none came for a while.
+    fn handled(&mut self) {
+        if let (Some(since), Some(last)) = (self.since, self.last)
+            && last.elapsed() >= QUIET_AFTER
+        {
+            tracing::info!(
+                lasted_ms = since.elapsed().as_millis() as u64,
+                "the database errors have stopped"
+            );
+            self.since = None;
+            self.last = None;
+        }
+    }
+}
+
+/// What became of one delivery.
+enum Verdict<T> {
+    Done(T),
+    /// The database is away: give the delivery back (not counted by RabbitMQ 4) to be tried
+    /// again. No delivery is held for long, so the ones prefetched behind it never reach
+    /// RabbitMQ's acknowledgement timeout, whose redeliveries would count.
+    GiveBack,
+    /// It failed `HANDLING_TRIES` times because of the message.
+    GaveUp(sqlx::Error),
+    /// Shutdown was requested meanwhile: give it back.
+    Shutdown,
+}
+
+async fn handle_delivery<T, F, Fut>(
+    shutdown: &CancellationToken,
+    outage: &mut Outage,
+    mut handle: F,
+) -> Verdict<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let wait = match handle().await {
+            Ok(done) => {
+                outage.handled();
+                return Verdict::Done(done);
+            }
+            Err(error) if is_transient(&error) => {
+                let wait = outage.noticed(&error);
+                tokio::select! {
+                    _ = shutdown.cancelled() => return Verdict::Shutdown,
+                    _ = tokio::time::sleep(wait) => return Verdict::GiveBack,
+                }
+            }
+            Err(error) if tries < HANDLING_TRIES => {
+                tracing::error!(%error, tries, "handling a message failed; trying again");
+                Duration::from_secs(1)
+            }
+            Err(error) => return Verdict::GaveUp(error),
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => return Verdict::Shutdown,
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
 /// Whether the Engine currently has a working broker session. Read by `/readyz`.
 #[derive(Clone, Default)]
 pub struct BrokerHealth {
@@ -240,6 +358,19 @@ impl Publish for BrokerPublisher {
         tokio::time::timeout(PUBLISH_TIMEOUT, publish)
             .await
             .unwrap_or_else(|_| Err("timed out waiting for the broker's confirmation".to_string()))
+            .map_err(|error| {
+                // The broker refused this message itself (a missing exchange, a message over its
+                // size limit) and closed the channel for it: like a message no queue takes, it
+                // is parked after a few tries, so it cannot restart the session for ever while
+                // the messages behind it wait (bug fixes 4c2a).
+                if !error.starts_with("unroutable")
+                    && (error.contains("NOT_FOUND") || error.contains("PRECONDITION_FAILED"))
+                {
+                    format!("unroutable: the broker refused it: {error}")
+                } else {
+                    error
+                }
+            })
     }
 }
 
@@ -320,10 +451,9 @@ async fn consume(
         .await
 }
 
-/// Requeues a delivery after a transient failure. The queue's delivery limit bounds how
-/// often this can happen before the message is dead-lettered.
+/// Gives a delivery back to its queue. RabbitMQ 4 does not count this towards the delivery
+/// limit: the message is tried again, never lost.
 async fn requeue(delivery: &Delivery) -> Result<(), lapin::Error> {
-    tokio::time::sleep(Duration::from_millis(200)).await;
     delivery
         .nack(BasicNackOptions {
             requeue: true,
@@ -343,6 +473,7 @@ pub async fn run_event_consumer(
     shutdown: CancellationToken,
 ) -> Result<(), lapin::Error> {
     let mut consumer = consume(&channel, &queue, "engine-events").await?;
+    let mut outage = Outage::default();
     loop {
         let delivery = tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
@@ -357,17 +488,22 @@ pub async fn run_event_consumer(
             .as_ref()
             .map(|user| user.as_str());
         let handled = match Sender::from_user_id(user_id, &engine_user) {
-            Some(sender) => handle_event(&pool, &delivery.data, sender, policy).await,
-            None => Ok(Handled::Rejected(
+            Some(sender) => {
+                handle_delivery(&shutdown, &mut outage, || {
+                    handle_event(&pool, &delivery.data, sender, policy)
+                })
+                .await
+            }
+            None => Verdict::Done(Handled::Rejected(
                 "the message names no worker account (user_id) the Engine knows".into(),
             )),
         };
         match handled {
             // Acknowledge only now: the handler's transaction has committed.
-            Ok(Handled::Processed | Handled::Duplicate) => {
+            Verdict::Done(Handled::Processed | Handled::Duplicate) => {
                 delivery.ack(BasicAckOptions::default()).await?;
             }
-            Ok(Handled::Rejected(reason)) => {
+            Verdict::Done(Handled::Rejected(reason)) => {
                 let message_id = delivery
                     .properties
                     .message_id()
@@ -378,9 +514,24 @@ pub async fn run_event_consumer(
                     .reject(BasicRejectOptions { requeue: false })
                     .await?;
             }
-            Err(error) => {
-                tracing::error!(%error, "event handling failed; requeueing");
-                requeue(&delivery).await?;
+            Verdict::GiveBack => requeue(&delivery).await?,
+            Verdict::Shutdown => {
+                // Given back explicitly: a delivery returned by a closing channel would count
+                // towards the delivery limit.
+                let _ = requeue(&delivery).await;
+                return Ok(());
+            }
+            Verdict::GaveUp(error) => {
+                let message_id = delivery
+                    .properties
+                    .message_id()
+                    .as_ref()
+                    .map(|id| id.as_str().to_string());
+                tracing::error!(%error, ?message_id, queue = %queue, tries = HANDLING_TRIES,
+                    "event handling kept failing; parked in the dead-letter queue");
+                delivery
+                    .reject(BasicRejectOptions { requeue: false })
+                    .await?;
             }
         }
     }
@@ -396,6 +547,7 @@ pub async fn run_dead_letter_consumer(
     shutdown: CancellationToken,
 ) -> Result<(), lapin::Error> {
     let mut consumer = consume(&channel, &queue, &format!("engine-dlq-{logical_source}")).await?;
+    let mut outage = Outage::default();
     loop {
         let delivery = tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
@@ -406,24 +558,41 @@ pub async fn run_dead_letter_consumer(
         };
         let headers = headers_to_json(delivery.properties.headers().as_ref());
         let (reason, _) = death_details(&headers);
-        match handle_dead_letter(
-            &pool,
-            &delivery.data,
-            &logical_source,
-            reason.as_deref(),
-            &headers,
-            policy,
-        )
-        .await
-        {
-            Ok(outcome) => {
+        let handled = handle_delivery(&shutdown, &mut outage, || {
+            handle_dead_letter(
+                &pool,
+                &delivery.data,
+                &logical_source,
+                reason.as_deref(),
+                &headers,
+                policy,
+            )
+        })
+        .await;
+        match handled {
+            Verdict::Done(outcome) => {
                 tracing::warn!(?outcome, ?reason, source_queue = %logical_source, "dead-lettered job message handled");
                 // The database now holds the record; the DLQ can be emptied.
                 delivery.ack(BasicAckOptions::default()).await?;
             }
-            Err(error) => {
-                tracing::error!(%error, "dead-letter handling failed; requeueing");
-                requeue(&delivery).await?;
+            Verdict::GiveBack => requeue(&delivery).await?,
+            Verdict::Shutdown => {
+                let _ = requeue(&delivery).await;
+                return Ok(());
+            }
+            Verdict::GaveUp(error) => {
+                // A job DLQ has no delivery limit: requeueing would repeat this for ever. The
+                // attempt it concerns is closed by the reaper at its deadline.
+                let message_id = delivery
+                    .properties
+                    .message_id()
+                    .as_ref()
+                    .map(|id| id.as_str().to_string());
+                tracing::error!(%error, ?message_id, source_queue = %logical_source, tries = HANDLING_TRIES,
+                    "a dead-lettered job message could not be recorded; it is dropped and the reaper closes its attempt");
+                delivery
+                    .reject(BasicRejectOptions { requeue: false })
+                    .await?;
             }
         }
     }
@@ -440,6 +609,13 @@ async fn run_relay(
     loop {
         if !connection.status().connected() {
             return Err(lapin::Error::from(std::io::Error::other("connection lost")));
+        }
+        // The broker closes a channel (not the connection) after some errors; every publish on
+        // it then fails for ever. Ending the session builds a new one (bug fixes 4c2a).
+        if !publisher.channel.status().connected() {
+            return Err(lapin::Error::from(std::io::Error::other(
+                "the publishing channel was closed",
+            )));
         }
         let idle = match relay_once(&pool, &publisher, settings.outbox_batch).await {
             Ok(stats) => stats.sent == 0,

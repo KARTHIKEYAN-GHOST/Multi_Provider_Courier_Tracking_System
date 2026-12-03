@@ -906,6 +906,10 @@ M("onboarding::add_courier; scaffold", "One organization's own login made the sh
 M("POST /v1/providers; role org_admin", "Any user of any organization added a courier every organization shares.", "Only an organization's admin (new role org-admin) or a platform admin; others get 403.")
 M("resume_after_login; open_build_tasks", "Another organization's login restarted a build that could not use it.", "Only the platform's or the adding organization's login restarts the build or counts as its login.")
 M("DELETE /v1/providers/{code}/login", "An organization could store its login but not take it back.", "It revokes the caller's organization's own login (an admin: the platform's); 404 if none.")
+H2("Bug fixes 4c2a: messages")
+M("broker.rs: is_transient, with_patience, with_tries", "An event (or dead-letter) whose handling always failed was requeued every 200 ms for ever; RabbitMQ 4 does not count a requeue.", "An error that says nothing about the message (database away, read-only, password, missing table, deadlock) gives it back to its queue after a short wait, uncounted, until the database is back; an error from its data is tried 5 times, then the event is parked and the dead-letter dropped.")
+M("run_relay; BrokerPublisher::publish", "A message for a missing exchange closed the publishing channel and stopped every message behind it.", "A closed channel ends the session (a new one is built); a message the broker refuses counts as unroutable and is parked after 5 tries.")
+M("retention::clean_messages", "Parked outbox messages were never deleted.", "Deleted 30 days after they were created.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [
