@@ -712,9 +712,15 @@ pub enum RequestError {
     Database(#[from] sqlx::Error),
 }
 
+/// The shared modules beside the adapters' packages (courier-adapters/adapters/*.py): a
+/// courier with one of these codes would get a package of that name, which Python takes before
+/// the module, so every adapter would load the AI's code in its place (5a).
+pub(crate) const RESERVED_CODES: [&str; 2] = ["india", "tables"];
+
 pub(crate) fn valid_code(code: &str) -> bool {
     let mut chars = code.chars();
-    code.len() <= 30
+    !RESERVED_CODES.contains(&code)
+        && code.len() <= 30
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }

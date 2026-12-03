@@ -119,10 +119,8 @@ fn codes_and_hosts_come_from_names_and_addresses() {
         host_of("https://Track.Example.com:8443/a?b=c").as_deref(),
         Some("track.example.com")
     );
-    assert_eq!(
-        host_of("http://user@x.example/").as_deref(),
-        Some("x.example")
-    );
+    // With a user part readers disagree on the host: refused (5a).
+    assert_eq!(host_of("http://user@x.example/"), None);
     assert_eq!(host_of("ftp://x.example/"), None);
     assert_eq!(host_of("https://"), None);
 }
@@ -236,7 +234,21 @@ async fn bad_input_is_refused(pool: PgPool) {
         ("hosts", json!(["192.168.1.1"])),
         ("hosts", json!(["db.corp"])),
         ("name", json!("")),
+        // YAML takes U+2028 as a line break: the name wrote a Compose service (5a).
+        ("name", json!("Bad\u{2028}  pwn:")),
+        ("name", json!("Bad\u{200b}Courier")),
+        // With a user part, readers disagree on the host (5a).
+        (
+            "tracking_url",
+            json!("http://track.example.com@169.254.169.254:80@track.example.com/"),
+        ),
+        (
+            "tracking_url",
+            json!("https://track.example.com@evil.example/"),
+        ),
         ("code", json!("Bad Code")),
+        // The name of a shared adapter module: its package would hide the module (5a).
+        ("code", json!("india")),
     ] {
         let mut body = courier("Bad Courier");
         body[field] = value;

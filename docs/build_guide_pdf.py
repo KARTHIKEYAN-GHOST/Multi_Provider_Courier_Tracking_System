@@ -606,7 +606,7 @@ T(["Rule", "Detail"], [
   ["Imports", "An exact list: os, re, typing, datetime, json, dataclasses, httpx, bs4, the SDK's public modules and the shared helpers."],
   ["Escape hatches", "No eval, exec, open, getattr, attributes starting with two underscores, file writing or starting programs."],
   ["Hosts", "Every address in the code must belong to the adapter's existing hosts, or to the hosts the operator named for a new provider. Endpoint addresses stay in the adapters."],
-  ["Environment", "Only variables named after the adapter. A worker token or the session key cannot be read."],
+  ["Environment", "Only the adapter's own address, <KEY>_BASE_URL. A worker token or the session key cannot be read."],
   ["Shape", "Same key, higher version, keep_evidence still called, no fewer tests, and the recorded answers used as test fixtures."],
 ], [30, 136])
 H2("New providers")
@@ -785,7 +785,7 @@ P("The review showed five holes: the guard could be talked around through module
 M("guard.py: _check_module_use", "An allowed module must not be a door to the forbidden ones, and an adapter must not send requests around the worker's fence.",
   "Of an imported module only public names that are not modules themselves; nothing that evaluates text; nothing assigned to a module or what it holds; no import *. An adapter makes no client of its own (httpx.AsyncClient(), httpx.get, new_client, type(client)()); naming a class in an annotation is fine.")
 M("courier_adapter_sdk/fence.py: Fence, apply", "An address assembled at run time cannot be caught by reading the code.",
-  "run() installs a fence: every client ctx.http() makes reaches only the hosts written in the adapter's files and those the operator set in <KEY>_... variables. Names are resolved when connecting and must lead to public addresses (an operator's host may be private). proxy, mounts and uds are refused; a transport the adapter brings is checked too.")
+  "run() installs a fence: every client ctx.http() makes reaches only the hosts written in the adapter's files and the one the operator set in <KEY>_BASE_URL. Names are resolved when connecting and must lead to public addresses (an operator's host may be private). proxy, mounts and uds are refused; a transport the adapter brings is checked too.")
 M("agent/net.py: Net.connect_address, checked_transport, FenceProxy", "A name that turns private after it was checked (DNS rebinding), and redirect hops the browser follows unseen.",
   "Resolves once when connecting, refuses if any address is inside unless it is the exact approved local origin, and connects to that address. The agent's HTTP client and the trial use it; the browser sends every connection, redirect hops and WebSockets included, through a local proxy that applies it.")
 M("agent/tools.py: Toolbox.hide; sandbox.py: limits", "A login cut by a shortened line slipped past hiding; the sandbox had no limits.",
@@ -889,6 +889,17 @@ M("engine.claim; service.pushed_task; _propose", "An unreadable claim crashed th
 M("net, fence, guard: _leads_inside", "NAT64 (64:ff9b::7f00:1) and IPv4-compatible (::127.0.0.1) forms of inside addresses counted as public.", "Every IPv4-in-IPv6 form is judged by its IPv4 address.")
 M("scaffold.py; browser.NO_UDP", "A NUL in a courier name broke the migration and invisible marks disguised names; WebRTC sent UDP around the fence proxy.", "Control, format and unassigned characters are refused in names; Chromium sends no UDP outside the proxy.")
 M("sandbox.py: /dev, run, converse, _end", "/dev was a writable tmpfs with no limit; all output stayed in memory; a program that stopped reading blocked the service for ever; a failed answer left the program running.", "/dev read-only with a 16 MiB /dev/shm; the last MiB of output kept; answers written only when the program reads; every abnormal end kills the process group.")
+H2("Security fixes 5a1: what a courier's adder and the AI can steer")
+M("scaffold.valid_name; deploy_gate", "U+2028 in a courier's name is a line break to YAML: the name wrote a service of its own into the Compose file, and the gate's templates wrote the same.", "Names hold no line or paragraph separator and no space but ' ' (joiners allowed); the gate checks names by its own rules; a template that refuses is a refusal.")
+M("scaffold._tracking_url", "http://c.example@169.254.169.254:80@c.example/ was c.example to the checks but approved 169.254.169.254:80 for the agent.", "The address is kept only if its authority is exactly an approved host and perhaps a port (1-65535); the agent gets that origin alone, not one named in the query.")
+M("guard._check_tests_check; deploy_gate", "Tests were only counted: a test whose body was pass counted; the fixture could be named in a docstring.", "Every test asserts something it computed or uses pytest.raises; no skip, xfail or pytest.exit; each test file runs in a pytest of its own, whose JUnit report must show every collected test passed once; attributes set only on self, items only in containers the file made; the fixture is named in a string the tests use.")
+M("prompts.new_provider", "The name, address and notes of any signed-in user were trusted text in the prompt.", "They are inside an untrusted block.")
+M("guard env rule; fence.for_adapter", "An adapter keyed worker could read WORKER_TOKEN and the fence trusted WORKER_ENGINE_INTERNAL_URL.", "Only <KEY>_BASE_URL may be read and is trusted.")
+M("browser.contained_chromium", "The browser had the host's /tmp, which holds the clone and git's settings.", "A private 256 MiB /tmp with only the browser's profile folder bound in.")
+H2("Security fixes 5a2: the Engine's own checks, and the update check")
+M("onboarding::valid_name, host_of", "The Engine let U+2028 into a name and took the host after the last @ of an address.", "The same rules as the AI service: no separators, odd spaces or invisible characters; no user part, backslash or bad port.")
+M("RESERVED_CODES / RESERVED_KEYS; deploy_gate", "A courier keyed india would have made adapters/india/, which Python takes before the shared adapters/india.py.", "The shared modules' names are refused as keys by the Engine, the guard and the gate.")
+M("make check-update", "Services were started (and could be recreated) from the pulled Compose file, and broker accounts removed, before any check passed.", "The sandbox check first; services only started if not running (--no-recreate); worker accounts kept (--keep), removed by make deploy alone.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

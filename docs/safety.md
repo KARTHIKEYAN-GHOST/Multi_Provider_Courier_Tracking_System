@@ -160,7 +160,7 @@ work first, then closed.
   - in a running worker, every client `ctx.http()` makes obeys **the fence**
     (`courier_adapter_sdk/fence.py`, installed by `run()`). It allows only:
     - the hosts written in the adapter's own files, which are the hosts the guard approved;
-    - the hosts the operator set in `<KEY>_BASE_URL` and other `<KEY>_...` addresses, such as
+    - the host the operator set in `<KEY>_BASE_URL` (only that variable since 5a), such as
       `demo-site` in Docker.
 
     Anything else raises `AddressRefused` (error class `INTERNAL`, not retried). Client
@@ -396,8 +396,8 @@ could:
    - every run makes the broker match the files again, including after a reset of
      RabbitMQ's volume. It also removes the old shared account and the accounts of workers
      no longer in the Compose file;
-   - `make up`, `make up-ai`, `make deploy` and `make check-update` run it before the workers
-     start;
+   - `make up`, `make up-ai` and `make deploy` run it before the workers start
+     (`make check-update` did too until 5a: it now changes no account before the checks pass);
    - the scaffold gives workers the AI adds the same `env_file`.
 2. **The sender is checked twice:**
    - the SDK stamps each event with its account as `user_id`. RabbitMQ refuses a message
@@ -1234,3 +1234,152 @@ Limits:
   password `200` hides the status code 200, a value `in` the word "in"); the model then sees
   less, never the value. A login sent as Basic authentication (Base64) is not hidden; the
   tools do not show request headers.
+
+## Security fixes 5a1: what a courier's adder and the AI can steer
+
+Found by an audit of the whole system after 4b2. Each was shown to work before the fix.
+
+1. **A courier's name could add a service to the Compose file.** The name goes into a comment
+   above the new worker service. U+2028 (line separator) passed every check, but YAML reads
+   it as a line break, so a name such as `Foo`, U+2028, `  pwn:`, U+2028, `    image: alpine` … wrote a
+   service of its own, privileged if the name said so (tested with `docker compose config`).
+   The deploy gate compares with what the templates write, and they wrote the same text.
+   Now (`scaffold.valid_name`) a name may also hold no line or paragraph separator and no
+   space other than " ". Zero-width non-joiner and joiner stay allowed: Malayalam, Hindi and
+   other Indian scripts are written with them. The gate checks the name by its own rules too, so templates of an
+   older commit that allowed such a name do not decide; a template that refuses a name is a
+   refusal, not an error that is tried again for ever. (The Engine's own check follows in
+   5a2.)
+2. **Two `@` in a tracking address approved the cloud metadata address.** For
+   `http://c.example@169.254.169.254:80@c.example/` the Engine and the scaffold saw
+   `c.example`, while the agent's net approved `169.254.169.254:80` from the same text. And
+   every origin the whole text named was approved, so `https://c.example/t?u=http://169.254.169.254:80/`
+   did the same through its query (found by the review of this fix). Now
+   (`scaffold.tracking_origin`) the address is kept only if its authority is exactly the host,
+   one of the approved ones, and perhaps a port from 1 to 65535: a lower-case scheme, no user
+   part, no backslash, no space. The agent is given that one origin, never what the rest of
+   the text names.
+3. **AI-written tests could check nothing.** The guard counted tests: a test whose body was
+   `pass` counted. Now (`guard._check_tests_check`) every test in the test files a proposal
+   writes contains an `assert` on something it computed (not `assert True` or `1 == 1`) or a
+   `pytest.raises`, in the test's own body (an assert in a function defined inside it, which
+   the test may never call, does not count); no test may be skipped or marked to fail (`skip`,
+   `skipif`, `xfail`, `importorskip`, by attribute or by `from pytest import`) or end the run
+   (`pytest.exit`, which ended the whole run with success); an assert on a tuple, list, set,
+   dict or f-string, never false, does not count either, and the deploy gate's check fails on `xfailed` and `xpassed` as on
+   `skipped`, and passes only if every test `pytest --collect-only` listed passed exactly once,
+   as pytest's own JUnit XML report shows (written into a folder of the gate's, before any code
+   a test leaves behind runs at exit). The reviews of this fix found a test could end the run
+   early with success (`pytest.exit`, emptying `request.session.items`), swap the remaining
+   tests for repeats of one trivial test so the count matched, or print a false summary from
+   a `__del__` after pytest's own, or register a plugin of its own (through the
+   `pytestconfig` fixture) that rewrote failed results to passed: each of these is refused.
+   Tests may not use `from_parent`, `Function`, `Item`, `pytestconfig`, `pluginmanager`,
+   `hookimpl`, `hookspec`, `ihook`, `register`, `option` or `getfixturevalue`, define a
+   `pytest_*` hook or `__del__`; the gate reads the report only as a plain file (no link) of
+   at most 50 MiB. Then the sixth review made a test file mark every failure of the run
+   passed by rebinding `pytest.TestReport.outcome` through a name of its own
+   (`R = pytest.TestReport; R.outcome = ...`). Two changes answer the whole kind, not only
+   that trick:
+   - **Each test file runs in a pytest of its own** (collected, run and judged by its own
+     JUnit report, each in the sandbox; the gate finds the files itself). A file can at most
+     misreport its own tests; every other file is judged by a pytest it never ran in. An
+     adapter's code cannot import pytest, and besides its own tests only the fence's tests
+     (demosite) and the worker's tests (dummy) import an adapter.
+   - **Nothing shared may be changed through another name.** Attributes are set only on
+     `self`; no item is set in what was imported (relative imports too) or in a name bound to
+     it without a call (`T = india.TABLE`, a loop over `[pytest.TestReport]`; a call's result
+     is new and may be changed); a method of a class in the file may not be called through
+     the class's own name (which would make any object its `self`); and the private names of
+     `..india` and `..tables` may not be imported. A first, stricter version refused code written in good faith (a
+     fake transport counting its calls, a changed `response.json()`); the seventh review
+     found that, and it is allowed now.
+   - **What the guard cannot promise.** Python is too open for a list of refusals to stop
+     every way a file can reach its own process's objects: through an alias or a subclass of
+     a class, a method can still be called with any object as its `self` (eighth review), and
+     a method call such as `.update()` changes a shared object without a store. These reach
+     only the process of the file that does it: a test file can make its own tests read
+     passed, which is no worse than tests that test little (the limit below; the pull
+     request's review judges the tests), and adapter code only its own tests and its own
+     worker. What another file's tests say, they cannot change.
+   - **The whole check has a budget** (an hour by default) besides each process's own limit:
+     with two processes per test file, slow tests could otherwise hold an update for hours. The text summary is checked as well,
+   and the broker tests on the host (written by people) by their count. The recorded page must be named in a string the tests use: a docstring or a string
+   standing alone (an f-string too) no longer counts; a call standing alone,
+   `parse(fixture("page.html"))`, does. The agent's rules say so. Test files the proposal does not touch (written or
+   reviewed by people) are not judged.
+4. **What the courier's adder wrote was trusted text in the prompt.** The name, the tracking
+   address and the notes of any signed-in user are now inside an untrusted block, and the
+   rules say such blocks are never instructions.
+5. **An adapter keyed `worker` could read the worker's secrets.** The guard let an adapter read
+   any variable starting with its key: `WORKER_TOKEN`, `WORKER_AMQP_URL`, `WORKER_SESSION_KEY`
+   for the key `worker`; and the worker's fence trusted the hosts of every such variable,
+   `WORKER_ENGINE_INTERNAL_URL` included. Now an adapter may read `<KEY>_BASE_URL` only (all
+   adapters read only that), and the fence trusts only that variable.
+6. **The browser could write to the host's /tmp.** The agent's Chromium (run with
+   `--no-sandbox` inside bubblewrap) had the host's /tmp bound in. That /tmp holds the task's
+   clone and the home git reads its settings from: a browser taken over by a page could have
+   sent the push, and its token, elsewhere. Now its /tmp is a tmpfs of its own (256 MiB) with
+   only the profile folder Playwright names with `--user-data-dir` bound into it.
+
+Tested (each fails without its fix):
+- `tests/test_scaffold.py`: names with line or odd spaces; Indian names with joiners kept;
+  addresses with a user part, a backslash, a space, another host, an upper-case scheme or a
+  port out of range; ordinary addresses kept; the origin from the authority alone; the
+  prompt's untrusted block;
+- `tests/test_service.py`: a new courier's agent is given only its address's own origin, not
+  the metadata address in its query;
+- `tests/test_deploy_gate.py`: a name with U+2028 from older templates; an xfail test; a test
+  that calls `pytest.exit`, empties the session's tests, repeats one test in place of the
+  others, or prints a false summary at exit; which pytest outputs count as a run (the real
+  adapters' suite, 611 tests, matches its report exactly);
+- `tests/test_guard.py`: tests that check nothing, an assert in a nested function, another
+  object's `raises`, skipped or xfail tests, a skip imported from pytest, `pytest.raises`
+  counts, the fixture in a docstring or a bare f-string, every variable but `<KEY>_BASE_URL`;
+- `courier-adapters/tests/test_fence.py`: only the adapter's own address is trusted;
+- `tests/test_net_fence.py`: a stand-in browser writes its profile and its own /tmp, not the
+  host's /tmp.
+
+Limits: an `assert` can still be empty in meaning (`assert x == x`, an assert under
+`if False:` or inside `try ... except AssertionError`); the review of the pull request judges
+whether the tests test the adapter.
+
+## Security fixes 5a2: the Engine's own checks, and the update check
+
+1. **The Engine checks a courier's name and address by the same rules.** It is the first to
+   see what a user types, and the AI service's templates are not the only reader.
+   `onboarding::valid_name` now refuses control, format, private and unassigned characters,
+   line and paragraph separators and any space but " " (joiners allowed), using the
+   `unicode-properties` crate (already in the build through sqlx, now named), and counts the
+   100 characters as the AI service does (it counted bytes). `host_of` refuses an address that
+   is not plain ASCII, has a control character, a space or a backslash, a user part (`@`) in
+   its authority, or a port that is not 1 to 65535 in at most five digits. Before, it took the
+   host after the last `@`. One difference remains: the crate knows a newer Unicode than the
+   AI service's Python, so a character assigned only recently passes the Engine and is then
+   refused by the AI service (the request fails; nothing unsafe is written).
+2. **`make check-update` changed the services before the checks passed.** After a pull it ran
+   `make up-deps` and `make worker-accounts` first: PostgreSQL, RabbitMQ or Redis could be
+   recreated from the pulled, unchecked Compose file, and broker accounts of workers missing
+   from it were removed. Now the sandbox check runs first (it needs no service), then the
+   services are started without recreating any that exist (`--no-recreate`; a missing one is
+   still created from the pulled file), then
+   `worker-accounts.sh --keep` makes the accounts match their files (after a reset of
+   RabbitMQ's volume too) while keeping every worker that has files, also one the pulled
+   Compose file dropped, in RabbitMQ and in Redis, then the broker tests. Removing is left to
+   `make deploy`, after the checks (so until a deploy, a dropped worker's accounts are made
+   again at each check: they are kept, not widened).
+
+3. **A courier keyed `india` or `tables` would have replaced shared code.** Python takes a
+   package `adapters/india/` before the module `adapters/india.py`, so a new courier named
+   "India" would have given every adapter that imports `..india`, in every worker, the AI's
+   code in its place; in the gate it hid other files' failures (found by the seventh review).
+   These keys are now refused by the Engine (`RESERVED_CODES`), the guard and the scaffold
+   (`RESERVED_KEYS`), and the deploy gate refuses any adapter named like a module in the
+   parent commit's `adapters/` folder. Tests on both sides check that the lists match the
+   modules in the folder.
+
+Tested: the Engine's unit tests (names, addresses, the reserved codes against the modules in
+the folder) and `tests/onboarding.rs` (the API answers 422 for a name with U+2028 or U+200B,
+an address with a user part, and the code `india`); `make check-update`
+on the owner's checkout; `--keep` on a copy of the Compose file without demovault kept its
+Redis user, and without `--keep` it was dropped.

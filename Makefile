@@ -175,10 +175,15 @@ deploy: env ## Put everything into service: the stack, tokens for new workers, a
 check-update: env ## What the automatic update checks before deploying: contracts, the SDK's broker tests on the host, and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
 	$(MAKE) test-contracts
 	cd courier-adapters && uv sync --frozen --quiet
-	$(MAKE) up-deps
-	$(MAKE) worker-accounts
-	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
+	@# The sandbox first: it needs no service. Then the services only as they already run
+	@# (nothing is recreated from a Compose file whose checks have not passed), and the
+	@# workers' accounts made to match their files, keeping every one that exists: removing
+	@# is left to make deploy, after the checks (5a).
 	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate check ..
+	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh --keep --files
+	$(COMPOSE) up -d --wait --no-recreate postgres rabbitmq redis
+	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh --keep
+	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
 
 auto-update: ## Follow GitHub: pull new commits (e.g. adapters pushed by the AI), check them and redeploy; runs until Ctrl+C
 	infrastructure/auto-update.sh

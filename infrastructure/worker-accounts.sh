@@ -2,8 +2,11 @@
 # Gives every adapter worker in docker-compose.yml accounts of its own: on RabbitMQ (S3) and
 # on Redis, the session store (bug fixes, B5).
 #
-#   make worker-accounts            (make up, up-ai, deploy, check-update and test-adapters run it)
+#   make worker-accounts            (make up, up-ai, deploy and test-adapters run it)
 #   worker-accounts.sh --files      only the files (make up-deps runs it before Redis starts)
+#   worker-accounts.sh --keep       (make check-update) also keeps the accounts of workers that
+#                                   have files but are not in the Compose file, and removes
+#                                   nothing: a pulled Compose file is not checked yet (5a)
 #
 # For adapter <key>, both accounts are named "adapter-<key>".
 #   RabbitMQ: it may read only that adapter's queues (adapter.<key>.jobs, .resume, .control),
@@ -28,6 +31,14 @@ cd "$(dirname "$0")/.."
 COMPOSE=${COMPOSE:-docker compose --env-file .env -f infrastructure/docker-compose.yml -p courier}
 DIR=infrastructure/worker-accounts
 ACL="$DIR/redis-users.acl"
+files_only=0 keep=0
+for arg in "$@"; do
+    case "$arg" in
+        --files) files_only=1 ;;
+        --keep) keep=1 ;;
+        *) echo "unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
 setting() { sed -n "s/^$1=//p" .env | tail -1; }
 vhost=$(setting RABBITMQ_VHOST)
 legacy=$(setting RABBITMQ_WORKER_USER)
@@ -52,6 +63,11 @@ keys=$(grep -oE '^  adapter-[a-z][a-z0-9_]{0,49}:' infrastructure/docker-compose
        | sed -E 's/^  adapter-([a-z0-9_]+):/\1/' | sort -u)
 mkdir -p "$DIR"
 chmod 700 "$DIR"
+if [ "$keep" = 1 ]; then
+    kept=$(find "$DIR" -maxdepth 1 -name '*.env' -printf '%f\n' 2>/dev/null \
+           | sed -nE 's/^([a-z][a-z0-9_]{0,49})\.env$/\1/p')
+    keys=$(printf '%s\n%s\n' "$keys" "$kept" | sed '/^$/d' | sort -u)
+fi
 
 # --------------------------------------------------------------------- the files
 # The default user is what the Engine side, the tests and the health check use (REDIS_PASSWORD).
@@ -79,7 +95,7 @@ done
 printf '%s\n' "$acl" >"$ACL.new"
 chmod 644 "$ACL.new"
 mv "$ACL.new" "$ACL"
-[ "${1:-}" = "--files" ] && exit 0
+[ "$files_only" = 1 ] && exit 0
 
 # --------------------------------------------------------------------- Redis
 # The password of the default user goes through the environment, never on a command line.
@@ -106,6 +122,7 @@ for key in $keys; do
     echo "$key: accounts adapter-$key ready (its settings are in $DIR/$key.env)"
 done
 # Accounts of workers that are no longer in the Compose file, and the old shared account.
+[ "$keep" = 1 ] && exit 0
 for user in $users; do
     case "$user" in
         adapter-*) printf '%s\n' "$keys" | grep -qx -- "${user#adapter-}" && continue ;;

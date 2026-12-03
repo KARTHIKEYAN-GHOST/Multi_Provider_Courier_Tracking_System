@@ -100,17 +100,38 @@ pub fn code_from_name(name: &str) -> Option<String> {
 }
 
 /// The host of an http(s) address, in lower case.
+///
+/// The address must be plain ASCII without spaces, and its authority exactly the host and
+/// perhaps a port. With a user part readers disagree on the host: in
+/// `http://c.example@169.254.169.254:80@c.example/` this took the host after the last `@` while
+/// the AI service's net approved `169.254.169.254:80` (5a). The AI service applies the same rule.
 pub fn host_of(url: &str) -> Option<String> {
+    if !url.is_ascii()
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c == ' ' || c == '\\')
+    {
+        return None;
+    }
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, h)| h)
-        .split(':')
-        .next()?
-        .to_ascii_lowercase();
+    if authority.contains(['@', '\\']) {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| {
+        p.len() > 5
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(p.parse::<u32>(), Ok(1..=65535))
+    }) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
     valid_host(&host).then_some(host)
 }
 
@@ -136,9 +157,32 @@ fn public_host(host: &str) -> bool {
         .any(|suffix| host.ends_with(suffix))
 }
 
+/// The rules of the AI service's templates (`scaffold.valid_name`), which write the name into
+/// SQL and a YAML comment: no quotes or backslashes, and no control, format, private or
+/// unassigned character, no line or paragraph separator and no space but " ". YAML takes
+/// U+2028 as a line break: a name wrote a service of its own into the Compose file (5a).
 fn valid_name(name: &str) -> bool {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
     let name = name.trim();
-    !name.is_empty() && name.len() <= 100 && !name.contains(['\'', '"', '\\', '\n'])
+    !name.is_empty()
+        // Characters, as the AI service counts: 100 Tamil letters are 300 bytes.
+        && name.chars().count() <= 100
+        && !name.contains(['\'', '"', '\\'])
+        && !name.chars().any(|c| {
+            // Zero-width non-joiner and joiner are part of how Indian scripts are written.
+            !matches!(c, '\u{200c}' | '\u{200d}')
+                && matches!(
+                    c.general_category(),
+                    G::Control
+                        | G::Format
+                        | G::Surrogate
+                        | G::PrivateUse
+                        | G::Unassigned
+                        | G::LineSeparator
+                        | G::ParagraphSeparator
+                )
+                || (c.is_whitespace() && c != ' ')
+        })
 }
 
 /// Adds a courier in 'building' and asks for its adapter at once.
@@ -184,7 +228,8 @@ pub async fn add_courier<S: SecretStore>(
         Some(code) if valid_code(code) => code.to_string(),
         Some(_) => {
             return Err(OnboardError::Invalid(
-                "code: 1-30 lowercase letters and digits, starting with a letter",
+                "code: 1-30 lowercase letters and digits, starting with a letter, and not \
+                 india or tables (the names of shared adapter modules)",
             ));
         }
         None => code_from_name(&input.name).ok_or(OnboardError::Invalid(
@@ -530,4 +575,87 @@ async fn requeue_waiting(conn: &mut PgConnection, provider_id: Uuid) -> Result<(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{host_of, valid_name};
+
+    #[test]
+    fn a_name_with_a_line_break_or_an_odd_character_is_refused() {
+        for name in [
+            "Gate\u{2028}  pwn:",
+            "Gate\u{2029}x",
+            "Gate\u{a0}Test",
+            "Gate\tTest",
+            "Gate\u{3000}Test",
+            "Gate\u{85}x",
+            "Gate\u{0}x",
+            "Gate\u{200b}x",
+            "Gate\u{202e}x",
+            "Gate\u{e000}x",
+            "Gate\nTest",
+            "Gate's",
+            "",
+        ] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+        for name in [
+            "Gate Test",
+            "டெலிவரி Express",
+            "DHL (India) - 2",
+            " Padded ",
+            &"\u{b9f}".repeat(100),
+            "\u{d38}\u{d4d}\u{200c}\u{d2a}\u{d40}\u{d21}\u{d4d}",
+        ] {
+            assert!(valid_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_with_a_user_part_or_an_odd_character_has_no_host() {
+        for url in [
+            "http://c.example@169.254.169.254:80@c.example/",
+            "https://c.example@evil.example/",
+            "https://c.example\\@evil.example/",
+            "https://c.example:/x",
+            "https://c.example:80a/x",
+            "https://c.example:123456/x",
+            "https://c.example:0/x",
+            "https://c.example:99999/x",
+            "HTTPS://c.example/x",
+            "https://c.example:000080/x",
+            "https://c.example/\\x",
+            "https://c.example /x",
+            "https://c.example/\u{e9}",
+            "https://c.example/\tx",
+            "ftp://c.example/",
+        ] {
+            assert_eq!(host_of(url), None, "{url}");
+        }
+        assert_eq!(
+            host_of("https://C.Example:8443/t?e=a@b.example").as_deref(),
+            Some("c.example")
+        );
+        assert_eq!(host_of("http://c.example").as_deref(), Some("c.example"));
+    }
+}
+
+#[cfg(test)]
+mod reserved {
+    use crate::services::repairs::RESERVED_CODES;
+
+    #[test]
+    fn every_shared_adapter_module_is_a_reserved_code() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../courier-adapters/adapters");
+        let mut modules: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter_map(|name| name.strip_suffix(".py").map(str::to_string))
+            .filter(|name| name != "__init__")
+            .collect();
+        modules.sort();
+        assert_eq!(modules, RESERVED_CODES);
+        assert_eq!(super::code_from_name("India"), None);
+    }
 }
