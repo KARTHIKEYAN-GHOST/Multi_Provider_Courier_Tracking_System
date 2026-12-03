@@ -177,7 +177,9 @@ class Bubblewrap:
         #: covered). The sandbox then has none at all: the outer /proc is never shown to it.
         self.proc = works("--proc", "/proc") if proc is None else proc
 
-    def _arguments(self, repo: Path, cwd: Path, writable: bool, filter_fd: int) -> list[str]:
+    def _arguments(
+        self, repo: Path, cwd: Path, writable: bool, filter_fd: int, report: Path | None = None
+    ) -> list[str]:
         arguments = [
             self._program, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", *(("--proc", "/proc") if self.proc else ()), "--dev", "/dev",
@@ -198,6 +200,9 @@ class Bubblewrap:
             arguments += ["--ro-bind", str(path), str(path)]
         # Writable only for the formatter. Tests run with the clone read-only.
         arguments += ["--bind" if writable else "--ro-bind", str(repo.resolve()), str(repo.resolve())]
+        if report is not None:
+            # A folder of its own for a report the caller reads afterwards (pytest's JUnit XML).
+            arguments += ["--bind", str(report.resolve()), str(report.resolve())]
         arguments += [
             "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "PYTHONHASHSEED", "0",
@@ -206,11 +211,18 @@ class Bubblewrap:
         return arguments
 
     def run(
-        self, command: list[str], *, repo: Path, cwd: Path, timeout_s: float, writable: bool = False
+        self,
+        command: list[str],
+        *,
+        repo: Path,
+        cwd: Path,
+        timeout_s: float,
+        writable: bool = False,
+        report: Path | None = None,
     ) -> Run:
         with _filter() as filter_fd:
             process = subprocess.Popen(
-                [*limits(), *self._arguments(repo, cwd, writable, filter_fd), *command],
+                [*limits(), *self._arguments(repo, cwd, writable, filter_fd, report), *command],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 env={"PATH": "/usr/bin:/bin"}, start_new_session=True, pass_fds=(filter_fd,),
             )  # fmt: skip

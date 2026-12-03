@@ -102,16 +102,40 @@ def contained_chromium(work: Path) -> Path:
     browsers = shell.parents[2]
     home = Path(os.path.expanduser("~"))
     hide_home = ["--tmpfs", str(home)] if home.is_dir() and home != Path("/") else []
-    arguments = [
-        bwrap, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp",
-        *hide_home, "--ro-bind", str(browsers), str(browsers),
+    # /tmp is the browser's own, small and empty: the host's /tmp holds the task's clone and the
+    # home git reads its settings from, which a browser taken over by a page could have changed
+    # to send the push, and its token, elsewhere (5a). Only its profile folder, which
+    # Playwright makes in the host's /tmp and names with --user-data-dir, is bound into it.
+    before = [
+        bwrap, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev",
+        "--size", str(_TMP_BYTES), "--tmpfs", "/tmp", *hide_home,
+    ]  # fmt: skip
+    after = [
+        "--ro-bind", str(browsers), str(browsers),
         "--unshare-pid", "--proc", "/proc", "--die-with-parent", "--seccomp", "9", "--", str(shell),
     ]  # fmt: skip
-    quoted = " ".join("'" + part.replace("'", "'\\''") + "'" for part in arguments)
     wrapper = work / "chromium"
-    wrapper.write_text(f"#!/bin/sh\nexec 9< '{program}'\nexec {quoted} \"$@\"\n")
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec 9< {_quoted(str(program))}\n"
+        "profile=\n"
+        'for argument in "$@"; do\n'
+        '    case "$argument" in --user-data-dir=*) profile=${argument#--user-data-dir=} ;; esac\n'
+        "done\n"
+        '[ -n "$profile" ] && [ -d "$profile" ] || { echo "no browser profile folder" >&2; exit 1; }\n'
+        f'exec {" ".join(map(_quoted, before))} --bind "$profile" "$profile" '
+        f'{" ".join(map(_quoted, after))} "$@"\n'
+    )
     wrapper.chmod(0o700)
     return wrapper
+
+
+#: The size of the browser's own /tmp.
+_TMP_BYTES = 256 * 1024**2
+
+
+def _quoted(part: str) -> str:
+    return "'" + part.replace("'", "'\\''") + "'"
 
 
 #: WebRTC sends UDP straight from the browser, never through the proxy: a page reached a local

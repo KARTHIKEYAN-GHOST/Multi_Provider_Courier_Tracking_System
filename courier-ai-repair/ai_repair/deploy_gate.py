@@ -47,17 +47,22 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import types
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .github import GitHub, GitHubError, repo_of
 from .guard import ADAPTERS, PROTECTED, TESTS, kind_of, valid_key
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
+from .scaffold import valid_name
 
 #: How the AI repair service signs its commits (``Settings.ai_repair_git_email``), and the
 #: line every one of its commit messages ends with. Either marks a commit as the AI's.
@@ -206,8 +211,15 @@ def _check_scaffold(
     if named is None or row is None or row.group("code") != key:
         raise Refused(f"the worker service or the migration of '{key}' is not in the template's form")
     name, method = named.group("name"), row.group("method")
+    # Checked by this checkout's rules, not only by the templates being compared: the parent's
+    # scaffold wrote a name with U+2028 that YAML takes as a line break (5a).
+    if not valid_name(name):
+        raise Refused(f"{COMPOSE}: the name of '{key}' has characters a courier's name may not have")
     for login in (False, True):
-        spec = _spec(templates, key, name, method, login)
+        try:
+            spec = _spec(templates, key, name, method, login)
+        except Exception as error:
+            raise Refused(f"the templates refuse the courier '{key}': {type(error).__name__}") from None
         if templates._compose(before[COMPOSE], spec) != after[COMPOSE]:
             continue
         written = _UUID.sub("<id>", templates._migration(spec))
@@ -236,6 +248,9 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
     key = keys.pop()
     if not valid_key(key):
         raise Refused(f"'{key}' is not a valid adapter key")
+    if _show(repo, parent, f"{ADAPTERS}/{key}.py") is not None:
+        # A package adapters/<key>/ would hide this shared module from every adapter (5a).
+        raise Refused(f"'{key}' is the name of the shared module {ADAPTERS}/{key}.py")
     if key in PROTECTED:
         raise Refused(f"the '{key}' adapter is maintained by people; the AI may not change it")
     new = _show(repo, parent, f"{ADAPTERS}/{key}/__init__.py") is None
@@ -382,7 +397,9 @@ def ai_branch_prefix(repo: Path) -> str:
 # --------------------------------------------------------------------------------- the check
 
 
-def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str | None:
+def check(
+    repo: Path, venv: Path | None = None, timeout_s: float = 900.0, total_s: float = 3600.0
+) -> str | None:
     """The adapters' checks in the sandbox. What failed, or ``None``.
 
     ``venv`` holds ruff, mypy and pytest (default: ``courier-adapters/.venv``). It is mounted
@@ -392,7 +409,10 @@ def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str
     if not (venv / "bin" / "python").exists():
         return f"{venv} is missing (run: cd courier-adapters && uv sync)"
     sandbox = Bubblewrap(readonly=python_roots(venv))
-    with tempfile.TemporaryDirectory(prefix="deploy-check-") as work:
+    with (
+        tempfile.TemporaryDirectory(prefix="deploy-check-") as work,
+        tempfile.TemporaryDirectory(prefix="deploy-report-") as reports,
+    ):
         export = Path(work)
         # The tracked files only: nothing untracked (.env, worker tokens, logs) and no .git.
         archive = subprocess.run(
@@ -404,22 +424,80 @@ def check(repo: Path, venv: Path | None = None, timeout_s: float = 900.0) -> str
             bundle.extractall(export, filter="data")
         (export / "tree.tar").unlink()
         python = str(venv / "bin" / "python")
+        adapters = export / "courier-adapters"
+        # Each test file is two processes now: the whole run has a budget too, so slow tests
+        # cannot hold an update for hours (eighth review of 5a).
+        deadline = time.monotonic() + total_s
+
+        def limit() -> float:
+            return min(timeout_s, deadline - time.monotonic())
+
         steps = [
             ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", "."]),
             ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", "."]),
             ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy"]),
-            ("pytest", ["-m", "pytest", "-rs", "-p", "no:cacheprovider", "--no-header",
-                        *(f"--ignore={path}" for path in HOST_TESTS)]),
         ]  # fmt: skip
         for name, arguments in steps:
-            done = sandbox.run(
-                [python, *arguments], repo=export, cwd=export / "courier-adapters", timeout_s=timeout_s
-            )
+            if (left := limit()) <= 0:
+                return f"the checks took longer than {total_s:.0f} s"
+            done = sandbox.run([python, *arguments], repo=export, cwd=adapters, timeout_s=left)
             if not done.ok:
                 return f"{name} failed:\n{done.output[-8000:]}"
-            if name == "pytest" and re.search(r"\d+ skipped", done.output):
-                # Every test must run; a skipped one would check the deployment by less.
-                return f"pytest skipped tests:\n{done.output[-8000:]}"
+        # Each test file in a pytest of its own (fifth and sixth reviews of 5a): tests share
+        # their process with pytest, which writes their results, and a test file that reached
+        # pytest's objects marked the failures of other files passed. Now a file can at most
+        # misreport its own tests; every other file is judged by a pytest it never ran in. The
+        # files are found here, not by a pytest a test file could have changed.
+        files = sorted(
+            path.relative_to(adapters).as_posix() for path in (adapters / "tests").rglob("test_*.py")
+        )
+        for number, path in enumerate(file for file in files if file not in HOST_TESTS):
+            if limit() <= 0:
+                return f"the checks took longer than {total_s:.0f} s"
+            if failed := _check_file(sandbox, python, export, adapters, Path(reports), number, path, limit):
+                return failed
+    return None
+
+
+def _check_file(
+    sandbox: Bubblewrap,
+    python: str,
+    export: Path,
+    adapters: Path,
+    reports: Path,
+    number: int,
+    path: str,
+    limit: Callable[[], float],
+) -> str | None:
+    """Collect, then run, one test file, each in its own sandboxed pytest; every test it
+    collected must pass exactly once in the run's JUnit report."""
+    common = ["-m", "pytest", "-p", "no:cacheprovider", "--no-header"]
+    listed = sandbox.run(
+        [python, *common, "--collect-only", path], repo=export, cwd=adapters, timeout_s=max(limit(), 1.0)
+    )
+    if not listed.ok:
+        return f"pytest --collect-only {path} failed:\n{listed.output[-8000:]}"
+    collected = _collected(listed.output)
+    junit = reports / f"{number}.xml"
+    done = sandbox.run(
+        [python, *common, "-rs", f"--junitxml={junit}", path], repo=export, cwd=adapters,
+        timeout_s=max(limit(), 1.0),
+        report=reports,
+    )  # fmt: skip
+    if not done.ok:
+        return f"pytest {path} failed:\n{done.output[-8000:]}"
+    # xfailed and xpassed too: a test marked to fail may fail without counting (5a).
+    if re.search(r"\d+ (skipped|xfailed|xpassed)", done.output):
+        # Every test must run; a skipped one would check the deployment by less.
+        return f"pytest skipped tests in {path}:\n{done.output[-8000:]}"
+    if not _ran(done.output, collected):
+        # pytest.exit(returncode=0), or a test emptying the session's list of tests, ended the
+        # run early with success (5a).
+        return f"pytest did not run every test it collected in {path} ({collected}):\n{done.output[-8000:]}"
+    if missing := _not_passed(listed.output, junit):
+        # The text can be forged (a line printed after pytest's summary) and the count kept
+        # while tests are swapped for repeats of one: pytest's own report names each.
+        return f"pytest's report does not show every collected test in {path} passed: {missing}"
     return None
 
 
@@ -448,6 +526,15 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
         password = settings.get("REDIS_PASSWORD") or "dev_redis_password"
         port = settings.get("REDIS_HOST_PORT") or "56379"
         environment["TEST_REDIS_URL"] = f"redis://:{password}@127.0.0.1:{port}/0"
+    listed = subprocess.run(
+        [str(venv / "bin" / "python"), "-m", "pytest", "--collect-only", "-p", "no:cacheprovider",
+         "--no-header", *HOST_TESTS],
+        cwd=repo / "courier-adapters", env=environment, capture_output=True, text=True,
+        timeout=timeout_s, check=False,
+    )  # fmt: skip
+    if listed.returncode != 0:
+        return f"the broker tests could not be collected:\n{(listed.stdout + listed.stderr)[-8000:]}"
+    collected = _collected(listed.stdout)
     done = subprocess.run(
         [str(venv / "bin" / "python"), "-m", "pytest", "-p", "no:cacheprovider", "--no-header",
          "-rs", *HOST_TESTS],
@@ -457,9 +544,70 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
     output = (done.stdout + done.stderr)[-8000:]
     if done.returncode != 0:
         return f"the broker tests failed:\n{output}"
-    if re.search(r"\d+ skipped", output):
+    if re.search(r"\d+ (skipped|xfailed|xpassed)", output):
         return f"some broker tests were skipped (is RabbitMQ / Redis running? make up-deps):\n{output}"
+    if not _ran(output, collected):
+        return f"the broker tests did not all run ({collected} collected):\n{output}"
     return None
+
+
+_REPORT_BYTES = 50 * 1024**2
+
+
+def _not_passed(listed: str, junit: Path) -> str:
+    """What is wrong in pytest's JUnit report against the tests ``--collect-only`` listed: a test
+    missing, run twice or not passed. Empty if each listed test passed exactly once."""
+    expected = {_junit_name(line.strip()) for line in listed.splitlines() if ".py::" in line}
+    try:
+        # Not through a link, and only a plain file of a sane size: the folder was writable
+        # from inside the sandbox.
+        descriptor = os.open(junit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as report:
+            if not stat.S_ISREG(os.fstat(report.fileno()).st_mode):
+                return "no readable report"
+            data = report.read(_REPORT_BYTES + 1)
+        if len(data) > _REPORT_BYTES:
+            return "the report is too large"
+        cases = ElementTree.fromstring(data).iter("testcase")
+    except (OSError, ElementTree.ParseError):
+        return "no readable report"
+    seen: set[tuple[str, str]] = set()
+    for case in cases:
+        key = (case.get("classname", ""), case.get("name", ""))
+        if key in seen:
+            return f"{key[0]}::{key[1]} ran twice"
+        seen.add(key)
+        if any(child.tag in ("failure", "error", "skipped") for child in case):
+            return f"{key[0]}::{key[1]} did not pass"
+    if not expected or seen != expected:
+        lost = sorted(expected - seen)[:5]
+        extra = sorted(seen - expected)[:5]
+        return f"not run: {lost}; not collected: {extra}"
+    return ""
+
+
+def _junit_name(nodeid: str) -> tuple[str, str]:
+    """(classname, name) as pytest's JUnit XML writes a test of this node id."""
+    # As pytest's junitxml.mangle_test_address: parameters (after "[") may hold "::".
+    path, bracket, parameters = nodeid.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    return ".".join(names[:-1]), names[-1] + bracket + parameters
+
+
+def _collected(output: str) -> int:
+    """How many tests ``pytest --collect-only`` found (0 if it does not say)."""
+    found = re.findall(r"^(\d+) tests? collected\b", output, re.MULTILINE)
+    return int(found[-1]) if found else 0
+
+
+def _ran(output: str, collected: int) -> bool:
+    """pytest's last summary line says every collected test passed, and pytest itself did not
+    report the run interrupted. Text a test writes is captured; the count is what a test cannot
+    change: a run cut short (pytest.exit, emptying the session's items) passes fewer."""
+    summaries = re.findall(r"^=*\s*(\d+) passed\b[^\n]*$", output, re.MULTILINE)
+    interrupted = re.search(r"^!{3,} .*!{3,}$", output, re.MULTILINE)
+    return collected > 0 and bool(summaries) and int(summaries[-1]) == collected and not interrupted
 
 
 SAME_AS_OWNER = "same-as-owner"

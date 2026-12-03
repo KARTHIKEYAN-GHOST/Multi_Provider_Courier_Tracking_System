@@ -108,8 +108,8 @@ Fixed rules, applied to the proposed files before one of them is written to disk
 - **Hosts.** Every web address written in the code must belong to the adapter's existing
   hosts (repair) or to the hosts the operator named (new provider). The endpoint addresses
   stay in the adapters, as before; the model cannot add one.
-- **Environment.** Only `os.environ.get("<KEY>_…")`. A worker's token or the session key
-  cannot be read.
+- **Environment.** Only `os.environ.get("<KEY>_BASE_URL")` (since 5a; before, any `<KEY>_…`).
+  A worker's token or the session key cannot be read.
 - **Shape.** The adapter keeps its key, raises its version, still calls `keep_evidence`;
   no existing test disappears (tests are compared by name), and the tests must use the
   recorded answers as fixtures.

@@ -15,7 +15,7 @@ Rules, in short:
     the worker's fence (courier_adapter_sdk/fence.py) applies to those, so an address the
     code puts together at run time is still held to the approved hosts;
   * every web address written in the code must belong to the provider's approved hosts;
-  * environment variables may be read only if they are named after the adapter.
+  * of the environment only the adapter's own address may be read: ``<KEY>_BASE_URL``.
 
 This is defence in depth, not a proof: see docs/phase-9.md for what it does not catch.
 """
@@ -278,8 +278,14 @@ class ProposedFile:
 PROTECTED = frozenset({"dummy"})
 
 
+#: The shared modules beside the adapters' packages. A courier keyed "india" made the package
+#: adapters/india/, which Python takes before adapters/india.py: every adapter importing
+#: ..india got the AI's code (seventh review of 5a). The Engine refuses these keys too.
+RESERVED_KEYS = frozenset({"india", "tables"})
+
+
 def valid_key(key: str) -> bool:
-    return bool(_KEY.match(key))
+    return bool(_KEY.match(key)) and key not in RESERVED_KEYS
 
 
 def test_paths(key: str) -> tuple[str, str]:
@@ -443,6 +449,20 @@ def _check_module_use(tree: ast.AST, path: str, allowed: frozenset[str], kind: s
         return node
 
     in_annotation = _annotation_nodes(tree)
+    relative = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.level > 0
+        for alias in node.names
+    }
+    imported = _imported_aliases(tree, set(modules) | set(names) | relative)
+    methods = {
+        node.name: {
+            item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
     for node in ast.walk(tree):
         if id(node) in in_annotation and (
             not isinstance(node, _ANNOTATION_PARTS)
@@ -469,6 +489,24 @@ def _check_module_use(tree: ast.AST, path: str, allowed: frozenset[str], kind: s
             base = root(node)
             if isinstance(base, ast.Name) and (base.id in modules or base.id in names):
                 raise Rejected(f"{where}: nothing may be assigned to or deleted from what {base.id} holds")
+            # Through another name (R = pytest.TestReport; R.outcome = ...) the rule above saw
+            # nothing: a test file marked every failure passed (sixth review of 5a). So an
+            # attribute is set only on self, and an item never in what came from an import,
+            # however it was renamed.
+            if isinstance(node, ast.Attribute) and not (
+                isinstance(node.value, ast.Name) and node.value.id == "self"
+            ):
+                raise Rejected(f"{where}: attributes are set only as self.<name> = ... in a method")
+            if isinstance(node, ast.Subscript) and isinstance(base, ast.Name) and base.id in imported:
+                raise Rejected(f"{where}: items are set only in what this file made, not in {base.id}")
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.attr in methods.get(node.value.id, ())
+        ):
+            # Class.method(anything) makes anything its self: a method setting self.x would
+            # set it on a library's class.
+            raise Rejected(f"{where}: methods are called on an object, not through {node.value.id}")
         used: tuple[str, str] | None = None
         if isinstance(node, ast.Attribute) and (module := module_of(node.value)) is not None:
             if not isinstance(node.ctx, ast.Load):
@@ -515,6 +553,47 @@ def imported_modules_of_parts(before: dict[str, str], key: str) -> frozenset[str
     return found
 
 
+def _imported_aliases(tree: ast.AST, imported: set[str]) -> set[str]:
+    """The imported names and every name bound, by assignment or as a loop variable, to what
+    may be one of their objects (T = india.TABLE; for t in [india.TABLE]), transitively. A
+    call's result is not counted: data = parse(page) is the adapter's own."""
+    found = set(imported)
+
+    def uses(value: ast.AST | None) -> bool:
+        """Whether the value can be an imported object itself (a call's result is new)."""
+        if isinstance(value, ast.Name):
+            return value.id in found
+        if isinstance(value, (ast.Attribute, ast.Subscript, ast.Starred, ast.NamedExpr)):
+            return uses(value.value)
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            return any(uses(element) for element in value.elts)
+        if isinstance(value, ast.Dict):
+            return any(uses(element) for element in value.values)
+        if isinstance(value, ast.IfExp):
+            return uses(value.body) or uses(value.orelse)
+        if isinstance(value, ast.BoolOp):
+            return any(uses(element) for element in value.values)
+        return False
+
+    while True:
+        before = len(found)
+        for node in ast.walk(tree):
+            pairs: list[tuple[ast.AST, ast.AST | None]] = []
+            if isinstance(node, ast.Assign):
+                pairs = [(target, node.value) for target in node.targets]
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                pairs = [(node.target, node.iter)]
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                pairs = [(item.optional_vars, item.context_expr) for item in node.items if item.optional_vars]
+            for target, value in pairs:
+                if uses(value):
+                    found.update(part.id for part in ast.walk(target) if isinstance(part, ast.Name))
+        if len(found) == before:
+            return found
+
+
 def check_python(
     file: ProposedFile,
     key: str,
@@ -543,7 +622,9 @@ def check_python(
         # "os" is never widened this way: its use is checked name by name below.
         imports = imports | (imported_modules(previous) - _NOT_INHERITED)
         allowed_hosts = allowed_hosts | hosts_in(previous)
-    env_prefix = key.upper() + "_"
+    # Only this one: with "<KEY>_" any variable, an adapter keyed "worker" read the worker's
+    # token, broker password and session key (WORKER_TOKEN ...; 5a).
+    env_name = key.upper() + "_BASE_URL"
     # The worker's fence takes its hosts from the file's whole text, comments included
     # (Fence.for_adapter): an address in a comment would be let through it (bug fixes 4b).
     for host in sorted(hosts_in(file.content)):
@@ -596,9 +677,13 @@ def check_python(
                 raise Rejected(f"{where}: a module may not be taken from the adapter's own files")
             elif kind == "adapter":
                 # ``.parser`` is the adapter's own package; ``..india`` / ``..tables`` are shared.
-                shared = node.module in ("india", "tables") if node.level == 2 else node.level == 1
+                shared = node.module in RESERVED_KEYS if node.level == 2 else node.level == 1
                 if not shared:
                     raise Rejected(f"{where}: only the adapter's own modules, ..india and ..tables")
+                if node.level == 2 and any(alias.name.startswith("_") for alias in node.names):
+                    # What the shared helpers keep private (a table read by every adapter) is
+                    # theirs alone (seventh review of 5a).
+                    raise Rejected(f"{where}: a private name of ..{node.module} may not be imported")
             elif node.level != 1 or node.module != "adapter_support":
                 raise Rejected(f"{where}: a test may import .adapter_support only, besides the adapter")
         elif isinstance(node, ast.Name) and (
@@ -629,7 +714,7 @@ def check_python(
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             raise Rejected(f"{where}: global and nonlocal may not be used")
 
-    # os.environ may only be read, and only variables named after this adapter.
+    # os.environ may only be read, and only the adapter's own address.
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "environ":
             ok = False
@@ -642,14 +727,109 @@ def check_python(
                     and parent.args
                     and isinstance(parent.args[0], ast.Constant)
                     and isinstance(parent.args[0].value, str)
-                    and parent.args[0].value.startswith(env_prefix)
+                    and parent.args[0].value == env_name
                 ):
                     ok = True
             if not ok:
                 raise Rejected(
-                    f"{file.path}:{node.lineno}: environment variables may only be read with "
-                    f"os.environ.get('{env_prefix}...')"
+                    f"{file.path}:{node.lineno}: of the environment only "
+                    f"os.environ.get('{env_name}') may be read"
                 )
+
+
+#: What would let a test pass without running or without its check holding.
+#: exit too: pytest.exit(returncode=0) ends the whole run with success (5a).
+_SKIPPING = frozenset({"skip", "skipif", "xfail", "importorskip", "exit"})
+#: pytest's items, hooks and plugins: a test that registers a plugin rewrote other tests'
+#: results to passed (fifth review of 5a); with these it can neither make items nor reach the
+#: plugin manager, the hooks or the options (where the report's path is).
+_PYTEST_ITEMS = frozenset({
+    "from_parent", "Function", "Item", "pytestconfig", "pluginmanager", "hookimpl", "hookspec",
+    "ihook", "register", "option", "getfixturevalue",
+})  # fmt: skip
+
+
+def _check_tests_check(path: str, source: str) -> None:
+    """Every test checks something: an ``assert`` on something other than constants, or a
+    ``pytest.raises``. Counting tests alone let a test whose body is ``pass`` count (5a). No
+    test may be skipped or expected to fail."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _SKIPPING:
+            raise Rejected(f"{path}:{node.lineno}: tests may not be skipped or marked to fail ({node.attr})")
+        # Making test items, or code that runs when the interpreter ends (after pytest's
+        # summary): ways to swap the tests that run or to print a false summary (5a).
+        if (isinstance(node, ast.Attribute) and node.attr in _PYTEST_ITEMS) or (
+            isinstance(node, ast.Name) and node.id in _PYTEST_ITEMS
+        ):
+            raise Rejected(f"{path}:{node.lineno}: tests may not make or change pytest's test items")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name == "__del__" or node.name.startswith("pytest_")
+        ):
+            raise Rejected(f"{path}:{node.lineno}: tests may not define {node.name} (a hook or exit code)")
+        if isinstance(node, ast.arg) and node.arg in _PYTEST_ITEMS:
+            raise Rejected(f"{path}:{node.lineno}: tests may not take the fixture {node.arg}")
+        if isinstance(node, ast.ImportFrom) and any(alias.name in _SKIPPING for alias in node.names):
+            raise Rejected(f"{path}:{node.lineno}: tests may not be skipped or marked to fail (import)")
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test"):
+            continue
+        if not any(_checks(part) for part in _own_body(node)):
+            raise Rejected(
+                f"{path}:{node.lineno}: {node.name} checks nothing: it needs an assert on what the "
+                f"adapter returned, or pytest.raises"
+            )
+
+
+def _own_body(function: ast.AST) -> list[ast.AST]:
+    """The nodes of a function, not of the functions, classes and lambdas inside it (an assert
+    in a function the test never calls checks nothing)."""
+    found: list[ast.AST] = []
+    pending = list(ast.iter_child_nodes(function))
+    while pending:
+        node = pending.pop()
+        found.append(node)
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _checks(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assert):
+        # Not "assert True" or "assert 1 == 1": something the test computed must be in it.
+        # Nor a tuple, list, set, dict or f-string: never false, whatever is in it.
+        if isinstance(node.test, (ast.Tuple, ast.List, ast.Set, ast.Dict, ast.JoinedStr)):
+            return False
+        return any(
+            isinstance(part, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))
+            for part in ast.walk(node.test)
+        )
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "raises"
+            and isinstance(item.context_expr.func.value, ast.Name)
+            and item.context_expr.func.value.id == "pytest"
+            for item in node.items
+        )
+    return False
+
+
+def _used_strings(tree: ast.AST) -> list[ast.Constant]:
+    """The string constants of ``tree`` except docstrings and strings standing alone."""
+    # A statement that is only a string, f"page.json" too. A call standing alone uses its
+    # strings: parse(fixture("page.json")) inside pytest.raises.
+    alone = {
+        id(part)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, (ast.Constant, ast.JoinedStr))
+        for part in ast.walk(node)
+    }
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in alone
+    ]
 
 
 def _class_constant(source: str, name: str) -> str | None:
@@ -753,12 +933,14 @@ def check_proposal(
         had, has = len(test_names(before.get(path, ""))), len(test_names(after.get(path, "")))
         if has < had:
             raise Rejected(f"{path} had {had} tests and would have {has}: existing tests were removed")
-    # The fixture's name must be in a string of the tests, not only in a comment (bug fixes 4b).
+    # The test files this proposal writes (the others were written or reviewed by people).
+    for proposed in files:
+        if proposed.path in test_paths(key):
+            _check_tests_check(proposed.path, proposed.content)
+    # The fixture's name must be in a string the tests use, not in a comment, a docstring or a
+    # string standing alone (bug fixes 4b, 5a).
     strings = [
-        node.value
-        for path in test_paths(key)
-        for node in ast.walk(ast.parse(after.get(path, "")))
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        str(node.value) for path in test_paths(key) for node in _used_strings(ast.parse(after.get(path, "")))
     ]
     for name in fixtures:
         # By its name without the ending too: test files often have a helper that adds it.

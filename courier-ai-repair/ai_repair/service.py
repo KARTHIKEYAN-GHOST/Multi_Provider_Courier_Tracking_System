@@ -40,7 +40,7 @@ from .github import GitHub, GitHubError
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Model, ModelError
 from .sandbox import Sandbox
-from .scaffold import ProviderSpec, ScaffoldError, scaffold, write_migration
+from .scaffold import ProviderSpec, ScaffoldError, scaffold, tracking_origin, write_migration
 from .scrub import scrub
 from .trial import Case, Trial
 from .workspace import GitError, Workspace
@@ -338,7 +338,10 @@ class Repairer:
         # The exact tracking address (host and port) is reachable even on this machine, but
         # only when written as a local address (IP, localhost): the Engine's API refuses those,
         # so only its operator (a row in the database) can set one. See Net.allowed.
-        origins = origins_in(spec.tracking_url) if spec.tracking_url else set()
+        # From the address's authority only: the whole text could name another origin in its
+        # query (5a).
+        origin = tracking_origin(spec.tracking_url)
+        origins = {origin} if origin is not None else set()
         cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
         summary, paths = self._agent_until_accepted(
             ws, key, message, set(spec.hosts), {}, fixture_names, login, origins, cases, ask_method=True

@@ -2,7 +2,7 @@
 
 An adapter may reach the hosts written in its own code (the guard of the AI repair service
 let only approved hosts in) and the hosts the operator set for it in the environment
-(``<KEY>_BASE_URL`` and other ``<KEY>_...`` addresses, e.g. the demo courier inside Docker).
+(``<KEY>_BASE_URL`` only, e.g. the demo courier inside Docker).
 Nothing else: not the Engine's internal API, not the broker, not a cloud metadata address,
 whatever address the code puts together at run time.
 
@@ -96,7 +96,7 @@ class Fence:
 
     @classmethod
     def for_adapter(cls, adapter: object, environ: dict[str, str] | None = None) -> Fence:
-        """The hosts in the adapter's own files, and its ``<KEY>_...`` addresses."""
+        """The hosts in the adapter's own files, and its address ``<KEY>_BASE_URL``."""
         environ = dict(os.environ) if environ is None else environ
         source = inspect.getsourcefile(type(adapter))
         origins: set[tuple[str, int | None]] = set()
@@ -105,13 +105,12 @@ class Fence:
             files = folder.glob("*.py") if (folder / "__init__.py").exists() else [Path(source)]
             for file in files:
                 origins |= origins_in(file.read_text(encoding="utf-8", errors="replace"))
-        prefix = str(getattr(adapter, "key", "")).upper() + "_"
-        trusted = {
-            host
-            for name, value in environ.items()
-            if name.startswith(prefix) and prefix != "_"
-            for host, _ in origins_in(value)
-        }
+        # Only the adapter's own address: with every "<KEY>_..." variable, an adapter keyed
+        # "worker" would have trusted the Engine's internal address (WORKER_ENGINE_INTERNAL_URL; 5a).
+        key = str(getattr(adapter, "key", ""))
+        trusted = (
+            {host for host, _ in origins_in(environ.get(f"{key.upper()}_BASE_URL", ""))} if key else set()
+        )
         return cls(origins, trusted)
 
     def _named(self, host: str, port: int) -> bool:

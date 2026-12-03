@@ -11,12 +11,14 @@ from ai_repair.guard import (
     _PRIVATE_OF_OTHERS,
     ADAPTERS,
     FENCE_ORIGIN,
+    RESERVED_KEYS,
     TESTS,
     ProposedFile,
     Rejected,
     check_proposal,
     hosts_in,
     kind_of,
+    valid_key,
 )
 
 from .conftest import ROOT, VENV
@@ -65,10 +67,12 @@ from .adapter_support import run_track
 PAGE = (Path(__file__).parent / "fixtures" / "acme" / "unreadable_1.json").read_text()
 
 
-async def test_one() -> None: ...
-async def test_two() -> None: ...
+async def test_one() -> None:
+    assert PAGE
+async def test_two() -> None:
+    assert PAGE
 def test_three() -> None:
-    httpx.Response(200, text="http://test.example/x")
+    assert httpx.Response(200, text="http://test.example/x").status_code == 200
 """
 OLD_ADAPTER = GOOD_ADAPTER.replace("0.1.1", "0.1.0")
 BEFORE = {
@@ -191,7 +195,7 @@ def test_the_whole_proposal_must_hang_together() -> None:
     with pytest.raises(Rejected, match='key = "acme"'):
         check(adapter=GOOD_ADAPTER.replace('= "acme"', '= "demosite"'))
     with pytest.raises(Rejected, match=r"fewer tests than before|existing tests were removed"):
-        check(test=GOOD_TEST.replace("async def test_two() -> None: ...", ""))
+        check(test=GOOD_TEST.replace("async def test_two() -> None:\n    assert PAGE", ""))
     with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
         check(test=GOOD_TEST.replace("unreadable_1.json", "other.json"))
     with pytest.raises(Rejected, match="not valid Python"):
@@ -314,7 +318,7 @@ def test_the_recorded_answer_may_be_named_without_its_ending_and_new_test_files_
     before = {**BEFORE, TEST: old_test}
     repairs = ProposedFile(
         f"{TESTS}/test_{KEY}_repairs.py",
-        'import threading\n\n\ndef test_new() -> None:\n    page("unreadable_1")\n',
+        'import threading\n\n\ndef test_new() -> None:\n    assert page("unreadable_1")\n',
     )
     check_proposal(
         [ProposedFile(ADAPTER, GOOD_ADAPTER), repairs],
@@ -543,7 +547,10 @@ def test_self_and_its_own_private_names_still_work() -> None:
     )
     check(**{PARSER: code})
     # A test may close its context.
-    check(test=GOOD_TEST + "\n\nasync def test_four(ctx: object) -> None:\n    await ctx._close(1.0)\n")
+    check(
+        test=GOOD_TEST
+        + "\n\nasync def test_four(ctx: object) -> None:\n    assert await ctx._close(1.0) is None\n"
+    )
 
 
 def test_the_private_names_of_others_cover_the_sdk_and_httpx() -> None:
@@ -786,3 +793,180 @@ def test_a_public_host_keeps_working_without_a_port() -> None:
 
 def test_an_ipv6_address_is_read_whole() -> None:
     assert hosts_in("http://[::1]:8090/x and https://[2001:db8::1]/") == {"::1", "2001:db8::1"}
+
+
+# ------------------------------------------------------------------ 5a
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["    pass", "    ...", "    assert True", "    assert 1 == 1", '    """checks it"""', "    x = 1"],
+)
+def test_a_test_that_checks_nothing_is_refused(body: str) -> None:
+    # Only the number of tests was counted: a test whose body was pass counted (5a).
+    with pytest.raises(Rejected, match="checks nothing"):
+        check(test=GOOD_TEST + f"\n\ndef test_four() -> None:\n{body}\n")
+
+
+@pytest.mark.parametrize(
+    "marked",
+    ["@pytest.mark.xfail\ndef test_four() -> None:\n    assert PAGE == 1\n",
+     "@pytest.mark.skip\ndef test_four() -> None:\n    assert PAGE\n",
+     "def test_four() -> None:\n    pytest.skip('later')\n    assert PAGE\n",
+     "def test_four() -> None:\n    pytest.importorskip('x')\n    assert PAGE\n"],
+)  # fmt: skip
+def test_a_test_may_not_be_skipped_or_expected_to_fail(marked: str) -> None:
+    with pytest.raises(Rejected, match="skipped or marked to fail"):
+        check(test=GOOD_TEST + "\n\n" + marked)
+
+
+def test_a_check_with_pytest_raises_counts() -> None:
+    check(
+        test=GOOD_TEST
+        + "\n\ndef test_four() -> None:\n    with pytest.raises(ValueError):\n        int(PAGE)\n"
+    )
+
+
+def test_the_fixture_named_in_a_docstring_only_is_not_tested() -> None:
+    no_fixture = GOOD_TEST.replace("unreadable_1.json", "other.json")
+    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
+        check(test='"""Tests against unreadable_1.json."""\n' + no_fixture)
+    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
+        check(test=no_fixture + '\n\ndef test_four() -> None:\n    "unreadable_1.json"\n    assert PAGE\n')
+
+
+@pytest.mark.parametrize("name", ["ACME_TOKEN", "ACME_", "ACME_BASE_URL_X", "WORKER_TOKEN"])
+def test_of_the_environment_only_the_adapters_address_may_be_read(name: str) -> None:
+    # With "<KEY>_" any variable, a courier keyed "worker" read the worker's secrets (5a).
+    with pytest.raises(Rejected, match="ACME_BASE_URL"):
+        check(adapter=GOOD_ADAPTER.replace('os.environ.get("ACME_BASE_URL")', f'os.environ.get("{name}")'))
+
+
+@pytest.mark.parametrize(
+    "test",
+    ["def test_four() -> None:\n    def inner() -> None:\n        assert PAGE\n",
+     "def test_four() -> None:\n    with other.raises(ValueError):\n        int(PAGE)\n",
+     "from pytest import skip\n\n\ndef test_four() -> None:\n    skip('x')\n    assert PAGE\n"],
+)  # fmt: skip
+def test_a_check_that_never_runs_or_a_skip_by_import_is_refused(test: str) -> None:
+    with pytest.raises(Rejected):
+        check(test=GOOD_TEST + "\n\n" + test)
+
+
+def test_the_fixture_named_in_a_bare_fstring_is_not_tested() -> None:
+    no_fixture = GOOD_TEST.replace("unreadable_1.json", "other.json")
+    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
+        check(test=no_fixture + '\n\ndef test_four() -> None:\n    f"unreadable_1.json"\n    assert PAGE\n')
+
+
+@pytest.mark.parametrize(
+    "test",
+    ["def test_four() -> None:\n    assert PAGE\n    pytest.exit('done', returncode=0)\n",
+     "from pytest import exit\n\n\ndef test_four() -> None:\n    assert PAGE\n    exit('done')\n",
+     "def test_four() -> None:\n    assert (PAGE, 'always true')\n",
+     "def test_four() -> None:\n    assert f'{PAGE}'\n"],
+)  # fmt: skip
+def test_a_test_that_ends_the_run_or_asserts_a_tuple_is_refused(test: str) -> None:
+    # pytest.exit(returncode=0) ended the whole run with success, no test after it run (5a).
+    with pytest.raises(Rejected):
+        check(test=GOOD_TEST + "\n\n" + test)
+
+
+def test_the_fixture_named_inside_a_call_standing_alone_is_tested() -> None:
+    # How test_democargo_adapter.py checks its recorded pages: parse(fixture(...)) under raises.
+    no_fixture = GOOD_TEST.replace("unreadable_1.json", "other.json")
+    check(
+        test=no_fixture + "\n\ndef test_four() -> None:\n    with pytest.raises(ValueError):\n"
+        '        int(str(Path("unreadable_1.json")))\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "test",
+    ["def test_four() -> None:\n    assert pytest.Function.from_parent\n",
+     "class Late:\n    def __del__(self) -> None:\n        print('9 passed')\n\n\n"
+     "def test_four() -> None:\n    assert PAGE\n"],
+)  # fmt: skip
+def test_tests_may_not_make_items_or_run_code_at_exit(test: str) -> None:
+    with pytest.raises(Rejected):
+        check(test=GOOD_TEST + "\n\n" + test)
+
+
+@pytest.mark.parametrize(
+    "test",
+    ["def test_four(pytestconfig: pytest.Config) -> None:\n    assert PAGE\n",
+     "def test_four(request: pytest.FixtureRequest) -> None:\n"
+     "    assert request.node.ihook\n",
+     "def test_four(request: pytest.FixtureRequest) -> None:\n"
+     "    assert request.getfixturevalue('pytestconfig')\n",
+     "class Tidy:\n    @pytest.hookimpl(tryfirst=True)\n"
+     "    def pytest_runtest_logreport(self, report: object) -> None:\n"
+     "        pass\n\n\ndef test_four() -> None:\n    assert PAGE\n"],
+)  # fmt: skip
+def test_tests_may_not_reach_pytests_plugins_or_hooks(test: str) -> None:
+    # A test that registered a plugin rewrote the other tests' results to passed (5a).
+    with pytest.raises(Rejected):
+        check(test=GOOD_TEST + "\n\n" + test)
+
+
+@pytest.mark.parametrize(
+    "test",
+    ["REPORTS = pytest.TestReport\nREPORTS.outcome = 'passed'\n\n\n"
+     "def test_four() -> None:\n    assert PAGE\n",
+     "def test_four() -> None:\n    for kind in [pytest.TestReport]:\n"
+     "        kind.outcome = 'passed'\n    assert PAGE\n",
+     "TABLE = httpx.codes\n\n\ndef test_four() -> None:\n"
+     "    TABLE['x'] = 1\n    assert PAGE\n",
+     "def test_four() -> None:\n    table = [httpx.codes][0]\n    table['x'] = 1\n    assert PAGE\n"],
+)  # fmt: skip
+def test_nothing_shared_may_be_changed_through_another_name(test: str) -> None:
+    # R = pytest.TestReport; R.outcome = ... marked every failure passed (sixth review of 5a).
+    with pytest.raises(Rejected, match="are set only"):
+        check(test=GOOD_TEST + "\n\n" + test)
+
+
+def test_what_a_test_made_or_was_given_may_be_changed() -> None:
+    # Written in good faith, refused by a first version of the rule (seventh review of 5a).
+    check(
+        test=GOOD_TEST + "\n\nclass Counting:\n    def __init__(self) -> None:\n"
+        "        self.calls = 0\n\n"
+        "    def handle(self, request: httpx.Request) -> httpx.Response:\n        self.calls += 1\n"
+        "        return httpx.Response(200)\n\n\n"
+        "def collect(found: list[int]) -> list[int]:\n    found = []\n    found.append(1)\n"
+        "    return found\n\n\n"
+        "    return found\n\n\n"
+        "def test_four() -> None:\n    params: dict[str, str] = {}\n    params['awb'] = PAGE\n"
+        "    data = httpx.Response(200, json={}).json()\n    data['k'] = 1\n"
+        "    assert params and collect([])\n"
+    )
+
+
+def test_a_shared_helpers_private_names_stay_its_own() -> None:
+    with pytest.raises(Rejected, match=r"private name of \.\.india"):
+        check(**{PARSER: "from ..india import _READS_NEGATION\n"})
+
+
+def test_the_shared_modules_names_are_no_adapter_keys() -> None:
+    # A package adapters/india/ hides adapters/india.py from every adapter (seventh review of 5a).
+    assert not valid_key("india")
+    assert not valid_key("tables")
+    assert valid_key("indiapost")
+    shared = sorted(path.stem for path in (ROOT / "courier-adapters" / "adapters").glob("*.py"))
+    assert set(shared) - {"__init__"} == RESERVED_KEYS
+
+
+def test_an_adapter_sets_only_its_own_objects_attributes() -> None:
+    with pytest.raises(Rejected, match="are set only"):
+        check(**{PARSER: "from courier_adapter_sdk import Adapter\n\nBASE = Adapter\nBASE.version = '9'\n"})
+    unbound = (
+        "from courier_adapter_sdk import Adapter\n\n\nclass Fix:\n    def set(self) -> None:\n"
+        "        self.version = '9'\n\n\ndef go() -> None:\n    Fix.set(Adapter)\n"
+    )
+    with pytest.raises(Rejected, match="not through Fix"):
+        check(**{PARSER: unbound})
+
+
+def test_what_came_by_a_relative_import_is_not_changed_either() -> None:
+    # Only absolute imports were followed (eighth review of 5a).
+    with pytest.raises(Rejected, match="items are set only"):
+        check(**{PARSER: "from ..india import IST\n\n\ndef go() -> None:\n    IST['a'] = 1\n"})

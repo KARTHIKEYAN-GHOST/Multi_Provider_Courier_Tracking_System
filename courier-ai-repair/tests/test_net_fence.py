@@ -214,3 +214,46 @@ def test_a_page_sends_no_udp_around_the_proxy(browser: Browser, courier: int) ->
     with pytest.raises(TimeoutError):
         listener.recvfrom(2048)
     listener.close()
+
+
+def test_the_browser_writes_only_its_own_tmp_and_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The host's /tmp holds the task's clone and git's settings: a browser taken over by a page
+    # wrote there (5a). A stand-in for the browser tries both.
+    import shutil
+    import subprocess
+    import tempfile
+
+    from ai_repair.agent import browser as browser_module
+
+    if shutil.which("bwrap") is None:
+        pytest.skip("bubblewrap is not installed")
+    shell = tmp_path / "browsers" / "chromium" / "chrome-linux" / "headless_shell"
+    shell.parent.mkdir(parents=True)
+    host_tmp = Path(tempfile.mkdtemp(prefix="browser-host-"))
+    shell.write_text(
+        "#!/bin/sh\n"
+        f"touch {host_tmp}/written 2>/dev/null && echo host-tmp-written\n"
+        'touch "${1#--user-data-dir=}/profile-file" && echo profile-written\n'
+        "touch /tmp/own && echo own-tmp-written\n"
+    )
+    shell.chmod(0o755)
+    monkeypatch.setattr(browser_module, "_headless_shell", lambda: shell)
+    profile = Path(tempfile.mkdtemp(prefix="browser-profile-"))
+    try:
+        wrapper = browser_module.contained_chromium(tmp_path)
+        done = subprocess.run(
+            [str(wrapper), f"--user-data-dir={profile}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.stdout.split() == ["profile-written", "own-tmp-written"], done.stdout + done.stderr
+        assert (profile / "profile-file").exists()
+        assert not (host_tmp / "written").exists()
+        assert not Path("/tmp/own").exists()
+    finally:
+        shutil.rmtree(host_tmp, ignore_errors=True)
+        shutil.rmtree(profile, ignore_errors=True)

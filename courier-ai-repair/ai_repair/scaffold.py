@@ -45,11 +45,22 @@ class ScaffoldError(Exception):
     """The request or the repository is not what the templates expect."""
 
 
-def _printable(text: str) -> bool:
-    """No control, format or unassigned characters: a NUL breaks the migration (PostgreSQL
-    refuses it), and a zero-width or right-to-left mark makes a name look like another
-    (bug fixes 4b)."""
-    return not any(unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs", "Cn") for char in text)
+#: Zero-width non-joiner and joiner: format characters, but part of how Malayalam, Hindi and
+#: other Indian scripts are written.
+_JOINERS = "\u200c\u200d"
+
+
+def valid_name(name: str) -> bool:
+    """A courier's name as the templates may write it: 1-100 characters, no quotes or
+    backslashes, and no control, format, private or unassigned character (a NUL breaks the
+    migration; a zero-width or right-to-left mark makes a name look like another; bug fixes 4b).
+    No line or paragraph separator nor any space other than " " either: YAML takes U+2028 as a
+    line break, so a name in the worker service's comment wrote a service of its own (5a)."""
+    return bool(_NAME.match(name)) and not any(
+        (unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp") and char not in _JOINERS)
+        or (char.isspace() and char != " ")
+        for char in name
+    )
 
 
 @dataclass(frozen=True)
@@ -73,7 +84,7 @@ class ProviderSpec:
         sample = request.get("sample")
         if not valid_key(code):
             raise ScaffoldError("the provider code is not valid")
-        if not _NAME.match(name.strip()) or not _printable(name):
+        if not valid_name(name.strip()):
             raise ScaffoldError("the provider name is not valid")
         if method not in ("", "api", "scrape"):
             raise ScaffoldError("the method must be api or scrape, or not given")
@@ -94,11 +105,29 @@ class ProviderSpec:
 
 
 def _tracking_url(value: object, hosts: tuple[str, ...]) -> str | None:
-    """The tracking address, if it is an http(s) address on one of the approved hosts."""
-    if not isinstance(value, str) or len(value) > 500 or any(c in value for c in "\n\r\t "):
+    """The tracking address, if it is an http(s) address on one of the approved hosts.
+
+    Its whole authority must be the host and perhaps a port: with a user part in it, readers
+    disagree on the host. In http://c.example@169.254.169.254:80@c.example/ this check saw
+    c.example while the agent's net approved 169.254.169.254:80 (5a)."""
+    origin = tracking_origin(value)
+    return value if isinstance(value, str) and origin is not None and origin[0] in hosts else None
+
+
+def tracking_origin(value: object) -> tuple[str, int | None] | None:
+    """The host (lower case) and port of a tracking address, read from its authority alone.
+
+    The agent's approved origin is this, never what the whole text names: a query such as
+    ?u=http://169.254.169.254:80/ named another one (5a)."""
+    if not isinstance(value, str) or len(value) > 500 or not value.isascii() or not value.isprintable():
         return None
-    match = re.match(r"https?://([^/?#:@]+)", value)
-    return value if match and match.group(1).lower() in hosts else None
+    match = re.match(r"https?://([A-Za-z0-9.-]+)(?::(\d{1,5}))?(?=[/?#]|$)", value)
+    if match is None or "\\" in value or " " in value:
+        return None
+    port = int(match.group(2)) if match.group(2) else None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    return match.group(1).lower(), port
 
 
 def _insert_before(text: str, anchor: str, block: str, path: str) -> str:

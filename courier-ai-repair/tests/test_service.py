@@ -714,3 +714,27 @@ def test_a_pull_request_opened_while_githubs_answer_was_lost_is_reported(
     done = Repairer(settings, good_repair(source), sandbox).process(repair_task())
     assert done.pull_request == "https://github.com/owner/courier/pull/1"
     assert len(pull_requests.opened) == 1
+
+
+def test_a_new_courier_s_agent_reaches_only_the_origin_of_its_tracking_address(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every origin the address's text named was approved: its query could name the cloud's
+    # metadata address (5a).
+    seen: list[object] = []
+
+    def stop(self: Repairer, *args: object, **named: object) -> None:
+        seen.append(args[7])
+        raise TaskFailed("stopped by the test")
+
+    monkeypatch.setattr(Repairer, "_agent_until_accepted", stop)
+    request = {
+        "code": "fastship", "name": "FastShip Express", "method": None, "hosts": ["api.fastship.example"],
+        "needs_credential": False, "notes": "", "sample": None,
+        "tracking_url": "https://api.fastship.example/t?u=http://169.254.169.254:80/#http://127.0.0.1:5432",
+    }  # fmt: skip
+    with pytest.raises(TaskFailed, match="stopped by the test"):
+        Repairer(settings, ScriptedModel([]), sandbox).process(
+            Task("task-9", "new_provider", "fastship", None, 1, request)
+        )
+    assert seen == [{("api.fastship.example", None)}]

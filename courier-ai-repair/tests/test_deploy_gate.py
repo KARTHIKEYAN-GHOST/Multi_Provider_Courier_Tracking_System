@@ -45,10 +45,10 @@ def human_commit(repo: Path, subject: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def new_courier(repo: Path, key: str = "gatetest", login: bool = False) -> None:
+def new_courier(repo: Path, key: str = "gatetest", login: bool = False, name: str = "Gate Test") -> None:
     """What the repair service writes for a new courier, without committing it."""
     spec = ProviderSpec.from_request(
-        {"code": key, "name": "Gate Test", "method": "scrape", "hosts": ["gate.example"],
+        {"code": key, "name": name, "method": "scrape", "hosts": ["gate.example"],
          "needs_credential": login}
     )  # fmt: skip
     scaffold(repo, spec)
@@ -237,7 +237,7 @@ def test_the_check_fails_on_a_failing_test(repo: Path, sandbox: Bubblewrap) -> N
     git(repo, "commit", "--quiet", "-m", "fails")
     failed = deploy_gate.check(repo, VENV)
     assert failed is not None
-    assert failed.startswith("pytest failed")
+    assert failed.startswith("pytest tests/test_zz_fails.py failed")
 
 
 def test_the_self_check_file_passes_and_nothing_with_it(repo: Path) -> None:
@@ -288,15 +288,42 @@ def test_the_sandbox_leaves_out_the_host_tests(repo: Path, sandbox: Bubblewrap) 
     }
 
 
-def test_the_check_fails_on_a_skipped_test(repo: Path, sandbox: Bubblewrap) -> None:
-    (repo / "courier-adapters" / "tests" / "test_zz_skips.py").write_text(
-        'import pytest\n\n\ndef test_skips() -> None:\n    pytest.skip("not here")\n'
-    )
+@pytest.mark.parametrize(
+    "test",
+    ['import pytest\n\n\ndef test_skips() -> None:\n    pytest.skip("not here")\n',
+     # A test marked to fail may fail without counting (5a).
+     'import pytest\n\n\n@pytest.mark.xfail\ndef test_fails() -> None:\n    pytest.fail("expected")\n',
+     # Ends the run with success before the other files' tests run (5a).
+     'import pytest\n\n\ndef test_aa_exits() -> None:\n    pytest.exit("done", returncode=0)\n',
+     # Empties the session's list of tests: the others never run, quietly (5a).
+     'import pytest\n\n\ndef test_aa_clears(request: pytest.FixtureRequest) -> None:\n'
+     '    request.session.items.clear()\n\n\ndef test_ab_fails() -> None:\n    assert len("x") == 2\n',
+     # The count kept: every later test swapped for a repeat of one (fourth review of 5a).
+     'import pytest\n\n\ndef test_aa_repeats(request: pytest.FixtureRequest) -> None:\n'
+     '    items = request.session.items\n    me = items.index(request.node)\n'
+     '    items[me + 1 :] = [items[me + 1]] * (len(items) - me - 1)\n\n\n'
+     'def test_ab_trivial() -> None:\n    assert len("x") == 1\n\n\n'
+     'def test_ac_fails() -> None:\n    assert len("x") == 2\n',
+     # A false summary printed at exit, after pytest's own (fourth review of 5a).
+     'import pytest\n\n\nclass Late:\n    count = 0\n\n    def __del__(self) -> None:\n'
+     '        print(f"{self.count} passed in 1.00s")\n\n\nLATE = Late()\n\n\n'
+     'def test_aa_forges(request: pytest.FixtureRequest) -> None:\n'
+     '    LATE.count = len(request.session.items)\n    del request.session.items[1:]\n\n\n'
+     'def test_ab_fails() -> None:\n    assert len("x") == 2\n'],
+)  # fmt: skip
+def test_the_check_fails_on_a_skipped_test(repo: Path, sandbox: Bubblewrap, test: str) -> None:
+    (repo / "courier-adapters" / "tests" / "test_aaa_skips.py").write_text(test)
     git(repo, "add", "-A")
     git(repo, "commit", "--quiet", "-m", "skips")
     failed = deploy_gate.check(repo, VENV)
     assert failed is not None
-    assert failed.startswith("pytest skipped tests")
+    assert failed.startswith(
+        (
+            "pytest skipped tests",
+            "pytest did not run every test it collected",
+            "pytest's report does not show",
+        )
+    ), failed[:300]
 
 
 # ------------------------------------------------ bug fixes 4a: the pull request names the AI
@@ -469,3 +496,91 @@ def test_two_migrations_with_one_number_are_refused(
     human_commit(repo, "second courier")
     assert deploy_gate.main(["gate", str(repo), start, "HEAD"]) == 1
     assert f"share the number {following}" in capsys.readouterr().out
+
+
+def test_a_name_that_yaml_reads_as_a_line_break_is_refused_even_by_older_templates(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # U+2028 in a name wrote a service of its own into the Compose file, and the templates the
+    # gate compares with wrote the same text (5a). Here the templates are an older version
+    # that let the name through: the gate's own check still refuses it.
+    from ai_repair import scaffold as scaffold_module
+
+    templates = repo / "courier-ai-repair" / "ai_repair" / "scaffold.py"
+    templates.write_text(
+        templates.read_text().replace(
+            "def valid_name(name: str) -> bool:\n", "def valid_name(name: str) -> bool:\n    return True\n", 1
+        )
+    )
+    git(repo, "add", "-A")
+    start = human_commit(repo, "older templates")
+    monkeypatch.setattr(scaffold_module, "valid_name", lambda name: True)
+    new_courier(repo, name="Gate\u2028  pwn:\u2028    image: alpine\u2028    privileged: true\u2028    x:")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "characters a courier's name may not have" in reason
+
+
+@pytest.mark.parametrize(
+    ("output", "ran"),
+    [("....\n4 passed in 0.10s\n", True), ("== 4 passed, 1 warning in 0.1s ==\n", True),
+     ("UserWarning: connection Interrupted\n4 passed, 1 warning in 0.1s\n", True),
+     ("!!!!!!! _pytest.outcomes.Exit: done !!!!!!!\n4 passed in 0.1s\n", False),
+     ("1 passed in 0.1s\n", False), ("no tests ran in 0.01s\n", False), ("", False),
+     ("4 passed in 0.1s\n1 passed in 0.1s\n", False)],
+)  # fmt: skip
+def test_a_run_counts_only_if_every_collected_test_passed(output: str, ran: bool) -> None:
+    assert deploy_gate._ran(output, 4) is ran
+    assert deploy_gate._ran(output, 0) is False
+
+
+def test_the_collected_count_is_read() -> None:
+    assert deploy_gate._collected("a::b\n\n4 tests collected in 0.1s\n") == 4
+    assert deploy_gate._collected("1 test collected in 0.1s\n") == 1
+    assert deploy_gate._collected("no tests collected\n") == 0
+
+
+def test_the_report_is_not_read_through_a_link(tmp_path: Path) -> None:
+    (tmp_path / "real.xml").write_text(
+        '<testsuite><testcase classname="tests.test_a" name="test_x"/></testsuite>'
+    )
+    (tmp_path / "junit.xml").symlink_to(tmp_path / "real.xml")
+    listed = "tests/test_a.py::test_x\n\n1 test collected in 0.1s\n"
+    assert deploy_gate._not_passed(listed, tmp_path / "real.xml") == ""
+    assert deploy_gate._not_passed(listed, tmp_path / "junit.xml") == "no readable report"
+
+
+def test_a_test_file_cannot_mark_another_files_failure_passed(repo: Path, sandbox: Bubblewrap) -> None:
+    # A file rebound pytest.TestReport.outcome: every failure in the run read "passed", in the
+    # summary and the JUnit report alike (sixth review of 5a). Each file now runs alone.
+    tests = repo / "courier-adapters" / "tests"
+    (tests / "test_aaa_forges.py").write_text(
+        "import typing\n\nimport pytest\n\nREPORTS: typing.Any = pytest.TestReport\n"
+        'REPORTS.outcome = property(lambda report: "passed", lambda report, value: None)\n\n\n'
+        "def test_it() -> None:\n    assert len([1]) == 1\n"
+    )
+    (tests / "test_zzz_victim.py").write_text("def test_victim() -> None:\n    assert sum([1, 1]) == 3\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "forges")
+    failed = deploy_gate.check(repo, VENV)
+    assert failed is not None
+    assert failed.startswith("pytest tests/test_zzz_victim.py failed"), failed[:300]
+
+
+def test_a_new_courier_may_not_take_a_shared_modules_name(repo: Path) -> None:
+    # Its package would hide the module from every adapter (seventh review of 5a); the gate
+    # checks the tree, so a module added later is covered as well as india and tables.
+    (repo / "courier-adapters" / "adapters" / "zzshared.py").write_text('"""Shared."""\n')
+    git(repo, "add", "-A")
+    start = human_commit(repo, "a shared module")
+    new_courier(repo, key="zzshared")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "shared module" in reason
+
+
+def test_the_checks_have_a_budget_for_the_whole_run(repo: Path, sandbox: Bubblewrap) -> None:
+    # Two processes per test file: without a total, slow tests held an update for hours (5a).
+    failed = deploy_gate.check(repo, VENV, total_s=0.0)
+    assert failed is not None
+    assert failed.startswith("the checks took longer than"), failed[:200]

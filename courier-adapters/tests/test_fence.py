@@ -165,3 +165,10 @@ def test_an_ipv4_address_inside_written_as_ipv6_is_refused(address: str) -> None
     fence.check_url(httpx.URL(f"http://[{address}]/"))
     with pytest.raises(AddressRefused):
         fence.check_url(httpx.URL(f"http://[{address}]:8090/"))
+
+
+def test_only_the_adapters_own_address_is_trusted() -> None:
+    # Any "<KEY>_..." variable was trusted: a courier keyed "worker" would have trusted the
+    # Engine's internal address, WORKER_ENGINE_INTERNAL_URL (5a).
+    environ = {"DEMOSITE_ENGINE_URL": "http://engine:8081", "DEMOSITE_BASE_URL": "http://demo-site:8090"}
+    assert Fence.for_adapter(DemoSiteAdapter(), environ=environ).trusted == {"demo-site"}
