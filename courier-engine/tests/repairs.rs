@@ -357,6 +357,395 @@ async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_
     assert_eq!(tasks(&pool).await.len(), 1);
 }
 
+// ----------------------------------------------------------------------------- bug fixes 4c3
+
+/// A lookup of `number` by a user of its own, so that the same shipment can be looked up again.
+async fn lookup_as(pool: &PgPool, email: &str, number: &str) -> Value {
+    let (_, key) = user(pool, email).await;
+    let reply = track(&app(pool), &key, number).await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    reply.body
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn failures_stored_at_the_same_moment_still_open_the_repair(pool: PgPool) {
+    // M4: each counted the shipments without the other's sample and fell one short.
+    let jobs = [
+        new_job(&pool, "DUMMY-M-0").await,
+        new_job(&pool, "DUMMY-M-1").await,
+        new_job(&pool, "DUMMY-M-2").await,
+    ];
+    fail(&pool, jobs[0], "0.1.0", "SCHEMA_DRIFT", Some(PAGE)).await;
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('adapter-failures:' || 'dummy', 0))",
+    )
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+    let both: Vec<_> = jobs[1..]
+        .iter()
+        .map(|&job| {
+            let pool = pool.clone();
+            tokio::spawn(async move { fail(&pool, job, "0.1.0", "SCHEMA_DRIFT", Some(PAGE)).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        samples(&pool).await,
+        1,
+        "a failure of the adapter waits for the one before it"
+    );
+    hold.rollback().await.unwrap();
+    for task in both {
+        task.await.unwrap();
+    }
+    assert_eq!(samples(&pool).await, 3);
+    assert_eq!(
+        tasks(&pool).await.len(),
+        1,
+        "the third shipment opens the repair"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
+    // M9: it filled every place, and the repair saw only its page.
+    for i in 0..5 {
+        let body = lookup_as(&pool, &format!("same{i}@example.com"), "DUMMY-SAME").await;
+        let job = Uuid::parse_str(body["latest_job"]["id"].as_str().unwrap()).unwrap();
+        fail(
+            &pool,
+            job,
+            "0.1.0",
+            "SCHEMA_DRIFT",
+            Some(&format!("<html>{i}</html>")),
+        )
+        .await;
+    }
+    assert_eq!(samples(&pool).await, 1);
+    let kept: Value = sqlx::query_scalar("SELECT body FROM adapter_failure_samples")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, json!("<html>4</html>"), "the newest is kept");
+    assert!(tasks(&pool).await.is_empty(), "one shipment is not three");
+
+    // A lookup of it still running when the repair opens.
+    let body = lookup_as(&pool, "same9@example.com", "DUMMY-SAME").await;
+    let in_flight = Uuid::parse_str(body["latest_job"]["id"].as_str().unwrap()).unwrap();
+    drift(&pool, "DUMMY-OTHER", "0.1.0", 2).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    let mut numbers: Vec<&str> = task
+        .samples
+        .iter()
+        .map(|s| s.tracking_number.as_str())
+        .collect();
+    numbers.sort();
+    assert_eq!(numbers, ["DUMMY-OTHER-0", "DUMMY-OTHER-1", "DUMMY-SAME"]);
+
+    // Other adapters' samples of the same number are not touched; neither is this shipment's
+    // sample from before the running task (it ties an organization's login to the task).
+    sqlx::query(
+        "INSERT INTO adapter_failure_samples (id, adapter_key, adapter_version, provider_id, job_id,
+              execution_id, error_class, error_message, tracking_number, content_type, body)
+         SELECT gen_random_uuid(), 'other', '1.0.0', provider_id, job_id, gen_random_uuid(),
+                error_class, error_message, tracking_number, content_type, body
+           FROM adapter_failure_samples WHERE tracking_number = 'DUMMY-SAME'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fail(&pool, in_flight, "0.1.0", "SCHEMA_DRIFT", Some(PAGE)).await;
+    let per_adapter: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT adapter_key, count(*) FROM adapter_failure_samples
+          WHERE tracking_number = 'DUMMY-SAME' GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        per_adapter,
+        [("dummy".to_string(), 2), ("other".to_string(), 1)]
+    );
+    // Once the task has ended, the shipment is down to its newest again.
+    let failed = Finish::Failed {
+        reason: "no".into(),
+        login_refused: false,
+    };
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &failed)
+            .await
+            .unwrap()
+    );
+    let body = lookup_as(&pool, "same10@example.com", "DUMMY-SAME").await;
+    let job = Uuid::parse_str(body["latest_job"]["id"].as_str().unwrap()).unwrap();
+    fail(&pool, job, "0.1.0", "SCHEMA_DRIFT", Some(PAGE)).await;
+    let dummy: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM adapter_failure_samples
+          WHERE tracking_number = 'DUMMY-SAME' AND adapter_key = 'dummy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(dummy, 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_fix_that_is_not_running_a_day_after_its_merge_is_repaired_again(pool: PgPool) {
+    // M7: a published fix blocked every later repair of its version for good.
+    drift(&pool, "DUMMY-A", "0.1.0", 3).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    let done = Finish::Published {
+        commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        summary: "reads the new layout".into(),
+    };
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repairs::merged(&pool, task.id, "0123456789abcdef0123456789abcdef01234567")
+            .await
+            .unwrap(),
+        Reported::Recorded
+    );
+    // Merged a day and a minute ago; the samples it fixed are from before.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "UPDATE repair_tasks SET merged_at = now() - interval '1 day 1 minute';
+         UPDATE adapter_failure_samples SET created_at = now() - interval '1 day 2 hours';",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Failures while the fix was being deployed do not count …
+    drift(&pool, "DUMMY-B", "0.1.0", 2).await;
+    sqlx::query(
+        "UPDATE adapter_failure_samples SET created_at = now() - interval '1 day' + interval '5 minutes'
+          WHERE tracking_number LIKE 'DUMMY-B-%'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    drift(&pool, "DUMMY-C", "0.1.0", 2).await;
+    assert_eq!(
+        tasks(&pool).await.len(),
+        1,
+        "two after the deploy grace are not three"
+    );
+    // … the version still failing well after it does.
+    drift(&pool, "DUMMY-D", "0.1.0", 1).await;
+    let all = tasks(&pool).await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(
+        (all[1].2.as_str(), all[1].3.as_deref()),
+        ("pending", Some("0.1.0"))
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_asked_for_by_hand_has_its_version_from_the_start(pool: PgPool) {
+    // L14: the version was written after the task, so a claim in between got none.
+    drift(&pool, "DUMMY-A", "0.1.0", 1).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "CREATE FUNCTION no_late_version() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF OLD.adapter_version IS DISTINCT FROM NEW.adapter_version THEN
+                 RAISE EXCEPTION 'the version was written after the task';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER no_late_version BEFORE UPDATE ON repair_tasks
+             FOR EACH ROW EXECUTE FUNCTION no_late_version();",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    repairs::request_repair(&pool, "dummy").await.unwrap();
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(task.adapter_version.as_deref(), Some("0.1.0"));
+}
+
+async fn audited(pool: &PgPool, action: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1")
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_admin_can_fail_a_task_that_will_not_end_by_itself(pool: PgPool) {
+    // L5.
+    use courier_engine::services::repairs::FailedByAdmin;
+    assert_eq!(
+        repairs::fail_by_admin(&pool, Uuid::now_v7(), "x")
+            .await
+            .unwrap(),
+        FailedByAdmin::Unknown
+    );
+
+    // A running repair: its courier is held no longer, and the service's report is refused.
+    drift(&pool, "DUMMY-A", "0.1.0", 3).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(
+        repairs::fail_by_admin(&pool, task.id, "the service is gone")
+            .await
+            .unwrap(),
+        FailedByAdmin::Failed {
+            adapter_key: "dummy".into(),
+            was: "running".into()
+        }
+    );
+    let reason: String =
+        sqlx::query_scalar("SELECT failure_reason FROM repair_tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, "failed by an administrator: the service is gone");
+    let done = Finish::Published {
+        commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        summary: "late".into(),
+    };
+    assert!(
+        !repairs::finish(&pool, task.id, task.claim_token, &done)
+            .await
+            .unwrap()
+    );
+    let reply = lookup_as(&pool, "after@example.com", "DUMMY-AFTER").await;
+    assert_ne!(
+        reply["latest_job"],
+        Value::Null,
+        "the courier is not held any more"
+    );
+    assert_eq!(
+        repairs::fail_by_admin(&pool, task.id, "again")
+            .await
+            .unwrap(),
+        FailedByAdmin::Ended {
+            status: "failed".into()
+        }
+    );
+
+    // A courier being built from a pull request nobody reviews stops waiting.
+    let id = repairs::request_new_provider(&pool, &spec()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms,
+                                result_grace_ms, max_attempts, retry_base_ms, retry_max_ms, status)
+         VALUES (gen_random_uuid(), 'bluedart', 'Blue Dart', 'api', 20000, 900000, 30000, 3,
+                 5000, 300000, 'building')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(task.id, id);
+    let published = Finish::Published {
+        commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        summary: "new adapter".into(),
+    };
+    assert!(
+        repairs::finish(&pool, id, task.claim_token, &published)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        repairs::fail_by_admin(&pool, id, "nobody reviews it").await.unwrap(),
+        FailedByAdmin::Failed { was, .. } if was == "published"
+    ));
+    let (status, failure): (String, Option<String>) =
+        sqlx::query_as("SELECT status, build_failure FROM providers WHERE code = 'bluedart'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert!(failure.unwrap().contains("admin retry-provider bluedart"));
+    assert!(repairs::awaiting_review(&pool).await.unwrap().is_empty());
+    assert_eq!(audited(&pool, "repair.failed_by_admin").await, 2);
+
+    // A merged fix has done its work: nothing to fail.
+    drift(&pool, "DUMMY-B", "0.1.0", 3).await;
+    sqlx::query(
+        "UPDATE repair_tasks SET finished_at = now() - interval '7 hours' WHERE status = 'failed'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    drift(&pool, "DUMMY-C", "0.1.0", 1).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &published)
+            .await
+            .unwrap()
+    );
+    repairs::merged(&pool, task.id, "0123456789abcdef0123456789abcdef01234567")
+        .await
+        .unwrap();
+    assert_eq!(
+        repairs::fail_by_admin(&pool, task.id, "x").await.unwrap(),
+        FailedByAdmin::Ended {
+            status: "published".into()
+        }
+    );
+    assert_eq!(audited(&pool, "repair.failed_by_admin").await, 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_lookup_asked_for_during_a_repair_runs_after_it_even_for_a_quiet_shipment(pool: PgPool) {
+    // M5: handed to the poller, it was dropped for a shipment with nothing new for the
+    // courier's give-up time.
+    use courier_engine::services::polling;
+    let first = new_job(&pool, "DUMMY-QUIET").await;
+    fail(&pool, first, "0.1.0", "SCHEMA_DRIFT", None).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "UPDATE providers SET poll_give_up_days = 1 WHERE code = 'dummy';
+         UPDATE shipments SET created_at = now() - interval '3 days',
+                              last_change_at = now() - interval '3 days';
+         UPDATE tracking_requests SET created_at = now() - interval '3 days';
+         UPDATE tracking_jobs SET created_at = now() - interval '3 days';
+         INSERT INTO repair_tasks (id, kind, adapter_key, status)
+              VALUES (gen_random_uuid(), 'repair', 'dummy', 'pending');",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    lookup_as(&pool, "late@example.com", "DUMMY-QUIET").await;
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM tracking_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1, "held for the repair");
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "DELETE FROM repair_tasks; UPDATE shipments SET next_poll_at = now() - interval '1 second';",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stats = polling::poll_due(&pool, 10).await.unwrap();
+    assert_eq!((stats.started, stats.stopped), (1, 0));
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM tracking_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 2);
+
+    // Owed once: after that lookup the quiet shipment stops being polled, as before.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now(),
+                                  queue_deadline_at = NULL
+          WHERE status = 'QUEUED';
+         UPDATE shipments SET next_poll_at = now() - interval '1 second';",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stats = polling::poll_due(&pool, 10).await.unwrap();
+    assert_eq!((stats.started, stats.stopped), (0, 1));
+}
+
 // ----------------------------------------------------------------------------- operator requests
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -387,6 +776,12 @@ async fn a_request_that_could_harm_the_generated_files_is_refused(pool: PgPool) 
         Box::new(|s| s.hosts = vec![]),
         Box::new(|s| s.hosts = vec!["https://api.example.com/x".into()]),
         Box::new(|s| s.hosts = vec!["localhost".into()]),
+        // Bug fixes 4c3: the checks of a courier added through the API.
+        Box::new(|s| s.name = "Blue\u{2028}Dart".into()),
+        Box::new(|s| s.name = "Blue\u{202e}Dart".into()),
+        Box::new(|s| s.hosts = vec!["127.0.0.1".into()]),
+        Box::new(|s| s.hosts = vec!["db.internal".into()]),
+        Box::new(|s| s.hosts = vec!["printer.local".into()]),
         Box::new(|s| s.notes = " ".into()),
         Box::new(|s| s.sample = Some("x".repeat(100_001))),
     ];
@@ -449,6 +844,30 @@ async fn the_repair_endpoints_accept_the_repair_token_and_nothing_else(pool: PgP
             .status,
         401
     );
+    // Bug fixes 4c3: spaces around the configured token are not part of it.
+    let spaced = format!("  {TOKEN}\n");
+    let padded = internal(&pool, Some(&spaced));
+    assert_eq!(
+        call(
+            &padded,
+            Method::POST,
+            claim,
+            Some("wrong-token-0123456789-0123456789-abcdef"),
+            None
+        )
+        .await
+        .status,
+        401
+    );
+    let reply = call(
+        &padded,
+        Method::GET,
+        "/internal/v1/repairs/awaiting-review",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
 
     let api = internal(&pool, Some(TOKEN));
     for wrong in [
@@ -501,7 +920,29 @@ async fn the_repair_endpoints_accept_the_repair_token_and_nothing_else(pool: PgP
     )
     .await;
     assert!(bad.status.is_client_error());
-    let done = json!({ "status": "published", "commit_sha": "abc123", "summary": "fixed" });
+    // Bug fixes 4c3: only a full commit id; a short one was never asked about, and the courier
+    // stayed paused for good. The task keeps running, for a report with the full id.
+    for short in [
+        "abc123",
+        "0123456789ABCDEF0123456789ABCDEF01234567",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789abcdef0123456789abcdef012345678",
+        " 0123456789abcdef0123456789abcdef0123456",
+        "g123456789abcdef0123456789abcdef01234567",
+    ] {
+        let reply = call_with_claim(
+            &api,
+            Method::POST,
+            &path,
+            Some(TOKEN),
+            Some(&claim),
+            Some(json!({ "status": "published", "commit_sha": short, "summary": "fixed" })),
+        )
+        .await;
+        assert_eq!(reply.status, 422, "{short:?} {:?}", reply.body);
+    }
+    assert_eq!(tasks(&pool).await[0].2, "running");
+    let done = json!({ "status": "published", "commit_sha": "0123456789abcdef0123456789abcdef01234567", "summary": "fixed" });
     // Bug fixes 2, item 9: only the current claim may report the result.
     let unclaimed = call(&api, Method::POST, &path, Some(TOKEN), Some(done.clone())).await;
     assert_eq!(unclaimed.status, 403, "{:?}", unclaimed.body);
@@ -550,7 +991,10 @@ async fn the_repair_endpoints_accept_the_repair_token_and_nothing_else(pool: PgP
             .unwrap();
     assert_eq!(
         (status.as_str(), sha.as_deref()),
-        ("published", Some("abc123"))
+        (
+            "published",
+            Some("0123456789abcdef0123456789abcdef01234567")
+        )
     );
     let actions: Vec<String> =
         sqlx::query_scalar("SELECT action FROM audit_log WHERE action LIKE 'repair.%' ORDER BY id")

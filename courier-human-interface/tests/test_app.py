@@ -192,6 +192,7 @@ def test_an_answer_is_forwarded_once_and_never_shown_again(site: TestClient, eng
     [
         (409, "already_answered", "/interventions?notice=already_answered"),
         (409, "lookup_cannot_continue", "/interventions?notice=cannot_continue"),
+        (409, "lookup_held_for_repair", "/interventions?notice=held_for_repair"),
         (410, "intervention_expired", "/interventions?notice=expired"),
     ],
 )

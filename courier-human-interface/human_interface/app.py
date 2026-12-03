@@ -52,6 +52,11 @@ _NOTICES = {
         "meanwhile. Your answer was not sent.",
         "error",
     ),
+    "held_for_repair": (
+        "The courier's adapter is being repaired, so your answer was not used. The lookup starts "
+        "again by itself once the repair is done; it may ask you again then.",
+        "info",
+    ),
     "expired": ("This request is no longer open.", "error"),
     "signed_out": ("You are signed out.", "info"),
     "bad_key": ("That API key was not accepted.", "error"),

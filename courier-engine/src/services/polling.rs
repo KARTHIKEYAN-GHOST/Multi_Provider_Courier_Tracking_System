@@ -147,6 +147,20 @@ struct Due {
     provider_status: String,
 }
 
+// A subscriber whose shipment has had no lookup since they asked: their lookup is owed to
+// them, whatever the poll policy says (bug fixes 4c3). It is owed when it was held back (the
+// adapter under repair or being built) and handed to this scheduler; without this, a shipment
+// with nothing new for `poll_give_up_days` was dropped here and the lookup never ran. The
+// first request and its job share a transaction, and with it `now()`.
+macro_rules! lookup_owed {
+    () => {
+        "EXISTS (SELECT 1 FROM tracking_requests r
+                  WHERE r.shipment_id = s.id AND r.status = 'active'
+                    AND NOT EXISTS (SELECT 1 FROM tracking_jobs j
+                                     WHERE j.shipment_id = s.id AND j.created_at >= r.created_at))"
+    };
+}
+
 /// Starts a lookup for up to `limit` shipments whose next lookup is due.
 ///
 /// Each due shipment is locked (`SKIP LOCKED`, so several Engine instances share the work and
@@ -154,12 +168,15 @@ struct Due {
 /// job — the same lock and the same job-creation path the API uses.
 pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let due = sqlx::query_as::<_, Due>(
+    let due = sqlx::query_as::<_, Due>(concat!(
         "SELECT s.id, s.provider_id, s.tracking_number, s.current_status,
                 EXISTS (SELECT 1 FROM tracking_requests r
                         WHERE r.shipment_id = s.id AND r.status = 'active') AS has_subscriber,
                 COALESCE(s.last_change_at, s.created_at)
-                    < clock_timestamp() - p.poll_give_up_days * interval '1 day' AS gave_up,
+                    < clock_timestamp() - p.poll_give_up_days * interval '1 day'
+                AND NOT ",
+        lookup_owed!(),
+        " AS gave_up,
                 p.status AS provider_status
          FROM shipments s
          JOIN providers p ON p.id = s.provider_id
@@ -167,7 +184,7 @@ pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Erro
          ORDER BY s.next_poll_at
          LIMIT $1
          FOR UPDATE OF s SKIP LOCKED",
-    )
+    ))
     .bind(limit)
     .fetch_all(&mut *tx)
     .await?;

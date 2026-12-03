@@ -125,6 +125,11 @@ pub async fn respond(
             code: "lookup_cannot_continue",
             message: reason,
         }),
+        Err(SubmitError::HeldForRepair) => Err(ApiError::Conflict {
+            code: "lookup_held_for_repair",
+            message: "the courier's adapter is being repaired; this answer was not used. The \
+                      lookup starts again by itself once the repair is done",
+        }),
         Err(SubmitError::Database(e)) => Err(e.into()),
     }
 }

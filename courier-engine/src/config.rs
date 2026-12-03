@@ -184,6 +184,19 @@ impl Config {
         }
     }
 
+    /// Why the repair service's token cannot be used, if it cannot (bug fixes 4c3: a token
+    /// too short refused every request of the service, without a word). Unset or empty: the
+    /// service's endpoints are off, which is not a problem.
+    pub fn repair_token_problem(&self) -> Option<&'static str> {
+        self.engine_repair_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|token| !token.is_empty() && token.len() < 32)
+            .then_some(
+                "ENGINE_REPAIR_TOKEN is shorter than 32 characters; set a longer one (or none, to turn the repair service's endpoints off)",
+            )
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         // Looks in the current directory and its parents; a missing file is not an error.
         let _ = dotenvy::dotenv();
@@ -238,5 +251,26 @@ mod tests {
         assert!(!printed.contains("abab"));
         assert!(printed.contains("[redacted]"));
         assert!(printed.contains("engine_http_addr"));
+    }
+
+    #[test]
+    fn a_repair_token_too_short_is_a_problem_and_none_is_not() {
+        let mut config = Config::for_tests();
+        for (token, problem) in [
+            (None, false),
+            (Some(""), false),
+            (Some("   "), false),
+            (Some("short"), true),
+            (Some(" 0123456789012345678901234567890 "), true),
+            (Some("01234567890123456789012345678901"), false),
+            (Some(" 01234567890123456789012345678901\n"), false),
+        ] {
+            config.engine_repair_token = token.map(str::to_string);
+            assert_eq!(
+                config.repair_token_problem().is_some(),
+                problem,
+                "{token:?}"
+            );
+        }
     }
 }

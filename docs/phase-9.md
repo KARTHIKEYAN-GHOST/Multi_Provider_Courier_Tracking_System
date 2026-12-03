@@ -52,13 +52,15 @@ answers are never kept.
 
 ### 2. The Engine records it and decides when a repair is due
 
-The Engine stores the answer in `adapter_failure_samples` (the ten most recent per adapter
-are kept). It opens a task in `repair_tasks` when
+The Engine stores the answer in `adapter_failure_samples` (the newest per shipment, and the
+ten most recent shipments per adapter are kept). It opens a task in `repair_tasks` when
 
 - three different lookups of the same adapter version failed this way within 24 hours, and
 - no task for that adapter is waiting or running, and
-- no repair was already published for that adapter version (workers that have not been
-  updated yet keep failing; that must not start a second repair), and
+- no repair was already published for that adapter version that is still in review or was
+  merged in the last 24 hours (workers that have not been updated yet keep failing; that
+  must not start a second repair; a day after the merge, failures of that version that came
+  after the 15 minutes the deploy is given mean the fix is not running, and do count), and
 - no repair attempt for it failed in the last 6 hours.
 
 The Engine runs no AI and executes no generated code. It only keeps the list.
@@ -210,7 +212,9 @@ A provider that needs a login cannot be used until it is stored (`admin set-cred
 or given when the courier is added); its worker gets a token from `make worker-tokens`.
 
 A repair can also be requested by hand, as soon as one unreadable answer is stored:
-`cargo run -- admin request-repair --adapter balaji`. `make repairs` lists the tasks.
+`cargo run -- admin request-repair --adapter balaji`. `make repairs` lists the tasks. A task
+that will not end by itself (the service is gone, or nobody reviews its pull request) is
+ended with `cargo run -- admin fail-repair --id <task id> --reason "<why>"`.
 
 ## Setting it up
 

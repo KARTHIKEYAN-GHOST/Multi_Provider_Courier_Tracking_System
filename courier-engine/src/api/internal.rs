@@ -192,6 +192,7 @@ async fn require_repair_token(
         .config
         .engine_repair_token
         .as_deref()
+        .map(str::trim)
         .filter(|token| token.len() >= 32)
         .ok_or(ApiError::Unauthorized)?;
     let same = Sha256::digest(presented.as_bytes())
@@ -270,6 +271,14 @@ async fn finish_repair(
     ApiJson(outcome): ApiJson<Finish>,
 ) -> Result<Response, ApiError> {
     let token = claim_token(&headers)?;
+    if let Finish::Published { commit_sha, .. } = &outcome
+        && !repairs::full_commit_id(commit_sha)
+    {
+        return Err(ApiError::validation(
+            "commit_sha",
+            "the full commit id: 40 lowercase hexadecimal characters",
+        ));
+    }
     if repairs::finish(&state.pool, id, token, &outcome).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {

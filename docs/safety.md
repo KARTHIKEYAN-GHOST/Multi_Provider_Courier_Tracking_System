@@ -1523,3 +1523,74 @@ waits for a result being stored and then fixes its event; a result waits for a m
 and then uses it; future-dated events of one result keep the courier's order),
 `courier-ai-repair/tests/test_clients.py` (NULs removed from a summary and a reason). Eleven
 mutations, all caught.
+
+## Bug fixes 4c3: repairs
+
+Found by the audit after 4b2; each test below fails on the code before the fix.
+
+1. **Failures at the same moment (M4).** `repairs::record_failure` stores a sample and then
+   counts the shipments that failed. Two results stored at once each counted without the
+   other's sample: with one shipment already counted, the second and third each saw two, fell
+   short of the threshold of three, and no repair opened. Now one failure of an adapter is
+   stored at a time (a
+   transaction-long advisory lock per adapter, taken last in `events::on_result`, while
+   nothing else is waited for).
+2. **Samples of one shipment (M9).** The ten newest samples were kept per adapter: one
+   shipment looked up again and again filled them all, pushed the others out, and the
+   repair saw only its page. Now one sample per shipment is kept (its newest; per shipment,
+   not per number, so each organization's shipment of a number keeps its own). A sample
+   from before a task that is waiting or running is not replaced by a newer one of its
+   shipment: it is what ties an organization's login to the repair
+   (`credentials::login_for_repair`). (The ten-sample limit can still remove it, as before.)
+3. **A held lookup was lost (M5).**
+   - A lookup asked for while the adapter is being repaired is handed to the poller, which
+     dropped a shipment with nothing new for the courier's `poll_give_up_days`: the lookup
+     never ran. The poller now gives up only when every subscriber has had a lookup since
+     they asked (`lookup_owed` in `polling.rs`).
+   - An answer to a challenge during a repair was refused, and the lookup expired with the
+     challenge (ten minutes; a repair takes far longer). Now the answer is not used (it
+     belongs to the adapter being replaced), the challenge is closed, and the lookup is held
+     like a retry and looked up afresh once the repair is done, its try and its challenge
+     given back (`interventions::hold_for_repair`). The person gets 409
+     `lookup_held_for_repair`, which the human interface explains. The retry may ask them
+     again; with a long queue at a rate-limited courier the code can expire before it is
+     used (see 4), which costs one more challenge.
+4. **A resume skipped the rate limit (M6).** The lookup sent on after a person's answer took
+   no slot of the courier's `min_dispatch_interval_ms`; now it takes the next free one, as
+   every other lookup does.
+5. **A published fix blocked its version for good (M7).** No repair of that version opened
+   again, even when the merged fix never arrived. The AI service refuses a fix that does not
+   raise the version, so a deployed fix fails under its own number; the same version failing
+   on means the fix is not running: not deployed yet (a new repair cannot help) or taken back
+   (it can). It now blocks while in review and for a day after the merge; after that,
+   failures of that version from after the deploy grace count again.
+6. **A short commit id (M8).** The Engine took any text as the commit of a published task;
+   the service asks GitHub only about full ids, so the courier stayed paused (or its build
+   waiting) for good. The internal API now answers 422 for anything but 40 lowercase
+   hexadecimal characters; the task keeps running for a report with the full id.
+7. **The repair token (L4).** A token shorter than 32 characters refused every request of
+   the service without a word; the Engine now refuses to start with it (unset or empty still
+   turns the endpoints off). Spaces around the configured token are not part of it.
+8. **A task claimed without its version (L14).** `admin request-repair` wrote the version
+   after the task; a claim in between got none. It is written with the task.
+9. **No way to end a task by hand (L5).** `admin fail-repair --id <id> --reason <why>` ends a
+   waiting, running or unmerged published task: its courier is no longer held for it, a
+   courier being built from it fails (`admin retry-provider` starts again), and a late report
+   of the service is refused. A merged fix is not undone. `admin list-repairs` shows the ids.
+   A pull request the service opened (or still opens) for it is no longer followed: close it
+   on GitHub rather than merge it.
+10. **`repairs::request_new_provider`** (used by tests only) checked names and hosts less than
+    a courier added through the API; it now uses the same checks (`onboarding::valid_name`,
+    `public_host`).
+
+Tested: `tests/repairs.rs` (failures waiting for each other and then opening the repair; one
+sample per shipment and not across adapters; a fix not running a day after its merge
+repaired again, failures within the deploy grace not counted; a hand-made task with its
+version from the start; failing tasks by hand in each state; a lookup asked for during a
+repair running after it for a quiet shipment, and only once; short, upper-case, 39, 41 and
+non-hexadecimal commit ids refused; a padded token; names with a line separator or a
+direction mark and internal hosts refused), `tests/interventions.rs` (an answer during a
+repair holds the lookup, which runs again after the repair although it was on its last try
+and its only challenge; the resume waits for the courier's slot), `src/config.rs` (which
+tokens are a problem), `courier-human-interface/tests/test_app.py` (the new refusal is
+explained). Twenty-four mutations, all caught.

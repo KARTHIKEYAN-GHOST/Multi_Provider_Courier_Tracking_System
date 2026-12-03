@@ -307,6 +307,12 @@ pub enum SubmitError {
     /// stored login meanwhile. The answer is not stored; the challenge expires as usual.
     #[error("{0}")]
     Unavailable(&'static str),
+    /// The adapter is being repaired: the answer is not used, and the lookup is held for the
+    /// repair and starts again by itself (bug fixes 4c3).
+    #[error(
+        "the courier's adapter is being repaired; the lookup starts again by itself once the repair is done"
+    )]
+    HeldForRepair,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -444,9 +450,12 @@ pub async fn submit(
     match super::retry_scheduler::may_continue(&target) {
         super::retry_scheduler::MayContinue::Yes => {}
         super::retry_scheduler::MayContinue::Held => {
-            return Err(SubmitError::Unavailable(
-                "the courier's adapter is being repaired; this answer was not used. Look the shipment up again once the repair is done",
-            ));
+            // The answer belongs to the adapter being replaced and is not used; the lookup is
+            // held for the repair like a retry, instead of expiring with its challenge (bug
+            // fixes 4c3: it was lost, and the person had to look the shipment up again).
+            hold_for_repair(&mut tx, job_id, job.attempt).await?;
+            tx.commit().await?;
+            return Err(SubmitError::HeldForRepair);
         }
         super::retry_scheduler::MayContinue::No(_, reason) => {
             return Err(SubmitError::Unavailable(reason));
@@ -475,7 +484,15 @@ pub async fn submit(
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
-    let queue_deadline_at = now + Duration::milliseconds(i64::from(target.queue_wait_max_ms));
+    // The resume asks the courier like any lookup, so it takes the courier's next free slot
+    // (bug fixes 4c3: it was sent at once, past the rate limit). Job row first, then the
+    // provider's: the order the retry scheduler uses.
+    let slot = if target.min_dispatch_interval_ms > 0 {
+        db::providers::reserve_dispatch_slot(&mut tx, target.provider_id, now).await?
+    } else {
+        now
+    };
+    let queue_deadline_at = slot + Duration::milliseconds(i64::from(target.queue_wait_max_ms));
     sqlx::query(
         "UPDATE tracking_jobs SET status = 'QUEUED', queue_deadline_at = $2,
                 intervention_deadline_at = NULL, updated_at = clock_timestamp()
@@ -504,14 +521,55 @@ pub async fn submit(
             session_ref: Some(challenge.session_ref),
         },
     );
-    outbox::enqueue(
+    outbox::enqueue_at(
         &mut tx,
         routing::JOBS_EXCHANGE,
         &routing::job_resume(&target.adapter_key),
         &message,
+        slot,
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Ends the waiting attempt of a job whose challenge was answered while its adapter is being
+/// repaired, and leaves the job RETRYING: the retry scheduler holds it until the repair is
+/// done and then looks the shipment up afresh. The try and the challenge are given back (it
+/// was not the lookup's fault): with `max_challenges` 1, the retry's challenge failed at once.
+/// The caller holds the job row, waiting at `attempt`.
+async fn hold_for_repair(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    const MESSAGE: &str =
+        "the courier's adapter is being repaired; the lookup starts again once it is done";
+    sqlx::query(
+        "UPDATE tracking_jobs SET status = 'RETRYING', max_attempts = max_attempts + 1,
+                challenge_count = GREATEST(challenge_count - 1, 0),
+                next_attempt_at = clock_timestamp(), intervention_deadline_at = NULL,
+                last_error_class = 'INTERNAL', last_error_message = $3,
+                updated_at = clock_timestamp()
+          WHERE id = $1 AND attempt = $2 AND status IN ('WAITING_FOR_OTP', 'WAITING_FOR_CAPTCHA')",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .bind(MESSAGE)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE job_attempts SET closed_at = clock_timestamp(), outcome = 'FAILURE',
+                error_class = 'INTERNAL', error_message = $3, closed_by = 'engine'
+          WHERE job_id = $1 AND attempt = $2 AND closed_at IS NULL",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .bind(MESSAGE)
+    .execute(&mut *conn)
+    .await?;
+    close_open(conn, job_id, "closed").await?;
+    tracing::info!(%job_id, attempt, "a challenge was answered during a repair; the lookup is held for it");
     Ok(())
 }
 

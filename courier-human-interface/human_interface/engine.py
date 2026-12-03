@@ -22,7 +22,7 @@ class EngineUnavailable(Exception):
 
 @dataclass(frozen=True)
 class Submitted:
-    #: accepted | invalid | already_answered | cannot_continue | expired | not_found
+    #: accepted | invalid | already_answered | cannot_continue | held_for_repair | expired | not_found
     outcome: str
 
 
@@ -89,4 +89,8 @@ class EngineClient:
             # The courier was switched off or refused the stored login meanwhile: the answer
             # was not stored (bug fixes 2, item 2).
             return Submitted("cannot_continue")
+        if response.status_code == 409 and _error_code(response) == "lookup_held_for_repair":
+            # The adapter is being repaired: the answer was not used, the lookup starts again
+            # by itself afterwards (bug fixes 4c3).
+            return Submitted("held_for_repair")
         return Submitted(outcomes[response.status_code])

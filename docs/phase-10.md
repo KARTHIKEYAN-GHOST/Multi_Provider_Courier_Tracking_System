@@ -153,7 +153,8 @@ keep a courier switched off for ever. Tasks for a new provider pause nothing.
 
 After a repair is published, the workers still run the old version until the new commit is
 deployed (`make auto-update` does that within minutes). Lookups started in between fail
-once more; they do not open another task for the same version.
+once more; they do not open another task for the same version (for a day after the merge:
+see `docs/safety.md`, bug fixes 4c3).
 
 A repair that cannot go on gives the courier back at once instead of holding it:
 

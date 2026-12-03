@@ -899,8 +899,54 @@ async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resum
         "{:?}",
         reply.body
     );
-    // … or the adapter being repaired: the one-time code is not spent on it.
+    // Once the courier can go on, the same answer goes through.
     exec(&pool, "UPDATE provider_credentials SET revoked_at = NULL").await;
+    assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_resume_after_an_answer_waits_for_the_couriers_next_free_slot(pool: PgPool) {
+    // Bug fixes 4c3: the resume asks the courier like any lookup; it was sent at once, past
+    // the courier's rate limit.
+    let (key, _, id) = waiting_job(&pool, json!({})).await;
+    exec(
+        &pool,
+        "UPDATE providers SET min_dispatch_interval_ms = 60000,
+                              next_dispatch_at = now() + interval '30 seconds'",
+    )
+    .await;
+    assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
+    let (wait, deadline_after_slot): (f64, bool) = sqlx::query_as(
+        "SELECT extract(epoch FROM o.available_at - now())::float8,
+                j.queue_deadline_at >= o.available_at
+           FROM outbox_messages o, tracking_jobs j
+          WHERE o.payload->>'type' = 'job.resume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((29.0..=31.0).contains(&wait), "{wait}");
+    assert!(
+        deadline_after_slot,
+        "waiting for the slot is not waiting for a worker"
+    );
+    let next: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_dispatch_at - now())::float8 FROM providers WHERE code = 'dummy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((89.0..=91.0).contains(&next), "the slot is taken: {next}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_answer_during_a_repair_holds_the_lookup_for_it_instead_of_losing_it(pool: PgPool) {
+    // Bug fixes 4c3: the answer was refused and the lookup expired with its challenge (ten
+    // minutes; a repair takes far longer), so it was lost. Now the one-time code is not spent
+    // on the adapter being replaced, and the lookup waits for the repair like a retry.
+    let (key, job_id, id) = waiting_job(&pool, json!({})).await;
+    exec(&pool, "UPDATE tracking_jobs SET max_attempts = attempt").await;
+    exec(&pool, "UPDATE providers SET max_challenges = 1").await;
     exec(
         &pool,
         "INSERT INTO repair_tasks (id, kind, adapter_key, status) VALUES (gen_random_uuid(), 'repair', 'dummy', 'pending')",
@@ -908,17 +954,63 @@ async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resum
     .await;
     let reply = answer(&pool, &key, &id, ANSWER).await;
     assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "lookup_held_for_repair");
+    assert_eq!(
+        text(&pool, "SELECT challenge_count::text FROM tracking_jobs").await,
+        "0",
+        "the challenge is given back too: the retry may raise one"
+    );
     assert!(
         reply.body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("being repaired"),
+            .contains("starts again by itself"),
         "{:?}",
         reply.body
     );
-    assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
+    assert_eq!(job_status(&pool).await, "RETRYING");
+    assert_eq!(
+        text(&pool, "SELECT status FROM human_interventions").await,
+        "closed",
+        "the challenge is over and its answer is not kept"
+    );
+    assert_eq!(
+        text(
+            &pool,
+            "SELECT closed_by::text FROM job_attempts WHERE closed_at IS NOT NULL"
+        )
+        .await,
+        "engine"
+    );
+    let resumes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_messages WHERE payload->>'type' = 'job.resume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resumes, 0, "nothing is sent to the adapter being replaced");
+    // The answer is refused again: the challenge is closed.
+    assert_ne!(answer(&pool, &key, &id, ANSWER).await.status, 202);
 
-    // Once the courier can go on, the same answer goes through.
+    // Held while the repair lasts …
+    courier_engine::services::retry_scheduler::open_due_attempts(&pool, 10)
+        .await
+        .unwrap();
+    assert_eq!(job_status(&pool).await, "RETRYING");
+    // … and looked up afresh once it has ended, although that was the job's last try.
     exec(&pool, "DELETE FROM repair_tasks").await;
-    assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
+    exec(&pool, "UPDATE tracking_jobs SET next_attempt_at = now()").await;
+    assert_eq!(
+        courier_engine::services::retry_scheduler::open_due_attempts(&pool, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(job_status(&pool).await, "QUEUED");
+    let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM tracking_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempt, 2);
 }

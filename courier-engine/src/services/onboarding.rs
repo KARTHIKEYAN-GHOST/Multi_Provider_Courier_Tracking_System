@@ -137,7 +137,7 @@ pub fn host_of(url: &str) -> Option<String> {
 
 /// A host a user may name: a public DNS name, not an IP address and not an internal name
 /// (the AI and the adapter must never be pointed into the deployment's own network).
-fn public_host(host: &str) -> bool {
+pub(crate) fn public_host(host: &str) -> bool {
     valid_host(host)
         && host.parse::<std::net::IpAddr>().is_err()
         && host
@@ -161,7 +161,7 @@ fn public_host(host: &str) -> bool {
 /// SQL and a YAML comment: no quotes or backslashes, and no control, format, private or
 /// unassigned character, no line or paragraph separator and no space but " ". YAML takes
 /// U+2028 as a line break: a name wrote a service of its own into the Compose file (5a).
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
     let name = name.trim();
     !name.is_empty()
@@ -510,7 +510,16 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             tracking_url: courier.tracking_url,
             login: courier.login,
         };
-        match repairs::open_as(pool, "new_provider", &spec.code, json!(spec), "engine").await {
+        match repairs::open_as(
+            pool,
+            "new_provider",
+            &spec.code,
+            None,
+            json!(spec),
+            "engine",
+        )
+        .await
+        {
             Ok(_) => opened += 1,
             // Another Engine instance was quicker.
             Err(RequestError::AlreadyOpen) => {}

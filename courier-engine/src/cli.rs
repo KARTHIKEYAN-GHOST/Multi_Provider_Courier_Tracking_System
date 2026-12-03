@@ -172,6 +172,16 @@ enum AdminCommand {
     },
     /// List the most recent AI repair tasks
     ListRepairs,
+    /// End an AI repair task by hand: one that is waiting, running, or whose pull request
+    /// nobody will review. Its courier is no longer held for it.
+    FailRepair {
+        /// The task's id, as `list-repairs` shows it
+        #[arg(long)]
+        id: uuid::Uuid,
+        /// Why, kept with the task
+        #[arg(long)]
+        reason: String,
+    },
     /// List the raw-status mappings (optionally of one provider)
     ListStatusMappings {
         #[arg(long)]
@@ -263,6 +273,11 @@ pub async fn run() -> anyhow::Result<()> {
 /// Runs the HTTP API together with the background work: the broker session (outbox relay,
 /// event consumer, dead-letter consumer), the retry scheduler and the reaper.
 async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
+    // A token too short refused every request of the repair service, without a word (bug
+    // fixes 4c3). Unset or empty: those endpoints are off, as before.
+    if let Some(problem) = config.repair_token_problem() {
+        bail!(problem);
+    }
     let amqp_url = config
         .engine_amqp_url
         .clone()
@@ -691,8 +706,9 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         AdminCommand::ListRepairs => {
             for task in crate::services::repairs::list(pool, 50).await? {
                 println!(
-                    "{}  {:<12} {:<14} {:<9} attempts={} {}",
+                    "{}  {}  {:<12} {:<14} {:<9} attempts={} {}",
                     task.created_at.format("%Y-%m-%d %H:%M"),
+                    task.id,
                     task.kind,
                     task.adapter_key,
                     task.status,
@@ -702,6 +718,26 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                         .or(task.summary)
                         .unwrap_or_default()
                 );
+            }
+        }
+        AdminCommand::FailRepair { id, reason } => {
+            if reason.trim().is_empty() {
+                bail!("say why with --reason");
+            }
+            use crate::services::repairs::{FailedByAdmin, fail_by_admin};
+            match fail_by_admin(pool, id, reason.trim()).await? {
+                FailedByAdmin::Failed { adapter_key, was } => {
+                    println!("repair task {id} ({adapter_key}) was {was} and is failed now");
+                    if was == "published" || was == "running" {
+                        println!(
+                            "a pull request of it (opened already, or by a service still working on it) is no longer followed: close it on GitHub rather than merge it"
+                        );
+                    }
+                }
+                FailedByAdmin::Unknown => bail!("no repair task {id}"),
+                FailedByAdmin::Ended { status } => {
+                    bail!("repair task {id} has ended already ({status}); nothing changed")
+                }
             }
         }
         AdminCommand::ListStatusMappings { provider } => {

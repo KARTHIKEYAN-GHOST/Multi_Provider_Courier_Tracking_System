@@ -78,6 +78,14 @@ pub async fn record_failure(
         ),
         _ => return Ok(()),
     };
+    // One failure of an adapter at a time (bug fixes 4c3): two stored at the same moment each
+    // counted the shipments without the other's, both fell one short, and no repair opened.
+    // Taken last in `events::on_result` (after the shipment and job rows), and nothing waits
+    // for a row while holding it.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('adapter-failures:' || $1, 0))")
+        .bind(&p.adapter_key)
+        .execute(&mut *conn)
+        .await?;
     let inserted = sqlx::query(
         "INSERT INTO adapter_failure_samples
              (id, adapter_key, adapter_version, provider_id, job_id, execution_id, error_class,
@@ -102,6 +110,26 @@ pub async fn record_failure(
     if inserted == 0 {
         return Ok(());
     }
+    // One sample per shipment, its newest (bug fixes 4c3): one shipment looked up again and
+    // again filled every place, and the repair saw only that one page. Per shipment, not per
+    // number: each organization's shipment of a number keeps its own, which ties its login to
+    // a repair (`credentials::login_for_repair`); for that too, a sample from before a task
+    // that is waiting or running is kept.
+    sqlx::query(
+        "DELETE FROM adapter_failure_samples f
+          WHERE f.adapter_key = $1 AND f.execution_id <> $2
+            AND f.job_id IN (SELECT o.id FROM tracking_jobs o
+                              WHERE o.shipment_id = (SELECT j.shipment_id FROM tracking_jobs j
+                                                      WHERE j.id = $3))
+            AND NOT EXISTS (SELECT 1 FROM repair_tasks t
+                             WHERE t.adapter_key = $1 AND t.status IN ('pending', 'running')
+                               AND t.created_at >= f.created_at)",
+    )
+    .bind(&p.adapter_key)
+    .bind(p.execution_id)
+    .bind(p.job_id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "DELETE FROM adapter_failure_samples WHERE adapter_key = $1 AND id NOT IN
              (SELECT id FROM adapter_failure_samples WHERE adapter_key = $1
@@ -115,13 +143,28 @@ pub async fn record_failure(
     let opened: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version)
          SELECT $1, 'repair', $2, $3
-          WHERE (SELECT count(DISTINCT tracking_number) FROM adapter_failure_samples
-                  WHERE adapter_key = $2 AND adapter_version = $3
-                    AND created_at > now() - make_interval(hours => $5)) >= $4
+          WHERE (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
+                  WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                    AND f.created_at > now() - make_interval(hours => $5)
+                    -- A fix of this version was merged: only failures after it had time to
+                    -- be deployed say that it did not arrive (or did not help).
+                    AND NOT EXISTS (
+                        SELECT 1 FROM repair_tasks m
+                         WHERE m.adapter_key = $2 AND m.adapter_version = $3
+                           AND m.status = 'published' AND m.merged_at IS NOT NULL
+                           AND f.created_at <= m.merged_at + make_interval(mins => $8))) >= $4
             AND NOT EXISTS (
                 SELECT 1 FROM repair_tasks t WHERE t.adapter_key = $2 AND (
                        t.status IN ('pending', 'running')
-                    OR (t.status = 'published' AND t.adapter_version = $3)
+                    -- A fix in review, or merged in the last WINDOW_HOURS. The AI service
+                    -- refuses a fix that does not raise the version, so a deployed fix fails
+                    -- under its own number; the same version failing on means it is not
+                    -- running: not deployed yet (a new repair cannot help) or taken back
+                    -- (it can). Before, a published fix blocked every later repair of its
+                    -- version for good (bug fixes 4c3); now a day after the merge it may.
+                    OR (t.status = 'published' AND t.adapter_version = $3
+                        AND (t.merged_at IS NULL
+                             OR t.merged_at > now() - make_interval(hours => $5)))
                     OR (t.status = 'failed' AND t.finished_at > now() - make_interval(hours => $6))))
             AND (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $2 AND t.kind = 'repair'
@@ -136,6 +179,7 @@ pub async fn record_failure(
     .bind(WINDOW_HOURS)
     .bind(RETRY_AFTER_HOURS)
     .bind(MAX_REPAIRS_PER_DAY)
+    .bind(crate::db::providers::DEPLOY_GRACE_MINUTES as i32)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(task_id) = opened {
@@ -554,18 +598,7 @@ pub async fn not_merged(
         return Ok(why);
     };
     if kind == "new_provider" {
-        sqlx::query(
-            "UPDATE providers p SET status = 'failed', build_failure = $2, updated_at = now()
-              WHERE p.code = $1 AND p.status = 'building'
-                AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
-        )
-        .bind(&adapter_key)
-        .bind(clip(
-            &format!("{reason}. `admin retry-provider {adapter_key}` builds it again."),
-            2000,
-        ))
-        .execute(&mut *tx)
-        .await?;
+        stop_building(&mut tx, &adapter_key, &reason).await?;
     }
     audit(
         &mut tx,
@@ -739,32 +772,28 @@ pub(crate) fn valid_host(host: &str) -> bool {
         })
 }
 
-async fn open(
-    pool: &PgPool,
-    kind: &str,
-    adapter_key: &str,
-    request: Value,
-) -> Result<Uuid, RequestError> {
-    open_as(pool, kind, adapter_key, request, "admin").await
-}
-
-/// Opens a task; `actor_type` says who asked (an admin, or the Engine by itself).
+/// Opens a task; `actor_type` says who asked (an admin, or the Engine by itself). A repair's
+/// adapter version is written with it (bug fixes 4c3: written after, a claim in between got
+/// a task without one).
 pub(crate) async fn open_as(
     pool: &PgPool,
     kind: &str,
     adapter_key: &str,
+    adapter_version: Option<&str>,
     request: Value,
     actor_type: &str,
 ) -> Result<Uuid, RequestError> {
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO repair_tasks (id, kind, adapter_key, request) VALUES ($1, $2, $3, $4)
+        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, request)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(kind)
     .bind(adapter_key)
+    .bind(adapter_version)
     .bind(&request)
     .execute(&mut *tx)
     .await?
@@ -787,17 +816,15 @@ pub(crate) async fn open_as(
     Ok(id)
 }
 
-/// Asks for an adapter for a provider the system does not know yet.
+/// Asks for an adapter for a provider the system does not know yet. Its name and hosts get
+/// the checks a courier added through the API gets (bug fixes 4c3).
 pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<Uuid, RequestError> {
     if !valid_code(&spec.code) {
         return Err(RequestError::Invalid(
             "code: 1-30 lowercase letters and digits, starting with a letter",
         ));
     }
-    if spec.name.trim().is_empty()
-        || spec.name.len() > 100
-        || spec.name.contains(['\'', '"', '\\', '\n'])
-    {
+    if !super::onboarding::valid_name(&spec.name) {
         return Err(RequestError::Invalid(
             "name: 1-100 characters, without quotes, backslashes or line breaks",
         ));
@@ -811,7 +838,10 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
             "method: leave it out (the AI finds out), or api or scrape",
         ));
     }
-    if spec.hosts.is_empty() || spec.hosts.len() > 5 || !spec.hosts.iter().all(|h| valid_host(h)) {
+    if spec.hosts.is_empty()
+        || spec.hosts.len() > 5
+        || !spec.hosts.iter().all(|h| super::onboarding::public_host(h))
+    {
         return Err(RequestError::Invalid(
             "hosts: one to five host names such as api.example.com (no scheme, no path)",
         ));
@@ -836,7 +866,7 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
             "a provider or adapter with this code already exists",
         ));
     }
-    open(pool, "new_provider", &spec.code, json!(spec)).await
+    open_as(pool, "new_provider", &spec.code, None, json!(spec), "admin").await
 }
 
 /// Asks for a repair of an existing adapter without waiting for the failure threshold.
@@ -854,13 +884,113 @@ pub async fn request_repair(pool: &PgPool, adapter_key: &str) -> Result<Uuid, Re
             "no unreadable answer is stored for this adapter, so there is nothing to repair from",
         ));
     };
-    let id = open(pool, "repair", adapter_key, json!({})).await?;
-    sqlx::query("UPDATE repair_tasks SET adapter_version = $2 WHERE id = $1")
-        .bind(id)
-        .bind(version)
-        .execute(pool)
-        .await?;
-    Ok(id)
+    open_as(
+        pool,
+        "repair",
+        adapter_key,
+        Some(&version),
+        json!({}),
+        "admin",
+    )
+    .await
+}
+
+/// A commit id the repair service can ask GitHub about: the full 40 hexadecimal characters
+/// `git rev-parse` gives. A shortened one was stored and never asked about, so the courier
+/// stayed paused, or its build waiting, for good (bug fixes 4c3).
+pub fn full_commit_id(commit_sha: &str) -> bool {
+    commit_sha.len() == 40
+        && commit_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What `fail_by_admin` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailedByAdmin {
+    /// The task was waiting, running or in review, and is failed now.
+    Failed { adapter_key: String, was: String },
+    /// No such task.
+    Unknown,
+    /// The task had ended already (or its fix was merged): nothing changed.
+    Ended { status: String },
+}
+
+/// An administrator ends a task by hand (bug fixes 4c3): one the service will not finish, or a
+/// pull request nobody will review. Its courier is no longer held for the repair; a courier
+/// still being built from it fails like one whose pull request was closed. A repair service
+/// still working on it is refused when it reports.
+pub async fn fail_by_admin(
+    pool: &PgPool,
+    id: Uuid,
+    reason: &str,
+) -> Result<FailedByAdmin, sqlx::Error> {
+    let reason = clip(&format!("failed by an administrator: {reason}"), 2000);
+    let mut tx = pool.begin().await?;
+    let current: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT status, kind, adapter_key, merged_at IS NOT NULL FROM repair_tasks
+          WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, kind, adapter_key, merged)) = current else {
+        return Ok(FailedByAdmin::Unknown);
+    };
+    if !matches!(status.as_str(), "pending" | "running" | "published") || merged {
+        return Ok(FailedByAdmin::Ended { status });
+    }
+    sqlx::query(
+        "UPDATE repair_tasks SET status = 'failed', failure_reason = $2, finished_at = now(),
+                                 updated_at = now(), claim_token = NULL
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&reason)
+    .execute(&mut *tx)
+    .await?;
+    if kind == "new_provider" {
+        stop_building(&mut tx, &adapter_key, &reason).await?;
+    }
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "admin",
+            action: "repair.failed_by_admin",
+            allowed: true,
+            details: Some(json!({ "task_id": id, "adapter_key": adapter_key, "was": status })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::warn!(repair_task_id = %id, adapter = %adapter_key, was = %status, "repair task failed by an administrator");
+    Ok(FailedByAdmin::Failed {
+        adapter_key,
+        was: status,
+    })
+}
+
+/// A courier still being built from a task that ended without a merge stops waiting:
+/// 'failed', with `admin retry-provider` to start again.
+async fn stop_building(
+    conn: &mut PgConnection,
+    adapter_key: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE providers p SET status = 'failed', build_failure = $2, updated_at = now()
+          WHERE p.code = $1 AND p.status = 'building'
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
+    )
+    .bind(adapter_key)
+    .bind(clip(
+        &format!("{reason}. `admin retry-provider {adapter_key}` builds it again."),
+        2000,
+    ))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
