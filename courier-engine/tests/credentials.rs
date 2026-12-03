@@ -508,6 +508,26 @@ async fn a_replaced_credential_resolves_to_the_new_secret_and_a_revoked_one_to_n
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
+async fn a_login_the_courier_refused_is_not_handed_to_a_lookup_queued_before(pool: PgPool) {
+    // Bug fixes 4c1: the lookup was sent with the login before another one was refused.
+    let (reference, job, _) = keyed_job(&pool, "JD0005").await;
+    let (_, worker) = token(&pool, "keyed").await;
+    sqlx::query("UPDATE provider_credentials SET refused_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        denied_reason(resolve_as(&pool, &worker, reference, job, 1).await),
+        "credential_refused"
+    );
+    let audit = audit_rows(&pool, job).await;
+    assert_eq!(
+        audit.last().unwrap(),
+        &("denied".to_string(), Some("credential_refused".to_string()))
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn worker_tokens_are_stored_hashed_and_can_be_revoked(pool: PgPool) {
     let (full, identity) = token(&pool, "keyed").await;
     assert_eq!(identity.adapter_key, "keyed");

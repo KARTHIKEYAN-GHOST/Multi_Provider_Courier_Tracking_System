@@ -147,6 +147,7 @@ def new_provider(
     reference: dict[str, str],
     *,
     tracking_url: str | None = None,
+    login_optional: bool = False,
 ) -> str:
     if method:
         how = (
@@ -185,6 +186,13 @@ def new_provider(
             "or solved by code: a human answers it. Raise `otp_required(...)` or "
             "`captcha_required(...)` from courier_adapter_sdk and continue in `resume`, as "
             "courier-adapters/adapters/demosite/adapter.py does (read it with read_file)."
+            + (
+                " The login is optional: some lookups carry one (an organization's own), others "
+                "none. When `ctx.credential_ref` is None, track without signing in and do not call "
+                "ctx.credentials(); test both ways."
+                if login_optional
+                else ""
+            )
             if needs_credential
             else "none."
         ),

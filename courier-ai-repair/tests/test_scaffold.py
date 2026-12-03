@@ -245,3 +245,51 @@ def test_an_upper_case_scheme_or_a_port_out_of_range_is_dropped(url: str) -> Non
 def test_indian_scripts_with_joiners_are_names() -> None:
     for name in ["സ്‌പീഡ്", "क्‍ष Express"]:
         assert ProviderSpec.from_request({**REQUEST, "name": name}).name == name
+
+
+def _migration(source: Path, paths: list[str]) -> str:
+    (path,) = [p for p in paths if p.endswith(".sql")]
+    return (source / path).read_text()
+
+
+@pytest.mark.parametrize(
+    ("request_part", "required", "optional"),
+    [
+        ({"needs_credential": False, "login": True}, "false", True),
+        ({"needs_credential": True, "login": True}, "true", False),
+        ({"needs_credential": True}, "true", False),
+    ],
+)
+def test_an_organizations_own_login_is_optional_for_everyone_else(
+    source: Path, request_part: dict[str, bool], required: str, optional: bool
+) -> None:
+    # Bug fixes 4c1: a login given without "needs a login" is the adding organization's own.
+    spec = ProviderSpec.from_request({**REQUEST, **request_part})
+    assert spec.needs_credential
+    assert spec.login_optional is optional
+    paths = scaffold(source, spec)
+    migration = _migration(source, paths)
+    assert f"300000, {required}, 2000)" in migration
+    assert ("cannot be used until its credential is stored" in migration) is (required == "true")
+    worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
+    assert "worker-tokens" in str(worker), "it fetches the login from the Engine either way"
+
+
+def test_without_a_login_nothing_is_optional() -> None:
+    spec = ProviderSpec.from_request({**REQUEST, "needs_credential": False})
+    assert not spec.needs_credential
+    assert not spec.login_optional
+
+
+def test_the_agent_is_told_when_the_login_is_optional() -> None:
+    from ai_repair.prompts import new_provider
+
+    def prompt(optional: bool) -> str:
+        return new_provider(
+            "fastship", "Fast Ship", "api", ("api.fastship.example",), True, "", None, {},
+            login_optional=optional,
+        )  # fmt: skip
+
+    assert "The login is optional" in prompt(True)
+    assert "ctx.credential_ref` is None" in prompt(True)
+    assert "The login is optional" not in prompt(False)

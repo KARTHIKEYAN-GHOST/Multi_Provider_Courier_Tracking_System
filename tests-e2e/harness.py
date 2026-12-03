@@ -503,10 +503,11 @@ class Stack:
 
     # ------------------------------------------------------------------ API
 
-    def new_user(self, organization: str | None = "E2E organization") -> User:
+    def new_user(self, organization: str | None = "E2E organization", *, org_admin: bool = False) -> User:
         """Creates a user with the Engine's admin command and returns an API client for them.
 
         The user belongs to ``organization`` (created when needed); ``None`` makes an admin.
+        ``org_admin`` makes them an admin of the organization, who may also add couriers.
         """
         self._users += 1
         email = f"user{self._users}-{secrets.token_hex(3)}@e2e.example"
@@ -524,6 +525,8 @@ class Stack:
             text=True,
         ).stdout
         key = next(line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("api_key: "))
+        if org_admin and organization is not None:
+            self.admin("set-role", "--email", email, "--role", "org-admin", "--organization", organization)
         return User(self, email, key)
 
     def answerer(self) -> User:

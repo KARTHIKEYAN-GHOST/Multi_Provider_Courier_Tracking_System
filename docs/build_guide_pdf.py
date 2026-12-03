@@ -720,7 +720,7 @@ M("migration 0019_remove_skyking.sql", "SkyKing was to be removed from the syste
 
 # ---------------------------------------------------------------- 18
 H1("18. Phase 12: couriers without an adapter; the AI builds it by itself")
-P("Anyone signed in adds a courier; the Engine asks the AI for its adapter without any admin step; requests wait and start by themselves when the adapter is live. Full details and the step-by-step test are in docs/phase-12.md.")
+P("An organization's admin or a platform admin adds a courier (until bug fixes 4c1: anyone signed in); the Engine asks the AI for its adapter without any admin step; requests wait and start by themselves when the adapter is live. Full details and the step-by-step test are in docs/phase-12.md.")
 H2("The flow")
 C("""
 user/admin --POST /v1/providers--> provider "building" (+ login, encrypted)
@@ -748,7 +748,7 @@ B("Besides unreadable answers, a repair opens when current shipments found befor
   "make auto-update now runs make deploy: make up (migrations), make worker-tokens (a token per new worker, in infrastructure/worker-tokens/, never printed or committed), and every courier's worker.",
   "The adapter's migration keeps a courier that was added at run time (and its login) and only adds the adapter, setting the method the adapter uses; on a fresh database it creates the row.")
 H2("Important functions")
-M("services/onboarding.rs: add_courier", "Anyone signed in must be able to add a courier, safely.",
+M("services/onboarding.rs: add_courier", "Anyone signed in must be able to add a courier, safely (since bug fixes 4c1: an organization's admin or a platform admin).",
   "Checks name, tracking address (its host becomes the only approved host; IP addresses and internal names are refused), extra hosts, notes and the method if one is given (usually not: the AI finds out); derives the code; limits an organization to five a day (serialized with a row lock); inserts the courier in building with who added it; stores the login encrypted for the organization; asks for the adapter at once.")
 M("services/onboarding.rs: open_build_tasks", "No admin should be needed to start building an adapter, also for rows put straight into the database.",
   "Runs on every pass of the polling scheduler: marks couriers with an adapter live; for each building courier without an open task opens a new_provider task (the unique index on open tasks keeps two Engines from opening two); after a failed try it waits 10 minutes; after three it marks the courier failed with the last reason.")
@@ -900,6 +900,12 @@ H2("Security fixes 5a2: the Engine's own checks, and the update check")
 M("onboarding::valid_name, host_of", "The Engine let U+2028 into a name and took the host after the last @ of an address.", "The same rules as the AI service: no separators, odd spaces or invisible characters; no user part, backslash or bad port.")
 M("RESERVED_CODES / RESERVED_KEYS; deploy_gate", "A courier keyed india would have made adapters/india/, which Python takes before the shared adapters/india.py.", "The shared modules' names are refused as keys by the Engine, the guard and the gate.")
 M("make check-update", "Services were started (and could be recreated) from the pulled Compose file, and broker accounts removed, before any check passed.", "The sandbox check first; services only started if not running (--no-recreate); worker accounts kept (--keep), removed by make deploy alone.")
+H2("Bug fixes 4c1: logins and access")
+M("credentials::resolve, mark_refused; credential_ref", "A refused login was still handed to lookups queued before it was refused; each sign-in could lock the account.", "resolve refuses a refused login; the refusal closes the lookups in flight with that login (closed_by engine); no job carries a refused login.")
+M("onboarding::add_courier; scaffold", "One organization's own login made the shared courier demand a login (409) from every other organization.", "A login is required only if the adder says needs_login, or the login is the platform's; the AI is told when it is optional.")
+M("POST /v1/providers; role org_admin", "Any user of any organization added a courier every organization shares.", "Only an organization's admin (new role org-admin) or a platform admin; others get 403.")
+M("resume_after_login; open_build_tasks", "Another organization's login restarted a build that could not use it.", "Only the platform's or the adding organization's login restarts the build or counts as its login.")
+M("DELETE /v1/providers/{code}/login", "An organization could store its login but not take it back.", "It revokes the caller's organization's own login (an admin: the platform's); 404 if none.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

@@ -129,7 +129,7 @@ fn codes_and_hosts_come_from_names_and_addresses() {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(pool: PgPool) {
-    let (user_id, key) = common::user(&pool, "asha@example.com").await;
+    let (user_id, key) = common::org_admin(&pool, "asha@example.com").await;
     let app = app(&pool);
 
     let reply = add(&app, &key, courier("New Courier")).await;
@@ -184,7 +184,7 @@ async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(po
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_courier_is_added_with_only_the_api_key_it_gave_and_no_permission_question(pool: PgPool) {
-    let (_, key) = common::user(&pool, "ops@example.com").await;
+    let (_, key) = common::org_admin(&pool, "ops@example.com").await;
     let app = app_with_store(&pool);
     // What an organization typically has: the courier's address and the key it was sent.
     // An older caller's "permitted" is accepted and has no effect.
@@ -218,7 +218,7 @@ async fn a_courier_is_added_with_only_the_api_key_it_gave_and_no_permission_ques
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn bad_input_is_refused(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
 
     for (field, value) in [
@@ -280,7 +280,7 @@ async fn bad_input_is_refused(pool: PgPool) {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_organization_adds_at_most_five_couriers_a_day_admins_any_number(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let (_, admin) = common::admin(&pool, "ops@example.com").await;
     let app = app(&pool);
     for i in 0..onboarding::MAX_PER_ORGANIZATION_PER_DAY {
@@ -326,7 +326,7 @@ async fn a_courier_inserted_straight_into_the_database_is_built_too(pool: PgPool
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn requests_wait_for_the_adapter_and_start_by_themselves_when_it_is_live(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("New Courier")).await.status, 202);
 
@@ -381,7 +381,7 @@ async fn requests_wait_for_the_adapter_and_start_by_themselves_when_it_is_live(p
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Hard Courier")).await.status, 202);
     let request_id = track(&app, &key, "hardcourier", "H1").await.id();
@@ -428,7 +428,7 @@ async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(p
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_failed_try_is_followed_by_another_after_a_pause(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     assert_eq!(
         add(&app(&pool), &key, courier("Slow Courier")).await.status,
         202
@@ -451,7 +451,7 @@ async fn a_failed_try_is_followed_by_another_after_a_pause(pool: PgPool) {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_adapter_that_arrives_without_setting_the_status_makes_the_courier_live(pool: PgPool) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     assert_eq!(
         add(&app(&pool), &key, courier("Quiet Courier"))
             .await
@@ -474,7 +474,7 @@ async fn an_adapter_that_arrives_without_setting_the_status_makes_the_courier_li
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_login_given_with_the_courier_is_stored_encrypted_for_the_organization(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
     let mut body = courier("Portal Courier");
     body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
@@ -490,7 +490,9 @@ async fn a_login_given_with_the_courier_is_stored_encrypted_for_the_organization
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((org, needs), (Some(acme), true));
+    // Acme's own login is Acme's: the shared courier does not demand a login of every other
+    // organization because of it (bug fixes 4c1).
+    assert_eq!((org, needs), (Some(acme), false));
     // The AI is told a login exists, never what it is.
     let tasks = tasks(&pool, "portalcourier").await;
     assert_eq!(tasks[0].2["login"], true);
@@ -507,6 +509,192 @@ async fn a_login_given_with_the_courier_is_stored_encrypted_for_the_organization
     let reply = add(&common::app(&pool), &key, body).await;
     assert_eq!(reply.status, 503);
     assert_eq!(status_or_none(&pool, "othercourier").await, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn only_admins_add_couriers_every_organization_shares(pool: PgPool) {
+    // Bug fixes 4c1, decided by the owner: an ordinary user may not; an organization's admin
+    // and a platform admin may.
+    let (_, user) = common::user(&pool, "u@example.com").await;
+    let (_, org_admin) = common::org_admin(&pool, "oa@example.com").await;
+    let (_, admin) = common::admin(&pool, "pa@example.com").await;
+    let app = app_with_store(&pool);
+    let reply = add(&app, &user, courier("User Courier")).await;
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.body["error"]["code"], "not_allowed_to_add_couriers");
+    assert_eq!(status_or_none(&pool, "usercourier").await, None);
+    assert_eq!(
+        add(&app, &org_admin, courier("Org Courier")).await.status,
+        202
+    );
+    assert_eq!(
+        add(&app, &admin, courier("Platform Courier")).await.status,
+        202
+    );
+    // An organization's admin is an organization user in every other way: challenges are
+    // answered by platform admins only.
+    let reply = call(
+        &app,
+        Method::GET,
+        "/v1/interventions",
+        Some(&org_admin),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 403);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_organizations_login_makes_the_courier_need_one_only_when_it_says_so(pool: PgPool) {
+    let (_, acme) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, admin) = common::admin(&pool, "pa@example.com").await;
+    let app = app_with_store(&pool);
+    let login = json!({ "api_key": PASSWORD });
+    for (name, key, needs_login, needs) in [
+        ("Own Login", &acme, false, false),
+        ("Said Login", &acme, true, true),
+        ("Platform Login", &admin, false, true),
+    ] {
+        let mut body = courier(name);
+        body["login"] = login.clone();
+        body["needs_login"] = json!(needs_login);
+        assert_eq!(add(&app, key, body).await.status, 202);
+        let code = code_from_name(name).unwrap();
+        let required: bool =
+            sqlx::query_scalar("SELECT requires_credential FROM providers WHERE code = $1")
+                .bind(&code)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(required, needs, "{name}");
+    }
+    // Once built, Globex looks up the courier Acme added with its own login, without one.
+    adapter_arrives(&pool, "ownlogin").await;
+    adapter_arrives(&pool, "saidlogin").await;
+    let reply = track(&app, &globex, "ownlogin", "OL123456").await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    let reply = track(&app, &globex, "saidlogin", "SL123456").await;
+    assert_eq!(reply.status, 409);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_build_is_told_of_a_login_only_if_it_may_use_it(pool: PgPool) {
+    // Bug fixes 4c1: another organization's login is not the build's to use.
+    let (_, acme) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let app = app_with_store(&pool);
+    assert_eq!(
+        add(&app, &acme, courier("Portal Courier")).await.status,
+        202
+    );
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&globex),
+        Some(json!({ "login": { "api_key": "globex-key" } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    // The first try opened when the courier was added; the next one comes after it failed.
+    fail_open_task(&pool, "portalcourier", "x").await;
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    let all = tasks(&pool, "portalcourier").await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].2["login"], false);
+    // Acme's own login is the build's to use.
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&acme),
+        Some(json!({ "login": { "api_key": "acme-key" } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    fail_open_task(&pool, "portalcourier", "x").await;
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    let all = tasks(&pool, "portalcourier").await;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].2["login"], true);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
+async fn an_organization_takes_back_only_its_own_login(pool: PgPool) {
+    let platform = credentials::set_credential(
+        &pool,
+        &store(),
+        "keyed",
+        "platform",
+        json!({ "api_key": "platform-key" }).as_object().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, acme) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let app = app_with_store(&pool);
+    let path = "/v1/providers/keyed/login";
+    for key in [&acme, &globex] {
+        let reply = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(key),
+            Some(json!({ "login": { "api_key": PASSWORD } })),
+        )
+        .await;
+        assert_eq!(reply.status, 204, "{:?}", reply.body);
+    }
+    let reply = call(&app, Method::DELETE, path, Some(&acme), None).await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let in_use: Vec<(Option<Uuid>,)> = sqlx::query_as(
+        "SELECT organization_id FROM provider_credentials WHERE revoked_at IS NULL ORDER BY created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let globex_id = common::organization(&pool, "Globex").await;
+    assert_eq!(in_use, vec![(None,), (Some(globex_id),)]);
+    let platform_kept: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NULL FROM provider_credentials WHERE id = $1")
+            .bind(platform)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(platform_kept);
+    // The audit row says who took it back.
+    let who: Option<String> =
+        sqlx::query_scalar("SELECT actor_id FROM audit_log WHERE action = 'credential.revoke'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let acme_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'a@acme.example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(who, Some(acme_id.to_string()));
+    // A second time there is nothing to take back; an unknown courier is not found either.
+    let reply = call(&app, Method::DELETE, path, Some(&acme), None).await;
+    assert_eq!(reply.status, 404);
+    let reply = call(
+        &app,
+        Method::DELETE,
+        "/v1/providers/nosuch/login",
+        Some(&acme),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 404);
+    // Acme's lookups now use the platform's login.
+    let reply = track(&app, &acme, "keyed", "1234567890").await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    let scope: String = sqlx::query_scalar("SELECT access_scope FROM shipments")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(scope, "public");
 }
 
 async fn status_or_none(pool: &PgPool, code: &str) -> Option<String> {
@@ -528,8 +716,8 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
     )
     .await
     .unwrap();
-    let (_, acme_key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
-    let (_, globex_key) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, acme_key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, globex_key) = common::org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     let app = app_with_store(&pool);
 
     // Acme stores its own login.
@@ -630,7 +818,7 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
 
 #[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn without_a_login_of_its_own_an_organization_uses_the_platforms(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
     // The keyed courier needs a login and nobody has stored one: refused as before.
     assert_eq!(track(&app, &key, "keyed", "1234567890").await.status, 409);
@@ -657,7 +845,7 @@ const REPAIR_TOKEN: &str = "repair-token-0123456789-0123456789-abcdef";
 
 #[sqlx::test(migrator = "db::MIGRATOR", fixtures("keyed_courier"))]
 async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let mut body = courier("Portal Courier");
     body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
     assert_eq!(add(&app_with_store(&pool), &key, body).await.status, 202);
@@ -755,7 +943,7 @@ async fn the_repair_service_gets_the_login_only_while_its_task_runs(pool: PgPool
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_stored(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
     let mut body = courier("Portal Courier");
     body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
@@ -835,6 +1023,22 @@ async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_sto
     assert_eq!(reply.status, 409);
     assert_eq!(reply.body["error"]["code"], "login_refused");
 
+    // Another organization's login does not restart the build: the build may not use it
+    // (bug fixes 4c1).
+    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&globex),
+        Some(json!({ "login": { "email": "ops@globex.example.com", "password": "globex-pw" } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert_eq!(status(&pool, "portalcourier").await, "failed");
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(tasks(&pool, "portalcourier").await.len(), 1);
+
     // A new login: the courier is built again, and the AI is told a login exists.
     let reply = call(
         &app,
@@ -856,7 +1060,7 @@ async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_sto
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_refused_login_is_never_given_to_the_agent(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let mut body = courier("Portal Courier");
     body["login"] = json!({ "email": "ops@acme.example.com", "password": PASSWORD });
     assert_eq!(add(&app_with_store(&pool), &key, body).await.status, 202);
@@ -891,7 +1095,7 @@ async fn a_refused_login_is_never_given_to_the_agent(pool: PgPool) {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_new_adapter_is_tried_with_the_numbers_users_wait_for(pool: PgPool) {
-    let (_, key) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
     assert_eq!(add(&app, &key, courier("Portal Courier")).await.status, 202);
     assert_eq!(
@@ -929,7 +1133,7 @@ async fn publish_open_task(pool: &PgPool, code: &str, hours: i32) {
 async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is_closed(
     pool: PgPool,
 ) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Lost Courier")).await.status, 202);
 
@@ -1022,7 +1226,7 @@ async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is
 async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_it_arrives(
     pool: PgPool,
 ) {
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Slow Courier")).await.status, 202);
     publish_open_task(&pool, "slowcourier", 1).await;
@@ -1152,7 +1356,7 @@ async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_i
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_courier_failed_for_an_undeployed_adapter_can_be_built_again(pool: PgPool) {
     // Bug fixes 3c: the merged task of the old round must not fail the new round at once.
-    let (_, key) = common::user(&pool, "a@example.com").await;
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Slow Courier")).await.status, 202);
     publish_open_task(&pool, "slowcourier", 8).await;

@@ -499,7 +499,7 @@ pub async fn submit(
             params: serde_json::Map::new(),
             timeout_ms: target.timeout_ms,
             expires_at: queue_deadline_at,
-            credential_ref: target.credential_id,
+            credential_ref: target.credential_ref(),
             intervention_id: Some(intervention_id),
             session_ref: Some(challenge.session_ref),
         },

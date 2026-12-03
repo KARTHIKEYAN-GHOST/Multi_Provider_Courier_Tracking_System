@@ -7,6 +7,9 @@ use uuid::Uuid;
 pub enum Role {
     /// Belongs to one organization; tracks shipments and sees only its own requests.
     OrgUser,
+    /// An organization user who may also add couriers, which every organization shares
+    /// (bug fixes 4c1). Named by a platform admin.
+    OrgAdmin,
     /// Runs the platform; answers every organization's challenges. Has no organization.
     Admin,
 }
@@ -16,6 +19,8 @@ pub enum Role {
 pub enum Membership {
     Admin,
     Organization(Uuid),
+    /// An admin of the organization: may also add couriers.
+    OrganizationAdmin(Uuid),
 }
 
 impl Membership {
@@ -23,6 +28,7 @@ impl Membership {
         match self {
             Membership::Admin => (Role::Admin, None),
             Membership::Organization(id) => (Role::OrgUser, Some(id)),
+            Membership::OrganizationAdmin(id) => (Role::OrgAdmin, Some(id)),
         }
     }
 }

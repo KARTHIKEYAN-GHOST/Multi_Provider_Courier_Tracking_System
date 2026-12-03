@@ -333,7 +333,7 @@ class Repairer:
             reference[path] = ws.read(path) or ""
         message = prompts.new_provider(
             key, spec.name, spec.method, spec.hosts, spec.needs_credential, spec.notes, sample, reference,
-            tracking_url=spec.tracking_url,
+            tracking_url=spec.tracking_url, login_optional=spec.login_optional,
         )  # fmt: skip
         # The exact tracking address (host and port) is reachable even on this machine, but
         # only when written as a local address (IP, localhost): the Engine's API refuses those,

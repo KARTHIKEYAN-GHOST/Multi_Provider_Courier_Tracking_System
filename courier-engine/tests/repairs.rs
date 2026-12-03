@@ -891,6 +891,166 @@ async fn a_login_stored_after_the_lookup_was_sent_is_not_marked_refused(pool: Pg
     assert!(!refused(&pool, fixed).await);
 }
 
+async fn job_state(pool: &PgPool, job: Uuid) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT j.status::text, a.closed_by::text, a.error_class::text
+           FROM tracking_jobs j JOIN job_attempts a ON a.job_id = j.id AND a.attempt = 1
+          WHERE j.id = $1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_refused_login_closes_the_lookups_queued_with_it_and_no_others(pool: PgPool) {
+    // Bug fixes 4c1: lookups queued before the refusal were still handed the login; each
+    // sign-in with it could count towards locking the account.
+    sqlx::query("UPDATE providers SET requires_credential = true WHERE code = 'dummy'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store_login(&pool, "pw").await;
+    let first = new_job(&pool, "DUMMY-QUEUED-1").await;
+    let queued = new_job(&pool, "DUMMY-QUEUED-2").await;
+    // Another organization, with its own login: its lookups are not touched.
+    let (_, globex_key) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let globex = common::organization(&pool, "Globex").await;
+    courier_engine::services::credentials::set_credential_for(
+        &pool,
+        &test_store(),
+        "dummy",
+        "globex",
+        json!({ "password": "globex-pw" }).as_object().unwrap(),
+        Some(globex),
+        courier_engine::services::credentials::Actor {
+            kind: "user",
+            user_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = track(&app(&pool), &globex_key, "DUMMY-QUEUED-3").await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    let theirs = Uuid::parse_str(reply.body["latest_job"]["id"].as_str().unwrap()).unwrap();
+
+    report(&pool, first, "FAILURE", Some("AUTH_INVALID")).await;
+
+    let (status, closed_by, class) = job_state(&pool, queued).await;
+    assert_eq!(
+        (closed_by.as_deref(), class.as_deref()),
+        (Some("engine"), Some("AUTH_INVALID"))
+    );
+    assert!(
+        ["RETRYING", "FAILED"].contains(&status.as_str()),
+        "{status}"
+    );
+    // The retry scheduler then ends it: the courier needs a login, and it was refused.
+    sqlx::query("UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(queued)
+        .execute(&pool)
+        .await
+        .unwrap();
+    courier_engine::services::retry_scheduler::open_due_attempts(&pool, 100)
+        .await
+        .unwrap();
+    assert_eq!(job_state(&pool, queued).await.0, "FAILED");
+    let sent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_messages WHERE payload -> 'payload' ->> 'job_id' = $1",
+    )
+    .bind(queued.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sent, 1, "no second sign-in");
+
+    let (status, closed_by, _) = job_state(&pool, theirs).await;
+    assert_eq!((status.as_str(), closed_by), ("QUEUED", None));
+    let audited: Value =
+        sqlx::query_scalar("SELECT details FROM audit_log WHERE action = 'credential.refused'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audited["lookups_closed"], 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_lookup_on_its_last_try_goes_on_without_an_optional_login_the_courier_refused(
+    pool: PgPool,
+) {
+    // The dummy courier works without a login. Bug fixes 4c1 (review): closing the queued
+    // lookup must not use up its last try.
+    store_login(&pool, "pw").await;
+    let first = new_job(&pool, "DUMMY-LAST-1").await;
+    let last = new_job(&pool, "DUMMY-LAST-2").await;
+    // A worker has picked it up already, and it is on its last try.
+    sqlx::query("UPDATE tracking_jobs SET status = 'PROCESSING', max_attempts = 1, execution_deadline_at = now() + interval '1 minute' WHERE id = $1")
+        .bind(last)
+        .execute(&pool)
+        .await
+        .unwrap();
+    report(&pool, first, "FAILURE", Some("AUTH_INVALID")).await;
+    let (status, closed_by, _) = job_state(&pool, last).await;
+    assert_eq!(
+        (status.as_str(), closed_by.as_deref()),
+        ("RETRYING", Some("engine"))
+    );
+    sqlx::query("UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(last)
+        .execute(&pool)
+        .await
+        .unwrap();
+    courier_engine::services::retry_scheduler::open_due_attempts(&pool, 100)
+        .await
+        .unwrap();
+    // It runs again, without the refused login.
+    let (status, reference): (String, Option<String>) = sqlx::query_as(
+        "SELECT j.status::text, o.payload -> 'payload' ->> 'credential_ref'
+           FROM tracking_jobs j JOIN outbox_messages o ON o.payload -> 'payload' ->> 'job_id' = j.id::text
+                                                     AND (o.payload -> 'payload' ->> 'attempt')::int = 2
+          WHERE j.id = $1",
+    )
+    .bind(last)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), reference), ("QUEUED", None));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_optional_login_the_courier_refused_is_not_sent_with_lookups(pool: PgPool) {
+    // The dummy courier works without a login; one is stored and has been refused.
+    let login = store_login(&pool, "pw").await;
+    sqlx::query("UPDATE provider_credentials SET refused_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let job = new_job(&pool, "DUMMY-OPTIONAL-1").await;
+    let reference: Option<String> = sqlx::query_scalar(
+        "SELECT payload -> 'payload' ->> 'credential_ref' FROM outbox_messages
+          WHERE payload -> 'payload' ->> 'job_id' = $1",
+    )
+    .bind(job.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reference, None);
+    // Until a login is stored that was not refused.
+    let fresh = store_login(&pool, "pw2").await;
+    assert_ne!(fresh, login);
+    let job = new_job(&pool, "DUMMY-OPTIONAL-2").await;
+    let reference: Option<String> = sqlx::query_scalar(
+        "SELECT payload -> 'payload' ->> 'credential_ref' FROM outbox_messages
+          WHERE payload -> 'payload' ->> 'job_id' = $1",
+    )
+    .bind(job.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reference, Some(fresh.to_string()));
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_adapter_gets_at_most_three_repairs_a_day(pool: PgPool) {
     // Three repairs today already (each published a new version that broke again).
@@ -1051,7 +1211,10 @@ async fn a_repair_uses_only_the_login_of_an_organization_whose_lookups_failed(po
         "a",
         &login("org-a-secret"),
         Some(org_a),
-        "user",
+        courier_engine::services::credentials::Actor {
+            kind: "user",
+            user_id: None,
+        },
     )
     .await
     .unwrap();
@@ -1070,7 +1233,10 @@ async fn a_repair_uses_only_the_login_of_an_organization_whose_lookups_failed(po
         "b",
         &login("org-b-secret"),
         Some(org_b),
-        "user",
+        courier_engine::services::credentials::Actor {
+            kind: "user",
+            user_id: None,
+        },
     )
     .await
     .unwrap();

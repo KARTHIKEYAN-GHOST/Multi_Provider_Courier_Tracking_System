@@ -38,6 +38,7 @@ cargo run --quiet -- admin create-user --email asha@acme.example.com --organizat
 cargo run --quiet -- admin create-user --email ops@yourcompany.example.com --admin                    # an admin
 cargo run --quiet -- admin set-role --email you@example.com --role admin                              # make an existing user an admin
 cargo run --quiet -- admin set-role --email x@acme.example.com --role org-user --organization "Acme Traders"
+cargo run --quiet -- admin set-role --email x@acme.example.com --role org-admin --organization "Acme Traders"  # may also add couriers
 cargo run --quiet -- admin list-users
 cargo run --quiet -- admin create-api-key --email asha@acme.example.com --name laptop                 # another key
 ```

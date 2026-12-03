@@ -3,7 +3,7 @@
 Until now a courier was usable only if somebody had written its adapter, and a new adapter
 was asked for with an admin command. Now:
 
-1. **Anyone signed in adds a courier**: an organization user or an admin, through the API
+1. **An admin adds a courier**: an organization's admin or a platform admin (bug fixes 4c1; any user before), through the API
    (or an admin on the command line, or a row put straight into the database). They give
    only what they have: its name, an address (its tracking page, website or API), notes, and
    **the login or API key** the courier or their organization gave them, if any. They need not
@@ -68,7 +68,11 @@ the requests that waited wait again.
 
 ## Adding a courier
 
-### Through the API (organization users and admins)
+### Through the API (an organization's admins and platform admins)
+
+An ordinary organization user gets `403 not_allowed_to_add_couriers`: every organization
+shares a courier, so only an organization's admin (`admin set-role --role org-admin`) or a
+platform admin adds one (bug fixes 4c1).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/v1/providers \
@@ -94,7 +98,7 @@ Hosts must be public names: an IP address or an internal name (`.local`, `.inter
 this machine or in a private network, so nobody can point the AI at the deployment itself.
 | `notes` | no | how it is tracked, in your words; the AI reads it |
 | `login` | no | whatever the courier gave you, with field names of your choice: `{"api_key": "..."}`, `{"email": "...", "password": "..."}`, `{"customer_id": "...", "token": "..."}`; stored encrypted; for an organization user it is **that organization's own** login, for an admin the platform's |
-| `needs_login` | no | it needs a login that you will store later (`PUT /v1/providers/{code}/login`) |
+| `needs_login` | no | every lookup needs a login (each organization then stores its own, or an admin the platform's: `PUT /v1/providers/{code}/login`). Without it, an organization's own `login` is used for its lookups only, and other organizations look the courier up without one |
 | `sample` | no | an example answer (JSON or HTML), if you have one |
 
 An organization may add five couriers per day (admins: no limit). The answer never contains
@@ -106,7 +110,15 @@ the login; `GET /v1/providers` lists every courier with its `status`.
 curl -s -X PUT http://127.0.0.1:8080/v1/providers/shreecourier/login \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"login": {"email": "ops@yourcompany.example", "password": "..."}}'     # 204
+curl -s -X DELETE http://127.0.0.1:8080/v1/providers/shreecourier/login \
+  -H "Authorization: Bearer $KEY"                                                # 204; 404 if none
 ```
+
+Any organization user may store or take back its organization's own login (an admin: the
+platform's). After it is taken back, the organization's new requests use the platform's login,
+or none. The shipments it already tracked with its own login stay its own: for a courier that
+needs a login they wait until it stores a login again; where the login is optional they go on
+without one. Another organization's login does not restart a build that waits for a login.
 
 ### On the command line (admins)
 
@@ -194,7 +206,7 @@ These answers are understood by the adapter and are never sent to the AI:
 
 | What the courier says | What happens |
 |---|---|
-| The stored login is wrong (`AUTH_INVALID`) | The login is marked refused (audited as `credential.refused`). New lookups, refreshes and polls with it stop: the API answers `409 login_refused` ("store a new login ..."), and the login is not tried again, so the courier account is not locked by repeated failed sign-ins. Storing a new login (`PUT /v1/providers/<code>/login` or `admin set-credential`) replaces it and lookups go on. `admin list-credentials` shows `REFUSED`. A login stored after the lookup was sent is left alone. |
+| The stored login is wrong (`AUTH_INVALID`) | The login is marked refused (audited as `credential.refused`); the lookups already queued with it are closed (bug fixes 4c1) and it is never handed out again. New lookups, refreshes and polls with it stop: the API answers `409 login_refused` ("store a new login ..."), and the login is not tried again, so the courier account is not locked by repeated failed sign-ins. Storing a new login (`PUT /v1/providers/<code>/login` or `admin set-credential`) replaces it and lookups go on. `admin list-credentials` shows `REFUSED`. A login stored after the lookup was sent is left alone. |
 | A wrong one-time code or CAPTCHA | A new question for the person (`The previous answer was not accepted.`); after `max_challenges` (3) the lookup ends. |
 | An answer that came too late | `INTERVENTION_EXPIRED`; the lookup ends. |
 | Too many requests (`RATE_LIMITED`), a block page (`BLOCKED`), maintenance or a server error (`HTTP_5XX`), a session that ended (`AUTH_EXPIRED`) | Retried or ended by the usual rules. |
@@ -235,9 +247,10 @@ make up-ai DOCKER="sudo docker"
 make check-ai DOCKER="sudo docker"                 # all OK
 make auto-update DOCKER="sudo docker"              # in its own terminal; leave it running
 
-# 1. A key for yourself (an organization user)
+# 1. A key for yourself (an organization's admin: only admins add couriers)
 cd courier-engine
 cargo run --quiet -- admin create-user --email you@yourcompany.example --organization "Real test"
+cargo run --quiet -- admin set-role --email you@yourcompany.example --role org-admin --organization "Real test"
 KEY=ctk_...
 
 # 2. Add the courier (see "Adding a courier"): name, address, and the login or API key you have

@@ -439,7 +439,7 @@ pub fn job_track_message(
             timeout_ms: target.timeout_ms,
             // The queue-wait deadline; unrelated to timeout_ms.
             expires_at: queue_deadline_at,
-            credential_ref: target.credential_id,
+            credential_ref: target.credential_ref(),
             intervention_id: None,
             session_ref: None,
         },

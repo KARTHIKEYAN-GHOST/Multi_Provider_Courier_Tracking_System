@@ -1,6 +1,6 @@
 //! Phase 12: a courier added before it has an adapter, and its adapter built by the AI.
 //!
-//! 1. Anyone signed in (an organization user or an admin) adds a courier: its name, an
+//! 1. An organization's admin or a platform admin adds a courier: its name, an
 //!    address (its tracking page, website or API), notes, and the login or API key they were
 //!    given, if any. Whether it is tracked through an API or its website is for the AI to find
 //!    out (Phase 13). A row inserted straight into `providers` with status 'building' works too.
@@ -315,7 +315,11 @@ pub async fn add_courier<S: SecretStore>(
     .bind(&code)
     .bind(input.name.trim())
     .bind(method)
-    .bind(input.needs_login || input.login.is_some())
+    // Whether every lookup needs a login: when the adder says so, or when the login given is
+    // the platform's (an admin's), which everyone uses. An organization's own login alone is
+    // its own: it made the courier demand a login of every other organization, which got 409
+    // although the courier may work without one (bug fixes 4c1; decided by the owner).
+    .bind(input.needs_login || (input.login.is_some() && adder.organization_id.is_none()))
     .bind(url)
     .bind(&hosts)
     .bind(&notes)
@@ -349,8 +353,19 @@ pub async fn add_courier<S: SecretStore>(
             adder.organization_id
         };
         let actor = if adder.is_admin { "admin" } else { "user" };
-        credentials::set_credential_in(&mut tx, store, &code, "login", login, organization, actor)
-            .await?;
+        credentials::set_credential_in(
+            &mut tx,
+            store,
+            &code,
+            "login",
+            login,
+            organization,
+            credentials::Actor {
+                kind: actor,
+                user_id: adder.user_id,
+            },
+        )
+        .await?;
     }
     tx.commit().await?;
     open_build_tasks(pool).await?;
@@ -432,7 +447,10 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                            AND t.finished_at > now() - make_interval(mins => $1)) AS waiting,
                 EXISTS (SELECT 1 FROM provider_credentials c
                          WHERE c.provider_id = p.id AND c.revoked_at IS NULL
-                           AND c.refused_at IS NULL) AS login
+                           AND c.refused_at IS NULL
+                           -- One the build may use (bug fixes 4c1), as login_for_repair.
+                           AND (c.organization_id IS NULL
+                                OR c.organization_id = p.added_by_organization)) AS login
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
@@ -545,13 +563,19 @@ pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
 pub(crate) async fn resume_after_login(
     conn: &mut PgConnection,
     provider_id: Uuid,
+    organization: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
+    // Only a login the build may use (`credentials::login_for_repair`): the platform's, or the
+    // adding organization's. Another organization's login restarted the build, which then
+    // failed again without a login it may use (bug fixes 4c1).
     let resumed = sqlx::query(
         "UPDATE providers SET status = 'building', waiting_for_login = false, build_failure = NULL,
                               build_started_at = now(), updated_at = now()
-          WHERE id = $1 AND waiting_for_login AND status = 'failed'",
+          WHERE id = $1 AND waiting_for_login AND status = 'failed'
+            AND ($2::uuid IS NULL OR added_by_organization = $2)",
     )
     .bind(provider_id)
+    .bind(organization)
     .execute(&mut *conn)
     .await?
     .rows_affected()

@@ -187,6 +187,23 @@ pub fn validate_secret(secret: &SecretFields) -> Result<(), CredentialError> {
 }
 
 /// One audit-log entry. Never give it a secret.
+/// Who stores or takes back a login: the kind of actor for the audit log ("admin", "user",
+/// ...) and, for a user, which one (bug fixes 4c1). The command line has no user.
+#[derive(Debug, Clone, Copy)]
+pub struct Actor<'a> {
+    pub kind: &'a str,
+    pub user_id: Option<Uuid>,
+}
+
+impl<'a> Actor<'a> {
+    pub fn admin_cli() -> Self {
+        Actor {
+            kind: "admin",
+            user_id: None,
+        }
+    }
+}
+
 pub struct Audit<'a> {
     pub actor_type: &'a str,
     pub actor_id: Option<String>,
@@ -248,7 +265,16 @@ pub async fn set_credential(
     label: &str,
     secret: &SecretFields,
 ) -> Result<Uuid, CredentialError> {
-    set_credential_for(pool, store, provider_code, label, secret, None, "admin").await
+    set_credential_for(
+        pool,
+        store,
+        provider_code,
+        label,
+        secret,
+        None,
+        Actor::admin_cli(),
+    )
+    .await
 }
 
 /// Stores a credential for a provider: an organization's own login (`organization` set), or
@@ -262,7 +288,7 @@ pub async fn set_credential_for(
     label: &str,
     secret: &SecretFields,
     organization: Option<Uuid>,
-    actor_type: &str,
+    actor: Actor<'_>,
 ) -> Result<Uuid, CredentialError> {
     let mut tx = pool.begin().await?;
     let (credential_id, resumed) = set_credential_in(
@@ -272,7 +298,7 @@ pub async fn set_credential_for(
         label,
         secret,
         organization,
-        actor_type,
+        actor,
     )
     .await?;
     tx.commit().await?;
@@ -293,7 +319,7 @@ pub(crate) async fn set_credential_in(
     label: &str,
     secret: &SecretFields,
     organization: Option<Uuid>,
-    actor_type: &str,
+    actor: Actor<'_>,
 ) -> Result<(Uuid, bool), CredentialError> {
     validate_secret(secret)?;
     // Locking the provider row serializes two simultaneous replacements.
@@ -325,7 +351,9 @@ pub(crate) async fn set_credential_in(
     audit(
         &mut *tx,
         Audit {
-            actor_type,
+            actor_type: actor.kind,
+            // Which user stored it (bug fixes 4c1); none for the command line.
+            actor_id: actor.user_id.map(|id| id.to_string()),
             action: "credential.set",
             provider_id: Some(provider_id),
             credential_id: Some(credential_id),
@@ -338,36 +366,59 @@ pub(crate) async fn set_credential_in(
         },
     )
     .await?;
-    let resumed = super::onboarding::resume_after_login(&mut *tx, provider_id).await?;
+    let resumed =
+        super::onboarding::resume_after_login(&mut *tx, provider_id, organization).await?;
     Ok((credential_id, resumed))
 }
 
-/// Revokes the provider's credential in use. Returns whether there was one.
+/// Revokes the platform's credential in use for the provider. Returns whether there was one.
 pub async fn revoke_credential(
     pool: &PgPool,
     provider_code: &str,
 ) -> Result<bool, CredentialError> {
+    revoke_credential_for(pool, provider_code, None, Actor::admin_cli()).await
+}
+
+/// Revokes the login in use of one owner: an organization's own (`organization` set), or the
+/// platform's. An organization could store its login but not take it back (bug fixes 4c1).
+/// New tracking requests of the organization then use the platform's login, or none.
+/// Shipments it tracked with its own login stay its own: for a courier that needs a login
+/// they wait until the organization stores one again; where it is optional they go on
+/// without one. Returns whether there was one.
+pub async fn revoke_credential_for(
+    pool: &PgPool,
+    provider_code: &str,
+    organization: Option<Uuid>,
+    actor: Actor<'_>,
+) -> Result<bool, CredentialError> {
     let mut tx = pool.begin().await?;
-    let provider_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM providers WHERE code = $1")
-        .bind(provider_code)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(CredentialError::UnknownProvider)?;
+    let provider_id = sqlx::query_scalar::<_, Uuid>(
+        // Locked as when a login is stored: the two happen one after the other.
+        "SELECT id FROM providers WHERE code = $1 FOR UPDATE",
+    )
+    .bind(provider_code)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(CredentialError::UnknownProvider)?;
     let revoked = sqlx::query_scalar::<_, Uuid>(
         "UPDATE provider_credentials SET revoked_at = now()
-         WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NULL RETURNING id",
+         WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NOT DISTINCT FROM $2
+         RETURNING id",
     )
     .bind(provider_id)
+    .bind(organization)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(credential_id) = revoked {
         audit(
             &mut tx,
             Audit {
-                actor_type: "admin",
+                actor_type: actor.kind,
+                actor_id: actor.user_id.map(|id| id.to_string()),
                 action: "credential.revoke",
                 provider_id: Some(provider_id),
                 credential_id: Some(credential_id),
+                details: Some(json!({ "organization_id": organization })),
                 ..Audit::default()
             },
         )
@@ -413,6 +464,7 @@ pub async fn mark_refused(
         return Ok(None);
     };
     tracing::warn!(%credential_id, %job_id, "the courier refused the stored login; it waits for a new one");
+    let closed = close_lookups_with(conn, credential_id).await?;
     audit(
         conn,
         Audit {
@@ -421,12 +473,73 @@ pub async fn mark_refused(
             allowed: true,
             provider_id: Some(provider_id),
             credential_id: Some(credential_id),
-            details: Some(json!({ "job_id": job_id, "attempt": attempt })),
+            details: Some(
+                json!({ "job_id": job_id, "attempt": attempt, "lookups_closed": closed }),
+            ),
             ..Audit::default()
         },
     )
     .await?;
     Ok(Some(credential_id))
+}
+
+/// Closes the lookups in flight that would sign in with this login, which the courier has
+/// just refused: queued ones were still handed it, and each sign-in with it could count
+/// towards locking the account (bug fixes 4c1). Each is closed as a retryable failure, so the
+/// retry scheduler decides as for any retry: a courier that needs a login ends the lookup
+/// with "refused login"; one where it is optional looks up again without it. An attempt a
+/// worker has already finished is closed by its result first and is left alone. A job another
+/// transaction holds (its own result, a second refusal) is skipped rather than waited for: two
+/// refusals at once would otherwise wait on each other; a skipped lookup is still refused the
+/// login by `resolve`. Returns how many were closed.
+async fn close_lookups_with(
+    conn: &mut PgConnection,
+    credential_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let in_flight: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT j.id, j.attempt
+           FROM provider_credentials c
+           JOIN shipments s ON s.provider_id = c.provider_id
+           JOIN tracking_jobs j ON j.shipment_id = s.id
+          WHERE c.id = $1 AND j.status IN ('QUEUED', 'PROCESSING')
+            AND s.access_scope = COALESCE('org:' || c.organization_id::text, 'public')
+          ORDER BY j.id
+          FOR UPDATE OF j SKIP LOCKED",
+    )
+    .bind(credential_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let closure = super::close_attempt::Closure::Failed {
+        class: crate::domain::ErrorClass::AuthInvalid,
+        message: "the courier refused the stored login; a new one must be stored",
+        retryable: true,
+        retry_after_ms: None,
+        closed_by: super::close_attempt::ClosedBy::Engine,
+        execution_id: None,
+    };
+    let mut closed = 0;
+    for (job_id, attempt) in in_flight {
+        // The try is not the lookup's fault and is given back: a lookup on its last try would
+        // otherwise end, although one where the login is optional may go on without it.
+        // Bounded: a refused login stays refused, so each lookup gets at most one per login.
+        sqlx::query("UPDATE tracking_jobs SET max_attempts = max_attempts + 1 WHERE id = $1")
+            .bind(job_id)
+            .execute(&mut *conn)
+            .await?;
+        let policy = super::close_attempt::RetryPolicy::default();
+        if super::close_attempt::close_attempt(conn, job_id, attempt, &closure, policy)
+            .await?
+            .is_some()
+        {
+            closed += 1;
+        } else {
+            sqlx::query("UPDATE tracking_jobs SET max_attempts = max_attempts - 1 WHERE id = $1")
+                .bind(job_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(closed)
 }
 
 /// The login the AI repair service may use while it builds or repairs an adapter: only for a
@@ -546,7 +659,7 @@ struct JobForResolve {
 ///   2. the named attempt is the job's current attempt and is in flight (QUEUED or PROCESSING);
 ///   3. the reference names a credential of the job's provider;
 ///   4. that provider has a credential in use (if it was replaced since dispatch, the
-///      current one is returned).
+///      current one is returned) that the courier has not refused.
 ///
 /// Every call writes one audit-log row.
 pub async fn resolve(
@@ -590,18 +703,23 @@ pub async fn resolve(
             break 'decide Err("reference_not_for_this_provider");
         }
         // The login of the shipment's organization for its own lookups, the platform's otherwise.
-        let active = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM provider_credentials
+        let active = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id, refused_at IS NOT NULL FROM provider_credentials
               WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NOT DISTINCT FROM $2",
         )
         .bind(job.provider_id)
         .bind(crate::db::providers::scope_organization(&job.access_scope))
         .fetch_optional(&mut *conn)
         .await?;
-        let Some(active) = active else {
+        let Some((active, refused)) = active else {
             break 'decide Err("no_credential_in_use");
         };
         credential_id = Some(active);
+        if refused {
+            // A lookup queued before the courier refused this login would sign in with it
+            // again: each failed sign-in can count towards locking the account (bug fixes 4c1).
+            break 'decide Err("credential_refused");
+        }
         match store.get(&mut conn, active).await {
             Ok(Some(secret)) => Ok(secret),
             Ok(None) => Err("no_credential_in_use"),

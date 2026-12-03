@@ -1383,3 +1383,54 @@ the folder) and `tests/onboarding.rs` (the API answers 422 for a name with U+202
 an address with a user part, and the code `india`); `make check-update`
 on the owner's checkout; `--keep` on a copy of the Compose file without demovault kept its
 Redis user, and without `--keep` it was dropped.
+
+## Bug fixes 4c1: logins and access
+
+Found by the audit after 4b2. Each was shown to happen before the fix.
+
+1. **A refused login was still handed to lookups queued before.** When the courier refused a
+   login, only new lookups stopped; lookups already queued signed in with it again, and every
+   failed sign-in can count towards locking the courier account. Now:
+   - `credentials::resolve` refuses a login marked refused (audited reason
+     `credential_refused`);
+   - `credentials::mark_refused` closes the lookups in flight (QUEUED or PROCESSING) of the
+     same courier and the same login owner (the organization's shipments for its own login,
+     the public ones for the platform's) as a retryable `AUTH_INVALID`, closed by the Engine
+     (new `attempt_closed_by` value `engine`, migration 0035). The retry scheduler then
+     decides as for any retry: a courier that needs a login ends the lookup, one where it is
+     optional looks up again without it. Jobs another transaction holds are skipped, not
+     waited for (two refusals at once would wait on each other); `resolve` still refuses
+     them the login. The audit row counts the lookups closed;
+   - a job never carries a refused login's reference (`DispatchTarget::credential_ref`), in
+     new lookups, retries and resumes after a challenge.
+2. **One organization's login made the shared courier demand a login from everyone.** A
+   courier was marked `requires_credential` whenever a login came with it, so every other
+   organization got `409` until it stored a login of its own, even if the courier works
+   without one. Decided by the owner: a courier needs a login only when its adder says so
+   (`needs_login`), or when the login given is the platform's (an admin's). The AI is told
+   when the login is optional (`login_optional`: track without signing in when the job
+   carries no login), and the migration it writes records `requires_credential` the same way.
+3. **Only admins add couriers.** Every organization shares a courier and its adder chooses
+   its address and hosts. Decided by the owner: `POST /v1/providers` now answers `403
+   not_allowed_to_add_couriers` to an ordinary organization user. A new role `org_admin`
+   (migration 0035; `admin set-role --role org-admin --organization ...`) may add couriers
+   and is an organization user in every other way (no challenges: those stay with platform
+   admins).
+4. **Another organization's login restarted a build waiting for a login.** Storing any login
+   restarted it, and the build then failed again: it may only use the platform's login or the
+   adding organization's. Now only those restart it, and the build is told "a login exists"
+   only for those.
+5. **An organization could not take back its own login.** `DELETE
+   /v1/providers/{code}/login` revokes the caller's organization's login (an admin's: the
+   platform's), audited with the user; `404` if there is none. New requests of the
+   organization then use the platform's login, or none. Shipments it tracked with its own
+   login stay its own: for a courier that needs a login they wait (409 when refreshed) until
+   it stores one again; where the login is optional they go on without one.
+
+Tested: `tests/repairs.rs` (a refusal closes the other lookups with that login and not
+another organization's; the retry ends the lookup with one outbox message; an optional
+refused login is not sent), `tests/credentials.rs` (`credential_refused`),
+`tests/onboarding.rs` (who may add; when a login is required; another organization's login
+restarts nothing and is not offered to the build; taking back one's own login), the AI
+service's `tests/test_scaffold.py` (`login_optional`, the migration and the prompt). Every
+change was checked by breaking it on purpose (13 mutations, all caught).

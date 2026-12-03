@@ -35,7 +35,10 @@ pub fn router(state: AppState) -> Router {
     // so a handler cannot accidentally be left unauthenticated.
     let v1 = Router::new()
         .route("/providers", get(providers::list).post(providers::add))
-        .route("/providers/{code}/login", put(providers::set_login))
+        .route(
+            "/providers/{code}/login",
+            put(providers::set_login).delete(providers::revoke_login),
+        )
         .route(
             "/tracking-requests",
             post(tracking_requests::create).get(tracking_requests::list),

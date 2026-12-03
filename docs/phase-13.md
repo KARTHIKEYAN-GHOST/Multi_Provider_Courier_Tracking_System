@@ -1,8 +1,8 @@
 # Phase 13: a new courier needs only what its users have
 
-Whoever adds a courier (an organization user or an admin) usually does not know whether the
-courier offers an API for programs or only a website, and cannot say for every courier
-whether its owner permits automatic lookups. They know its name, its address and the login or
+Whoever adds a courier (an organization's admin or a platform admin; any organization user
+before bug fixes 4c1) usually does not know whether the courier offers an API for programs
+or only a website, and cannot say for every courier whether its owner permits automatic lookups. They know its name, its address and the login or
 API key the courier or their own organization gave them. Since Phase 13 that is all they give.
 
 ## What changed

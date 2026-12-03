@@ -24,6 +24,9 @@ pub enum ClosedBy {
     Result,
     DeadLetter,
     Reaper,
+    /// The Engine itself, without a result: the courier refused the login these lookups would
+    /// use (bug fixes 4c1).
+    Engine,
 }
 
 impl ClosedBy {
@@ -32,6 +35,7 @@ impl ClosedBy {
             ClosedBy::Result => "result",
             ClosedBy::DeadLetter => "dead_letter",
             ClosedBy::Reaper => "reaper",
+            ClosedBy::Engine => "engine",
         }
     }
 }

@@ -70,6 +70,13 @@ impl DispatchTarget {
     pub fn login_refused(&self) -> bool {
         self.requires_credential && self.credential_id.is_some() && self.credential_refused
     }
+
+    /// The login reference a job carries: never a refused one. A courier that needs a login
+    /// is blocked before (`blocked_reason`); one where it is optional is looked up without it
+    /// instead of signing in again with a password the courier refused (bug fixes 4c1).
+    pub fn credential_ref(&self) -> Option<Uuid> {
+        self.credential_id.filter(|_| !self.credential_refused)
+    }
 }
 
 /// The access scope of a lookup made by a user of `organization`: `org:<id>` when the

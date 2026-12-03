@@ -1,6 +1,6 @@
 //! `/v1/providers`: the couriers, and adding one that has no adapter yet (Phase 12).
 //!
-//! Any signed-in user may add a courier. Its adapter is then built by the AI repair service;
+//! An organization's admin or a platform admin may add a courier. Its adapter is then built by the AI repair service;
 //! tracking requests for it are accepted and wait until it is ready. A login given here is
 //! stored encrypted as the caller's organization's own (an admin's: the platform's) and is
 //! never returned by any endpoint.
@@ -99,12 +99,20 @@ impl From<CredentialError> for ApiError {
     }
 }
 
-/// POST /v1/providers: adds a courier; its adapter is built by itself.
+/// POST /v1/providers: adds a courier; its adapter is built by itself. Only a platform admin
+/// or an organization's admin may: every organization shares the courier, and its adder
+/// chooses its address and hosts (bug fixes 4c1; decided by the owner).
 pub async fn add(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<AddBody>,
 ) -> Result<Response, ApiError> {
+    if !caller.may_add_couriers() {
+        return Err(ApiError::Forbidden {
+            code: "not_allowed_to_add_couriers",
+            message: "only an organization's admin may add a courier; ask yours",
+        });
+    }
     let added = onboarding::add_courier(
         &state.pool,
         state.secrets.as_deref(),
@@ -161,8 +169,42 @@ pub async fn set_login(
         &label,
         &body.login,
         organization,
-        actor,
+        credentials::Actor {
+            kind: actor,
+            user_id: Some(caller.user_id),
+        },
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// DELETE /v1/providers/{code}/login: takes back the caller's organization's own login (an
+/// admin's: the platform's); see `credentials::revoke_credential_for`. 404 if there is none in use
+/// (bug fixes 4c1: it could be stored but not taken back).
+pub async fn revoke_login(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(code): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let organization = if caller.is_admin() {
+        None
+    } else {
+        caller.organization_id
+    };
+    let actor = if caller.is_admin() { "admin" } else { "user" };
+    if credentials::revoke_credential_for(
+        &state.pool,
+        &code,
+        organization,
+        credentials::Actor {
+            kind: actor,
+            user_id: Some(caller.user_id),
+        },
+    )
+    .await?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("login"))
+    }
 }

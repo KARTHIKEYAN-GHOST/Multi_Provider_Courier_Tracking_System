@@ -64,13 +64,14 @@ enum AdminCommand {
         #[arg(long)]
         admin: bool,
     },
-    /// Change a user's role: --role admin, or --role org-user with --organization
+    /// Change a user's role: --role admin, or --role org-user / org-admin with --organization
+    /// (an org-admin may also add couriers)
     SetRole {
         #[arg(long)]
         email: String,
-        #[arg(long, value_parser = ["admin", "org-user"])]
+        #[arg(long, value_parser = ["admin", "org-user", "org-admin"])]
         role: String,
-        #[arg(long, required_if_eq("role", "org-user"))]
+        #[arg(long, required_if_eq_any([("role", "org-user"), ("role", "org-admin")]))]
         organization: Option<String>,
     },
     /// List users with their role and organization
@@ -465,7 +466,12 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         } => {
             let email = normalize_email(&email)?;
             let organization = if role == "admin" { None } else { organization };
-            let membership = membership(pool, organization.as_deref()).await?;
+            let membership = match membership(pool, organization.as_deref()).await? {
+                db::api_keys::Membership::Organization(id) if role == "org-admin" => {
+                    db::api_keys::Membership::OrganizationAdmin(id)
+                }
+                other => other,
+            };
             if !db::api_keys::set_membership(pool, &email, membership).await? {
                 bail!("no user with this email");
             }
@@ -532,7 +538,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 &label,
                 &secret,
                 organization,
-                "admin",
+                credentials::Actor::admin_cli(),
             )
             .await?;
             println!("credential_id: {id}");

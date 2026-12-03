@@ -33,6 +33,12 @@ impl Caller {
     pub fn is_admin(&self) -> bool {
         self.role == Role::Admin
     }
+
+    /// Whether the caller may add a courier, which every organization then shares: a
+    /// platform admin, or an organization's admin (bug fixes 4c1). Not every user.
+    pub fn may_add_couriers(&self) -> bool {
+        matches!(self.role, Role::Admin | Role::OrgAdmin)
+    }
 }
 
 #[derive(Clone)]

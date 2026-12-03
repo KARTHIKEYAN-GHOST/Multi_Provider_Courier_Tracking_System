@@ -74,6 +74,9 @@ class ProviderSpec:
     notes: str
     sample: str | None = None
     tracking_url: str | None = None
+    #: A login was given, but nobody said every lookup needs one: an organization's own login
+    #: is its own, and other organizations look the courier up without one (bug fixes 4c1).
+    login_optional: bool = False
 
     @classmethod
     def from_request(cls, request: dict[str, object]) -> ProviderSpec:
@@ -101,6 +104,7 @@ class ProviderSpec:
             notes=str(request.get("notes", "")).replace("\x00", "")[:4000],
             sample=sample.replace("\x00", "")[:100_000] if isinstance(sample, str) and sample else None,
             tracking_url=_tracking_url(request.get("tracking_url"), hosts),
+            login_optional=bool(request.get("login")) and not bool(request.get("needs_credential")),
         )
 
 
@@ -177,9 +181,12 @@ def _migration(spec: ProviderSpec) -> str:
     if spec.method not in ("api", "scrape"):
         raise ScaffoldError("the migration needs the method the adapter uses: api or scrape")
     provider_id, adapter_id = uuid.uuid4(), uuid.uuid4()
+    # A login only some organizations have (`login_optional`) still needs the worker's token,
+    # but does not make every lookup need one (bug fixes 4c1).
+    required = spec.needs_credential and not spec.login_optional
     gate = (
         "\n-- Elsewhere the provider cannot be used until its credential is stored (admin set-credential)."
-        if spec.needs_credential
+        if required
         else ""
     )
     rows = ",\n".join(f"    ('{uuid.uuid4()}', '{raw}', '{normalized}')" for raw, normalized in _MAPPINGS)
@@ -193,7 +200,7 @@ INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_m
                        max_attempts, retry_base_ms, retry_max_ms, requires_credential,
                        min_dispatch_interval_ms)
 VALUES ('{provider_id}', '{spec.code}', '{spec.name}', '{spec.method}',
-        20000, 900000, 30000, 3, 5000, 300000, {"true" if spec.needs_credential else "false"}, 2000)
+        20000, 900000, 30000, 3, 5000, 300000, {"true" if required else "false"}, 2000)
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO adapters (id, provider_id, key, method, queue_name)

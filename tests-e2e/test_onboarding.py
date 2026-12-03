@@ -61,6 +61,17 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
     stack: Stack, user: User, tmp_path: Path
 ) -> None:
     code = f"portal{secrets.token_hex(3)}"
+    body = {
+        "code": code,
+        "name": "Portal Courier",
+        "tracking_url": "https://track.portal.example/status",
+    }
+    # Bug fixes 4c1: an ordinary user may not add a courier every organization shares ...
+    refused = user.http.post("/providers", json=body)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "not_allowed_to_add_couriers"
+    # ... an admin of the same organization may.
+    user = stack.new_user(org_admin=True)
     added = user.http.post(
         "/providers",
         json={
@@ -119,7 +130,8 @@ def test_a_courier_added_by_a_user_is_built_and_its_waiting_lookups_start(
         "WHERE p.code = %s GROUP BY p.id",
         code,
     )[0]
-    assert (kept["method"], kept["requires_credential"], kept["logins"]) == ("scrape", True, 1)
+    # The login is the organization's own: other organizations need none (bug fixes 4c1).
+    assert (kept["method"], kept["requires_credential"], kept["logins"]) == ("scrape", False, 1)
 
     # The waiting lookup starts by itself, with the organization's own login.
     stack.execute("UPDATE shipments SET next_poll_at = now() WHERE tracking_number = 'PORTAL123'")

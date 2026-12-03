@@ -57,6 +57,28 @@ pub async fn user_of(pool: &PgPool, email: &str, organization_name: &str) -> (Uu
     member(pool, email, db::api_keys::Membership::Organization(org)).await
 }
 
+/// An admin of "Test organization": an organization user who may also add couriers.
+pub async fn org_admin(pool: &PgPool, email: &str) -> (Uuid, String) {
+    let org = organization(pool, "Test organization").await;
+    member(
+        pool,
+        email,
+        db::api_keys::Membership::OrganizationAdmin(org),
+    )
+    .await
+}
+
+/// An admin of the named organization.
+pub async fn org_admin_of(pool: &PgPool, email: &str, organization_name: &str) -> (Uuid, String) {
+    let org = organization(pool, organization_name).await;
+    member(
+        pool,
+        email,
+        db::api_keys::Membership::OrganizationAdmin(org),
+    )
+    .await
+}
+
 /// An admin of the platform with one API key.
 pub async fn admin(pool: &PgPool, email: &str) -> (Uuid, String) {
     member(pool, email, db::api_keys::Membership::Admin).await
