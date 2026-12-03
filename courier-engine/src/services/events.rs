@@ -272,11 +272,17 @@ async fn on_result(
     else {
         return Ok(Handled::Rejected("unknown job".into()));
     };
-    let provider_id: Uuid =
-        sqlx::query_scalar("SELECT provider_id FROM shipments WHERE id = $1 FOR UPDATE")
-            .bind(shipment_id)
-            .fetch_one(&mut *conn)
-            .await?;
+    // The courier's status mappings first (shared: results do not wait for each other), then
+    // the shipment: a mapping change takes them in the same order (bug fixes 4c2b).
+    let provider_id: Uuid = sqlx::query_scalar("SELECT provider_id FROM shipments WHERE id = $1")
+        .bind(shipment_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    super::mappings::lock_mappings(conn, provider_id, false).await?;
+    sqlx::query("SELECT 1 FROM shipments WHERE id = $1 FOR UPDATE")
+        .bind(shipment_id)
+        .execute(&mut *conn)
+        .await?;
     if !lock_job_attempt(conn, p.job_id, p.attempt).await? {
         return Ok(Handled::Rejected("unknown attempt".into()));
     }
@@ -484,7 +490,10 @@ async fn store_answer(
 }
 
 /// Sets a shipment's status to that of its most recent event with a known status, and
-/// `terminal_at` accordingly. A shipment that became DELIVERED or RETURNED is no longer
+/// `terminal_at` accordingly. An event dated more than a day after the Engine recorded it
+/// (a misread date: 2099, a day and month swapped) counts as happening when it was recorded:
+/// otherwise it stayed the "latest" for years and pinned the status (bug fixes 4c2b). The day
+/// leaves room for a courier's local time read as UTC. A shipment that became DELIVERED or RETURNED is no longer
 /// scheduled for polling. Returns whether the status changed. The caller holds the
 /// shipment row lock.
 pub async fn recompute_shipment_status(
@@ -510,10 +519,17 @@ pub async fn recompute_shipment_status(
          LEFT JOIN LATERAL (
              SELECT e.normalized_status FROM tracking_events e
              WHERE e.shipment_id = $1 AND e.normalized_status <> 'UNKNOWN'
-             ORDER BY e.occurred_at DESC, e.id DESC LIMIT 1
+             ORDER BY CASE WHEN e.occurred_at > e.created_at + interval '1 day'
+                           THEN e.created_at ELSE e.occurred_at END DESC,
+                      -- Several such events of one result tie: the courier's own order.
+                      e.occurred_at DESC,
+                      e.id DESC
+             LIMIT 1
          ) latest ON true
          LEFT JOIN LATERAL (
-             SELECT max(e.occurred_at) AS occurred_at FROM tracking_events e WHERE e.shipment_id = $1
+             SELECT max(CASE WHEN e.occurred_at > e.created_at + interval '1 day'
+                             THEN e.created_at ELSE e.occurred_at END) AS occurred_at
+               FROM tracking_events e WHERE e.shipment_id = $1
          ) newest ON true
          WHERE s.id = $1
          RETURNING s.current_status IS DISTINCT FROM old.current_status",

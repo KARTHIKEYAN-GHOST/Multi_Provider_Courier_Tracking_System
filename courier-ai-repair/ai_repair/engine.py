@@ -154,10 +154,14 @@ class EngineClient:
         return {str(k): str(v) for k, v in login.items() if isinstance(v, (str, int))}
 
     def published(self, task: Task, commit_sha: str, summary: str) -> None:
-        self._finish(task, {"status": "published", "commit_sha": commit_sha, "summary": summary})
+        # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's
+        # page or the sandbox (bug fixes 4c2b).
+        self._finish(
+            task, {"status": "published", "commit_sha": commit_sha, "summary": summary.replace("\x00", "")}
+        )
 
     def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
-        body: dict[str, Any] = {"status": "failed", "reason": reason[:2000]}
+        body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
         if login_refused:
             body["login_refused"] = True
         self._finish(task, body)

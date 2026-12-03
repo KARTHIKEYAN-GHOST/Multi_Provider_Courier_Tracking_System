@@ -307,7 +307,42 @@ fn parse_json(body: &[u8]) -> Result<Value, Invalid> {
             body.len()
         )));
     }
-    serde_json::from_slice(body).map_err(|_| Invalid("body is not valid JSON".into()))
+    let mut value: Value =
+        serde_json::from_slice(body).map_err(|_| Invalid("body is not valid JSON".into()))?;
+    without_nul(&mut value);
+    Ok(value)
+}
+
+/// Removes NUL characters from every string and key. PostgreSQL stores none (in text or in
+/// jsonb), so a courier page with one in a status text made its result fail for good; losing
+/// an invisible character keeps the result (bug fixes 4c2b).
+pub fn without_nul(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains('\0') => text.retain(|c| c != '\0'),
+        Value::Array(items) => items.iter_mut().for_each(without_nul),
+        Value::Object(map) => {
+            if map.keys().any(|key| key.contains('\0')) {
+                let entries = std::mem::take(map);
+                for (key, item) in entries {
+                    map.insert(key.replace('\0', ""), item);
+                }
+            }
+            map.values_mut().for_each(without_nul);
+        }
+        _ => {}
+    }
+}
+
+/// Whether any string or key holds a NUL character.
+pub fn has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| key.contains('\0') || has_nul(item)),
+        _ => false,
+    }
 }
 
 fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Invalid> {

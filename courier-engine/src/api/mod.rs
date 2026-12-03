@@ -147,6 +147,13 @@ where
         if !value.is_object() {
             return Err(ApiError::validation("body", "must be a JSON object"));
         }
+        // PostgreSQL stores no NUL character: it was a 500 (bug fixes 4c2b).
+        if crate::messaging::contracts::has_nul(&value) {
+            return Err(ApiError::validation(
+                "body",
+                "text must not contain NUL characters (\\u0000)",
+            ));
+        }
         serde_json::from_value::<T>(value)
             .map(ApiJson)
             .map_err(|e| ApiError::validation("body", e.to_string()))

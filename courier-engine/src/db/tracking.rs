@@ -315,7 +315,10 @@ pub async fn list_events(pool: &PgPool, shipment_id: Uuid) -> Result<Vec<EventRo
         "SELECT id, raw_status, raw_description, normalized_status, occurred_at, location
          FROM tracking_events
          WHERE shipment_id = $1
-         ORDER BY occurred_at, id",
+         -- The order the status is chosen in (`events::recompute_shipment_status`).
+         ORDER BY CASE WHEN occurred_at > created_at + interval '1 day'
+                       THEN created_at ELSE occurred_at END,
+                  occurred_at, id",
     )
     .bind(shipment_id)
     .fetch_all(pool)

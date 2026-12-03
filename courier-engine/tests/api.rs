@@ -315,6 +315,9 @@ async fn invalid_input_is_rejected_with_422_and_writes_nothing(pool: PgPool) {
         json!({ "provider_code": "Dummy Courier", "tracking_number": "DUMMY-OK-1" }),
         json!({ "provider_code": "", "tracking_number": "DUMMY-OK-1" }),
         json!({ "provider_code": "dummy", "tracking_number": "DUMMY-OK-1", "reference": "r".repeat(201) }),
+        // A NUL character: PostgreSQL stores none; it was a 500 (bug fixes 4c2b).
+        json!({ "provider_code": "dummy", "tracking_number": "DUMMY-OK-1", "reference": "order\u{0}42" }),
+        json!({ "provider_code": "dummy", "tracking_number": "DUMMY-OK-1", "x\u{0}": 1 }),
         json!(["not", "an", "object"]),
     ];
     for body in bodies {
@@ -344,6 +347,20 @@ async fn invalid_input_is_rejected_with_422_and_writes_nothing(pool: PgPool) {
 
     assert_eq!(count(&pool, "shipments").await, 0);
     assert_eq!(count(&pool, "tracking_requests").await, 0);
+
+    // A NUL in a courier's code in the address is not a courier: 404, not 500.
+    for method in [Method::PUT, Method::DELETE] {
+        let body = (method == Method::PUT).then(|| json!({ "login": { "api_key": "k" } }));
+        let reply = call(
+            &app,
+            method,
+            "/v1/providers/dum%00my/login",
+            Some(&key),
+            body,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
+    }
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

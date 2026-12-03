@@ -1052,6 +1052,298 @@ async fn an_optional_login_the_courier_refused_is_not_sent_with_lookups(pool: Pg
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn a_result_with_a_nul_character_is_kept_without_it(pool: PgPool) {
+    // Bug fixes 4c2b: a courier page with a NUL in a status text made its result fail for
+    // good; PostgreSQL stores none.
+    let job = new_job(&pool, "DUMMY-NUL-1").await;
+    let payload = json!({
+        "job_id": job, "attempt": 1, "execution_id": Uuid::now_v7(), "delivery_count": 0,
+        "worker_id": "dummy-test", "adapter_key": "dummy", "adapter_version": "0.1.0",
+        "started_at": "2026-11-24T10:00:00.100Z", "finished_at": "2026-11-24T10:00:00.300Z",
+        "outcome": "SUCCESS",
+        "raw_response": { "content_type": "text/html", "body": "<p>On\u{0} the way</p>" },
+        "events": [{ "raw_status": "PKG_OUT_FOR_DELIVERY", "raw_description": "On\u{0} the way",
+                     "occurred_at": "2026-11-24T09:00:00Z", "location": { "city\u{0}": "Pune\u{0}" } }],
+        "metrics": { "duration_ms": 200 },
+    });
+    let body = json!({
+        "message_id": Uuid::now_v7(), "type": "job.result", "schema_version": "1.0",
+        "occurred_at": "2026-11-24T10:00:00Z", "correlation_id": Uuid::now_v7(), "causation_id": null,
+        "producer": "adapter-dummy@0.1.0", "payload": payload,
+    })
+    .to_string();
+    let handled = handle_event(&pool, body.as_bytes(), Sender::Engine, POLICY)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            handled,
+            courier_engine::services::events::Handled::Processed
+        ),
+        "{handled:?}"
+    );
+    let (description, location): (String, Value) =
+        sqlx::query_as("SELECT raw_description, location FROM tracking_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(description, "On the way");
+    assert_eq!(location, json!({ "city": "Pune" }));
+    let status: String = sqlx::query_scalar("SELECT status::text FROM tracking_jobs WHERE id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "COMPLETED");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_event_dated_years_ahead_does_not_pin_the_status(pool: PgPool) {
+    // Bug fixes 4c2b: a misread date (2099) stayed the latest event for ever.
+    new_job(&pool, "DUMMY-FUTURE-1").await;
+    sqlx::query(
+        "INSERT INTO tracking_events (id, shipment_id, raw_status, normalized_status, occurred_at,
+                                      created_at, dedupe_key)
+         SELECT gen_random_uuid(), s.id, e.raw, e.status::shipment_status, e.occurred, e.recorded,
+                tracking_event_key(e.raw, e.occurred, NULL, NULL)
+           FROM shipments s, (VALUES
+               ('PKG_OUT_FOR_DELIVERY', 'OUT_FOR_DELIVERY', timestamptz '2099-01-01', now() - interval '2 hours'),
+               ('PKG_DELIVERED', 'DELIVERED', now() - interval '1 hour', now())
+           ) AS e (raw, status, occurred, recorded)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let shipment: Uuid = sqlx::query_scalar("SELECT id FROM shipments")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    courier_engine::services::events::recompute_shipment_status(&mut tx, shipment)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (status, future): (String, bool) =
+        sqlx::query_as("SELECT current_status::text, last_event_at > now() FROM shipments")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), future), ("DELIVERED", false));
+}
+
+/// A successful result with one event of the given wording.
+fn result_with(job: Uuid, raw_status: &str) -> Vec<u8> {
+    json!({
+        "message_id": Uuid::now_v7(), "type": "job.result", "schema_version": "1.0",
+        "occurred_at": "2026-11-24T10:00:00Z", "correlation_id": Uuid::now_v7(), "causation_id": null,
+        "producer": "adapter-dummy@0.1.0",
+        "payload": {
+            "job_id": job, "attempt": 1, "execution_id": Uuid::now_v7(), "delivery_count": 0,
+            "worker_id": "dummy-test", "adapter_key": "dummy", "adapter_version": "0.1.0",
+            "started_at": "2026-11-24T10:00:00.100Z", "finished_at": "2026-11-24T10:00:00.300Z",
+            "outcome": "SUCCESS",
+            "raw_response": { "content_type": "text/html", "body": PAGE },
+            "events": [{ "raw_status": raw_status, "occurred_at": "2026-11-24T09:00:00Z" }],
+            "metrics": { "duration_ms": 200 },
+        },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_new_mapping_waits_for_a_result_being_stored_and_then_applies_to_it(pool: PgPool) {
+    // Bug fixes 4c2b: the result's event was inserted UNKNOWN (the mapping was not committed
+    // yet), and the mapping change did not see the event: it stayed UNKNOWN.
+    new_job(&pool, "DUMMY-RACE-1").await;
+    // A result being stored: it holds the courier's mappings (shared) and has inserted its
+    // event, still UNKNOWN, but has not committed.
+    let mut result = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('status-mappings:' || (SELECT id FROM providers WHERE code = 'dummy')::text, 0))")
+    .execute(&mut *result)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracking_events (id, shipment_id, raw_status, normalized_status, occurred_at, dedupe_key)
+         SELECT gen_random_uuid(), id, 'PKG_ODD_WORDING', 'UNKNOWN', now(),
+                tracking_event_key('PKG_ODD_WORDING', now(), NULL, NULL) FROM shipments",
+    )
+    .execute(&mut *result)
+    .await
+    .unwrap();
+    let mapping = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            courier_engine::services::mappings::set_mapping(
+                &pool,
+                "dummy",
+                "PKG_ODD_WORDING",
+                courier_engine::domain::ShipmentStatus::InTransit,
+                "admin",
+            )
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !mapping.is_finished(),
+        "the mapping change waits for the result"
+    );
+    result.commit().await.unwrap();
+    let applied = mapping.await.unwrap();
+    assert_eq!(applied.events_updated, 1);
+    let status: String = sqlx::query_scalar("SELECT normalized_status::text FROM tracking_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "IN_TRANSIT");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_result_waits_for_a_mapping_change_and_then_uses_it(pool: PgPool) {
+    let job = new_job(&pool, "DUMMY-RACE-2").await;
+    // A mapping change holds the courier's mappings and has inserted its mapping.
+    let mut change = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('status-mappings:' || (SELECT id FROM providers WHERE code = 'dummy')::text, 0))")
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_status_mappings (id, provider_id, raw_status, normalized_status, source)
+         SELECT gen_random_uuid(), id, 'PKG_ODD_WORDING', 'IN_TRANSIT', 'admin' FROM providers WHERE code = 'dummy'",
+    )
+    .execute(&mut *change)
+    .await
+    .unwrap();
+    let stored = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            handle_event(
+                &pool,
+                &result_with(job, "PKG_ODD_WORDING"),
+                Sender::Engine,
+                POLICY,
+            )
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !stored.is_finished(),
+        "the result waits for the mapping change"
+    );
+    change.commit().await.unwrap();
+    stored.await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT normalized_status::text FROM tracking_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "IN_TRANSIT");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_unreadable_dead_letter_with_a_nul_is_recorded(pool: PgPool) {
+    // Bug fixes 4c2b: its text was stored as it came; PostgreSQL refused the NUL and the
+    // record was lost.
+    let handled = courier_engine::services::dead_letter::handle_dead_letter(
+        &pool,
+        b"not json \0 at all",
+        "adapter.dummy.jobs",
+        None,
+        &json!({ "x-note\u{0}": "a\u{0}b" }),
+        POLICY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        handled,
+        courier_engine::services::dead_letter::DeadLetterHandled::RecordedOnly
+    );
+    let payload: Value = sqlx::query_scalar("SELECT payload FROM dead_letters")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(payload, json!("not json  at all"));
+    let headers: Value = sqlx::query_scalar("SELECT headers FROM dead_letters")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(headers, json!({ "x-note": "ab" }));
+
+    // A readable one: the broker's reason is stored without a NUL as well.
+    let job = new_job(&pool, "DUMMY-DLQ-NUL").await;
+    let message: Value = sqlx::query_scalar(
+        "SELECT payload FROM outbox_messages WHERE payload -> 'payload' ->> 'job_id' = $1",
+    )
+    .bind(job.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    courier_engine::services::dead_letter::handle_dead_letter(
+        &pool,
+        message.to_string().as_bytes(),
+        "adapter.dummy.jobs",
+        Some("delivery\0_limit"),
+        &json!({}),
+        POLICY,
+    )
+    .await
+    .unwrap();
+    let reason: String = sqlx::query_scalar("SELECT reason FROM dead_letters WHERE job_id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, "delivery_limit");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn future_dated_events_of_one_result_keep_the_couriers_order(pool: PgPool) {
+    // All of one result's far-future events count as recorded at the same moment; the
+    // courier's dates then decide, not the order the adapter listed them in (newest first).
+    new_job(&pool, "DUMMY-FUTURE-2").await;
+    for (raw, status, occurred) in [
+        (
+            "PKG_OUT_FOR_DELIVERY",
+            "OUT_FOR_DELIVERY",
+            "2099-02-01T00:00:00Z",
+        ),
+        ("PKG_IN_TRANSIT", "IN_TRANSIT", "2099-01-01T00:00:00Z"),
+    ] {
+        sqlx::query(
+            "INSERT INTO tracking_events (id, shipment_id, raw_status, normalized_status, occurred_at,
+                                          created_at, dedupe_key)
+             SELECT $1, s.id, $2, $3::shipment_status, $4::timestamptz, timestamptz '2026-12-01',
+                    tracking_event_key($2, $4::timestamptz, NULL, NULL)
+               FROM shipments s",
+        )
+        .bind(Uuid::now_v7())
+        .bind(raw)
+        .bind(status)
+        .bind(occurred)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    let shipment: Uuid = sqlx::query_scalar("SELECT id FROM shipments")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    courier_engine::services::events::recompute_shipment_status(&mut tx, shipment)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT current_status::text FROM shipments")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "OUT_FOR_DELIVERY");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn an_adapter_gets_at_most_three_repairs_a_day(pool: PgPool) {
     // Three repairs today already (each published a new version that broke again).
     for version in ["0.0.7", "0.0.8", "0.0.9"] {

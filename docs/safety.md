@@ -1480,6 +1480,46 @@ that cannot be recorded is dropped after five tries; a message for a missing exc
 not stop the next one), `tests/polling_mappings_retention.rs` (old parked rows deleted, recent
 ones kept). Every change was broken on purpose once (12 mutations), and each was caught.
 
-Still open, for 4c2b: a result whose text holds a NUL fails every time (PostgreSQL refuses
-it); before it was tried for ever, now it is parked. 4c2b removes NULs from what workers
-send.
+A result whose text held a NUL failed every time (PostgreSQL refuses it): tried for ever
+before, parked after 4c2a. Fixed in 4c2b below.
+
+## Bug fixes 4c2b: what is stored
+
+Found by the audit after 4b2; each test below fails on the code before the fix.
+
+1. **NUL characters (M3).** PostgreSQL stores no NUL in text or jsonb.
+   - From workers: a courier page with one in a status text or the raw answer made the
+     result fail every time. `contracts::parse_json` now removes NULs from every string and
+     key of what workers send (and the Engine's own job messages read back from a DLQ),
+     keeping the result; a dead-letter that is not JSON, and every dead-letter's headers,
+     are stored without them too.
+   - From the AI service: the summary and failure reason of a repair (which may quote a
+     courier's page or the sandbox) are sent without NULs; a NUL there left the task
+     unfinished.
+   - From the API: a NUL in any JSON body (a reference, a key) was a 500; the shared
+     extractor (`ApiJson`, also the internal API) now answers 422. A NUL in a courier's code
+     in the address of `PUT`/`DELETE /v1/providers/{code}/login` answers 404.
+2. **A future-dated event pinned the status (L12).** The status is that of the latest event,
+   so an event an adapter dated 2099 (a misread year, a day and month swapped) stayed latest
+   for years, whatever came after. `recompute_shipment_status` now counts an event dated
+   more than a day after the Engine recorded it as happening when it was recorded (the day
+   leaves room for a courier's local time read as UTC); `last_event_at` and the event list of
+   the API follow the same order, and several such events of one result keep the courier's
+   order among themselves. The event itself is kept with the date the courier gave. (No
+   stored shipment was affected, so nothing had to be recomputed.)
+3. **A mapping changed while a result was stored (L15).** The result's events read the
+   mappings when inserted; the mapping change re-normalizes the events it can see. At the
+   same moment, neither saw the other: the event kept UNKNOWN (or the removed mapping's
+   status) for good. `mappings::lock_mappings` is a transaction-long advisory lock per
+   courier: a mapping change takes it exclusively, storing a result shares it, both before
+   any shipment lock (so they cannot deadlock). Results never wait for each other, only for
+   a mapping change.
+
+Tested: `tests/api.rs` (422 for a NUL in a body or a key, 404 for one in a courier's code),
+`tests/repairs.rs` (a result with NULs in its texts, location key and raw answer is stored
+without them and completes the job; an unreadable dead-letter with a NUL is recorded; an event
+dated 2099 recorded two hours ago does not outrank one delivered an hour ago; a mapping change
+waits for a result being stored and then fixes its event; a result waits for a mapping change
+and then uses it; future-dated events of one result keep the courier's order),
+`courier-ai-repair/tests/test_clients.py` (NULs removed from a summary and a reason). Eleven
+mutations, all caught.

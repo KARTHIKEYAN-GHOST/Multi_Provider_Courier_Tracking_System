@@ -190,12 +190,36 @@ pub async fn remove_mapping(
     Ok(Some(applied))
 }
 
+/// The provider's ID, and its mappings locked against results being stored until the
+/// caller's transaction ends (see `lock_mappings`).
 async fn provider_id(conn: &mut PgConnection, code: &str) -> Result<Uuid, MappingError> {
-    sqlx::query_scalar("SELECT id FROM providers WHERE code = $1")
+    let id = sqlx::query_scalar("SELECT id FROM providers WHERE code = $1")
         .bind(code)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?
-        .ok_or(MappingError::UnknownProvider)
+        .ok_or(MappingError::UnknownProvider)?;
+    lock_mappings(conn, id, true).await?;
+    Ok(id)
+}
+
+/// A transaction-long lock on one provider's status mappings: exclusive while a mapping is
+/// changed, shared while a result is stored. A result's events read the mappings when they
+/// are inserted, and a mapping change re-normalizes the events it can see; without the lock
+/// a result stored at the same moment as a change kept the old status (UNKNOWN for a new
+/// mapping) for good (bug fixes 4c2b). Both take it before any shipment lock, so they cannot
+/// deadlock; results only ever wait for a mapping change, never for each other.
+pub(crate) async fn lock_mappings(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    exclusive: bool,
+) -> Result<(), sqlx::Error> {
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended('status-mappings:' || $1::text, 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('status-mappings:' || $1::text, 0))"
+    };
+    sqlx::query(sql).bind(provider_id).execute(conn).await?;
+    Ok(())
 }
 
 /// Re-normalizes the provider's stored events that carry `raw_status` and recomputes the

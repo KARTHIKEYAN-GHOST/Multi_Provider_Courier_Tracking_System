@@ -38,6 +38,12 @@ pub async fn handle_dead_letter(
     headers: &Value,
     policy: RetryPolicy,
 ) -> Result<DeadLetterHandled, sqlx::Error> {
+    // PostgreSQL stores no NUL; the headers are kept as evidence (bug fixes 4c2b).
+    let mut headers = headers.clone();
+    crate::messaging::contracts::without_nul(&mut headers);
+    let headers = &headers;
+    let reason = reason.map(|reason| reason.replace('\0', ""));
+    let reason = reason.as_deref();
     let mut tx = pool.begin().await?;
 
     let envelope = match parse_job_track(body) {
@@ -46,6 +52,9 @@ pub async fn handle_dead_letter(
             // Not a readable job message: keep what we can for an operator.
             let payload = serde_json::from_slice::<Value>(body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+            // PostgreSQL stores no NUL: without this the record failed and was dropped.
+            let mut payload = payload;
+            crate::messaging::contracts::without_nul(&mut payload);
             insert_record(
                 &mut tx,
                 None,

@@ -49,6 +49,12 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     assert json.loads(seen[3].content) == {
         "status": "failed", "reason": "the courier refused the stored login", "login_refused": True,
     }  # fmt: skip
+    # Bug fixes 4c2b: the Engine refuses a NUL (422), which left the task unfinished; the
+    # text may come from a courier's page or the sandbox.
+    engine.published(claimed, "abc", "fixed\x00 it")
+    engine.failed(claimed, "page said \x00no")
+    assert json.loads(seen[4].content)["summary"] == "fixed it"
+    assert json.loads(seen[5].content)["reason"] == "page said no"
 
 
 def test_no_task_a_refusal_and_an_outage() -> None:

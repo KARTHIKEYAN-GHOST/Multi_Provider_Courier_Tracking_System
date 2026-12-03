@@ -149,6 +149,10 @@ pub async fn set_login(
     Path(code): Path<String>,
     ApiJson(body): ApiJson<LoginBody>,
 ) -> Result<StatusCode, ApiError> {
+    // No courier's code holds a NUL; PostgreSQL would refuse it with a 500 (bug fixes 4c2b).
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
     let Some(store) = state.secrets.as_deref() else {
         return Err(ApiError::Unavailable("credential store"));
     };
@@ -186,6 +190,10 @@ pub async fn revoke_login(
     Extension(caller): Extension<Caller>,
     Path(code): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    // No courier's code holds a NUL; PostgreSQL would refuse it with a 500 (bug fixes 4c2b).
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
     let organization = if caller.is_admin() {
         None
     } else {
