@@ -172,6 +172,9 @@ async fn other_failures_and_failures_without_the_answer_leave_no_sample(pool: Pg
         ("NETWORK_TIMEOUT", Some(PAGE)),
         ("SCHEMA_DRIFT", None),
         ("PARSE_ERROR", None),
+        // A crash without the answer: not one in the adapter's reading (bug fixes 8a).
+        ("INTERNAL", None),
+        ("ADAPTER_TIMEOUT", Some(PAGE)),
     ]
     .into_iter()
     .enumerate()

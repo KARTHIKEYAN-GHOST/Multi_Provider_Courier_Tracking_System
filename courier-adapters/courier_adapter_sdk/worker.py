@@ -558,9 +558,11 @@ class Worker:
                     traceback=ctx.hide_login(trace, "[withheld: the login could not be fetched to hide it]"),
                 )
             # An answer the adapter could not read travels with the failure: it is what a
-            # repair of the adapter is written against. Other failures carry nothing.
+            # repair of the adapter is written against. So does the answer an adapter crashed
+            # on (bug fixes 8a): an unexpected exception in its own code while reading it is a
+            # bug a repair can fix. Other failures carry nothing.
             unreadable = info.error_class in (ErrorClass.PARSE_ERROR, ErrorClass.SCHEMA_DRIFT)
-            evidence = ctx.evidence_without_login() if unreadable else None
+            evidence = ctx.evidence_without_login() if unreadable or crashed_on_answer(error) else None
             return False, _Outcome(Outcome.FAILURE, error=info, evidence=evidence)
 
     async def _call_adapter(self, job: JobTrack, request: TrackRequest, ctx: JobContext) -> TrackingResult:
@@ -797,6 +799,35 @@ def _failed_fields(error: ValidationError) -> str:
         {".".join(str(part) for part in item["loc"]) + f" ({item['type']})" for item in error.errors()}
     )
     return ", ".join(places[:5])[:400]
+
+
+#: Libraries whose exceptions are the infrastructure's or the courier's failures, not the
+#: adapter's: a session that could not be saved after the page was read, or a courier that
+#: answered a second request with HTTP 503 (``raise_for_status``), is no bug of the adapter.
+_INFRASTRUCTURE_MODULES = (
+    "redis",
+    "aio_pika",
+    "aiormq",
+    "pamqp",
+    "asyncio",
+    "httpx",
+    "httpcore",
+    "ssl",
+    "socket",
+)
+#: The machine's failures (a socket reset, out of memory, a structure too deep), not the code's.
+_MACHINE_ERRORS = (OSError, MemoryError, RecursionError)
+
+
+def crashed_on_answer(error: BaseException) -> bool:
+    """Whether ``error`` is a crash of the adapter's own code: not one of the SDK's errors (an
+    address refused by the fence, a login that could not be fetched), not a network failure
+    and not the session store's or the broker's."""
+    if isinstance(error, (AdapterError, *_MACHINE_ERRORS)):
+        return False
+    if describe(error).error_class is not ErrorClass.INTERNAL:
+        return False
+    return type(error).__module__.split(".")[0] not in _INFRASTRUCTURE_MODULES
 
 
 @dataclass(frozen=True)

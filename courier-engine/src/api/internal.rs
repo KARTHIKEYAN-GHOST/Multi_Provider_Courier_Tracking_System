@@ -210,18 +210,21 @@ async fn require_repair_token(
 
 /// POST /internal/v1/repairs/claim
 ///
-/// The next task with the answers the adapter could not read, or 204 when there is none.
+/// The next task with the answers the adapter could not read, or 204 when there is none or
+/// the day's tasks are used up (`AI_TASKS_PER_DAY`, bug fixes 8c).
 async fn claim_repair(State(state): State<AppState>) -> Result<Response, ApiError> {
-    Ok(match repairs::claim(&state.pool).await? {
-        Some(task) => {
-            let mut response = Json(task).into_response();
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        None => StatusCode::NO_CONTENT.into_response(),
-    })
+    Ok(
+        match repairs::claim_limited(&state.pool, state.config.ai_tasks_per_day).await? {
+            Some(task) => {
+                let mut response = Json(task).into_response();
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+    )
 }
 
 /// The claim a request acts for (`X-Claim-Token`). Bug fixes 2, item 9: a task handed out

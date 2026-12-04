@@ -78,6 +78,14 @@ pub struct Config {
     /// Requests a minute one address may make whose key is missing or refused; 0: no limit.
     #[serde(default = "default_api_refused_limit_per_minute")]
     pub api_refused_limit_per_minute: u32,
+    /// Tasks (repairs and new couriers) handed to the AI repair service in 24 hours (bug
+    /// fixes 8c); 0: no limit. Each is a run of the AI model, paid for or rate limited.
+    #[serde(default = "default_ai_tasks_per_day")]
+    pub ai_tasks_per_day: u32,
+}
+
+fn default_ai_tasks_per_day() -> u32 {
+    20
 }
 
 fn default_api_rate_limit_per_minute() -> u32 {
@@ -189,6 +197,7 @@ impl std::fmt::Debug for Config {
                 "api_refused_limit_per_minute",
                 &self.api_refused_limit_per_minute,
             )
+            .field("ai_tasks_per_day", &self.ai_tasks_per_day)
             .finish()
     }
 }
@@ -252,6 +261,8 @@ impl Config {
             // Tests make many requests at once; the limits have tests of their own.
             api_rate_limit_per_minute: 0,
             api_refused_limit_per_minute: 0,
+            // The cap has tests of its own.
+            ai_tasks_per_day: 0,
         }
     }
 }
@@ -299,6 +310,7 @@ mod tests {
         let config = envy::from_iter::<_, Config>(settings).unwrap();
         assert_eq!(config.api_rate_limit_per_minute, 120);
         assert_eq!(config.api_refused_limit_per_minute, 30);
+        assert_eq!(config.ai_tasks_per_day, 20);
     }
 
     #[test]
