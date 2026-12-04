@@ -210,6 +210,9 @@ class Stack:
             "CREDENTIAL_MASTER_KEY": self.master_key,
             "ENGINE_REPAIR_TOKEN": self.repair_token,
             "ENABLE_DUMMY_PROVIDER": "true",
+            # The tests poll many times a second; the limits have tests of their own.
+            "API_RATE_LIMIT_PER_MINUTE": "0",
+            "API_REFUSED_LIMIT_PER_MINUTE": "0",
             "LOG_FORMAT": "json",
             "OUTBOX_POLL_MS": "50",
             "RETRY_SCHEDULER_INTERVAL_MS": "100",

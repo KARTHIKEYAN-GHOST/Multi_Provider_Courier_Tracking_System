@@ -29,7 +29,7 @@ Engine: adapter_failure_samples ──3 lookups──► repair_tasks (pending)
                                                      ▼
                                         AI repair service (separate program)
         1 fresh clone of the repository from GitHub
-        2 scrub the answers (tracking number, e-mail addresses, phone numbers)
+        2 scrub the answers (tracking number, e-mail addresses, phone numbers, labelled names and addresses)
         3 the agent works in steps: looks, writes the adapter's files, runs the checks
         4 guard: fixed rules on what it wrote
         5 sandbox: ruff, mypy and the adapter's tests, no network, no secrets
@@ -396,8 +396,12 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
   `AI_REPAIR_PUSH_BRANCH` to a branch and review before merging.
 - **Data leaves the system.** The unreadable answers are sent to OpenRouter and to the
   model's provider, and are committed to the repository as test fixtures. The scrubber
-  removes the tracking number, e-mail addresses and Indian phone numbers. It does **not**
-  recognize names or street addresses. If the repository is public, so are the fixtures.
+  removes the tracking number, e-mail addresses and Indian phone numbers, and names and
+  street addresses where the answer labels them (bug fixes 7c: a JSON field such as
+  `consignee_name` or `delivery_address`, a value after "Received by:" or in the cell next
+  to "Consignee"). A name the page does not label, or a table whose header row holds the
+  labels, is **not** recognized. If the repository is public, so are the fixtures. The
+  pages the agent reads live while it works go to the model as they are.
 - **A new provider's adapter is untested against the real courier**, exactly like the
   hand-written ones were, apart from the trial run. The credential gate still applies.
 - **Cost.** Every step sends the task and the recent steps to the model. Forty steps at

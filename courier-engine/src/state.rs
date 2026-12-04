@@ -3,7 +3,8 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use crate::{
-    config::Config, messaging::broker::BrokerHealth, services::credentials::PgSecretStore,
+    api::rate_limit::ApiLimits, config::Config, messaging::broker::BrokerHealth,
+    services::credentials::PgSecretStore,
 };
 
 /// Shared by every request handler.
@@ -15,15 +16,22 @@ pub struct AppState {
     pub broker: Option<BrokerHealth>,
     /// Present when a master key is configured; needed to store and resolve credentials.
     pub secrets: Option<Arc<PgSecretStore>>,
+    /// How often the public API may be called (bug fixes 7b).
+    pub limits: Arc<ApiLimits>,
 }
 
 impl AppState {
     pub fn new(pool: PgPool, config: Config) -> Self {
+        let limits = ApiLimits::new(
+            config.api_rate_limit_per_minute,
+            config.api_refused_limit_per_minute,
+        );
         AppState {
             pool,
             config: Arc::new(config),
             broker: None,
             secrets: None,
+            limits: Arc::new(limits),
         }
     }
 

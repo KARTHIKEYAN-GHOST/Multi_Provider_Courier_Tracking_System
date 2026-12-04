@@ -24,6 +24,7 @@ from bs4 import BeautifulSoup, Tag
 from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, place, status_code
+from ..tables import in_time_order
 
 _MAX_ROWS = 500
 
@@ -112,4 +113,4 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
         if not isinstance(timeline, Tag):
             raise SchemaDrift("the page has no history table or timeline")
         events = _timeline_events(timeline)
-    return sorted(events, key=lambda event: event.occurred_at)
+    return in_time_order(events)

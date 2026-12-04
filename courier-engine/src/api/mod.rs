@@ -6,6 +6,7 @@ pub mod health;
 pub mod internal;
 pub mod interventions;
 pub mod providers;
+pub mod rate_limit;
 pub mod tracking_requests;
 
 use std::time::{Duration, Instant};

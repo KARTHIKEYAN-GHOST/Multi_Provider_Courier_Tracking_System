@@ -19,6 +19,8 @@ from bs4 import BeautifulSoup, Tag
 
 from courier_adapter_sdk import Location, ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
+from ..tables import in_time_order
+
 _IST = timezone(timedelta(hours=5, minutes=30))
 _DATE_FORMAT = "%d %b %Y, %H:%M IST"
 _MAX_ROWS = 500
@@ -111,7 +113,7 @@ def _parse_timeline(timeline: Tag) -> list[TrackingEvent]:
                 location=_location(place),
             )
         )
-    return sorted(events, key=lambda event: event.occurred_at)
+    return in_time_order(events)
 
 
 def _parse_table(table: Tag) -> list[TrackingEvent]:
@@ -138,7 +140,7 @@ def _parse_table(table: Tag) -> list[TrackingEvent]:
                 location=_location(_text(row, "place")),
             )
         )
-    return sorted(events, key=lambda event: event.occurred_at)
+    return in_time_order(events)
 
 
 def parse_tracking_page(html: str) -> list[TrackingEvent]:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+from collections.abc import Generator
 from pathlib import Path
 
 import httpx
@@ -13,6 +15,23 @@ import pytest
 from ai_repair.config import Settings
 from ai_repair.github import GitHub
 from ai_repair.sandbox import Bubblewrap, SandboxUnavailable, python_roots
+
+#: Set by CI, where bubblewrap, the browser and the kernel headers are installed: a test that
+#: skips there (no sandbox, no browser) fails instead, so the sandbox and browser tests can
+#: never stop running unnoticed (bug fixes 7a).
+EVERY_TEST = os.environ.get("REQUIRE_EVERY_TEST") == "1"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if EVERY_TEST and report.skipped and not hasattr(report, "wasxfail"):
+        report.outcome = "failed"
+        report.longrepr = f"skipped where every test must run (REQUIRE_EVERY_TEST=1): {report.longrepr}"
+    return report
+
 
 ROOT = Path(__file__).resolve().parents[2]
 VENV = ROOT / "courier-adapters" / ".venv"

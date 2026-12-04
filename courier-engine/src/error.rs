@@ -40,6 +40,9 @@ pub enum ApiError {
     Timeout,
     #[error("service unavailable: {0}")]
     Unavailable(&'static str),
+    /// Over the API's rate limit; how long until the next request is allowed (bug fixes 7b).
+    #[error("too many requests; try again later")]
+    TooManyRequests(std::time::Duration),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -100,6 +103,12 @@ impl IntoResponse for ApiError {
                 self.to_string(),
                 Value::Null,
             ),
+            ApiError::TooManyRequests(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                self.to_string(),
+                Value::Null,
+            ),
             ApiError::Internal(e) => {
                 // The cause is logged, never sent to the client.
                 tracing::error!(error = ?e, "internal error");
@@ -112,6 +121,15 @@ impl IntoResponse for ApiError {
             }
         };
         let body = json!({ "error": { "code": code, "message": message, "details": details } });
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let ApiError::TooManyRequests(wait) = self {
+            // Whole seconds, rounded up, at least one.
+            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(seconds.max(1)),
+            );
+        }
+        response
     }
 }

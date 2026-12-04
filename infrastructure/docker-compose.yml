@@ -106,6 +106,9 @@ services:
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-}
       CREDENTIAL_KEY_VERSION: ${CREDENTIAL_KEY_VERSION:-1}
       ENABLE_DUMMY_PROVIDER: ${ENABLE_DUMMY_PROVIDER:-false}
+      # Requests a minute per API key, and per address for keys refused; 0 = no limit.
+      API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-120}
+      API_REFUSED_LIMIT_PER_MINUTE: ${API_REFUSED_LIMIT_PER_MINUTE:-30}
       LOG_FORMAT: json
     depends_on:
       postgres:
@@ -262,12 +265,14 @@ services:
     # - seccomp: Docker's default profile plus only those calls (seccomp/ai-repair.json,
     #   made by seccomp/make_ai_profile.py); inside, ai_repair/seccomp.py narrows it again;
     # - apparmor: Docker's default AppArmor profile forbids every mount, so bubblewrap cannot
-    #   work under it; a profile of our own would have to be loaded on the host (with sudo);
+    #   work under it. Our own (infrastructure/apparmor/courier-ai-repair: docker-default plus
+    #   only what bubblewrap needs) is used once loaded on the host (make apparmor, with sudo)
+    #   and named in AI_REPAIR_APPARMOR=courier-ai-repair; until then, unconfined;
     # - systempaths: lets bubblewrap give the sandbox and the browser a /proc of their own,
     #   so they cannot see the service's processes (Docker's masks prevent a new /proc).
     security_opt:
       - seccomp=./seccomp/ai-repair.json
-      - apparmor=unconfined
+      - apparmor=${AI_REPAIR_APPARMOR:-unconfined}
       - systempaths=unconfined
     cap_drop: ["ALL"]
     # bubblewrap and git leave orphaned processes behind; a small init (tini) reaps them.

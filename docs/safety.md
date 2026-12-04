@@ -364,7 +364,7 @@ three more things:
   forbids every mount, so bubblewrap cannot work under it. A profile of our own would have to
   be loaded into the host's kernel with `sudo apparmor_parser`, which this project does not
   do on its own. The seccomp profile, the filter inside and the dropped capabilities are the
-  defences instead.
+  defences instead. (Since bug fixes 7d there is such a profile, used once the owner loads it.)
 - **The host kernel is still the boundary.** Every layer here narrows what code can ask of
   it, but a bug in an allowed call stays exploitable. Keep the host's kernel updated.
 - The `bwrap` parent of the browser runs without the inner filter; it only starts Chromium
@@ -2000,3 +2000,166 @@ refused to a worker's account, after `make worker-accounts`), `courier-ai-repair
 test_deploy_gate.py` (no password: the deploy is refused), `src/config.rs` (the test
 couriers off unless switched on), the Compose file refused without a password, and `make
 env` (the published value and an empty one replaced, a chosen one kept, the file private).
+
+## Bug fixes 7a: tests and CI
+
+The second review's remaining items (Review_1.html, checked again against the code).
+
+1. **A test of 6d broke the type check of the adapters (high, introduced in 6d).** The
+   test of the lease release patched methods in a way mypy refuses; `mypy` over
+   `courier-adapters` (the deploy gate's check, and CI's adapter job) failed, so every
+   deploy was refused; CI's AI repair job failed too, since its deploy-gate test runs that
+   check on the real adapters. The test now patches through `monkeypatch`.
+2. **Sandbox and browser tests skipped quietly in CI (medium).** Where bubblewrap or the
+   browser could not start, those tests were skipped and CI stayed green. CI now lets
+   bubblewrap create its namespaces (Ubuntu's AppArmor forbids it by default), installs the
+   kernel headers the seccomp tests read, and sets `REQUIRE_EVERY_TEST=1`: with it, a test
+   of the AI service that skips fails (`courier-ai-repair/tests/conftest.py`). On a
+   developer's machine they still skip.
+3. **CI never started the AI-written couriers' workers nor built the AI image (low).** The
+   container job now runs `make deploy`, as the automatic update does (the stack, the
+   workers' tokens, every courier's worker, and `deployed-ok.sh`'s second look), then the
+   smoke test, then builds the AI repair service's image.
+4. **Scans of one minute reversed on newest-first pages (low).** Five demo parsers
+   (democargo, demoexpress, demoparcel, demopost, demosite) sorted by time only, which keeps
+   a newest-first page's order for scans of the same moment. They now use
+   `tables.in_time_order`, as the others do. The demo site's own scans are hours apart, so
+   no result changed.
+
+Tested: `courier-adapters/tests/test_bug_fixes_7a.py` (newest-first and oldest-first pages
+with two scans of one minute; the old sort fails it), the hook with a skip in a test and in a
+fixture (fail with the setting, skip without; an expected failure stays one), the whole AI
+suite with `REQUIRE_EVERY_TEST=1` on this machine (nothing skipped), `mypy` over every
+project, and the Compose file with every profile from the committed `.env.example`.
+
+## Bug fixes 7b: how often the public API may be called
+
+**The public API had no rate limit (medium).** One API key could send requests without end,
+and anyone could try wrong keys as fast as the Engine answers. Now
+(`api/rate_limit.rs`, checked in `api/auth.rs`):
+
+- each API key may make `API_RATE_LIMIT_PER_MINUTE` requests a minute (default 120), at most
+  a minute's worth at once, refilled evenly;
+- requests whose key is missing or refused may come `API_REFUSED_LIMIT_PER_MINUTE` times a
+  minute (default 30) from one address. Requests with a valid key never use that allowance, so
+  a client is never held back by someone else's wrong keys from the same address;
+- over either: `429 rate_limited` with `Retry-After` (whole seconds). 0 turns a limit off.
+
+A refused key is still looked up first (one indexed query): refusing an address before
+the lookup would let someone's wrong keys block a valid key from the same address. The limit
+slows the trying of keys; it does not save that query.
+
+The address is the connection's own, never a header a client can write (`X-Forwarded-For`);
+an IPv6 address counts by its /64, the block one client is given, and an IPv4 address written
+as IPv6 as itself.
+Behind Docker's port forwarding or a proxy, every client is one address; only requests
+without a valid key share it. The counts are in the Engine's memory: a restart forgets them,
+and at most 100,000 keys or addresses are tracked (buckets that are full again are forgotten
+first, at most one sweep a second; beyond that a new one is not limited). `/healthz` and
+`/readyz` are not limited, nor is the internal API (workers and the repair service, each with
+a token). The Engine's tests and the end-to-end harness switch the limits off, since they poll
+many times a second; the human interface already shows a 429 as "cannot be reached, try
+again", and stays signed in.
+
+Left as they are: wrong keys typed into the human interface all come from its container's
+address, so they share one allowance (valid keys never do). A key over its limit is still
+marked as used before its 429. The test stack (`infrastructure/test-stack/stack.sh`) keeps
+the defaults, as production does.
+
+Tested: `courier-engine/tests/bug_fixes_7b.rs` (a key's allowance and `Retry-After`; another
+key from the same address; refused keys limited per address while a valid key from it is
+not; another address; 0 is no limit; a real socket served as `serve` does), the limiter's
+unit tests (refill, never more than a minute's worth, a full table, a request that read the
+clock earlier, IPv6 by /64), the defaults, and
+`courier-human-interface/tests/test_app.py` (a 429 shown as unavailable, still signed in).
+Three mutations of the checks and the header, all caught.
+
+## Bug fixes 7c: names and addresses in what the AI is given
+
+**Names and street addresses from courier pages reached the model and the repository
+(medium).** The scrubber (`ai_repair/scrub.py`) removed tracking numbers, e-mail addresses and
+phone numbers only. It now also replaces names (`Person Name`) and street addresses (`1 Example
+Street`) where the answer labels them:
+
+- in JSON, a field named for a person (`consignee_name`, `receiver`, `received_by`,
+  `delivered_to`, …) or a person's address (`delivery_address`, `shipper_address`, …); any
+  `name` or address field under a person (`"receiver": {"name": …}`); a bare `address`,
+  `street` or `landmark` at the top of the answer. In an event, a `name` is a status and a bare
+  `address` is the hub's, so both stay;
+- in a page, the value after such a label, after a colon or a spaced dash ("Received by: …",
+  "Receiver Name - …", also behind a closing tag) or in the next cell (`<td>Consignee</td>
+  <td>…</td>`, `<dt>Shipper</dt><dd>…</dd>`, a value inside a link). The label must begin its
+  cell or line, so "Delivered to consignee" stays; a label followed by another label or a
+  column header ("Date", "Pincode", "Origin": a header row), or by "NA", "-", stays.
+  Indentation is kept;
+- in a JSON answer, each text is scrubbed on its own, so a pattern never reaches across the
+  document's quotes and commas (an HTML fragment inside a field could otherwise have broken
+  the document or swallowed the next field).
+
+Every pattern is bounded (a tag's attributes at most 200 characters, a value at most 200 and
+ending in a visible character), so a page made to be slow takes linear time: 1 MB of unclosed
+tags is scrubbed in about 0.3 s (it took 86 s before the review). The e-mail pattern, older than
+this fix, was quadratic too (a 1 MB run of letters without "@" took many minutes); an address
+now starts only where a run of its characters starts, and its parts are bounded. A tracking
+number in the cell after a label keeps its placeholder.
+
+Accepted trade-offs: a location after "Delivered to:" or "Address" becomes a placeholder too;
+a company in a `shipper` or `customer` field becomes `Person Name`; a value inside a script's
+code (`receiver: 'Ravi'`) is replaced up to the end of its line.
+
+A cell after a label cell that holds something else (`<div>Receiver</div><div>Delivered</div>`)
+is replaced too. Field names are scrubbed like values, so two names that differ only by an
+e-mail address, phone or tracking number become one, and the last value is kept (as before).
+
+Not recognized: a list of names under a person field (`"receiver": ["…"]`), an answer that is
+JSON written as text, a name in an attribute (`<input value="…">`), a label and its value on separate
+lines without a colon, a name the page does not label, a table whose header row holds the labels
+with the people in the rows below, and a person's address under a wrapper field (`"data":
+{"address": …}`). The pages the agent reads live while it works go to the model unchanged.
+
+Tested: `courier-ai-repair/tests/test_scrub.py` (labelled values in cells, definition lists,
+spans after a colon and plain lines; header rows, statuses, words containing a label and empty
+values left alone; JSON person and address fields, nested ones, event names and hub addresses
+kept, e-mail and IP address fields kept; HTML inside JSON text; dash and closing-tag
+separators, links, indentation; header rows of cells; three pages made to be slow, each within
+two seconds; a megabyte without "@"; a tracking number after a label). Ten mutations,
+all caught.
+
+## Bug fixes 7d: an AppArmor profile for the AI container
+
+**The AI container ran without AppArmor (medium).** Docker's default profile forbids every
+mount, which bubblewrap needs, so the container ran `apparmor=unconfined` (S2b). There is now a
+profile of its own, `infrastructure/apparmor/courier-ai-repair`: Docker's default profile
+(`docker-default`) rule for rule, without its "deny mount", plus `userns`, `mount` and
+`pivot_root` for bubblewrap. Like Docker's current template, it accepts signals from the
+container runtime (`runc`, `crun`), which on Ubuntu 24.04 and later run under profiles of their
+own: without that, `docker stop` would be refused. Everything else docker-default forbids stays forbidden: writes to
+`/proc` and `/proc/sys` (but `kernel/shm*`), `sysrq-trigger`, `kcore`, writes to `/sys` (but
+cgroups), `/sys/firmware`, `/sys/kernel/security`, and signals and ptrace from other profiles.
+The container has no capability and runs as an unprivileged user, so the kernel lets it mount
+only inside a namespace of its own. A process could mount `/proc` or `/sys` again at another
+path inside its namespace, where the path rules no longer apply; the kernel itself still
+refuses those writes to a user without capabilities, so this loses a second line of defence,
+not the first. POSIX message queues are refused (AppArmor 4 mediates them; nothing here uses
+them).
+
+Loading a profile into the kernel needs root, which this project never uses on its own. To
+switch it on:
+
+1. `make apparmor` (asks for sudo; copies the profile to `/etc/apparmor.d/`, so it stays
+   loaded after a reboot, and loads it);
+2. set `AI_REPAIR_APPARMOR=courier-ai-repair` in `.env`;
+3. `make up-ai`, then `make check-ai`, which checks the sandbox and the browser inside the
+   running container.
+
+Until step 2 the container stays `unconfined`, as before. With the setting but without the
+profile loaded, Docker refuses to start the container, so it never runs unprotected by
+mistake. The profile uses AppArmor 4's rules (`abi <abi/4.0>`, `userns`), which need Ubuntu
+24.04 or later; it was compiled here with `apparmor_parser` 5.0.2 without loading it.
+
+Tested: the profile compiles (`apparmor_parser -Q -K`); Compose renders `apparmor=unconfined`
+without the setting and `apparmor=courier-ai-repair` with it. On 2026-12-04 the owner loaded it
+and set it: the container ran as `courier-ai-repair (enforce)`, `make check-ai` passed every
+check (the sandbox's ruff, mypy, tests, no network, no secrets, read-only files; the browser
+opening a page and refusing an address not approved; GitHub; the model), and `docker restart`
+stopped it in under a second.

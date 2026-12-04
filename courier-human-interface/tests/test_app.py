@@ -53,11 +53,14 @@ class FakeEngine:
         self.demoted = False
         self.requests: list[httpx.Request] = []
         self.page_size = 200
+        self.limited = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.down:
             raise httpx.ConnectError("refused")
+        if self.limited:
+            return httpx.Response(429, headers={"retry-after": "7"}, json={"error": {"code": "rate_limited"}})
         key = request.headers.get("authorization", "").removeprefix("Bearer ")
         if key == KEY_ORG or (self.demoted and key == KEY_A):
             return httpx.Response(403, json={"error": {"code": "admins_only"}})
@@ -270,6 +273,20 @@ def test_an_unreachable_engine_is_reported_without_details(site: TestClient, eng
     response = site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token})
     assert response.headers["location"] == "/interventions?notice=unavailable"
     assert site.post("/login", data={"api_key": KEY_A}).status_code == 503
+
+
+def test_the_engines_rate_limit_is_shown_as_unavailable_for_now(site: TestClient, engine: FakeEngine) -> None:
+    """Bug fixes 7b: a 429 is neither a list nor a sign-out; the page says to try later."""
+    sign_in(site)
+    token = csrf(site)
+    engine.limited = True
+    page = site.get("/interventions")
+    assert page.status_code == 503
+    assert "cannot be reached" in page.text
+    response = site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token})
+    assert response.headers["location"] == "/interventions?notice=unavailable"
+    engine.limited = False
+    assert site.get("/interventions").status_code == 200, "still signed in"
 
 
 def test_text_from_a_challenge_is_escaped(site: TestClient, engine: FakeEngine) -> None:

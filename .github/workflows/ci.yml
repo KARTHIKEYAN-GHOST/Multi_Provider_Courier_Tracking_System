@@ -98,15 +98,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      # The end-to-end tests run generated code in a bubblewrap sandbox; where the runner
-      # does not allow one, those tests are skipped and the rest still runs.
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      # The agent's browser with the system libraries it needs; without it the browser
-      # tests are skipped.
+      # The end-to-end tests run generated code in a bubblewrap sandbox, and the seccomp
+      # tests read the kernel's system call numbers (linux-libc-dev).
+      - name: Install bubblewrap and the kernel headers
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap linux-libc-dev
+      # Ubuntu's AppArmor forbids unprivileged user namespaces, which bubblewrap needs.
+      - name: Let bubblewrap create its namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # The agent's browser with the system libraries it needs.
       - name: Install the agent's browser
         run: cd courier-ai-repair && uv sync && uv run playwright install --with-deps chromium-headless-shell
+      # Every test must run here: a sandbox or browser test that skips fails (bug fixes 7a).
       - name: Format, lint, type-check, test
+        env:
+          REQUIRE_EVERY_TEST: "1"
         run: make setup test-ai-repair
 
   e2e:
@@ -135,10 +143,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and start Engine and worker containers
-        run: make up
+      # As the automatic update deploys: the stack, the workers' tokens, every courier's
+      # worker, and a second look that each container stays up (bug fixes 7a).
+      - name: Build and start the Engine and every worker
+        run: make deploy
       - name: One tracking request through the containers
         run: make smoke
+      - name: Build the AI repair service's image
+        run: docker compose --env-file .env -f infrastructure/docker-compose.yml -p courier --profile ai build ai-repair
       - name: Container logs on failure
         if: failure()
         run: docker compose --env-file .env -f infrastructure/docker-compose.yml -p courier logs --tail=200

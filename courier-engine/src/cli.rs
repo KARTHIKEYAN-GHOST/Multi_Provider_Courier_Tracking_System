@@ -379,6 +379,8 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "engine listening");
+    // With each connection's address, for the rate limit of refused keys (bug fixes 7b).
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;

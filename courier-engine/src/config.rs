@@ -72,6 +72,19 @@ pub struct Config {
     /// 6d): a production that forgot the setting would offer couriers anyone can fake.
     #[serde(default = "default_enable_dummy_provider")]
     pub enable_dummy_provider: bool,
+    /// Requests a minute one API key may make (bug fixes 7b); 0: no limit.
+    #[serde(default = "default_api_rate_limit_per_minute")]
+    pub api_rate_limit_per_minute: u32,
+    /// Requests a minute one address may make whose key is missing or refused; 0: no limit.
+    #[serde(default = "default_api_refused_limit_per_minute")]
+    pub api_refused_limit_per_minute: u32,
+}
+
+fn default_api_rate_limit_per_minute() -> u32 {
+    120
+}
+fn default_api_refused_limit_per_minute() -> u32 {
+    30
 }
 
 fn default_credential_key_version() -> i32 {
@@ -171,6 +184,11 @@ impl std::fmt::Debug for Config {
             )
             .field("credential_key_version", &self.credential_key_version)
             .field("enable_dummy_provider", &self.enable_dummy_provider)
+            .field("api_rate_limit_per_minute", &self.api_rate_limit_per_minute)
+            .field(
+                "api_refused_limit_per_minute",
+                &self.api_refused_limit_per_minute,
+            )
             .finish()
     }
 }
@@ -231,6 +249,9 @@ impl Config {
             credential_key_version: default_credential_key_version(),
             // The tests use the test providers.
             enable_dummy_provider: true,
+            // Tests make many requests at once; the limits have tests of their own.
+            api_rate_limit_per_minute: 0,
+            api_refused_limit_per_minute: 0,
         }
     }
 }
@@ -270,6 +291,14 @@ mod tests {
         );
         assert!(!read(&[("ENABLE_DUMMY_PROVIDER", "false")]));
         assert!(read(&[("ENABLE_DUMMY_PROVIDER", "true")]));
+    }
+
+    #[test]
+    fn the_api_is_limited_unless_switched_off() {
+        let settings = vec![("DATABASE_URL".to_string(), "postgres://h/d".to_string())];
+        let config = envy::from_iter::<_, Config>(settings).unwrap();
+        assert_eq!(config.api_rate_limit_per_minute, 120);
+        assert_eq!(config.api_refused_limit_per_minute, 30);
     }
 
     #[test]

@@ -1,0 +1,56 @@
+# AppArmor profile of the AI repair container (bug fixes 7d).
+#
+# Docker's own default profile (docker-default), with one change: bubblewrap, which runs the
+# AI's code and the agent's browser, must create user namespaces and mount inside them, which
+# docker-default forbids with "deny mount". The container has no capability and runs as an
+# unprivileged user, so the kernel lets it mount only inside a namespace of its own; every other
+# rule of docker-default stays (no writes to /proc and /sys, no kcore, no sysrq).
+#
+# Load it once (it stays loaded across reboots): make apparmor   (needs sudo)
+# Then set AI_REPAIR_APPARMOR=courier-ai-repair in .env and recreate the container: make up-ai
+
+abi <abi/4.0>,
+
+#include <tunables/global>
+
+profile courier-ai-repair flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+
+  # What bubblewrap needs, and nothing else docker-default forbids.
+  userns,
+  mount,
+  pivot_root,
+
+  # The host and Docker may signal the container (docker stop: the runtime, runc or crun,
+  # runs under a profile of its own on Ubuntu 24.04 and later); its processes may signal
+  # each other.
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=courier-ai-repair,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # ps and the sandbox's own process checks inside the container.
+  ptrace (trace,read,tracedby,readby) peer=courier-ai-repair,
+}

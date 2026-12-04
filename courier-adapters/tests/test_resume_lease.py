@@ -216,7 +216,9 @@ async def test_a_lease_has_one_holder_and_only_the_holder_can_release_it(store: 
     assert await store.acquire_lease(ref, 30) is not None
 
 
-async def test_a_lease_taken_over_between_reading_and_deleting_it_is_left_to_the_new_holder() -> None:
+async def test_a_lease_taken_over_between_reading_and_deleting_it_is_left_to_the_new_holder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The release reads the lease, then deletes it in a transaction that Redis discards if
     the lease changed in between (it expired and another worker took it; bug fixes 6d)."""
     store = await redis_store()
@@ -224,8 +226,9 @@ async def test_a_lease_taken_over_between_reading_and_deleting_it_is_left_to_the
         ref = new_id()
         owner = await store.acquire_lease(ref, 30)
         assert owner is not None
-        key = store._lease + ref  # type: ignore[attr-defined]
-        real_pipeline = store._redis.pipeline  # type: ignore[attr-defined]
+        key = store._lease + ref
+        client = store._redis
+        real_pipeline = client.pipeline
 
         def pipeline(**options: Any) -> Any:
             pipe = real_pipeline(**options)
@@ -234,16 +237,16 @@ async def test_a_lease_taken_over_between_reading_and_deleting_it_is_left_to_the
             async def get(name: str) -> Any:
                 seen = await real_get(name)
                 # Right after the read: the lease expires and another worker takes it.
-                await store._redis.set(key, "successor", px=30_000)  # type: ignore[attr-defined]
+                await client.set(key, "successor", px=30_000)
                 return seen
 
-            pipe.get = get
+            monkeypatch.setattr(pipe, "get", get)
             return pipe
 
-        store._redis.pipeline = pipeline  # type: ignore[attr-defined]
-        assert await store.release_lease(ref, owner) is False
-        store._redis.pipeline = real_pipeline  # type: ignore[attr-defined]
-        assert await store._redis.get(key) == b"successor", "the new holder keeps it"  # type: ignore[attr-defined]
+        with monkeypatch.context() as patched:
+            patched.setattr(client, "pipeline", pipeline)
+            assert await store.release_lease(ref, owner) is False
+        assert await client.get(key) == b"successor", "the new holder keeps it"
     finally:
         await store.aclose()
 

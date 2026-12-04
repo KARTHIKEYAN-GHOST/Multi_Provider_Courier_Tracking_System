@@ -8,7 +8,7 @@ SHELL := /bin/bash
 DOCKER  ?= docker
 COMPOSE := $(DOCKER) compose --env-file .env -f infrastructure/docker-compose.yml -p courier
 
-.PHONY: check-ai check-ai-push help env setup compose-config up-deps verify-deps down destroy ps logs migrate run-engine update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-tokens deploy check-update
+.PHONY: apparmor check-ai check-ai-push help env setup compose-config up-deps verify-deps down destroy ps logs migrate run-engine update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-tokens deploy check-update
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -58,6 +58,12 @@ check-ai: ## Check the running AI repair container without any model: sandbox an
 
 check-ai-push: ## Like check-ai, and also pushes a test branch and opens (then closes) a pull request, as a finished repair does
 	$(MAKE) check-ai SELFCHECK_FLAGS=--push
+
+apparmor: ## Load the AI container's AppArmor profile into the kernel (needs sudo; once, it stays across reboots)
+	@# Then set AI_REPAIR_APPARMOR=courier-ai-repair in .env and run make up-ai (bug fixes 7d).
+	sudo install -m 644 infrastructure/apparmor/courier-ai-repair /etc/apparmor.d/courier-ai-repair
+	sudo apparmor_parser -r -W /etc/apparmor.d/courier-ai-repair
+	@echo "AppArmor profile courier-ai-repair loaded"
 
 up-couriers: env ## Additionally start the workers of the adapters the AI repair service wrote (Compose profile "couriers")
 	$(COMPOSE) --profile couriers up -d --build --wait
