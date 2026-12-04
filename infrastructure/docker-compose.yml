@@ -109,6 +109,8 @@ services:
       # Requests a minute per API key, and per address for keys refused; 0 = no limit.
       API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-120}
       API_REFUSED_LIMIT_PER_MINUTE: ${API_REFUSED_LIMIT_PER_MINUTE:-30}
+      # Tasks handed to the AI repair service in 24 hours (each a run of the model); 0 = no limit.
+      AI_TASKS_PER_DAY: ${AI_TASKS_PER_DAY:-20}
       LOG_FORMAT: json
     depends_on:
       postgres:

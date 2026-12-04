@@ -2163,3 +2163,126 @@ and set it: the container ran as `courier-ai-repair (enforce)`, `make check-ai` 
 check (the sandbox's ruff, mypy, tests, no network, no secrets, read-only files; the browser
 opening a page and refusing an address not approved; GitHub; the model), and `docker restart`
 stopped it in under a second.
+
+## Bug fixes 8a: an adapter that crashes is repaired too
+
+Section 3 of the review of 1 December (Review_1.html, "Self-repair gaps"): many breakages
+never opened a repair.
+
+**A crash of the adapter's own code was never counted (medium).** Only an answer the adapter
+could not read (PARSE_ERROR, SCHEMA_DRIFT) or a shipment suddenly "not found" opened a repair.
+An adapter that raised an unexpected exception (a `KeyError` on a changed page) failed every
+lookup as INTERNAL, was retried, and nothing else happened. Now the SDK
+(`courier_adapter_sdk/worker.py`, `crashed_on_answer`) sends the answer the adapter was
+reading with such a failure, and the Engine (`repairs::record_failure`) counts an INTERNAL
+failure that carries an answer like an unreadable one; the repair prompt names it. An
+INTERNAL failure carries an answer only when
+
+- the adapter had read an answer in that execution (a crash before it fetched anything
+  carries none);
+- the exception is not one of the SDK's own (an address the fence refused, a login that could
+  not be fetched);
+- it is not the session store's or the broker's (`redis`, `aio_pika`, `aiormq`, `pamqp`,
+  `asyncio`), not the courier's (any `httpx` error, so a second request answered with 503
+  through `raise_for_status` too), and not the machine's (`OSError`, such as a socket reset or
+  a TLS failure, `MemoryError`, `RecursionError`).
+
+The answer goes through the same login hiding as an unreadable one, and the exception's text
+stays in the worker's log.
+
+Considered and left out:
+
+- **Timeouts and courier errors** (ADAPTER_TIMEOUT, NETWORK_*, HTTP_5XX) are still not
+  counted: they come mostly from a courier that is down or slow, and counting them would
+  start AI runs for adapters that are not broken.
+- **A lower threshold for couriers with few shipments.** Opening a repair once every
+  shipment a courier follows has failed broke fifteen existing tests: in each, only the
+  failing shipments were in view, as they often are, and one or two odd pages then started an
+  AI run. A courier that keeps failing below the threshold is to be reported by the alerts
+  (a later step); `admin request-repair` opens a repair by hand.
+- **Pushing twice when "published" is not reported**: already handled; the next claim of the
+  task finds its pull request (bug fixes 2, item 9).
+
+Tested: `courier-adapters/tests/test_bug_fixes_8a.py` (a crash while reading sends the answer,
+with the login hidden; a session store, fence, network or time-budget failure and a crash
+before any answer send none; the courier's and the machine's errors are not counted as
+crashes), `tests/test_evidence.py` (an adapter's `RuntimeError` now sends the answer; a
+courier's server error does not) and `courier-engine/tests/bug_fixes_8a.rs` (three crashes with the answer open a repair,
+two do not); `tests/repairs.rs` also checks that INTERNAL without the answer and
+ADAPTER_TIMEOUT with one keep no sample. Six mutations, all caught.
+
+## Bug fixes 8b: the failed lookups run again once the fix is in
+
+**The lookups that opened a repair were never run again (medium).** Lookups held while the
+adapter was under repair start again by themselves, but the ones whose failures opened the
+repair had already ended as FAILURE. They waited for their next poll (hours away after the
+back-off) or, on a courier that is not polled, for someone to press refresh.
+
+Now `repairs::merged` (the AI service reports that the repair's pull request was merged)
+moves the next poll of those shipments to the end of the deploy grace (`DEPLOY_GRACE_MINUTES`,
+15 minutes), in the same transaction (`repairs::look_up_again`). The shipments are those of the
+repair's failure samples (that adapter, the version repaired) that are not archived or
+finished and whose last lookup failed or said "not found" (a repair also opens when shipments
+shown before are suddenly "not found", Phase 12; the review found those were left out at
+first). Polling then decides as it always does: a shipment
+nobody follows any more, finished or given up gets no lookup; one whose courier is still held
+waits five minutes more; each runs with its own organization's login. Nothing else changes:
+
+- only a repair moves polls (a new courier's build has no failed lookups);
+- an earlier poll stays where it is;
+- a shipment busy at that moment (its row locked) is left alone, never waited for: the
+  result being handled schedules its next lookup;
+- a second report of the same merge is refused as before, and moves nothing.
+
+Not looked up again: a shipment whose sample was dropped (ten are kept per adapter) or that
+failed on an older version, and a lookup still running at the merge that then fails on the
+old adapter; these wait for their next poll or a refresh, as before.
+
+Tested: `courier-engine/tests/bug_fixes_8b.rs` (after the merge, a failed shipment of a courier
+that is never polled is due in 15 minutes and polling then starts its lookup; shipments
+suddenly "not found" are due too; a finished one and one whose last lookup worked are not
+moved; an earlier poll stays; a repeated report moves nothing). Five mutations, all caught.
+
+## Bug fixes 8c: a daily cap on the AI's runs
+
+**Nothing limited how often the AI ran (medium).** Each repair is capped at three a day per
+adapter, but new couriers were not counted, and nothing capped the total: many broken adapters,
+or couriers added by many organizations (5 a day each), each became a run of the AI model, paid
+for or rate limited.
+
+- **`AI_TASKS_PER_DAY`** (default 20; 0: no limit): the Engine hands the AI repair service at
+  most that many tasks, repairs and new couriers together, in 24 hours
+  (`repairs::claim_limited`, called by `POST /internal/v1/repairs/claim`). The others wait,
+  pending, and are handed out as the day's count falls. Claims are counted one at a time (an
+  advisory lock), so several at once cannot together pass the cap. A task handed out again
+  after its service went silent counts once against the cap, though it is another run of the
+  model (at most three per task, `MAX_CLAIMS`). Silent tasks are still given up as before, cap
+  or not.
+- **A person is needed** and this is recorded, once a day, in the audit log (with a warning in
+  the Engine's log):
+  - `repair.cap_reached`: the day's tasks are used up and tasks are waiting;
+  - `repair.needs_person`: an adapter keeps failing (the threshold reached again) after its
+    three repairs of the day; no fourth opens. Not recorded: one waiting out the six-hour
+    pause after a failed repair, with repairs left; one whose third repair is still under way
+    (waiting, worked on, or in review); failures from before a merged fix had time to be
+    deployed (the review found the last two recorded at first).
+
+  The alerts (a later step) are to send these to someone; until then they are found with
+  `SELECT * FROM audit_log WHERE action IN ('repair.cap_reached', 'repair.needs_person')`.
+- The limit on couriers an organization adds (5 a day) existed already
+  (`onboarding::MAX_PER_ORGANIZATION_PER_DAY`).
+
+Left as they are: repairs and new couriers wait in one queue, oldest first, so many new
+couriers can delay a repair (putting repairs first could instead starve new couriers); while
+the cap is reached, each claim (once a minute) looks through a day of the audit log for the
+day's record, which is cheap at today's volumes (an index on the audit log's action would
+make it a point lookup).
+
+Tested: `courier-engine/tests/bug_fixes_8c.rs` (two a day: the third waits, a day later it is
+handed out, 0 is no limit; told once, and not when nothing waits; twelve claims at once with a
+cap of four hand out four; the endpoint keeps to the configured cap; an adapter failing after
+three repairs today is recorded once and gets no fourth; one with repairs left opens a repair
+instead; one waiting out a pause, or whose third repair is waiting, is not recorded). Nine
+mutations, all caught; removing the
+lock is caught by the twelve claims at once in two runs out of three (a race), never missed
+with it in place.

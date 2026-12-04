@@ -58,7 +58,10 @@ async def result_of(adapter: Adapter) -> dict[str, Any]:
     return payload
 
 
-@pytest.mark.parametrize("failure", [SchemaDrift("no history table"), ParseError("unknown date")])
+# A crash of the adapter's own code while reading the answer sends it too (bug fixes 8a).
+@pytest.mark.parametrize(
+    "failure", [SchemaDrift("no history table"), ParseError("unknown date"), RuntimeError("bug")]
+)
 async def test_an_unreadable_answer_is_sent_with_the_failure(failure: Exception) -> None:
     payload = await result_of(Site(failure))
     assert payload["outcome"] == "FAILURE"
@@ -66,7 +69,7 @@ async def test_an_unreadable_answer_is_sent_with_the_failure(failure: Exception)
     assert "events" not in payload or payload["events"] in (None, [])
 
 
-@pytest.mark.parametrize("failure", [ProviderServerError("HTTP 500"), RuntimeError("bug")])
+@pytest.mark.parametrize("failure", [ProviderServerError("HTTP 500")])
 async def test_other_failures_carry_no_evidence(failure: Exception) -> None:
     payload = await result_of(Site(failure))
     assert payload["outcome"] == "FAILURE"

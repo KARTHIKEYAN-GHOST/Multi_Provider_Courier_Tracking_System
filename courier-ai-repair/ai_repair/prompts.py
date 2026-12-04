@@ -100,7 +100,8 @@ def repair(
     """``failures``: (fixture file name, error class, error message, scrubbed answer)."""
     parts = [
         f'Task: repair the adapter "{key}". Lookups fail: the adapter can no longer read the '
-        "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), or it reports current shipments as not "
+        "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), its code crashes while reading it "
+        "(INTERNAL: an unexpected exception), or it reports current shipments as not "
         "found that it found before (NOT_FOUND). The provider probably changed its pages or its "
         "answers. Change the adapter so that it handles the recorded answers below correctly, "
         "and keep what it already did right.",
