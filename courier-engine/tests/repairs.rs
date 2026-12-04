@@ -1240,6 +1240,42 @@ fn test_store() -> courier_engine::services::credentials::PgSecretStore {
     )
 }
 
+/// The worker of the job's attempt is handed the courier's login, as before it signs in: a
+/// refusal is that login's (bug fixes 6c).
+async fn signs_in(pool: &PgPool, job_id: Uuid) {
+    use courier_engine::services::{
+        credentials::{ResolveRequest, Resolved, resolve},
+        worker_tokens,
+    };
+    let token = worker_tokens::issue(pool, "dummy", Some("t"))
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = worker_tokens::authenticate(pool, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference: Uuid = sqlx::query_scalar(
+        "SELECT c.id FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
+          WHERE p.code = 'dummy' ORDER BY c.created_at LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let request = ResolveRequest {
+        credential_ref: reference,
+        job_id,
+        attempt: 1,
+    };
+    let resolved = resolve(pool, &test_store(), &worker, request)
+        .await
+        .unwrap();
+    assert!(
+        matches!(resolved, Resolved::Secret(..)),
+        "the login is handed out"
+    );
+}
+
 async fn store_login(pool: &PgPool, password: &str) -> Uuid {
     courier_engine::services::credentials::set_credential(
         pool,
@@ -1274,6 +1310,7 @@ async fn a_refused_login_is_never_a_repair_and_stops_lookups_until_a_new_login(p
     report(&pool, job, "SUCCESS", None).await;
     // ... and is refused now: a wrong or changed password, not a broken adapter.
     let job = new_job(&pool, "DUMMY-AUTH-0").await;
+    signs_in(&pool, job).await;
     report(&pool, job, "FAILURE", Some("AUTH_INVALID")).await;
     assert_eq!(samples(&pool).await, 0);
     assert!(tasks(&pool).await.is_empty());
@@ -1325,6 +1362,7 @@ async fn a_login_stored_after_the_lookup_was_sent_is_not_marked_refused(pool: Pg
         .unwrap();
     store_login(&pool, "old").await;
     let job = new_job(&pool, "DUMMY-AUTH-RACE").await;
+    signs_in(&pool, job).await;
     // The user fixes the password while the lookup with the old one is under way.
     sqlx::query("UPDATE job_attempts SET dispatched_at = now() - interval '1 minute'")
         .execute(&pool)
@@ -1379,6 +1417,7 @@ async fn a_refused_login_closes_the_lookups_queued_with_it_and_no_others(pool: P
     assert_eq!(reply.status, 201, "{:?}", reply.body);
     let theirs = Uuid::parse_str(reply.body["latest_job"]["id"].as_str().unwrap()).unwrap();
 
+    signs_in(&pool, first).await;
     report(&pool, first, "FAILURE", Some("AUTH_INVALID")).await;
 
     let (status, closed_by, class) = job_state(&pool, queued).await;
@@ -1434,6 +1473,7 @@ async fn a_lookup_on_its_last_try_goes_on_without_an_optional_login_the_courier_
         .execute(&pool)
         .await
         .unwrap();
+    signs_in(&pool, first).await;
     report(&pool, first, "FAILURE", Some("AUTH_INVALID")).await;
     let (status, closed_by, _) = job_state(&pool, last).await;
     assert_eq!(

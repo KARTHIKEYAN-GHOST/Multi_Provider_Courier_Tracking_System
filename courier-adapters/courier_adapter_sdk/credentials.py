@@ -42,10 +42,12 @@ class CredentialServiceUnavailable(AdapterError):
 class Secret(Mapping[str, str]):
     """Named secret values, e.g. ``secret["api_key"]``. Printing it never shows a value."""
 
-    __slots__ = ("_fields",)
+    __slots__ = ("_fields", "credential_id")
 
-    def __init__(self, fields: Mapping[str, str]) -> None:
+    def __init__(self, fields: Mapping[str, str], credential_id: str | None = None) -> None:
         self._fields = dict(fields)
+        #: Which stored login this is, as the Engine names it (none from an older Engine).
+        self.credential_id = credential_id
 
     def __getitem__(self, name: str) -> str:
         try:
@@ -134,8 +136,13 @@ class HttpCredentialResolver:
         response = await self._post("/internal/v1/credentials/resolve", body)
         if response.status_code == 200:
             try:
-                fields = response.json()["secret"]
-                return Secret({str(k): str(v) for k, v in fields.items()})
+                answer = response.json()
+                fields = answer["secret"]
+                credential_id = answer.get("credential_id")
+                return Secret(
+                    {str(k): str(v) for k, v in fields.items()},
+                    credential_id if isinstance(credential_id, str) else None,
+                )
             except (ValueError, KeyError, AttributeError):
                 raise CredentialServiceUnavailable("the Engine returned an unreadable credential") from None
         if response.status_code in (401, 403):

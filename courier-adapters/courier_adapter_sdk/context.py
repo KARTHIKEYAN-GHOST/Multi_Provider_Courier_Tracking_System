@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import pydantic
 import structlog
 
-from .contracts import RawResponse
+from .contracts import RawResponse, TrackingEvent
 from .credentials import CredentialDenied, CredentialResolver, Secret
+from .hiding import WITHHELD, LoginHider
 from .http import new_client
+
+#: How long a resumed lookup waits for its login, to hide it (see ``learn_login``).
+LEARN_LOGIN_TIMEOUT_S = 10.0
+
 
 #: A provider answer kept as evidence is cut to this many bytes, measured as it travels (JSON
 #: encoded): a page full of characters JSON escapes (``"``, ``<`` in some encoders, control
@@ -93,6 +100,18 @@ class JobContext:
     _stack: AsyncExitStack = field(default_factory=AsyncExitStack, repr=False)
     #: The provider answer the adapter is about to read (see ``keep_evidence``).
     evidence: RawResponse | None = field(default=None, repr=False)
+    #: Whether the evidence's text was cut short (to hide a login cut there, bug fixes 6b).
+    evidence_cut: bool = field(default=False, repr=False)
+    #: What the job reports from the courier's pages is cleared of the login (see hiding.py).
+    _login_hider: LoginHider = field(default_factory=LoginHider, repr=False)
+    _login_known: bool = field(default=False, repr=False)
+    _login_unknown: bool = field(default=False, repr=False)
+    #: Set by the worker when it calls the adapter: before that nothing comes from a page.
+    adapter_started: bool = field(default=False, repr=False)
+    #: For a resumed lookup, the login its saved session signed in with (set by the worker).
+    signed_in_ref: str | None = field(default=None, repr=False)
+    #: The login the Engine handed out for this job, as it named it.
+    resolved_id: str | None = field(default=None, repr=False)
 
     def keep_evidence(self, response: httpx.Response) -> None:
         """Remember the provider's answer before trying to read it.
@@ -114,9 +133,12 @@ class JobContext:
                 body = None  # cannot be sent as a document: kept as text below
             if body is not None and _encoded_size(body) > MAX_EVIDENCE_BYTES:
                 body = None  # too large as a document: kept as cut text below
+        cut = False
         if body is None:
             body = cut_to_encoded_bytes(response.text)
+            cut = len(body) < len(response.text)
         self.evidence = RawResponse(content_type=content_type[:200] or "text/plain", body=body)
+        self.evidence_cut = cut
 
     async def credentials(self) -> Secret:
         """The provider credential for this job, fetched from the Engine.
@@ -128,7 +150,81 @@ class JobContext:
             raise CredentialDenied("the job carries no credential reference; none is stored for the provider")
         if self._resolver is None:
             raise CredentialDenied("this worker is not configured to resolve credentials")
-        return await self._resolver.resolve(self.credential_ref, self.job_id, self.attempt)
+        secret = await self._resolver.resolve(self.credential_ref, self.job_id, self.attempt)
+        self._login_hider.add(secret)
+        self._login_known = True
+        # An Engine from before bug fixes 6b does not say which login it handed out.
+        self.resolved_id = secret.credential_id or self.credential_ref
+        # The Engine hands out the login in use now: replaced since the session signed in, it
+        # is not the one the page shows.
+        if self.signed_in_ref is not None and self.resolved_id != self.signed_in_ref:
+            self.login_unknown("the session signed in with another login")
+        return secret
+
+    async def learn_login(self) -> None:
+        """For a resumed lookup whose saved session signed in: fetches the login, if the
+        adapter did not, so that it can be hidden (the session need not sign in again, yet its
+        pages show who is signed in). If it cannot be fetched within
+        ``LEARN_LOGIN_TIMEOUT_S``, what the job reports from the page is withheld."""
+        if (
+            not self.adapter_started
+            or self.signed_in_ref is None
+            or self._login_known
+            or self._login_unknown
+            or self.credential_ref is None
+            or self._resolver is None
+        ):
+            return
+        try:
+            async with asyncio.timeout(LEARN_LOGIN_TIMEOUT_S):
+                await self.credentials()
+        except Exception as error:
+            self.login_unknown(type(error).__name__)
+
+    def login_unknown(self, reason: str) -> None:
+        """What this job reports from the page is withheld: its login is not known."""
+        self._login_unknown = True
+        self.log.warning("login_not_known_for_hiding", reason=reason)
+
+    def without_login(self, raw: Any) -> Any:
+        """``raw`` with the login replaced by ``[login]``, or withheld if it is not known. An
+        adapter may give it as a document; one that is no raw answer is left to fail the
+        contract, as before, and nothing of it is sent."""
+        if self._login_unknown:
+            return RawResponse(content_type="text/plain", body=WITHHELD)
+        try:
+            raw = RawResponse.model_validate(raw)
+        except pydantic.ValidationError:
+            return raw
+        return self._login_hider.raw(raw)
+
+    def evidence_without_login(self) -> RawResponse | None:
+        """The evidence kept, without the login; none if the login is not known (a withheld
+        page is no sample to repair an adapter against)."""
+        if self.evidence is None or self._login_unknown:
+            return None
+        return self._login_hider.raw(self.evidence, cut=self.evidence_cut)
+
+    def hide_login(self, text: str, withheld: str, limit: int | None = None) -> str:
+        """``text`` (an error message, a challenge's prompt, a traceback) with the login
+        replaced, or ``withheld`` if it is not known. Text at its ``limit`` may have been cut
+        there, inside a value. Text from before the adapter ran holds nothing from a page and is
+        kept."""
+        if not self.adapter_started:
+            return text
+        if self._login_unknown:
+            return withheld
+        return self._login_hider.text(text, cut=limit is not None and len(text) >= limit)
+
+    def without_login_in_events(self, events: Any) -> Any:
+        """The events with the login replaced in their text ("Booked by ..."). Kept as they are
+        if the login is not known: they are the lookup's result. Given as documents, they are
+        read as events; ones that are not are left to fail the contract, as before."""
+        try:
+            events = [TrackingEvent.model_validate(event) for event in events]
+        except (pydantic.ValidationError, TypeError):
+            return events
+        return self._login_hider.events(events)
 
     def http(self, **options: Any) -> httpx.AsyncClient:
         """An HTTP client for this job. It is closed when the job ends, however it ends."""
@@ -157,7 +253,14 @@ class JobContext:
             try:
                 await asyncio.wait_for(closing, timeout_s)
             except Exception:
-                self.log.exception("cleanup_failed")
+                self._cleanup_failed()
             raise
         except Exception:
-            self.log.exception("cleanup_failed")
+            self._cleanup_failed()
+
+    def _cleanup_failed(self) -> None:
+        """Logs the failure of a cleanup the adapter registered; its text may quote a page."""
+        trace = self.hide_login(
+            traceback.format_exc(), "[withheld: the login could not be fetched to hide it]"
+        )
+        self.log.error("cleanup_failed", traceback=trace)

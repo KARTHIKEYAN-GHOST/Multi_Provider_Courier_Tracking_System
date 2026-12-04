@@ -133,6 +133,17 @@ without a sandbox.
 What runs inside: `ruff check`, `mypy --strict`, the adapter's tests, and the SDK's
 evidence and contract tests.
 
+### Whose shipments a task sees
+
+When the service claims a task, the Engine chooses once whose login the task will be given:
+the platform's, or an organization's (for a repair, one whose lookups failed; for a new
+courier, the organization that added it); a login whose own lookups failed comes first. The
+failure samples (which become fixtures in the repository) and the trial numbers are then only
+shared shipments and those looked up with that login: another organization's private page or
+tracking number never reaches the AI, and is never looked up with someone else's account.
+The login handed out later (`GET /internal/v1/repair-tasks/{id}/login`) must be of the same
+owner; if that owner's login is taken back meanwhile, the task gets none (bug fixes 6a).
+
 ### The trial run (`ai_repair/trial.py`)
 
 The checks prove the code reads the pages that were saved. Before the work may be pushed,
@@ -140,7 +151,7 @@ the adapter, as written, also looks up a few real tracking numbers at the courie
 
 | Task | Numbers tried | Must |
 |---|---|---|
-| Repair | shipments the adapter read in the last 7 days (from the Engine), and the shipments it failed on | still find the ones read before (with at least half their stored events); read the failed ones without an error |
+| Repair | shipments the adapter read in the last 7 days (from the Engine), and the shipments it failed on; only shared shipments and those of the login the task was given (see below) | still find the ones read before (with at least half their stored events); read the failed ones without an error |
 | New adapter | shipments users are waiting for (from the Engine), and the numbers the agent saved fixtures from | not crash or misread; at least one of the agent's numbers gives events |
 
 It runs inside the same sandbox, still without network or secrets
@@ -150,7 +161,9 @@ service decides:
 - only the approved addresses are reached (an attempt to go elsewhere fails the trial);
 - the stored login is filled in outside: inside, the adapter's login is made of
   placeholders, and the answers come back with the login values replaced and without
-  cookies (the session is kept outside), so the adapter's code never holds a secret;
+  cookies (the session is kept outside), so the adapter's code never holds a secret; an
+  answer that is not text (an image, a file) and holds a login value is not passed in at
+  all, since it cannot be changed without breaking it;
 - at most `AI_REPAIR_TRIAL_MAX_REQUESTS` (30) requests per run, with a polite pause.
 
 A crash, an unreadable answer, "not found" for a shipment read before, or a refused
@@ -177,7 +190,11 @@ any conflict on the pull request.
 
 A pull request closed without merging is noticed by the service within
 `AI_REPAIR_REVIEW_CHECK_S` and reported to the Engine (`/internal/v1/repairs/{id}/not-merged`):
-the task becomes failed, and a courier being built from it stops waiting.
+the task becomes failed, and a courier being built from it stops waiting. So does a task for
+which GitHub finds no pull request at all three days after it was published (its branch
+deleted, the pull request never opened; bug fixes 6c): nobody could review it, and it held
+its courier's lookups for good. A pull request waiting for review holds them as long as that
+takes (owner's choice).
 
 The GitHub token is given to Git through its environment for the clone and the push, and to
 the GitHub API in one request header. It is not in an address, a file, a command line or a

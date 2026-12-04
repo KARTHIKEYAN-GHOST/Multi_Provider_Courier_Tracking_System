@@ -68,7 +68,8 @@ pub struct Config {
     /// Version number of the master key above; stored with every credential it encrypts.
     #[serde(default = "default_credential_key_version")]
     pub credential_key_version: i32,
-    /// Whether the test providers (dummy, demosite) are offered. Set to false in production.
+    /// Whether the test providers (dummy, demosite) are offered. Off unless set (bug fixes
+    /// 6d): a production that forgot the setting would offer couriers anyone can fake.
     #[serde(default = "default_enable_dummy_provider")]
     pub enable_dummy_provider: bool,
 }
@@ -77,7 +78,7 @@ fn default_credential_key_version() -> i32 {
     1
 }
 fn default_enable_dummy_provider() -> bool {
-    true
+    false
 }
 
 fn default_outbox_poll_ms() -> u64 {
@@ -228,7 +229,8 @@ impl Config {
             engine_repair_token: None,
             credential_master_key: None,
             credential_key_version: default_credential_key_version(),
-            enable_dummy_provider: default_enable_dummy_provider(),
+            // The tests use the test providers.
+            enable_dummy_provider: true,
         }
     }
 }
@@ -251,6 +253,23 @@ mod tests {
         assert!(!printed.contains("abab"));
         assert!(printed.contains("[redacted]"));
         assert!(printed.contains("engine_http_addr"));
+    }
+
+    #[test]
+    fn the_test_providers_are_off_unless_switched_on() {
+        let read = |extra: &[(&str, &str)]| {
+            let mut settings = vec![("DATABASE_URL".to_string(), "postgres://h/d".to_string())];
+            settings.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            envy::from_iter::<_, Config>(settings)
+                .unwrap()
+                .enable_dummy_provider
+        };
+        assert!(
+            !read(&[]),
+            "a production that forgot the setting offers no test courier"
+        );
+        assert!(!read(&[("ENABLE_DUMMY_PROVIDER", "false")]));
+        assert!(read(&[("ENABLE_DUMMY_PROVIDER", "true")]));
     }
 
     #[test]

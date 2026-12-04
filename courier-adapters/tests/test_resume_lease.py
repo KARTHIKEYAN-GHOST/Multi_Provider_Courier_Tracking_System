@@ -49,7 +49,11 @@ KEY = secrets.token_hex(32)
 REDIS_URLS = (
     [os.environ["TEST_REDIS_URL"]]
     if os.environ.get("TEST_REDIS_URL")
-    else ["redis://:dev_redis_password@127.0.0.1:56379/0", "redis://127.0.0.1:6379/0"]
+    else [
+        f"redis://:{os.environ.get('REDIS_PASSWORD', '')}"
+        f"@127.0.0.1:{os.environ.get('REDIS_HOST_PORT') or 56379}/0",
+        "redis://127.0.0.1:6379/0",
+    ]
 )
 
 
@@ -210,6 +214,38 @@ async def test_a_lease_has_one_holder_and_only_the_holder_can_release_it(store: 
     assert await store.release_lease(ref, owner) is True
     assert await store.release_lease(ref, owner) is False, "released once"
     assert await store.acquire_lease(ref, 30) is not None
+
+
+async def test_a_lease_taken_over_between_reading_and_deleting_it_is_left_to_the_new_holder() -> None:
+    """The release reads the lease, then deletes it in a transaction that Redis discards if
+    the lease changed in between (it expired and another worker took it; bug fixes 6d)."""
+    store = await redis_store()
+    try:
+        ref = new_id()
+        owner = await store.acquire_lease(ref, 30)
+        assert owner is not None
+        key = store._lease + ref  # type: ignore[attr-defined]
+        real_pipeline = store._redis.pipeline  # type: ignore[attr-defined]
+
+        def pipeline(**options: Any) -> Any:
+            pipe = real_pipeline(**options)
+            real_get = pipe.get
+
+            async def get(name: str) -> Any:
+                seen = await real_get(name)
+                # Right after the read: the lease expires and another worker takes it.
+                await store._redis.set(key, "successor", px=30_000)  # type: ignore[attr-defined]
+                return seen
+
+            pipe.get = get
+            return pipe
+
+        store._redis.pipeline = pipeline  # type: ignore[attr-defined]
+        assert await store.release_lease(ref, owner) is False
+        store._redis.pipeline = real_pipeline  # type: ignore[attr-defined]
+        assert await store._redis.get(key) == b"successor", "the new holder keeps it"  # type: ignore[attr-defined]
+    finally:
+        await store.aclose()
 
 
 async def test_taking_a_lease_is_atomic(store: SessionStore) -> None:
@@ -490,20 +526,28 @@ async def test_shutdown_while_waiting_for_the_lease_leaves_the_holder_undisturbe
     assert fleet.provider.submissions == 1
 
 
-async def test_a_lease_that_never_frees_sends_the_message_back_instead_of_dropping_it() -> None:
+async def test_a_lease_that_stays_taken_leaves_the_resume_to_its_holder() -> None:
     fleet = Fleet(worker_resume_lease_margin_s=0.1)
     fleet.track = job_message(timeout_ms=100)
     resume = await fleet.challenge()
     assert await fleet.store.acquire_lease(session_of(resume), 60) is not None  # far beyond any wait
 
     delivery = await fleet.start(1, resume, delivery_count=1)
+    # Another lookup on the same worker meanwhile.
+    other = await fleet.start(1, job_message(timeout_ms=2000))
     await fleet.finish()
 
-    assert not delivery.settled, "neither acknowledged nor rejected: RabbitMQ redelivers it"
-    assert fleet.workers[1].session_lost.is_set()
+    # Bug fixes 6b: the copy holding the lease (with its own delivery) runs the lookup, and
+    # the Engine's reaper closes the attempt if nothing reports; this copy is acknowledged.
+    # Ending the broker session for it cancelled the worker's other jobs; rejecting it would
+    # have closed the attempt under the running copy.
+    assert delivery.acked
+    assert not delivery.rejected
+    assert not fleet.workers[1].session_lost.is_set()
+    assert other.acked, "the other lookup went on"
     assert fleet.provider.submissions == 0
-    assert fleet.results == []
-    assert await fleet.store.load(session_of(resume)) is not None
+    assert not [r for r in fleet.results if r["job_id"] == resume["payload"]["job_id"]], "nothing reported"
+    assert await fleet.store.load(session_of(resume)) is not None, "the holder still needs the session"
 
 
 async def test_without_the_store_nobody_executes_and_the_engine_is_told() -> None:

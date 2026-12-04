@@ -120,9 +120,11 @@ What a worker does with a `job.resume`:
    - the other execution reports → this copy is acknowledged (step 1);
    - the other execution fails to report, or its worker dies → the lease is released or
      expires, this worker takes it and executes with the session, which is still there;
-   - nothing changes for twice the lease lifetime → the message is left unacknowledged and the
-     broker connection is renewed, so RabbitMQ redelivers it (the same path as a result that
-     cannot be published; bounded by the queue's delivery limit).
+   - nothing changes for twice the lease lifetime → this copy is acknowledged. A lease ends by
+     itself after one lifetime, so another copy took it since and is running the lookup, with
+     its own delivery; if nothing reports, the Engine's reaper closes the attempt and retries
+     (bug fixes 6b: the broker connection used to be renewed, which cancelled every other job
+     of the worker).
 4. **Redis unreachable:** nobody can tell who is continuing, so the worker does not execute.
    It reports `SESSION_LOST` (retryable) and the Engine starts the lookup again.
 

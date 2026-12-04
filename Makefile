@@ -13,8 +13,12 @@ COMPOSE := $(DOCKER) compose --env-file .env -f infrastructure/docker-compose.ym
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-env: ## Create .env from .env.example if it does not exist
-	@test -f .env || (cp .env.example .env && echo "created .env from .env.example")
+env: ## Create .env from .env.example if it does not exist, with a random Redis password
+	@# No known Redis password (bug fixes 6d): an empty one or the published example value is
+	@# replaced by a random one; worker-accounts.sh refuses both. The value is never printed.
+	@test -f .env || (umask 077 && cp .env.example .env && \
+	  sed -i "s/^REDIS_PASSWORD=\(dev_redis_password\)\{0,1\}$$/REDIS_PASSWORD=$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')/" .env && \
+	  echo "created .env from .env.example, with a random REDIS_PASSWORD")
 
 setup: env ## Install project-local Python environments (uv-managed Python 3.13; system Python untouched)
 	cd courier-contracts && uv sync

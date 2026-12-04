@@ -923,6 +923,26 @@ M("onboarding::add_courier", "Two additions of one courier at once, or a build n
 M("db::providers::list_visible; is_visible", "A switched-off courier, or one another organization was building, could be seen and given a login.", "Unknown (404) to whoever may not see it; live couriers are everybody's.")
 M("dto::ListParams::page_size; dto::page", "Events, jobs, couriers and challenges came whole.", "Pages of up to 200 with next_cursor.")
 M("db::api_keys::set_membership", "A user moved to another organization kept the old one's shipments.", "Their requests for shipments of other organizations are cancelled.")
+H2("Bug fixes 6a: the AI and its secrets")
+M("guard.encoding_problem; deploy_gate.check_commit", "A # coding: utf-7 line hid code from the guard that Python then ran.", "Only plain UTF-8 files; the deploy gate checks again.")
+M("repairs::claim (login_scope); credentials::login_for_repair", "A repair was given every organization's pages and numbers, and used one organization's login on them.", "The owner of the login is chosen at the claim; samples and trial numbers are shared ones and that owner's.")
+M("trial.Trial._echoes_login; trial._word", "A login echoed in a binary answer reached the sandbox; sandbox text went unchecked into the pull request.", "Such answers are withheld; names from the sandbox are kept to identifiers; the summary is hidden.")
+H2("Bug fixes 6b: the workers")
+M("http._SizeLimited; http._Capped", "A huge or gzip-bomb answer was read whole into memory before its size was checked.", "Only gzip and deflate, unpacked by the SDK; at most 2 MB, data after the end counted too.")
+M("tables._tables; tables._cell_text", "Pages of nested tables, or of rows without end tags, took minutes and held up the worker.", "One walk over the page; a cell's text leaves out its table's rows.")
+M("JobContext.without_login; hide_login; learn_login", "The login's e-mail on a courier's page went to the Engine and the AI.", "Replaced by [login] in answers, events, evidence, messages, prompts and logs; on resume checked against the login the session used, or the page withheld.")
+M("tables.in_time_order (four adapters); errors.describe", "Two events of one minute in the wrong order; a long place failed the lookup as INTERNAL.", "Page order kept; a validation error is a PARSE_ERROR with the page.")
+M("Worker._take_lease (_LeftToLeaseHolder)", "One stuck resume ended the broker session and every other lookup of the worker.", "That copy is acknowledged; the lease holder or the reaper finishes it.")
+H2("Bug fixes 6c: the Engine")
+M("engine-events-length-limit (RabbitMQ policy)", "One worker could fill the shared events queue and the broker's disk until RabbitMQ stopped everyone.", "At most 100,000 messages or 256 MiB; a worker's message beyond that is refused and its job retried later (a long flood can use up a job's tries).")
+M("credentials::resolve; credentials::mark_refused", "A new login saved while a lookup with the old one ran could be marked refused for the old one's failure.", "The attempt records the login handed out; exactly that one is marked.")
+M("events::on_started / on_result; interventions", "A message naming another job's execution changed that job's log.", "An execution is updated only by messages of its own job and attempt; others are rejected.")
+M("repairs::never_linked", "A pull request GitHub never linked held the courier's lookups for good.", "After three days with none by its commit nor open from its branches, the task fails like a closed pull request; review still waits as long as it takes.")
+M("ListParams::text_cursor; credentials::validate_label; text::shown", "A NUL cursor gave a 500; a label could rewrite the admin's terminal.", "422; labels without control characters; listings filter them.")
+H2("Bug fixes 6d: the configuration")
+M("worker-accounts.sh; docker-compose.yml; deploy_gate.host_tests", "Without REDIS_PASSWORD, Redis used the password published in .env.example.", "No default: nothing starts without one, and the published value is refused.")
+M("RedisSessionStore.release_lease; worker Redis accounts", "A worker could run Lua scripts, one of which could hold Redis for every worker.", "The lease is released by a WATCH/MULTI transaction; workers may run no script.")
+M("Config.enable_dummy_provider", "The test couriers were offered unless switched off.", "Off unless ENABLE_DUMMY_PROVIDER=true (the development .env sets it).")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [
@@ -971,7 +991,7 @@ B("The Docker images and the full container stack (make up, make smoke) had not 
   "make deploy and make worker-tokens have been run only with a stand-in for Docker (worker-tokens needs Docker Compose 2.24 or newer).",
   "Master-key and session-key rotation tooling and an external secrets manager are not built.")
 H2("Open decisions and leftovers")
-B("The dummy courier is created by migration 0008 in every database. Since Phase 6 the ENABLE_DUMMY_PROVIDER setting can switch it off.",
+B("The dummy courier is created by migration 0008 in every database. Since Phase 6 the ENABLE_DUMMY_PROVIDER setting switches it on or off (off unless set, since bug fixes 6d).",
   "Test leftovers in the development PostgreSQL: a few smoke-test users and shipments in database courier, the database courier_e2e (recreated by every end-to-end run) and one old _sqlx_test_... database. None affect the system.",
   "adapter_versions is not filled yet; there is no minimum interval between manual refreshes; status mappings are managed by command line only.",
   "The \"job in step with a crashing job\" limitation described in chapter 4.",

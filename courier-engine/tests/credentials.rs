@@ -100,7 +100,7 @@ async fn resolve_as(
 fn denied_reason(resolved: Resolved) -> &'static str {
     match resolved {
         Resolved::Denied(reason) => reason,
-        Resolved::Secret(_) => panic!("expected a denial"),
+        Resolved::Secret(..) => panic!("expected a denial"),
     }
 }
 
@@ -413,7 +413,7 @@ async fn the_worker_of_the_jobs_adapter_gets_the_secret_while_the_attempt_is_in_
                 .unwrap();
         }
         match resolve_as(&pool, &worker, credential, job, 1).await {
-            Resolved::Secret(fields) => assert_eq!(fields["api_key"], COURIER_KEY),
+            Resolved::Secret(fields, _) => assert_eq!(fields["api_key"], COURIER_KEY),
             Resolved::Denied(reason) => panic!("denied while {status}: {reason}"),
         }
     }
@@ -494,7 +494,18 @@ async fn a_replaced_credential_resolves_to_the_new_secret_and_a_revoked_one_to_n
         .await
         .unwrap();
     match resolve_as(&pool, &worker, old_reference, job, 1).await {
-        Resolved::Secret(fields) => assert_eq!(fields["api_key"], "the-new-key"),
+        Resolved::Secret(fields, credential_id) => {
+            assert_eq!(fields["api_key"], "the-new-key");
+            // Bug fixes 6b: the worker is told which login it got, not the one it named.
+            assert_ne!(credential_id, old_reference);
+            let current: Uuid = sqlx::query_scalar(
+                "SELECT id FROM provider_credentials WHERE revoked_at IS NULL AND label = 'rotated'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(credential_id, current);
+        }
         Resolved::Denied(reason) => panic!("denied: {reason}"),
     }
 

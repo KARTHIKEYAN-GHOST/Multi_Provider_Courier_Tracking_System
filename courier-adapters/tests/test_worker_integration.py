@@ -496,6 +496,10 @@ async def test_a_workers_session_store_account_reaches_only_its_own_keys() -> No
             client.flushall(),
             client.config_get("*"),
             client.eval("return redis.call('get', KEYS[1])", 1, "courier:session:demosite:x"),
+            # No script at all, not even one on its own keys: a busy script holds Redis for
+            # every worker (bug fixes 6d; run make worker-accounts after updating).
+            client.eval("return 1", 0),
+            client.eval("return redis.call('get', KEYS[1])", 1, own),
         ):
             with pytest.raises(NoPermissionError):
                 await refused

@@ -6,6 +6,7 @@ import contextlib
 import signal
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import structlog
@@ -83,7 +84,14 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
     return True
 
 
-def report_reviewed_pull_requests(engine: EngineClient, github: GitHub, base: str, branch_prefix: str) -> int:
+#: A published task GitHub links to no pull request for this long is reported as never linked
+#: (bug fixes 6c). A pull request waiting for review is linked, and waits as long as it takes.
+NEVER_LINKED_AFTER = timedelta(days=3)
+
+
+def report_reviewed_pull_requests(
+    engine: EngineClient, github: GitHub, base: str, branch_prefix: str, now: datetime | None = None
+) -> int:
     """Tells the Engine what a person did with the pull request of each task it lists as
     awaiting review: merged (bug fixes 2, item 4: held lookups start again once the fix is
     deployed, and a new courier whose adapter is not deployed in time is marked failed), or
@@ -95,21 +103,49 @@ def report_reviewed_pull_requests(engine: EngineClient, github: GitHub, base: st
     meanwhile; one closed without merging is found from the task's own branch, which GitHub
     does not list by commit. Only a pull request from this repository's own branch counts,
     and the Engine accepts a report only for the task's published commit. When GitHub itself
-    fails, the round ends at once rather than waiting out a timeout per task. Returns how many
-    were new to the Engine; telling it twice does nothing."""
+    fails, the round ends at once rather than waiting out a timeout per task. A task for which
+    GitHub finds no pull request at all ``NEVER_LINKED_AFTER`` after it was published (its
+    branch deleted, the pull request never opened), by its commit nor open from one of its
+    branches, is reported as never linked: it held its
+    courier's lookups for good (bug fixes 6c). Returns how many were new to the Engine;
+    telling it twice does nothing."""
+    now = now or datetime.now(UTC)
     told = 0
     for task in engine.awaiting_review():
+        unlinked_for = (now - task.published_at) if task.published_at is not None else None
         try:
             reviewed = github.pull_request_of(task.commit_sha, base)
             if reviewed is None:
                 closed = github.closed_from(f"{branch_prefix}{task.id}-", base, task.commit_sha)
                 reviewed = Reviewed(closed, "closed") if closed is not None else None
+            if reviewed is None and unlinked_for is not None and unlinked_for >= NEVER_LINKED_AFTER:
+                # Asked a second way before the task is ended: its commit may no longer be in
+                # the pull request (rebased, pushed over) or it may point at another branch.
+                still_open = github.open_from_branches(f"{branch_prefix}{task.id}-")
+                if still_open is not None:
+                    continue
+                # Merged after a person rebased it or pushed over the AI's commit, its branch
+                # maybe deleted: the work went in. Held, as before; an admin ends the task.
+                merged = github.closed_merged(f"{branch_prefix}{task.id}-", pages=4)
+                if merged:
+                    log.warning("pull_request_merged_without_its_commit", task=task.id,
+                                pull_request=merged[0].url)  # fmt: skip
+                    continue
         except GitHubError as error:
             if error.about_github:
                 raise
             log.warning("pull_request_not_checked", task=task.id, reason=str(error)[:300])
             continue
-        if reviewed is None or reviewed.state == "open":
+        if reviewed is None:
+            if (
+                unlinked_for is not None
+                and unlinked_for >= NEVER_LINKED_AFTER
+                and engine.never_linked(task.id, task.commit_sha, unlinked_for.days)
+            ):
+                log.warning("pull_request_never_linked", task=task.id)
+                told += 1
+            continue
+        if reviewed.state == "open":
             continue
         if reviewed.state == "merged":
             new = engine.merged(task.id, task.commit_sha)
@@ -206,7 +242,7 @@ def main() -> int:
                     )
                 except (GitHubError, EngineUnavailable) as error:
                     log.warning("pull_requests_not_checked", reason=str(error)[:300])
-                except (ValueError, KeyError, TypeError) as error:
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
                     # An answer of an unexpected shape: said by kind, and tried again next time.
                     log.warning(
                         "pull_requests_not_checked", reason=f"unexpected answer ({type(error).__name__})"

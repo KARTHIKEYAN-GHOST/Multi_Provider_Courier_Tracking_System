@@ -114,8 +114,12 @@ async fn resolve(
         .await
         .map_err(|e| ApiError::Internal(anyhow::Error::new(e)))?;
     match resolved {
-        Resolved::Secret(secret) => {
-            let mut response = (StatusCode::OK, Json(json!({ "secret": secret }))).into_response();
+        Resolved::Secret(secret, credential_id) => {
+            let mut response = (
+                StatusCode::OK,
+                Json(json!({ "secret": secret, "credential_id": credential_id })),
+            )
+                .into_response();
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -292,6 +296,9 @@ struct NotMerged {
     reason: String,
     /// The commit the closed pull request proposed (bug fixes 3b).
     commit_sha: String,
+    /// No pull request was ever found for it (bug fixes 6c), rather than one closed.
+    #[serde(default)]
+    unlinked: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -319,8 +326,9 @@ async fn repairs_awaiting_review(State(state): State<AppState>) -> Result<Respon
     let items: Vec<_> = repairs::awaiting_review(&state.pool)
         .await?
         .into_iter()
-        .map(|(id, adapter_key, commit_sha)| {
-            json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha })
+        .map(|(id, adapter_key, commit_sha, published_at)| {
+            json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha,
+                    "published_at": published_at })
         })
         .collect();
     Ok(Json(json!({ "items": items })).into_response())
@@ -334,7 +342,11 @@ async fn repair_not_merged(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
     ApiJson(body): ApiJson<NotMerged>,
 ) -> Result<Response, ApiError> {
-    let outcome = repairs::not_merged(&state.pool, id, &body.commit_sha, &body.reason).await?;
+    let outcome = if body.unlinked {
+        repairs::never_linked(&state.pool, id, &body.commit_sha, &body.reason).await?
+    } else {
+        repairs::not_merged(&state.pool, id, &body.commit_sha, &body.reason).await?
+    };
     reported(outcome, "published repair task")
 }
 

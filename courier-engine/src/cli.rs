@@ -6,6 +6,8 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use crate::text::shown;
+
 use crate::{
     api,
     config::Config,
@@ -504,7 +506,9 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             .fetch_all(pool)
             .await?;
             for (email, role, organization, status) in rows {
-                let organization = organization.unwrap_or_else(|| "-".into());
+                // Shown as data (bug fixes 6c): an escape sequence must not reach the terminal.
+                let organization = shown(&organization.unwrap_or_else(|| "-".into()));
+                let email = shown(&email);
                 println!("{email:40} {role:9} {organization:30} {status}");
             }
         }
@@ -579,7 +583,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     "{}  {:<12} {:<24} key v{}  created {}  {}",
                     c.id,
                     c.provider_code,
-                    c.label,
+                    shown(&c.label),
                     c.key_version,
                     c.created_at.format("%Y-%m-%d"),
                     state
@@ -686,13 +690,16 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 let method = r.method.as_deref().unwrap_or("?");
                 println!(
                     "{:16} {:9} {:7} {}{flags}",
-                    r.code, r.status, method, r.name
+                    r.code,
+                    r.status,
+                    method,
+                    shown(&r.name)
                 );
                 if let Some(failure) = r.failure {
                     println!(
                         "{:16} failed: {}",
                         "",
-                        failure.chars().take(300).collect::<String>()
+                        shown(&failure).chars().take(300).collect::<String>()
                     );
                 }
             }
@@ -713,10 +720,13 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     task.adapter_key,
                     task.status,
                     task.attempts,
-                    task.commit_sha
-                        .or(task.failure_reason)
-                        .or(task.summary)
-                        .unwrap_or_default()
+                    shown(
+                        &task
+                            .commit_sha
+                            .or(task.failure_reason)
+                            .or(task.summary)
+                            .unwrap_or_default()
+                    )
                 );
             }
         }
@@ -745,7 +755,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 println!(
                     "{:<12} {:<32} -> {:<17} {:<8} {}",
                     m.provider_code,
-                    m.raw_status,
+                    shown(&m.raw_status),
                     format!("{:?}", m.normalized_status),
                     m.source,
                     m.updated_at.format("%Y-%m-%d")
@@ -759,11 +769,8 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             }
             for u in unmapped {
                 // Provider text is shown as data: control characters removed, length bounded.
-                let sample: String = u
-                    .sample_description
-                    .unwrap_or_default()
+                let sample: String = shown(&u.sample_description.unwrap_or_default())
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(80)
                     .collect();
                 println!(

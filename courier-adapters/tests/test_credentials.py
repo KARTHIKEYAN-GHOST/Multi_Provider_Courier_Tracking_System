@@ -31,6 +31,15 @@ def engine(handler: Any) -> HttpCredentialResolver:
     )
 
 
+async def test_the_resolver_returns_which_login_the_engine_handed_out() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"secret": {"api_key": API_KEY}, "credential_id": "cred-2"})
+
+    secret = await engine(handler).resolve("ref-1", "job-1", 2)
+    assert secret.credential_id == "cred-2"
+    assert "cred-2" not in repr(secret)
+
+
 async def test_the_resolver_sends_the_reference_job_and_token_and_returns_the_secret() -> None:
     seen: list[httpx.Request] = []
 
@@ -40,6 +49,7 @@ async def test_the_resolver_sends_the_reference_job_and_token_and_returns_the_se
 
     secret = await engine(handler).resolve("ref-1", "job-1", 2)
     assert secret["api_key"] == API_KEY
+    assert secret.credential_id is None, "an Engine from before bug fixes 6b names no login"
     (request,) = seen
     assert str(request.url) == "http://engine.internal:8081/internal/v1/credentials/resolve"
     assert request.headers["authorization"] == f"Bearer {TOKEN}"

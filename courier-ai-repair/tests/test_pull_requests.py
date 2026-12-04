@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -116,6 +117,9 @@ class Engine:
     def merged(self, task_id: str, commit_sha: str) -> bool:
         return self._tell((task_id, "merged", commit_sha))
 
+    def never_linked(self, task_id: str, commit_sha: str, days: int) -> bool:
+        return self._tell((task_id, f"never linked ({days} days)", commit_sha))
+
     def _tell(self, told: tuple[str, str, str]) -> bool:
         first = told not in self.told
         self.told.append(told)
@@ -127,6 +131,7 @@ def github_answering(
     asked: list[str] | None = None,
     *,
     branches: dict[str, list[dict[str, object]]] | None = None,
+    deleted: list[dict[str, object]] | None = None,
     pr_commits: dict[int, list[str]] | None = None,
     down: bool = False,
 ) -> GitHub:
@@ -150,9 +155,15 @@ def github_answering(
         if path.endswith("/commits") and "/pulls/" in path:
             number = int(path.split("/pulls/")[1].split("/")[0])
             return httpx.Response(200, json=[{"sha": c} for c in (pr_commits or {}).get(number, [])])
+        if path.endswith("/pulls") and "head" not in request.url.params:  # the repository's list
+            state = request.url.params.get("state", "open")
+            every = [p for listed in (branches or {}).values() for p in listed] + (deleted or [])
+            return httpx.Response(200, json=[p for p in every if state == "all" or p["state"] == state])
         if path.endswith("/pulls"):
             branch = request.url.params["head"].split(":", 1)[1]
-            return httpx.Response(200, json=(branches or {}).get(branch, []))
+            state = request.url.params.get("state", "open")
+            listed = [p for p in (branches or {}).get(branch, []) if state == "all" or p["state"] == state]
+            return httpx.Response(200, json=listed)
         return httpx.Response(404, json={"message": "Not Found"})
 
     return GitHub("owner/courier", transport=httpx.MockTransport(answer))
@@ -288,6 +299,82 @@ def test_the_engine_client_lists_the_tasks_awaiting_review() -> None:
 
     engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
     assert engine.awaiting_review() == [AwaitingReview(TASK, "demosite", SHA)]
+
+
+def test_a_task_github_links_to_no_pull_request_for_days_is_reported_never_linked() -> None:
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    old, young, unknown, open_one = TASK, TASK[:-4] + "0001", TASK[:-4] + "0002", TASK[:-4] + "0003"
+    engine = Engine(
+        AwaitingReview(old, "demosite", SHA, now - timedelta(days=3)),
+        AwaitingReview(young, "demopost", OTHER_SHA, now - timedelta(days=2, hours=23)),
+        AwaitingReview(unknown, "democargo", "c" * 40, None),  # an Engine that does not say
+        AwaitingReview(open_one, "demoparcel", "d" * 40, now - timedelta(days=30)),
+    )
+    # A pull request waiting for review, however long, is linked: it holds as long as it takes.
+    github = github_answering({"d" * 40: [pull("ai-repair/w-1", 9, state="open")]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 1  # type: ignore[arg-type]
+    assert engine.told == [(old, "never linked (3 days)", SHA)]
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 0, "told twice"  # type: ignore[arg-type]
+
+
+def test_an_open_pull_request_github_no_longer_links_to_the_commit_still_holds() -> None:
+    """Rebased, pushed over or pointed at another branch: still in review, never ended."""
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    rebased, retargeted, gone = TASK, TASK[:-4] + "0001", TASK[:-4] + "0002"
+    engine = Engine(
+        AwaitingReview(rebased, "demosite", SHA, now - timedelta(days=9)),
+        AwaitingReview(retargeted, "demopost", OTHER_SHA, now - timedelta(days=9)),
+        AwaitingReview(gone, "democargo", "c" * 40, now - timedelta(days=9)),
+    )
+    elsewhere = pull(f"ai-repair/{retargeted}-1", 8, state="open")
+    elsewhere["base"] = {"ref": "release"}
+    branches = {
+        f"ai-repair/{rebased}-1": [pull(f"ai-repair/{rebased}-1", 7, state="open")],
+        f"ai-repair/{retargeted}-1": [elsewhere],
+        # A branch whose pull request was never opened, and someone else's copy's open one.
+        f"ai-repair/{gone}-1": [pull(f"ai-repair/{gone}-1", 6, state="open", repo="someone/courier")],
+    }
+    github = github_answering({}, branches=branches)
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 1  # type: ignore[arg-type]
+    assert engine.told == [(gone, "never linked (9 days)", "c" * 40)]
+
+
+def test_the_engine_client_reports_a_task_never_linked() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(204)
+
+    engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
+    assert engine.never_linked(TASK, SHA, 4)
+    assert sent[0].url.path == f"/internal/v1/repairs/{TASK}/not-merged"
+    assert json.loads(sent[0].content) == {
+        "reason": "no pull request on GitHub proposes this commit 4 days after its publication",
+        "commit_sha": SHA,
+        "unlinked": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("published", "read"),
+    [
+        ("2026-12-01T10:00:00.123456Z", datetime(2026, 12, 1, 10, 0, 0, 123456, tzinfo=UTC)),
+        ("2026-12-01T10:00:00", None),  # no zone: not trusted
+        (None, None),
+        (17, None),
+        ("yesterday", None),
+    ],
+)
+def test_the_publication_time_is_read_when_the_engine_gives_one(
+    published: object, read: datetime | None
+) -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        item = {"id": TASK, "adapter_key": "demosite", "commit_sha": SHA, "published_at": published}
+        return httpx.Response(200, json={"items": [item]})
+
+    engine = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(answer))
+    assert engine.awaiting_review() == [AwaitingReview(TASK, "demosite", SHA, read)]
 
 
 # ----------------------------------------------------------------------- the update's gate
@@ -447,3 +534,20 @@ def test_the_settings_come_from_the_environment_or_dotenv(
     )
     monkeypatch.setenv("AUTO_UPDATE_REQUIRE_PULL_REQUEST", "false")
     assert deploy_gate._github_for(source) is None
+
+
+def test_a_pull_request_merged_after_a_person_rebased_it_is_never_reported_unlinked() -> None:
+    """Its branch deleted after the merge: the work went in; the task is held, as before."""
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA, now - timedelta(days=9)))
+    rebased = pull(f"ai-repair/{TASK}-1", 7, merged=True)
+    rebased["head"] = {**rebased["head"], "sha": OTHER_SHA}  # type: ignore[dict-item]
+    github = github_answering({}, deleted=[rebased])
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 0  # type: ignore[arg-type]
+    assert engine.told == []
+    # Merged from someone else's copy, or another task's branch: not this task's.
+    for other in (pull(f"ai-repair/{TASK}-1", 8, merged=True, repo="someone/courier"),
+                  pull(f"ai-repair/{TASK[:-4]}0009-1", 9, merged=True)):  # fmt: skip
+        github = github_answering({}, deleted=[other])
+        assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 1  # type: ignore[arg-type]
+        engine.told.clear()

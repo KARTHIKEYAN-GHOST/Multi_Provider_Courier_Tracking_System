@@ -88,7 +88,7 @@ export ENGINE_TOPOLOGY_PREFIX=$NAME. CREDENTIAL_MASTER_KEY=$MASTER ENGINE_REPAIR
 export ENABLE_DUMMY_PROVIDER=true LOG_FORMAT=json
 ENGINE=$REPO/courier-engine/target/debug/courier-engine
 PY=$REPO/courier-adapters/.venv/bin/python
-REDIS_URL="redis://:${REDIS_PASSWORD:-dev_redis_password}@127.0.0.1:${REDIS_HOST_PORT:-56379}/0"
+REDIS_URL="redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@127.0.0.1:${REDIS_HOST_PORT:-56379}/0"
 
 admin() { (cd "$REPO/courier-engine" && "$ENGINE" admin "$@"); }
 # Starts a process in the background, in its own session, with only the environment given

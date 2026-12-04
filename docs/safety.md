@@ -70,7 +70,8 @@ as long as the checks passed.
        **protected**: the AI may never change it (`guard.PROTECTED`). The repair service
        refuses such a task up front, and the gate refuses such a commit.
      - The Redis address comes from `REDIS_PASSWORD` and `REDIS_HOST_PORT` in `.env` (the
-       Compose defaults otherwise). If RabbitMQ or Redis does not answer, tests skip, and that
+       port's Compose default otherwise; the password has none since bug fixes 6d, and
+       without one the check fails). If RabbitMQ or Redis does not answer, tests skip, and that
        fails the check.
    - **The adapters' checks inside the bubblewrap sandbox** (`deploy_gate.py`, `check`):
      `ruff format --check`, `ruff check`, `mypy` and `pytest`, which runs every other adapter
@@ -608,7 +609,8 @@ What changed:
 
 - `infrastructure/worker-accounts.sh` now also gives every worker a Redis account
   `adapter-<key>`, limited to `courier:session:<key>:*` and `courier:resume:<key>:*` and to
-  the commands the SDK uses (`get set del exists eval evalsha ping client|setinfo`), and a
+  the commands the SDK uses (`get set del exists eval evalsha ping client|setinfo`; since bug
+  fixes 6d `watch unwatch multi exec` in place of `eval evalsha`), and a
   session key of its own. Both go into `infrastructure/worker-accounts/<key>.env` next to its
   broker URL; Redis gets only SHA-256 hashes, in `redis-users.acl`;
 - `make up-deps` writes the files before Redis starts (`worker-accounts.sh --files`); the
@@ -1644,3 +1646,357 @@ built is refused by the API, and still not used by the build when stored), `onbo
 unit tests (hosts naming an address, and ordinary hosts that must pass). Twenty-three
 mutations caught; one (a redundant error branch) showed code that changed nothing and was
 removed.
+
+## Bug fixes 6a: the AI and its secrets
+
+Found by the audit after 4c4 (four auditors, one per part of the system). The round was
+called 5a-5d while it was planned; it is labelled 6a-6d because "5a" already names the
+security fixes 5a1 and 5a2. Each test below fails on the code before the fix.
+
+1. **Code hidden by an encoding line (high).** The guard parses the AI's file as text; Python,
+   importing it, follows a `# coding:` line on its first two lines. With `# -*- coding: utf-7
+   -*-`, `# +AAo-import socket` is a comment to the guard and an import to Python: every rule
+   of the guard could be passed by (reproduced). Now only plain UTF-8 is accepted: a file that
+   declares another encoding (latin-1, utf-7, an unknown one), starts with a byte order mark,
+   or is not UTF-8 is rejected by the guard (`guard.encoding_problem`) and refused again by the
+   deploy gate for every Python file of an AI commit. What decides is that Python's own reading
+   of the bytes gives the same syntax tree as the UTF-8 text the guard checked: the review
+   found that a lone CR before the line (`\r# coding: utf-7`) passed a check of the declared
+   encoding alone, since Python ends a line at a lone CR and `tokenize` does not.
+2. **Another organization's shipments in a repair (medium).** The failure samples and trial
+   numbers of a task came from every organization, and were used with one login: organization
+   B's private page went to the AI (and into the repository as a fixture), and B's numbers
+   were looked up with organization A's account. The claim now records whose login the task
+   gets (`repair_tasks.login_scope`, migration 0036), preferring one whose own lookups failed;
+   samples and trial numbers are only shared shipments and that owner's; the login handed out
+   later must be that owner's (a task claimed before this change chooses as before). A repair
+   whose failures were all another organization's, now without a login, gets none of them
+   and fails with "came without an answer to repair from" instead of using them.
+3. **A login echoed in an answer that is not text (medium).** The trial run hid login values
+   only in text answers. A courier echoing the password in, say, `application/octet-stream`
+   handed it to the adapter in the sandbox, which could give it back in a form no hiding
+   finds (hex), through the trial report to the model, and from there into the commit and the
+   pull request. Such an answer is not passed on now (an empty body) when it holds a login
+   value of four characters or more, or a piece of one, read as Latin-1, UTF-8 or UTF-16
+   (a shorter value is in most images by chance, and would have withheld CAPTCHA images).
+   The model's summary is hidden too before it goes into the commit message and the pull
+   request.
+4. **Found while fixing 3: what comes back from the sandbox.** Each trial number's line in the
+   commit message and the pull request carried an exception's class name and a challenge's
+   kind as the sandbox sent them (any text, any length, outside the quoted block); a count
+   of events that was not a number, or an outcome that was not an object, ended the trial
+   run with an error. Names are now kept to identifiers of up to 60 characters ("?"
+   otherwise), counts to whole numbers, and a malformed outcome counts as a crash.
+
+Left as they are: a courier that sends the login back transformed (hashed, inside a
+compressed file, as UTF-16 at an odd offset) is not recognised, nor a value under four
+characters in an answer that is not text; the adapter in the sandbox could then read it.
+That needs the courier itself to do it. A repair an admin asks for when only one
+organization's lookups failed, more than a day before, gets no samples (that organization's
+login may only be used for failures of the day before the task) and fails with "came without
+an answer to repair from".
+
+Tested: `tests/bug_fixes_6a.rs` (two organizations and a shared user failing; a platform login
+with only one organization failing; no login left; a new courier's build; the login changed
+after the claim; a task from before the migration; wrong owners refused by the database),
+`courier-ai-repair/tests/test_guard.py` (eleven first lines that change the encoding, three of
+them after a lone CR; a byte order mark; four that must pass; text outside ASCII; 240
+combinations of first lines, each either refused or read by Python as the guard read it),
+`test_deploy_gate.py` (six AI commits refused, one in plain UTF-8 that passes),
+`test_trial.py` (the login echoed as bytes, in UTF-16, in part and as a four-character value;
+four kinds of answer without it, and an image holding short values by chance, passed on
+unchanged; nine malformed outcomes), `test_service.py` (a login in the model's summary).
+Twenty-four mutations, all caught; two first versions of checks that changed nothing were
+removed.
+
+## Bug fixes 6b: the workers
+
+Found by the same audit as 6a. Each test below fails on the code before the fix.
+
+1. **Answers of any size (high).** The 2 MB limit on a courier's answer was checked once the
+   whole answer was in memory, and httpx unpacked compressed answers without a limit: a page
+   of gigabytes, or 200 KB of gzip that unpacks to 200 MB, ran a worker out of memory (with
+   every lookup it was running). The SDK's client now asks only for gzip and deflate, unpacks
+   them itself as the answer arrives and stops one byte past 2 MB, counting also what comes
+   after the end of the compressed data (dropped, as httpx does; the review found that zlib
+   kept all of it, uncounted) and refusing more than 4 MB arriving (compressed blocks that
+   unpack to nothing). An answer in br, zstd or two encodings at once is refused once a body
+   arrives, since httpx would unpack some of them uncounted; names httpx does not know
+   ("utf-8", "none", seen on real servers) leave the answer as it is, as before
+   (`http._SizeLimited`, `_Capped`). Proxies get the same limit. A compressed answer that is
+   broken, or is not the encoding it names, is the courier's error (HTTP_5XX, retried).
+2. **Pages built to be slow (medium).** Finding the history table asked every table for its
+   rows and every row for its table, which grew with the square of the page: 20,000 tables
+   inside each other took minutes and held up every other lookup of the worker. One walk
+   over the page now gives each table its own rows (`tables._tables`); tables more than 12
+   inside each other, and tables after the 1000th, are not looked at. The review found a
+   second square: a row's end tag may be left out, and the parser then puts the next row
+   inside the last cell, so each cell's text held all the rows after it (860 KB took 46 s).
+   A cell's text now leaves out the rows of its own table (`tables._cell_text`). Hostile
+   2 MB pages now take one to three seconds (most of it reading the HTML); the 23 HTML pages
+   of the repository give the same events as before.
+3. **The login's e-mail on the courier's page (medium).** Pages of couriers that need a
+   sign-in show who is signed in ("Signed in as ..."). The page went whole to the Engine as
+   the raw answer, or as evidence of a failure, and from there to the AI repair service as a
+   failure sample. The worker now replaces every value of the job's login with `[login]` in
+   the raw answer, the events' text, the evidence of a failure or a "not found", an adapter's
+   error message, a challenge's prompt (the user sees it and may not own the login) and the
+   traceback the worker logs (`courier_adapter_sdk/hiding.py`), whatever type the adapter
+   gave the answer's body (text, bytes, a document, a model: taken as it will be sent).
+   Values of six characters or more (spaces around a stored value left out), as whole words,
+   in any case, each character written in any of the usual ways (as itself, as a numeric
+   entity with or without leading zeros or ";", as a named one, in a URL, a form or JSON
+   text), behind Cloudflare's e-mail protection (also cut short), and the part of an e-mail
+   address before the "@" ("Signed in as john.doe"). A phone number (eight digits or more)
+   is also hidden written in groups ("98765 43210", "98765-43210") and after its country's
+   code or a trunk "0" ("+91[login]"); so is a Cloudflare value cut inside a byte. Each character's
+   spellings are tried once, in an atomic group: a page that almost writes a value with many
+   "&" in it made the search take twice as long for each one, and could stall the worker. Where text may
+   have been cut short inside a value (evidence the SDK cut, a prompt, a message or an
+   event's text at its contract limit, an adapter's page) the beginning of a value at its end
+   is replaced too, unless that piece is made only of letters or only of digits (an ordinary
+   word: "Delivery" of "delivery.ops@..."); elsewhere a last word that only begins like the
+   login is kept. A password-type value made only of letters or only of digits is not
+   searched for, nor the part of an address before the "@" made only of letters
+   ("shipping"): replacing an ordinary word or number (a postal code) everywhere would garble
+   the result and, by its gaps, tell readers the password. An answer an adapter gives as
+   documents rather than typed objects is read as one first; one that is none fails the
+   contract as before, and nothing of it is sent. (Found on the way, older than this change:
+   an answer whose events were no list, `None` for one, made the worker fail while reporting
+   it; the lookup went to the dead letters and was tried again, the same way each time. It
+   is now reported as an answer that breaks the contract.) The log of a failed cleanup the adapter
+   registered is cleared of the login too. A resumed lookup with a login has ten seconds
+   more on its lease, the time the worker may take to fetch the login.
+   A resumed lookup goes on with the session saved when it signed in and need not ask for
+   the login again. The saved session records which login the adapter was given (a
+   reference, not the secret; taken out before the adapter sees the session, outside its
+   size limit, and kept when the resumed lookup asks again); on resume the worker fetches
+   the login itself if the adapter did not, within ten seconds (`learn_login`). The Engine
+   now says which login it handed out (`credential_id`): if that, or the reference the resume
+   names, is not the one the session signed in with (the login was replaced, removed or
+   refused meanwhile), or the login cannot be fetched, the page, the message or the prompt
+   is withheld, and evidence is not sent at all (the events are kept: they are the result).
+   Nothing is fetched for a new lookup whose adapter did not get the login, nor for a resume
+   that stopped before the adapter ran, whose messages are the SDK's own and are sent as
+   they are. Two keys of a JSON answer made the same by the replacement keep both values
+   ("[login] (2)"). The worker does this, so it covers the adapters the AI writes too.
+4. **Events of the same minute in the wrong order (medium).** Demo Secure, Demo Vault, Demo
+   Trans and Demo Freight list the newest first and sorted by time, which kept two events of
+   the same minute the wrong way round: "out for delivery" after "delivered" made the latest
+   status wrong. They now use `tables.in_time_order`, telling it their pages are newest
+   first (versions 0.1.1); told nothing, it still keeps the page order when the first and
+   last events share a moment, as Demo Locker's does.
+5. **A place longer than 200 characters (low).** The contract allows 200 characters a field;
+   the demo site's adapter passed a longer city or country on, and the whole lookup failed
+   as an INTERNAL error, retried until the tries ran out and carrying no page. The adapter
+   cuts them (0.2.2), and any pydantic validation error an adapter raises is now a
+   PARSE_ERROR (not retried; the page goes with it for a repair), named by its fields only,
+   since the values are the courier's content.
+6. **One stuck resume ended the worker's broker session (medium).** When a resume's lease
+   stayed taken for twice its lifetime, the worker ended its broker session, which cancelled
+   every other lookup it was running and counted a failed delivery for each. That copy is
+   now acknowledged and left to the copy holding the lease. A lease ends by itself after one
+   lifetime, so whoever holds it took it since and has its own delivery; if nothing reports,
+   the Engine's reaper closes the attempt and retries. Rejecting the copy instead (the first
+   version of this fix) would have closed the attempt as dead-lettered under the running
+   copy, whose result would then have been thrown away as stale.
+
+Left as they are: a login value under six characters, or one a page writes in yet another
+way (in base64, split by markup), stays in the page, and so does the tail of a value cut
+after fewer than six characters, or made only of letters or only of digits, or cut by an
+adapter at a length other than its limit, or in the middle of the text; and so does an
+address's mailbox made only of letters, and a password made only of digits if the courier
+shows it back; a value split by a soft hyphen, a zero-width character or `<wbr>`, or encoded
+twice (`%2540`); a Cloudflare value over 1,024 hex digits. The other way, a longer number
+that ends in a phone login ("AWB 129876543210") has that end replaced, and so has the last
+word of a whole page an adapter sends that only begins like the login; so does the user's one-time code if the page shows it back
+(it is used up by then), and a password made only of letters if the courier shows it back.
+A login name that is also an ordinary word on the page is replaced there too, also in the
+events' text. What an adapter writes to its own log (`ctx.log`) is not checked. A pydantic
+validation error from the adapter's own code, not from the page, is a PARSE_ERROR too: it
+fails the same way on every try, and a repair is what fixes it. A truncated compressed
+answer is read as far as it goes, as httpx does. A page that leaves out the end tags of its
+cells (not only of its rows) is read as before: as one cell. A session saved by a worker
+from before this change records no login, and its resume is not checked against one; an
+Engine from before this change does not say which login it handed out, and the worker then
+takes it to be the one the job named. When the login is not known, the events are kept as
+they are: a "Booked by ..." in them is stored and shown to whoever may see the shipment.
+A lookup whose login changed while it waited stays withheld on every later resume, even if
+the adapter signed in again with the new one (safe, and rare).
+
+Tested: `courier-adapters/tests/test_bug_fixes_6b.py` (an answer at the limit and one byte
+over; gzip, x-gzip, deflate and raw deflate whole and in pieces; a gzip bomb, whole and in
+100-byte pieces, refused with memory well under 40 MB; data after the end of a compressed
+answer, little and too much, in one piece and many; 4.5 MB of empty blocks; four encodings
+refused, and br and zstd not asked for even when httpx would; a proxy from the environment;
+an adapter's own encoding header in lower case; broken answers in the first piece and later
+ones, and answers that are not the encoding named; hostile table pages under five seconds,
+also rows without end tags; tables 12 and 13 deep, the 1000th and 1001st table, a row outside
+any table, a table, a comment and a script inside a cell; the four adapters with two events
+of one minute; the login in a found page, an unreadable one, a "not found" and an answer
+that breaks the contract, in eight written forms, in JSON keys and lists, a value that begins
+another, whole values only, short values left alone; events, cut to the contract; prompts
+and error messages, also where `[login]` makes them longer than the contract allows; a
+resumed lookup, with the login fetched, fetched by the adapter, after the adapter's own
+fetch failed, hanging, with the Engine unreachable, and changed, removed or added while it
+waited; no fetch for a new lookup that did not use the login; encoding names httpx does not
+know; a body-less answer in br; keys made the same; the logged traceback; a second code
+asked for after the login was replaced; the Engine handing out another login than the one
+named; a password that is an ordinary word; a login cut short at the end, at the limit and
+one character under it, through the worker; a last word that only begins like the login;
+every spelling of each character, letters outside ASCII and JSON's "\/"; an address's
+mailbox; bodies of bytes, tuples, sets, models and number keys; numeric entities and
+Cloudflare's protection, also in JSON text and cut short; pages that almost write a login
+full of "&", "<" or '"', searched within seconds; phone numbers after a country code; a
+password of digits; cut pieces that are ordinary words; entities without ";"; a value
+ending in "&"; spaces around a stored value; answers given as documents, and ones that are
+no answer, or none at all; a prompt that is no text; phone numbers in groups; a Cloudflare
+value cut inside a byte; "pin" only as a word of a field's name; the lease of a lookup with a login; a failed cleanup's
+log; no sample from a withheld page; the SDK's own messages; the
+session size with the login reference; a newest-first page of one minute; a 300-character
+city), `tests/test_credentials.py` (the id of the login handed out),
+`courier-engine/tests/credentials.rs` (a replaced login: the new one's id),
+`tests/test_resume_lease.py` (the stuck copy is acknowledged and another lookup of the same
+worker finishes). A hundred and fifty mutations, all caught (three more, which changed
+nothing, led to simpler code); two parts of the size limit that could never carry data were
+removed.
+
+## Bug fixes 6c: the Engine
+
+1. **One worker could fill the shared events queue (medium).** `engine.events` and its parked
+   copy had no length limit: a compromised worker could delay every courier's results and
+   fill the broker's disk until RabbitMQ blocked every publisher, the Engine included. A
+   broker policy (`engine-events-length-limit`, in `infrastructure/rabbitmq/
+   definitions.template.json`) now limits both to 100,000 messages or 256 MiB, refusing what
+   comes beyond (`reject-publish`; a quorum queue takes about one more first). A worker whose
+   result is refused hands its job back, and the Engine's dead-letter handling tries it again
+   later. A policy, not a queue argument: changing the arguments of a queue that exists makes
+   RabbitMQ refuse the Engine's declaration; its priority (10) keeps an operator's catch-all
+   policy from replacing it. The broker reads it when it starts, so it applies after the next
+   restart of RabbitMQ. What a flood still does: while the queue is full every worker's results
+   are refused, and each refusal uses up an attempt of that job, so a flood kept up through a
+   job's retries ends it FAILED (its lookup is asked for again by hand); each try also visits
+   the courier again. And once the parked copy is full, a message the Engine parks is dropped
+   (RabbitMQ dead-letters at most once), although its log says it was parked. The pattern
+   names the queues without a prefix; a deployment that uses `topology.physical`'s prefix
+   (the test stack) is not limited.
+2. **A new login marked refused for the old one's failure (low).** A refusal (AUTH_INVALID)
+   marked the login in use that was stored before the attempt was dispatched. A login is
+   stored with `now()`, the start of its transaction: a new one whose transaction began
+   before the dispatch and ended after it passed that test and was marked refused, and
+   lookups stopped until a third login was stored. The attempt now records the first login
+   the Engine handed out for it (`job_attempts.credential_id`, migration 0037; the one its
+   adapter signed in with), and exactly that one is marked, if it is still in use. A refusal
+   from a lookup that was handed no login marks nothing; so does one from an attempt
+   dispatched before this change.
+3. **A worker could change another job's execution log (low).** The execution log was
+   updated by execution id alone: a message naming another job's execution (its id is
+   random, but a worker that learned it) changed that job's start, outcome or error, or
+   marked it waiting for a person. `job.started`, `job.result` and
+   `job.intervention_required` now update an execution only for its own job and attempt;
+   any other is rejected, and nothing of it is applied.
+4. **A pull request never linked held its courier for good (low).** A repair waiting for
+   review holds its courier's lookups until the pull request is merged or closed, as long as
+   that takes (owner's choice, bug fixes 2). One GitHub never links to a pull request (its
+   branch deleted, the pull request never opened) could be neither, and held them for good.
+   The Engine's review list now gives each task's publication time; the repair service
+   reports a task for which GitHub finds no pull request at all three days after it was
+   published (`repairs::never_linked`, audited `pull_request_not_found`), and it ends like a
+   closed one. Before that the service asks a second way: an open pull request from one of the
+   task's own branches, into any base and holding any commits (a person may have rebased it,
+   pushed over it or pointed it at another branch), keeps holding. So does one from those
+   branches that was merged without the AI's commit (a person rebased it first; its branch
+   maybe deleted, found in GitHub's latest 200 closed pull requests): the work went in, the
+   task is held as before and the service logs `pull_request_merged_without_its_commit` for
+   an admin. A branch whose pull request was never opened does not hold. `admin fail-repair`
+   stays the way to end one sooner.
+5. **`GET /v1/providers?cursor=%00` gave a 500 (low).** Postgres cannot hold a NUL byte in
+   text. Such a cursor is now a 422 (`ListParams::text_cursor`). Every other text the API
+   takes was tried with a NUL byte too: each was already refused with a 4xx.
+6. **Text printed raw on the admin's terminal (low).** A login's label, a courier's name or
+   build failure, a repair's summary, a user's e-mail, an organization's name and a
+   courier's status went to the admin listing commands as written: an escape sequence in
+   them could move the cursor, rewrite lines or retitle the terminal. Listings now leave out
+   control characters and text-direction marks (`text::shown`), and a new login's label may
+   not hold them (`credentials::validate_label`, 422 `label`).
+
+Left as they are: labels stored before this change keep what they hold (the listings filter
+it). A worker whose result is refused by a full queue cannot tell that from a broker fault.
+The Engine's review list gives the newest 200 tasks: beyond that many waiting at once, the
+oldest are not asked about. A login handed out just as its attempt closes may be recorded on
+the closed attempt (nothing reads it then). `job_attempts.credential_id` has no index:
+deleting a login row reads the attempts (logins are revoked, never deleted, today). A label's
+100 characters are now counted the same way by the API and the command line (the API counted
+bytes), and the command line refuses a longer one too. A pull request whose branch a person
+renamed to another name, and whose commit they replaced, is taken for never linked.
+
+Tested: `courier-engine/tests/bug_fixes_6c.rs` (a NUL byte in every text the API takes; a
+message of another job naming an execution, as started, result and challenge; a second
+result of the execution's own; a login saved in a transaction begun before the dispatch; the
+first login handed out is the one marked, and a later lookup's is; a refusal without a login
+handed out; a pull request never linked, also through the internal API, with another commit
+refused; labels with escapes, C1 controls, direction marks and line breaks, and one in
+Unicode, directly and through the API), `src/text.rs` (what a listing shows), `courier-ai-repair/tests/test_pull_requests.py`
+(three days and just under, an Engine that gives no time, an open pull request however old,
+one GitHub no longer links to the commit or that points at another branch, a branch with no
+pull request, someone else's copy, one merged after a rebase with its branch deleted; the
+time read only with its zone), the refusal tests of `tests/repairs.rs` (the worker is now
+handed the login first, as it is), and the limit on a live quorum queue (four messages taken
+at a limit of three, the rest refused).
+
+## Bug fixes 6d: the configuration
+
+1. **Redis fell back to a published password (medium).** Without `REDIS_PASSWORD` in `.env`,
+   the Compose file, `worker-accounts.sh`, the deploy gate, the test stack and the end-to-end
+   harness used `dev_redis_password`, the value in the repository's `.env.example`. Anyone who
+   reached Redis's port with it had the default account, and with it every worker's encrypted
+   sessions and resume leases. None of them has a default any more: Compose refuses to start
+   (`REDIS_PASSWORD` is required for every service, as the file is read whole),
+   `worker-accounts.sh` stops, and the deploy gate refuses a deploy. `worker-accounts.sh`
+   (run by `make up-deps` before Redis starts) also refuses the published value itself, for
+   an `.env` copied from the example. `make env`, which creates `.env` from the example (CI
+   does so), puts a random password in place of an empty one or the published one.
+2. **A worker could run Lua scripts in Redis (medium).** A worker's account allowed `EVAL`
+   and `EVALSHA`, for one compare-and-delete of its resume lease. Redis checks a script's
+   keys against the account, but a script that loops holds Redis for every worker until an
+   administrator kills it. The lease is now released by a transaction (`WATCH`, `GET`, then
+   `MULTI`/`DEL`/`EXEC`, discarded by Redis if the lease changed after the read:
+   `RedisSessionStore.release_lease`), and the accounts allow `watch unwatch multi exec`
+   instead of `eval evalsha`; `FCALL` was never allowed. A worker with the old SDK under the
+   new accounts, or the reverse, cannot release its lease early; the lease then expires by
+   itself, as after a crash.
+3. **The test couriers were on unless switched off (low).** `ENABLE_DUMMY_PROVIDER` defaulted
+   to true in the Engine and the Compose file: a production that forgot the setting offered
+   `dummy` and `demosite`, couriers anyone can fake. It now defaults to false. A development
+   `.env` sets it to true (the example does; one written earlier needs the line); the test
+   stack and the end-to-end tests set it themselves, and `Config::for_tests` keeps them on.
+   An Engine started without the line switches both off in its database; started again with
+   it, it switches them back on.
+
+To apply on a running stack: add `REDIS_PASSWORD` (a long random value) and
+`ENABLE_DUMMY_PROVIDER=true` to `.env`, then `make up-deps` (it writes the accounts with the
+new password and recreates Redis; Redis keeps nothing on disk, so a lookup waiting for a
+person's answer at that moment loses its saved session and is retried), and restart the
+workers so they run the new SDK. Until `REDIS_PASSWORD` is set, every Compose command fails,
+the automatic update's deploys included: its check of a commit then fails and the commit is
+recorded as refused, so after fixing `.env` approve it (`auto-update.sh --approve <sha>`) or
+wait for the next one. Change the password by hand as above, not through the automatic
+update: it does not recreate Redis, so its check fails once with the new password.
+
+Left as they are: a script already cached in Redis cannot be run by a worker either (both
+`EVALSHA` and `EVAL` are refused). Compose started by hand, bypassing `make up-deps`, accepts
+the published value (only `worker-accounts.sh` refuses it). A quoted password in `.env`
+(`REDIS_PASSWORD="…"`) is read with its quotes by `worker-accounts.sh` but without them by
+Compose, so the two disagree (as before; `make env` writes none). The SDK's own Redis tests
+are skipped when they find no Redis they can sign in to; the deploy gate counts a skip as a
+failure. The committed `.env.example` gets an empty
+`REDIS_PASSWORD=` when this is committed.
+
+Tested: `tests/test_resume_lease.py` (a lease taken over between the read and the delete is
+left to its new holder; the release by its holder, by a stranger, twice), the worker
+accounts on a separate Redis (lease taken and released; `EVAL`, `EVALSHA`, `FCALL` and
+another worker's keys inside `MULTI` refused), `tests/test_worker_integration.py` (scripts
+refused to a worker's account, after `make worker-accounts`), `courier-ai-repair/tests/
+test_deploy_gate.py` (no password: the deploy is refused), `src/config.rs` (the test
+couriers off unless switched on), the Compose file refused without a password, and `make
+env` (the published value and an empty one replaced, a chosen one kept, the file private).

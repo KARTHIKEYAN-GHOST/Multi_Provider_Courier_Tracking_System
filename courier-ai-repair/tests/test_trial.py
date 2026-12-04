@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def trial(
     return Trial(
         sandbox, str(VENV / "bin" / "python"),
         lambda: Net(hosts if hosts is not None else {"127.0.0.1"}, LOCAL, pause_s=0),
-        fill=tools.fill, hide=tools.hide, timeout_s=120,
+        fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=120,
         transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
     )  # fmt: skip
 
@@ -171,7 +172,8 @@ def test_the_trial_goes_where_the_workers_are_pointed(sandbox: Bubblewrap, sourc
     moved = Trial(
         sandbox, str(VENV / "bin" / "python"),
         lambda: Net({"demo-site"}, {("demo-site", 8090)}, pause_s=0),
-        fill=tools.fill, hide=tools.hide, timeout_s=120, transport=httpx.MockTransport(handler),
+        fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=120,
+        transport=httpx.MockTransport(handler),
         env={"DEMOSITE_BASE_URL": "http://demo-site:8090"},
     )  # fmt: skip
     report = moved.run(source, "demosite", [Case(NUMBER, "found", 5)], [], new=False)
@@ -318,3 +320,118 @@ def test_a_tab_in_a_header_value_is_sent(sandbox: Bubblewrap) -> None:
     request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["x-a", "b\tc"]]}
     with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:  # type: ignore[arg-type]
         assert made._forward(client, net, request_, [])["status"] == 200
+
+
+# Bug fixes 6a: answers that are not text, and what comes back from inside the sandbox.
+BINARY_PREFIX = b"\x89PNG\r\n\x1a\n\x00\x00"
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        PASSWORD.encode(),
+        PASSWORD.encode("utf-16-le"),
+        PASSWORD.encode("utf-16-be"),
+        PASSWORD[:10].encode(),  # a piece of it
+    ],
+)
+def test_an_answer_that_is_not_text_and_holds_the_login_is_not_passed_on(
+    sandbox: Bubblewrap, echo: bytes
+) -> None:
+    def courier(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=BINARY_PREFIX + echo, headers={"content-type": "application/octet-stream"}
+        )
+
+    made = trial(sandbox, courier, login={"email": EMAIL, "password": PASSWORD})
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": []}
+    with httpx.Client(transport=httpx.MockTransport(courier)) as client:
+        answered = made._forward(client, net, request_, [])
+    assert answered["status"] == 200
+    assert answered["body"] == ""
+
+
+@pytest.mark.parametrize("kind", ["image/png", "application/octet-stream", "application/pdf", ""])
+def test_an_answer_that_is_not_text_and_holds_no_login_is_passed_on_unchanged(
+    sandbox: Bubblewrap, kind: str
+) -> None:
+    content = BINARY_PREFIX + bytes(range(256)) * 4
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content, headers={"content-type": kind} if kind else {})
+
+    made = trial(sandbox, courier, login={"email": EMAIL, "password": PASSWORD})
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": []}
+    with httpx.Client(transport=httpx.MockTransport(courier)) as client:
+        answered = made._forward(client, net, request_, [])
+    assert base64.b64decode(answered["body"]) == content
+
+
+class Outcomes:
+    """In place of the sandbox: a program that answers with ``outcomes``."""
+
+    def __init__(self, outcomes: object) -> None:
+        self.outcomes = outcomes
+
+    def converse(self, *args: object, **kwargs: object) -> tuple[object, object]:
+        return type("Run", (), {"output": ""})(), self.outcomes
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"outcome": "error", "class": "x" * 5000, "message": ""},
+        {"outcome": "error", "class": "@someone ![x](https://evil.example/p.png)", "message": ""},
+        {"outcome": "person", "kind": f"otp {PASSWORD}"},
+        {"outcome": "events", "events": "many"},
+        {"outcome": "events", "events": [1, 2]},
+        {"outcome": "events", "events": True},
+        {"outcome": "events", "events": 10**30},
+        "not an object",
+        None,
+    ],
+)
+def test_what_comes_back_from_inside_the_sandbox_is_kept_to_short_names(outcome: object) -> None:
+    tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None,
+                    login={"password": PASSWORD})  # fmt: skip
+    made = Trial(
+        Outcomes([outcome]), "python", lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),  # type: ignore[arg-type]
+        fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=10,
+    )  # fmt: skip
+    report = made.run(Path("/nonexistent"), "x", [Case(NUMBER)], [], new=False)
+    note = report.note()
+    assert len(note) <= 200
+    for unwanted in ("@", "](", "xxxxxxxx", PASSWORD, "1000000000"):
+        assert unwanted not in note
+
+
+def test_a_short_login_value_found_by_chance_in_an_image_does_not_withhold_it(sandbox: Bubblewrap) -> None:
+    # A value under four characters is in most images by chance (found in review).
+    content = BINARY_PREFIX + b" 12 ab7 " + bytes(range(256)) * 4
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content, headers={"content-type": "image/png"})
+
+    made = trial(sandbox, courier, login={"pin": "12", "user": "ab7", "password": PASSWORD})
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": []}
+    with httpx.Client(transport=httpx.MockTransport(courier)) as client:
+        answered = made._forward(client, net, request_, [])
+    assert base64.b64decode(answered["body"]) == content
+
+
+def test_a_login_value_of_four_characters_echoed_in_an_answer_that_is_not_text_is_found(
+    sandbox: Bubblewrap,
+) -> None:
+    content = BINARY_PREFIX + b"code=Zx9Q;" + bytes(range(256))
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content, headers={"content-type": "application/octet-stream"})
+
+    made = trial(sandbox, courier, login={"code": "Zx9Q"})
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": []}
+    with httpx.Client(transport=httpx.MockTransport(courier)) as client:
+        assert made._forward(client, net, request_, [])["body"] == ""

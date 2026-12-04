@@ -39,7 +39,7 @@ pub async fn list(
         &state.pool,
         caller.organization_id,
         caller.is_admin(),
-        params.cursor.as_deref(),
+        params.text_cursor()?,
         limit + 1,
     )
     .await?;
@@ -112,6 +112,7 @@ impl From<CredentialError> for ApiError {
             CredentialError::Database(error) => error.into(),
             // Field names or sizes only; a secret value is never part of the message.
             CredentialError::InvalidSecret(problem) => ApiError::validation("login", problem),
+            CredentialError::InvalidLabel(problem) => ApiError::validation("label", problem),
             CredentialError::Crypto(_) => {
                 ApiError::Internal(anyhow::anyhow!("credential encryption failed"))
             }
@@ -190,10 +191,8 @@ pub async fn set_login(
         caller.organization_id
     };
     let actor = if caller.is_admin() { "admin" } else { "user" };
+    // Checked where it is stored (`credentials::validate_label`), as from the command line.
     let label = body.label.unwrap_or_else(|| "login".into());
-    if label.is_empty() || label.len() > 100 {
-        return Err(ApiError::validation("label", "1 to 100 characters"));
-    }
     credentials::set_credential_for(
         &state.pool,
         store,

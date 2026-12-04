@@ -8,6 +8,7 @@ specific class it can; anything else it raises is reported as ``INTERNAL``.
 from __future__ import annotations
 
 import httpx
+import pydantic
 
 from .contracts import ErrorClass, ErrorInfo
 
@@ -115,6 +116,16 @@ def describe(error: BaseException) -> ErrorInfo:
         return NetworkTimeout(f"the provider did not answer in time ({type(error).__name__})").to_info()
     if isinstance(error, httpx.TransportError):
         return NetworkConnectError(f"the provider could not be reached ({type(error).__name__})").to_info()
+    if isinstance(error, pydantic.ValidationError):
+        # What the adapter read did not fit a tracking result (a place of 300 characters, a
+        # broken character): the same answer fails the same way on every try, so it is not
+        # retried, and the answer goes with it for a repair (bug fixes 6b: it was retried as
+        # INTERNAL until the tries ran out, without the answer). Only the fields are named:
+        # the values are the provider's content.
+        fields = sorted({".".join(map(str, item["loc"])) for item in error.errors()})[:5]
+        return ParseError(
+            f"the provider's answer does not fit a tracking result ({', '.join(fields)})"[:500]
+        ).to_info()
     if isinstance(error, TimeoutError):
         return ErrorInfo(
             error_class=ErrorClass.ADAPTER_TIMEOUT,

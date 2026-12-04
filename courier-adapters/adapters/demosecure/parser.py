@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, Tag
 from courier_adapter_sdk import AuthInvalid, ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, place, status_code
+from ..tables import in_time_order
 
 _MAX_ROWS = 500
 _FORM_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,200}$")
@@ -89,4 +90,5 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
                 location=place(loc.get_text(" ", strip=True)) if isinstance(loc, Tag) else None,
             )
         )
-    return sorted(events, key=lambda event: event.occurred_at)
+    # Newest first on the page: events of the same moment keep their real order (bug fixes 6b).
+    return in_time_order(events, newest_first=True)

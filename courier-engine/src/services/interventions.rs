@@ -101,6 +101,8 @@ pub(crate) async fn on_intervention_required(
              finished_at = EXCLUDED.finished_at,
              started_at = COALESCE(adapter_execution_logs.started_at, EXCLUDED.started_at)
          WHERE adapter_execution_logs.finished_at IS NULL
+           AND adapter_execution_logs.job_id = EXCLUDED.job_id
+           AND adapter_execution_logs.attempt = EXCLUDED.attempt
          RETURNING (xmax = 0)",
     )
     .bind(p.execution_id)
@@ -114,6 +116,19 @@ pub(crate) async fn on_intervention_required(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(inserted) = recorded else {
+        // Another job's or attempt's execution is not touched (bug fixes 6c); this one's
+        // repeated report changes nothing.
+        let owner: (Uuid, i32) = sqlx::query_as(
+            "SELECT job_id, attempt FROM adapter_execution_logs WHERE execution_id = $1",
+        )
+        .bind(p.execution_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if owner != (p.job_id, p.attempt) {
+            return Ok(Handled::Rejected(
+                "the execution belongs to another job or attempt".into(),
+            ));
+        }
         return Ok(Handled::Processed);
     };
     if inserted {

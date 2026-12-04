@@ -44,6 +44,11 @@ from .errors import AdapterError
 
 #: A session is small state, not a page dump.
 MAX_SESSION_BYTES = 64 * 1024
+#: Where the worker records, in a saved session, which login the adapter was given (a
+#: reference, not the secret; bug fixes 6b). Not a name an adapter would use; taken out before
+#: the adapter sees the session, and not counted against the adapter's limit.
+LOGIN_REF_KEY = "courier-sdk:login-ref"
+_LOGIN_REF_ROOM = 128
 _NONCE_BYTES = 12
 
 
@@ -106,7 +111,7 @@ class SessionCipher:
 
     def seal(self, session_ref: str, data: dict[str, Any]) -> bytes:
         plain = json.dumps(data, separators=(",", ":")).encode()
-        if len(plain) > MAX_SESSION_BYTES:
+        if len(plain) > MAX_SESSION_BYTES + (_LOGIN_REF_ROOM if LOGIN_REF_KEY in data else 0):
             raise ValueError(f"session of {len(plain)} bytes exceeds the limit of {MAX_SESSION_BYTES}")
         nonce = os.urandom(_NONCE_BYTES)
         return nonce + self._aead.encrypt(nonce, plain, session_ref.encode())
@@ -118,10 +123,6 @@ class SessionCipher:
         except (InvalidTag, ValueError):
             return None
         return data if isinstance(data, dict) else None
-
-
-# Compare-and-delete in one step: a lease is removed only by the token that holds it.
-_RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
 
 def _unreachable(error: Exception) -> SessionStoreUnavailable:
@@ -163,12 +164,22 @@ class RedisSessionStore:
         return owner if taken else None
 
     async def release_lease(self, session_ref: str, owner: str) -> bool:
+        """Removes the lease only if ``owner`` still holds it. Compare-and-delete as one
+        transaction: WATCH, GET, then MULTI/DEL/EXEC, which Redis discards if the lease changed
+        after the GET (it expired and another worker took it). Not a Lua script: a worker's
+        account may not run scripts, which could hold Redis for every worker (bug fixes 6d)."""
+        key = self._lease + session_ref
         try:
-            # Typed loosely by the client library; EVAL returns the number of keys deleted.
-            removed: object = await self._redis.eval(_RELEASE, 1, self._lease + session_ref, owner)
-        except (RedisError, OSError):
+            async with self._redis.pipeline(transaction=True) as pipe:
+                await pipe.watch(key)
+                if await pipe.get(key) != owner.encode():
+                    return False  # leaving the block unwatches the lease
+                pipe.multi()  # type: ignore[no-untyped-call]
+                pipe.delete(key)
+                removed: list[object] = await pipe.execute()
+        except (RedisError, OSError):  # WatchError too: the lease is another's now
             return False  # it expires by itself
-        return removed == 1
+        return removed == [1]
 
     async def mark_reported(self, session_ref: str, ttl_s: int) -> None:
         try:

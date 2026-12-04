@@ -226,7 +226,8 @@ class Repairer:
             trial = Trial(
                 self._sandbox, python,
                 lambda: Net(reach, reach_origins, max_requests=settings.ai_repair_trial_max_requests),
-                fill=tools.fill, hide=tools.hide, timeout_s=settings.ai_repair_sandbox_timeout_s,
+                fill=tools.fill, hide=tools.hide, holds=tools.holds_login,
+                timeout_s=settings.ai_repair_sandbox_timeout_s,
                 transport=self.trial_transport, env={variable: base} if base else None,
             )  # fmt: skip
             report = trial.run(ws.repo, key, tried[:4], tools.login_fields, new=not before)
@@ -263,7 +264,9 @@ class Repairer:
                 f"the courier refused the stored login: {tools.login_refused}", login_refused=True
             )
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
-        return summary, [*accepted, *tools.fixtures.values()]
+        # The model's words go into the commit message and the pull request: a login it read
+        # (or was steered into writing) is hidden there too (bug fixes 6a).
+        return tools.hide(summary), [*accepted, *tools.fixtures.values()]
 
     # ------------------------------------------------------------------ the two kinds of task
 

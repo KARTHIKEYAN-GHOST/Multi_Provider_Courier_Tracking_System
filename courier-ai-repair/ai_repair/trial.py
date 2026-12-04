@@ -100,12 +100,16 @@ class Trial:
         *,
         fill: Callable[[str], str] = lambda text: text,
         hide: Callable[[str], str] = lambda text: text,
+        holds: Callable[[str], bool],
         timeout_s: float = 300.0,
         transport: httpx.BaseTransport | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
         self._sandbox, self._python, self._new_net = sandbox, python, net
         self._fill, self._hide, self._timeout_s, self._transport = fill, hide, timeout_s, transport
+        # Whether an answer that is not text holds a login (Toolbox.holds_login): required, so
+        # a trial without it cannot pass such answers on unchecked (bug fixes 6a).
+        self._holds = holds
         #: Set inside the sandbox: the courier's address where the workers use another one.
         self._env = env or {}
 
@@ -163,6 +167,10 @@ class Trial:
             return report
         seen_data = False
         for i, (case, outcome) in enumerate(zip(cases, outcomes, strict=True), 1):
+            if not isinstance(outcome, dict):
+                outcome = {"outcome": "crash", "class": "?"}
+            # Only numbers and names (_word) from inside the sandbox: the line goes into the
+            # commit message and the pull request.
             line, problem, inconclusive = _judge(case, outcome)
             seen_data |= outcome.get("outcome") in ("events", "person")
             report.lines.append(f"trial number {i}: {line}")
@@ -241,6 +249,11 @@ class Trial:
         kind = response.headers.get("content-type", "").lower()
         if any(part in kind for part in _TEXT):
             content = self._hide(content.decode(response.encoding or "utf-8", errors="replace")).encode()
+        elif self._echoes_login(content):
+            # Not text, so a login the courier echoes in it cannot be hidden without breaking
+            # the answer: it is not passed on at all (bug fixes 6a). Passed on, the adapter had
+            # the login itself, and could hand it back in a form no hiding finds (hex).
+            content = b""
         return {
             "status": response.status_code,
             "headers": [
@@ -248,6 +261,13 @@ class Trial:
             ],
             "body": base64.b64encode(content).decode(),
         }
+
+    def _echoes_login(self, content: bytes) -> bool:
+        """Whether an answer that is not text holds a login value, read as any text it may be."""
+        return any(
+            self._holds(content.decode(codec, errors="replace"))
+            for codec in ("latin-1", "utf-8", "utf-16-le", "utf-16-be")
+        )
 
     def _fill_url(self, url: str) -> str:
         if "{{login." not in urllib.parse.unquote(url):
@@ -302,11 +322,23 @@ def _expected(case: Case) -> str:
     return "a number to look up"
 
 
+def _word(value: Any) -> str:
+    """A name from inside the sandbox (an exception's class, a challenge's kind), as a name or
+    "?" (bug fixes 6a: it went as it came into the commit message and the pull request)."""
+    text = str(value)
+    return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,59}", text) else "?"
+
+
+def _count(value: Any) -> int:
+    """A number of events from inside the sandbox; a malformed one ended the trial run."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10**6 else 0
+
+
 def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
     """(what happened, the problem if it failed, whether it was inconclusive)."""
     kind = outcome.get("outcome")
     if kind == "events":
-        count = int(outcome.get("events", 0))
+        count = _count(outcome.get("events", 0))
         if case.expect == "found" and count == 0:
             return "no events", "the adapter returned no events for a shipment it read before", False
         if case.expect == "found" and count * 2 < case.events:
@@ -321,8 +353,8 @@ def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
             return "not found", "the adapter says not found for a shipment it read before", False
         return "not found", None, False
     if kind == "person":
-        return f"asks a person ({outcome.get('kind', 'challenge')})", None, False
-    name, message = str(outcome.get("class", "?")), str(outcome.get("message", ""))
+        return f"asks a person ({_word(outcome.get('kind', 'challenge'))})", None, False
+    name, message = _word(outcome.get("class", "?")), str(outcome.get("message", ""))
     if kind == "error" and name in INCONCLUSIVE:
         return f"inconclusive ({name})", None, True
     if kind == "error" and name == "AuthInvalid":

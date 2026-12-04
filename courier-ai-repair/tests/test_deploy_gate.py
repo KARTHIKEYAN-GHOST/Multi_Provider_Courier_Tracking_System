@@ -128,6 +128,47 @@ def test_an_ai_commit_outside_its_adapter_is_refused(repo: Path, path: str) -> N
     assert path in reason
 
 
+@pytest.mark.parametrize(
+    ("name", "head"),
+    [
+        ("parse.py", b"# -*- coding: utf-7 -*-\n"),
+        ("parse.py", b"\r# coding: utf-7\n"),
+        ("parse.py", b"\xef\xbb\xbf"),
+        ("parse.py", b"# caf\xe9\n"),  # not UTF-8
+        ("parse.py", b"X = 1\nY = 2\n# caf\xe9\n"),  # not UTF-8, after the lines Python looks at
+        ("__init__.py", b"# coding: latin-1\n"),
+    ],
+)
+def test_an_ai_commit_python_would_read_in_another_encoding_is_refused(
+    repo: Path, name: str, head: bytes
+) -> None:
+    # Bug fixes 6a: the guard reads the text as UTF-8; Python follows an encoding line.
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    hidden = b"# +AAo-import socket+AAo-socket.create_connection((+ACI-rabbitmq+ACI-, 5672))\n"
+    (repo / "courier-adapters" / "adapters" / "gatetest" / name).write_bytes(head + ADAPTER.encode() + hidden)
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    [reason] = run_gate(repo, start)
+    assert name in reason
+    expected = (
+        "byte order mark" if head.startswith(b"\xef") else "not UTF-8" if b"\xe9" in head else "encoding"
+    )
+    assert expected in reason
+
+
+def test_an_ai_commit_in_plain_utf_8_with_text_outside_ascii_passes(repo: Path) -> None:
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    folder = repo / "courier-adapters" / "adapters" / "gatetest"
+    (folder / "parse.py").write_text(
+        "# -*- coding: utf-8 -*-\n" + ADAPTER + 'RUPEE = "₹"\n', encoding="utf-8"
+    )
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    assert run_gate(repo, start) == []
+
+
 def test_an_ai_commit_to_two_adapters_is_refused(repo: Path) -> None:
     new_courier(repo)
     new_courier_two = repo / "courier-adapters" / "adapters" / "demosite"
@@ -584,3 +625,14 @@ def test_the_checks_have_a_budget_for_the_whole_run(repo: Path, sandbox: Bubblew
     failed = deploy_gate.check(repo, VENV, total_s=0.0)
     assert failed is not None
     assert failed.startswith("the checks took longer than"), failed[:200]
+
+
+def test_the_host_tests_need_a_redis_password_of_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No known default password (bug fixes 6d): without one the deploy is refused."""
+    monkeypatch.delenv("TEST_REDIS_URL", raising=False)
+    (tmp_path / ".env").write_text("REDIS_HOST_PORT=56379\nREDIS_PASSWORD=\n", encoding="utf-8")
+    problem = deploy_gate.host_tests(tmp_path)
+    assert problem is not None
+    assert "REDIS_PASSWORD is not set" in problem

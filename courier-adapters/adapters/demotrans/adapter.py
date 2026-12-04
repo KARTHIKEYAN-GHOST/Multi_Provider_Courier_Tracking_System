@@ -42,7 +42,7 @@ DEFAULT_BASE_URL = "http://172.18.0.2:8090"
 
 class DemoTransAdapter(Adapter):
     key: ClassVar[str] = "demotrans"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.1.1"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None

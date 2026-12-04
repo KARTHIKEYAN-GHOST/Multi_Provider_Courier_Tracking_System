@@ -43,7 +43,10 @@ setting() { sed -n "s/^$1=//p" .env | tail -1; }
 vhost=$(setting RABBITMQ_VHOST)
 legacy=$(setting RABBITMQ_WORKER_USER)
 redis_password=$(setting REDIS_PASSWORD)
-redis_password=${redis_password:-dev_redis_password}   # the Compose file's default
+# No default: a known password would open every worker's sessions (bug fixes 6d).
+[ -n "$redis_password" ] || { echo "REDIS_PASSWORD is not set in .env" >&2; exit 1; }
+[ "$redis_password" != dev_redis_password ] || {
+    echo "REDIS_PASSWORD is the published example value; choose your own in .env" >&2; exit 1; }
 [ -n "$vhost" ] || { echo "RABBITMQ_VHOST is not set in .env" >&2; exit 1; }
 
 random() {  # $1 characters from the alphabet $2. A finite read: tr on /dev/urandom cut short
@@ -87,7 +90,7 @@ for key in $keys; do
     (umask 077 && printf 'WORKER_AMQP_URL=amqp://%s:%s@rabbitmq:5672/%s\nWORKER_SESSION_STORE_URL=redis://%s:%s@redis:6379/0\nWORKER_SESSION_KEY=%s\n' \
         "$user" "$amqp" "$vhost" "$user" "$store" "$session" >"$file.new")
     mv "$file.new" "$file"
-    acl+=$(printf '\nuser %s on #%s resetkeys ~courier:session:%s:* ~courier:resume:%s:* resetchannels -@all +get +set +del +exists +eval +evalsha +ping +client|setinfo' \
+    acl+=$(printf '\nuser %s on #%s resetkeys ~courier:session:%s:* ~courier:resume:%s:* resetchannels -@all +get +set +del +exists +watch +unwatch +multi +exec +ping +client|setinfo' \
         "$user" "$(hash "$store")" "$key" "$key")
 done
 # Hashes only; Redis runs as its own user inside its container and must be able to read it

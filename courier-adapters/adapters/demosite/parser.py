@@ -43,7 +43,8 @@ def _location(place: str) -> Location | None:
     if not place:
         return None
     city, _, country = (part.strip() for part in place.rpartition(","))
-    return Location(city=city or None, country=country or None, raw=place[:500])
+    # The contract allows 200 characters a field: a longer one failed the whole lookup (bug fixes 6b).
+    return Location(city=city[:200] or None, country=country[:200] or None, raw=place[:500])
 
 
 _TOKEN = re.compile(r"^[0-9a-f]{32}$")

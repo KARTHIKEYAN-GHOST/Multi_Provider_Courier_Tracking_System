@@ -23,11 +23,15 @@ This is defence in depth, not a proof: see docs/phase-9.md for what it does not 
 from __future__ import annotations
 
 import ast
+import codecs
 import importlib
+import io
 import ipaddress
 import re
 import sys
+import tokenize
 import types
+import warnings
 from dataclasses import dataclass
 
 ADAPTERS = "courier-adapters/adapters"
@@ -173,7 +177,13 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
-    {"_CookieCompatRequest", "_CookieCompatResponse", "_leads_inside", "_MutableMapping__marker", "_abc_impl",
+    # Bug fixes 6b: the login the context keeps and hides, and the size limit's parts.
+    {"_broken", "_capped_coding", "_fit_after_hiding", "_hide_cloudflare", "_hide_event", "_hide_tail",
+     "_cleanup_failed", "_ordinary_word_or_number",
+     "_login_character_pattern", "_login_forms", "_login_hider", "_login_known", "_login_regex",
+     "_login_unknown", "_login_value_pattern", "_login_values", "_named_entities", "_too_large",
+     "_written_forms",
+     "_CookieCompatRequest", "_CookieCompatResponse", "_leads_inside", "_MutableMapping__marker", "_abc_impl",
      "_accept", "_aead", "_assign_requests_to_connections", "_auth", "_base_url", "_build_auth",
      "_build_redirect_request", "_build_request_auth", "_call_adapter", "_cipher", "_client", "_clock",
      "_close", "_close_connections", "_close_quietly", "_closing", "_connections", "_content",
@@ -594,6 +604,42 @@ def _imported_aliases(tree: ast.AST, imported: set[str]) -> set[str]:
             return found
 
 
+def encoding_problem(data: bytes) -> str | None:
+    """Why Python would not read ``data`` as the UTF-8 text the checks read, if it would not
+    (bug fixes 6a). Every check parses the text; Python, importing the file, follows a
+    ``# coding:`` line: with ``utf-7`` a line the checks see as a comment, ``# +AAo-import
+    socket``, is code. Only plain UTF-8 is accepted: no other declared encoding, no byte order
+    mark."""
+    if data.startswith(codecs.BOM_UTF8):
+        return "it starts with a byte order mark"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "it is not UTF-8"
+    try:
+        declared = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+    except SyntaxError:
+        return "it declares an encoding Python does not know"
+    if codecs.lookup(declared).name != "utf-8":  # "utf8" and "UTF_8" are UTF-8 too
+        return f"it declares the encoding {declared}; only UTF-8 is allowed"
+    # What decides: Python's own reading of the bytes must be the text the checks read.
+    # tokenize splits lines on LF only, Python on a lone CR too: "\r# coding: utf-7" passed
+    # the lines above and was read as UTF-7 (found in review).
+    if _syntax(data) != _syntax(data.decode("utf-8")):
+        return "Python reads it in another encoding than the UTF-8 text checked (an encoding line?)"
+    return None
+
+
+def _syntax(source: str | bytes) -> str | None:
+    """The syntax tree Python makes of ``source`` (bytes: decoded as Python decodes a file)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # an odd escape in a string is the guard's to judge
+        try:
+            return ast.dump(ast.parse(source))
+        except (SyntaxError, ValueError):
+            return None
+
+
 def check_python(
     file: ProposedFile,
     key: str,
@@ -613,6 +659,12 @@ def check_python(
         raise Rejected(f"{file.path}: only the adapter's own files and its test file may be written")
     if len(file.content) > MAX_FILE_CHARS:
         raise Rejected(f"{file.path}: larger than {MAX_FILE_CHARS} characters")
+    try:
+        problem = encoding_problem(file.content.encode("utf-8"))
+    except UnicodeEncodeError:
+        problem = "it is not UTF-8"
+    if problem is not None:
+        raise Rejected(f"{file.path}: {problem}")
     try:
         tree = ast.parse(file.content)
     except SyntaxError as error:

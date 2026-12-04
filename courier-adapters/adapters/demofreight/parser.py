@@ -17,6 +17,7 @@ from typing import Any
 from courier_adapter_sdk import ParseError, SchemaDrift, TrackingEvent
 
 from ..india import local_time, place, status_code
+from ..tables import in_time_order
 
 _MAX_EVENTS = 500
 #: The event codes named in the courier's API documentation.
@@ -66,4 +67,5 @@ def parse_tracking_answer(text: str) -> list[TrackingEvent]:
     if not isinstance(items, list):
         raise SchemaDrift("the tracking answer has no list of events")
     events = [_event(item) for item in items[:_MAX_EVENTS]]
-    return sorted(events, key=lambda event: event.occurred_at)
+    # Newest first on the page: events of the same moment keep their real order (bug fixes 6b).
+    return in_time_order(events, newest_first=True)

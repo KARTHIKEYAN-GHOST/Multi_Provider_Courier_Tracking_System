@@ -834,7 +834,7 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
             .await
             .unwrap()
             {
-                Resolved::Secret(fields) => fields["api_key"].as_str().unwrap().to_string(),
+                Resolved::Secret(fields, _) => fields["api_key"].as_str().unwrap().to_string(),
                 Resolved::Denied(reason) => panic!("denied: {reason}"),
             }
         }

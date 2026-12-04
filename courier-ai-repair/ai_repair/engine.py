@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -58,6 +59,19 @@ class AwaitingReview:
     id: str
     adapter_key: str
     commit_sha: str
+    #: When the task was published (None from an Engine that does not say).
+    published_at: datetime | None = None
+
+
+def _time(value: Any) -> datetime | None:
+    """An RFC 3339 time from the Engine, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 class EngineClient:
@@ -174,7 +188,12 @@ class EngineClient:
             raise EngineUnavailable(f"unexpected answer to a list of reviews (HTTP {response.status_code})")
         items = response.json().get("items", [])
         return [
-            AwaitingReview(str(item["id"]), str(item["adapter_key"]), str(item["commit_sha"]))
+            AwaitingReview(
+                str(item["id"]),
+                str(item["adapter_key"]),
+                str(item["commit_sha"]),
+                _time(item.get("published_at")),
+            )
             for item in items
             if isinstance(item, dict) and item.get("id") and item.get("commit_sha")
         ]
@@ -196,6 +215,20 @@ class EngineClient:
             {
                 "reason": f"the pull request was closed without being merged: {pull_request}"[:2000],
                 "commit_sha": commit_sha,
+            },
+        )
+        return self._reported(response, "a closed pull request")
+
+    def never_linked(self, task_id: str, commit_sha: str, days: int) -> bool:
+        """GitHub has linked no pull request to ``commit_sha`` for ``days`` days since the task
+        was published (bug fixes 6c): nobody can review it, and it held its courier's lookups
+        for good. The task ends like one whose pull request was closed."""
+        response = self._post(
+            f"/internal/v1/repairs/{task_id}/not-merged",
+            {
+                "reason": f"no pull request on GitHub proposes this commit {days} days after its publication",
+                "commit_sha": commit_sha,
+                "unlinked": True,
             },
         )
         return self._reported(response, "a closed pull request")

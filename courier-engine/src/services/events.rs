@@ -209,13 +209,17 @@ async fn on_started(
         return Ok(Handled::Rejected("unknown job or attempt".into()));
     }
 
-    // `xmax = 0` is true only for a row this statement inserted (not one it updated).
-    let inserted: bool = sqlx::query_scalar(
+    // `xmax = 0` is true only for a row this statement inserted (not one it updated). An
+    // execution of another job or attempt is not touched (bug fixes 6c): its id would let a
+    // worker write into another job's log.
+    let inserted: Option<bool> = sqlx::query_scalar(
         "INSERT INTO adapter_execution_logs
              (execution_id, job_id, attempt, worker_id, adapter_version, delivery_count, started_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (execution_id) DO UPDATE
              SET started_at = COALESCE(adapter_execution_logs.started_at, EXCLUDED.started_at)
+           WHERE adapter_execution_logs.job_id = EXCLUDED.job_id
+             AND adapter_execution_logs.attempt = EXCLUDED.attempt
          RETURNING (xmax = 0)",
     )
     .bind(p.execution_id)
@@ -225,8 +229,13 @@ async fn on_started(
     .bind(&p.adapter_version)
     .bind(p.delivery_count)
     .bind(p.started_at)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
+    let Some(inserted) = inserted else {
+        return Ok(Handled::Rejected(
+            "the execution belongs to another job or attempt".into(),
+        ));
+    };
 
     if inserted {
         count_execution(conn, p.job_id, p.attempt).await?;
@@ -306,6 +315,8 @@ async fn on_result(
              metrics = EXCLUDED.metrics,
              started_at = COALESCE(adapter_execution_logs.started_at, EXCLUDED.started_at)
          WHERE adapter_execution_logs.finished_at IS NULL
+           AND adapter_execution_logs.job_id = EXCLUDED.job_id
+           AND adapter_execution_logs.attempt = EXCLUDED.attempt
          RETURNING (xmax = 0)",
     )
     .bind(p.execution_id)
@@ -323,8 +334,20 @@ async fn on_result(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(inserted) = upserted else {
-        // A second result for an execution that already reported one (same execution_id,
-        // different message). The first one stands.
+        // The execution is another job's or attempt's (bug fixes 6c): nothing of it is
+        // touched. Otherwise a second result for an execution that already reported one (same
+        // execution_id, different message): the first one stands.
+        let owner: (Uuid, i32) = sqlx::query_as(
+            "SELECT job_id, attempt FROM adapter_execution_logs WHERE execution_id = $1",
+        )
+        .bind(p.execution_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if owner != (p.job_id, p.attempt) {
+            return Ok(Handled::Rejected(
+                "the execution belongs to another job or attempt".into(),
+            ));
+        }
         return Ok(Handled::Processed);
     };
     if inserted {

@@ -296,16 +296,46 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
         tx.commit().await?;
         return Ok(None);
     };
+    // Whose login this claim is given, chosen once (bug fixes 6a): the samples and trial numbers
+    // below are then only shared shipments and that owner's. Before, they came from every
+    // organization: another organization's private page went to the AI (and into the
+    // repository as a fixture), and its numbers were looked up with this login. A login whose
+    // own lookups failed is preferred, so the repair sees its failures.
+    let (scope,): (String,) = sqlx::query_as(concat!(
+        "UPDATE repair_tasks SET login_scope = COALESCE((SELECT ",
+        login_scope!(),
+        repair_logins!(),
+        " ORDER BY EXISTS (SELECT 1 FROM adapter_failure_samples f
+                             JOIN tracking_jobs j ON j.id = f.job_id
+                             JOIN shipments s ON s.id = j.shipment_id
+                            WHERE f.adapter_key = t.adapter_key
+                              AND s.access_scope = ",
+        login_scope!(),
+        ") DESC,
+                   (c.organization_id IS NULL) DESC, c.created_at DESC
+          LIMIT 1), 'none')
+          WHERE id = $1
+         RETURNING login_scope"
+    ))
+    .bind(id)
+    .bind(WINDOW_HOURS)
+    .fetch_one(&mut *tx)
+    .await?;
     let samples = sqlx::query_as::<_, Sample>(
-        "SELECT id, adapter_version, error_class, error_message, tracking_number, content_type, body
-           FROM adapter_failure_samples WHERE adapter_key = $1
-          ORDER BY created_at DESC, id DESC LIMIT $2",
+        "SELECT f.id, f.adapter_version, f.error_class, f.error_message, f.tracking_number,
+                f.content_type, f.body
+           FROM adapter_failure_samples f
+           JOIN tracking_jobs j ON j.id = f.job_id
+           JOIN shipments s ON s.id = j.shipment_id
+          WHERE f.adapter_key = $1 AND s.access_scope IN ('public', $3)
+          ORDER BY f.created_at DESC, f.id DESC LIMIT $2",
     )
     .bind(&adapter_key)
     .bind(SAMPLES_PER_TASK)
+    .bind(&scope)
     .fetch_all(&mut *tx)
     .await?;
-    let trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key).await?;
+    let trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key, &scope).await?;
     audit(
         &mut tx,
         Audit {
@@ -334,18 +364,19 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
 
 /// The numbers the finished adapter is tried with. A repair: shipments this courier's adapter
 /// read in the last 7 days (they must still be found). A new adapter: shipments users are
-/// waiting for.
+/// waiting for. Only shared shipments and those of the login's owner `scope` (bug fixes 6a).
 async fn trial_numbers(
     conn: &mut PgConnection,
     kind: &str,
     adapter_key: &str,
+    scope: &str,
 ) -> Result<Vec<TrialNumber>, sqlx::Error> {
     if kind == "repair" {
         sqlx::query_as(
             "SELECT s.tracking_number, 'found' AS expect,
                     (SELECT count(*) FROM tracking_events e WHERE e.shipment_id = s.id) AS events
                FROM shipments s JOIN adapters a ON a.provider_id = s.provider_id
-              WHERE a.key = $1 AND s.archived_at IS NULL
+              WHERE a.key = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
                 AND EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
                 AND EXISTS (SELECT 1 FROM tracking_jobs j
                              WHERE j.shipment_id = s.id AND j.outcome = 'SUCCESS'
@@ -354,19 +385,21 @@ async fn trial_numbers(
         )
         .bind(adapter_key)
         .bind(TRIAL_NUMBERS)
+        .bind(scope)
         .fetch_all(conn)
         .await
     } else {
         sqlx::query_as(
             "SELECT s.tracking_number, 'any' AS expect, 0::bigint AS events
                FROM shipments s JOIN providers p ON p.id = s.provider_id
-              WHERE p.code = $1 AND s.archived_at IS NULL
+              WHERE p.code = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
                 AND EXISTS (SELECT 1 FROM tracking_requests r
                              WHERE r.shipment_id = s.id AND r.status = 'active')
               ORDER BY s.created_at DESC, s.id LIMIT $2",
         )
         .bind(adapter_key)
         .bind(TRIAL_NUMBERS)
+        .bind(scope)
         .fetch_all(conn)
         .await
     }
@@ -509,14 +542,17 @@ async fn unrecorded(
     Ok(Reported::WrongCommit)
 }
 
-/// The published tasks whose pull request is not merged yet, with the commit each proposed:
-/// the repair service asks GitHub about exactly these commits (bug fixes 3b), so a merge or a
-/// close is never missed, however many other pull requests close meanwhile.
-pub async fn awaiting_review(pool: &PgPool) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
+/// The published tasks whose pull request is not merged yet, with the commit each proposed and
+/// when: the repair service asks GitHub about exactly these commits (bug fixes 3b), so a merge
+/// or a close is never missed, however many other pull requests close meanwhile; one GitHub
+/// links to no pull request for days is reported as never linked (bug fixes 6c).
+pub async fn awaiting_review(
+    pool: &PgPool,
+) -> Result<Vec<(Uuid, String, String, Option<chrono::DateTime<chrono::Utc>>)>, sqlx::Error> {
     sqlx::query_as(
         // Newest first: a task GitHub never links to a pull request (its branch deleted, say)
         // must not keep newer ones from being asked about. Only full commit ids can be asked.
-        "SELECT id, adapter_key, commit_sha FROM repair_tasks
+        "SELECT id, adapter_key, commit_sha, finished_at FROM repair_tasks
           WHERE status = 'published' AND merged_at IS NULL AND commit_sha ~ '^[0-9a-f]{40}$'
           ORDER BY finished_at DESC, id LIMIT 200",
     )
@@ -577,6 +613,29 @@ pub async fn not_merged(
     commit_sha: &str,
     reason: &str,
 ) -> Result<Reported, sqlx::Error> {
+    end_unmerged(pool, id, commit_sha, reason, "pull_request_closed").await
+}
+
+/// GitHub has linked no pull request, open or closed, to a published task's commit for days
+/// (its branch deleted, the pull request never opened): nobody can review or merge it, and it
+/// held its courier's lookups for good (bug fixes 6c). It ends like a closed one. A pull
+/// request waiting for review, however long, is not this (owner's choice, bug fixes 2).
+pub async fn never_linked(
+    pool: &PgPool,
+    id: Uuid,
+    commit_sha: &str,
+    reason: &str,
+) -> Result<Reported, sqlx::Error> {
+    end_unmerged(pool, id, commit_sha, reason, "pull_request_not_found").await
+}
+
+async fn end_unmerged(
+    pool: &PgPool,
+    id: Uuid,
+    commit_sha: &str,
+    reason: &str,
+    audit_reason: &'static str,
+) -> Result<Reported, sqlx::Error> {
     let reason = clip(reason, 2000);
     let mut tx = pool.begin().await?;
     let task: Option<(String, String, Option<String>)> = sqlx::query_as(
@@ -607,7 +666,7 @@ pub async fn not_merged(
             actor_id: Some("ai-repair".into()),
             action: "repair.not_merged",
             allowed: false,
-            reason: Some("pull_request_closed"),
+            reason: Some(audit_reason),
             details: Some(
                 json!({ "task_id": id, "adapter_key": adapter_key, "commit_sha": commit_sha }),
             ),
@@ -616,7 +675,7 @@ pub async fn not_merged(
     )
     .await?;
     tx.commit().await?;
-    tracing::warn!(repair_task_id = %id, adapter = %adapter_key, "the AI's pull request was closed without being merged");
+    tracing::warn!(repair_task_id = %id, adapter = %adapter_key, reason = audit_reason, "the AI's pull request ended without being merged");
     Ok(Reported::Recorded)
 }
 

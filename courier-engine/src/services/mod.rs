@@ -1,5 +1,39 @@
 //! Business logic.
 
+/// The logins a repair task `t` (`$1`) may be given: the platform's own; for a new courier,
+/// the adding organization's; for a repair, that of an organization whose lookups failed with
+/// the broken adapter in the `$2` hours before the task (bug fixes 2, item 10). Rows `p`
+/// (the courier) and `c` (the login). Shared by `repairs::claim` and
+/// `credentials::login_for_repair` (bug fixes 6a).
+macro_rules! repair_logins {
+    () => {
+        "  FROM repair_tasks t
+           JOIN providers p ON p.id = COALESCE((SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
+                                               (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
+           JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
+                                       AND c.refused_at IS NULL
+          WHERE t.id = $1
+            AND (c.organization_id IS NULL
+                 OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
+                 OR (t.kind = 'repair' AND ('org:' || c.organization_id::text) IN (
+                        SELECT s.access_scope FROM adapter_failure_samples f
+                          JOIN tracking_jobs j ON j.id = f.job_id
+                          JOIN shipments s ON s.id = j.shipment_id
+                         WHERE f.adapter_key = t.adapter_key
+                           AND f.created_at <= t.created_at
+                           AND f.created_at > t.created_at - make_interval(hours => $2))))"
+    };
+}
+
+/// The access scope of the shipments looked up with login `c`: `public` for the platform's,
+/// `org:<id>` for an organization's (as `db::providers::scope_for` writes it).
+macro_rules! login_scope {
+    () => {
+        "(CASE WHEN c.organization_id IS NULL THEN 'public'
+               ELSE 'org:' || c.organization_id::text END)"
+    };
+}
+
 pub mod api_keys;
 pub mod background;
 pub mod close_attempt;

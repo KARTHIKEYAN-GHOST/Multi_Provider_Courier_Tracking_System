@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import secrets
 import signal
 import time
+import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -45,7 +47,7 @@ from pydantic import ValidationError
 
 from .base import Adapter, TrackingResult, TrackRequest
 from .config import WorkerSettings
-from .context import JobContext
+from .context import LEARN_LOGIN_TIMEOUT_S, JobContext
 from .contracts import (
     JOB_INTERVENTION_REQUIRED,
     JOB_RESULT,
@@ -75,7 +77,7 @@ from .credentials import CredentialDenied, CredentialResolver, HttpCredentialRes
 from .errors import AdapterError, SavedSessionLost, ShipmentNotFound, describe
 from .interventions import Challenge, NeedsHuman
 from .logging import get_logger
-from .sessions import RedisSessionStore, SessionStore, SessionStoreUnavailable
+from .sessions import LOGIN_REF_KEY, RedisSessionStore, SessionStore, SessionStoreUnavailable
 from .testing import FaultInjection, SimulateCrash, SimulateDuplicateResult, SimulateHang
 from .topology import WorkerRoutes, routes_for
 
@@ -134,6 +136,16 @@ class PublishRefused(Exception):
 class _HandBack(Exception):
     """This job's outcome could not be reported, but the session is fine: reject only its
     message (the Engine's dead-letter handling retries it)."""
+
+
+class _LeftToLeaseHolder(Exception):
+    """A resume's lease stayed taken for twice its lifetime. A lease ends by itself after one
+    lifetime, so another copy of this resume took it after that and is running it now, with
+    its own delivery: if it fails, that message is handed back or redelivered as usual, and if
+    nothing reports, the Engine's reaper closes the attempt and retries. This copy is
+    acknowledged (bug fixes 6b). Ending the broker session for it, as before, cancelled every
+    other job of the worker; rejecting it would close the attempt as dead-lettered, and the
+    running copy's result would then be thrown away as stale."""
 
 
 class AnswerAlreadyUsed(AdapterError):
@@ -269,6 +281,9 @@ class Worker:
                     execution.log.info("resume_already_reported")
                     await delivery.ack()
                     return
+                except _LeftToLeaseHolder:
+                    await delivery.ack()
+                    return
                 except SessionStoreUnavailable as error:
                     # Without the store nobody can tell who is continuing: do not execute.
                     refused = _Outcome(Outcome.FAILURE, error=describe(error))
@@ -341,10 +356,12 @@ class Worker:
     def _lease_lifetime_s(self, job: JobTrack) -> float:
         """How long a resume lease lasts: the adapter's execution budget (enforced by
         ``asyncio.timeout``, and including loading the session and fetching the answer) plus
-        a margin for the start notice, the result and the acknowledgement. An execution
-        therefore finishes inside its lease unless the process stalls; a lease that outlives
-        its worker is gone after this time at the latest."""
-        return job.timeout_ms / 1000 + self.settings.worker_resume_lease_margin_s
+        a margin for the start notice, the result and the acknowledgement, and, for a lookup
+        with a login, the time the worker may take to fetch it to hide it (bug fixes 6b). An
+        execution therefore finishes inside its lease unless the process stalls; a lease that
+        outlives its worker is gone after this time at the latest."""
+        learning = LEARN_LOGIN_TIMEOUT_S if job.credential_ref is not None else 0.0
+        return job.timeout_ms / 1000 + learning + self.settings.worker_resume_lease_margin_s
 
     async def _take_lease(self, execution: _Execution, job: JobResume) -> _Lease:
         """Waits for the exclusive right to continue the session of a ``job.resume``.
@@ -357,9 +374,9 @@ class Worker:
           unacknowledged, and looks again. It ends in one of three ways: the other execution
           reports (this copy is acknowledged), the other execution fails or its worker dies
           (the lease is released or expires and this one executes), or the wait runs out
-          (the message goes back to the broker, as when a result cannot be published).
+          (this copy is acknowledged: see ``_LeftToLeaseHolder``).
 
-        Raises ``_AlreadyReported``, ``SessionStoreUnavailable`` or ``SessionLost``.
+        Raises ``_AlreadyReported``, ``SessionStoreUnavailable`` or ``_LeftToLeaseHolder``.
         """
         sessions = self.sessions
         assert sessions is not None
@@ -391,7 +408,7 @@ class Worker:
                 execution.log.info("resume_deferred", reason="another execution is continuing this session")
             if time.monotonic() >= give_up:
                 execution.log.error("resume_lease_wait_exhausted", waited_s=round(2 * lifetime_s, 1))
-                raise SessionLost("the resume lease stayed taken")
+                raise _LeftToLeaseHolder
             await asyncio.sleep(self.settings.worker_resume_lease_poll_s)
 
     async def _mark_reported(self, execution: _Execution, lease: _Lease) -> None:
@@ -491,10 +508,24 @@ class Worker:
                 if not isinstance(fault, SimulateDuplicateResult):
                     raise RuntimeError(f"unknown fault {type(fault).__name__}") from fault
                 answer, duplicate = fault.result, True
+            # The login the adapter used is not reported back with the page (bug fixes 6b).
+            await ctx.learn_login()
+            if isinstance(answer, TrackingResult):  # anything else fails the contract, as before
+                answer = TrackingResult(
+                    ctx.without_login(answer.raw_response), ctx.without_login_in_events(answer.events)
+                )
             return duplicate, _Outcome(Outcome.SUCCESS, answer=answer)
         except NeedsHuman as pause:
+            # The prompt is shown to the user, who may not own the login (bug fixes 6b).
+            # "[login]" can be longer than what it replaces; only what that adds is cut (a prompt
+            # over the contract's 500 characters still fails the job, as before).
+            await ctx.learn_login()
+            prompt, challenge = pause.challenge.prompt, pause.challenge
+            if isinstance(prompt, str):  # anything else fails the contract below, as before
+                hidden = ctx.hide_login(prompt, "Enter the answer the courier asks for.", limit=500)
+                challenge = dataclasses.replace(challenge, prompt=hidden[: max(len(prompt), 500)])
             try:
-                return False, await self._pause(pause.challenge)
+                return False, await self._pause(challenge, ctx.signed_in_ref or ctx.resolved_id)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -504,23 +535,40 @@ class Worker:
             # The page that said "not found" travels with it: if the adapter misreads a changed
             # page as "not found", that page is what a repair is written against (bug fixes 2,
             # item 11; the contract allows raw_response on NOT_FOUND).
-            return False, _Outcome(Outcome.NOT_FOUND, evidence=ctx.evidence)
+            await ctx.learn_login()
+            evidence = ctx.evidence_without_login()
+            return False, _Outcome(Outcome.NOT_FOUND, evidence=evidence)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             info = describe(error)
+            # The adapter may have quoted the page in its message (bug fixes 6b).
+            await ctx.learn_login()
+            withheld = (
+                f"{info.error_class.value}: message withheld, the login could not be fetched to hide it"
+            )
+            message = ctx.hide_login(info.message, withheld, limit=2000)
+            info = info.model_copy(update={"message": message[:2000]})
             if info.error_class in (ErrorClass.INTERNAL, ErrorClass.UNKNOWN):
-                execution.log.exception("adapter_raised_unexpected_error")
+                # The traceback holds the exception's text, which may quote the page.
+                trace = "".join(traceback.format_exception(error))
+                execution.log.error(
+                    "adapter_raised_unexpected_error",
+                    error_type=type(error).__name__,
+                    traceback=ctx.hide_login(trace, "[withheld: the login could not be fetched to hide it]"),
+                )
             # An answer the adapter could not read travels with the failure: it is what a
             # repair of the adapter is written against. Other failures carry nothing.
             unreadable = info.error_class in (ErrorClass.PARSE_ERROR, ErrorClass.SCHEMA_DRIFT)
-            return False, _Outcome(Outcome.FAILURE, error=info, evidence=ctx.evidence if unreadable else None)
+            evidence = ctx.evidence_without_login() if unreadable else None
+            return False, _Outcome(Outcome.FAILURE, error=info, evidence=evidence)
 
     async def _call_adapter(self, job: JobTrack, request: TrackRequest, ctx: JobContext) -> TrackingResult:
         """A new lookup calls ``track``. A resumed one loads the saved session, fetches the
         user's answer from the Engine and calls ``resume``. The answer lives only in this
         call: it is not logged, not stored and not put into any message."""
         if not isinstance(job, JobResume):
+            ctx.adapter_started = True
             return await self.adapter.track(request, ctx)
         if self.sessions is None:
             raise RuntimeError("this worker has no session store; it cannot resume a lookup")
@@ -529,6 +577,14 @@ class Worker:
         session = await self.sessions.load(job.session_ref)
         if session is None:
             raise SavedSessionLost("the session saved for this lookup has expired or is gone")
+        # The session may be signed in with the login the adapter was given before it paused
+        # (bug fixes 6b). If the job now names another one (replaced, or none: removed or
+        # refused meanwhile), the one to hide is not known. A session saved without a login,
+        # or by a worker from before this was recorded, has no entry.
+        if LOGIN_REF_KEY in session:
+            ctx.signed_in_ref = str(session.pop(LOGIN_REF_KEY))
+            if ctx.signed_in_ref != job.credential_ref:
+                ctx.login_unknown("the login changed while the lookup waited")
         if await self.sessions.was_answer_used(job.session_ref):
             raise AnswerAlreadyUsed("an earlier execution already gave this answer to the provider")
         response = await self.resolver.intervention_response(
@@ -537,9 +593,10 @@ class Worker:
         # Marked before the provider sees the answer: a copy of this resume that runs after
         # an unreported outcome must not submit it again.
         await self.sessions.mark_answer_used(job.session_ref, self.settings.worker_session_ttl_s)
+        ctx.adapter_started = True
         return await self.adapter.resume(request, ctx, session, response)
 
-    async def _pause(self, challenge: Challenge) -> _Outcome:
+    async def _pause(self, challenge: Challenge, login_ref: str | None) -> _Outcome:
         """Saves the adapter's session under a fresh reference. Only then may the Engine be
         told: a challenge whose session was not stored could never be continued."""
         if self.sessions is None:
@@ -548,7 +605,10 @@ class Worker:
         ttl_s = self.settings.worker_session_ttl_s
         if challenge.expires_in_s is not None:
             ttl_s = min(ttl_s, challenge.expires_in_s + SESSION_MARGIN_S)
-        await self.sessions.save(session_ref, challenge.session, ttl_s)
+        # Which login the session may be signed in with (a reference, not the secret): the one
+        # the adapter was given, or, asked again after a resume, the one it went on with.
+        session = challenge.session if login_ref is None else {**challenge.session, LOGIN_REF_KEY: login_ref}
+        await self.sessions.save(session_ref, session, ttl_s)
         return _Outcome(None, challenge=challenge, session_ref=session_ref)
 
     # ------------------------------------------------------------------ messages
@@ -666,7 +726,10 @@ class Worker:
             finished_at=utc_now(),
             outcome=outcome.outcome,
             raw_response=outcome.answer.raw_response if outcome.answer else outcome.evidence,
-            events=list(outcome.answer.events) if outcome.answer else None,
+            # Read as a list already (``without_login_in_events``); anything else, None too,
+            # fails the contract and is reported so (it raised here, and went to the dead
+            # letters to be tried again; bug fixes 6b).
+            events=outcome.answer.events if outcome.answer else None,
             error=outcome.error,
             metrics=Metrics(duration_ms=duration_ms),
         )

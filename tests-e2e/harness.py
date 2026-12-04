@@ -81,8 +81,11 @@ def find_redis(settings: dict[str, str]) -> str | None:
     candidates = [
         os.environ.get("E2E_REDIS_URL"),
         settings.get("WORKER_SESSION_STORE_URL"),
-        f"redis://:{settings.get('REDIS_PASSWORD', 'dev_redis_password')}"
-        f"@127.0.0.1:{settings.get('REDIS_HOST_PORT', '56379')}/0",
+        (
+            f"redis://:{settings['REDIS_PASSWORD']}@127.0.0.1:{settings.get('REDIS_HOST_PORT', '56379')}/0"
+            if settings.get("REDIS_PASSWORD")
+            else None
+        ),
         "redis://127.0.0.1:6379/0",
     ]
     for url in filter(None, candidates):

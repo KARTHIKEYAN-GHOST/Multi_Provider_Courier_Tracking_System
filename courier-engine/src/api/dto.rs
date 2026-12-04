@@ -42,6 +42,18 @@ impl ListParams {
         }
     }
 
+    /// The cursor of a list whose cursors are text (a courier's code). One with a NUL byte
+    /// cannot be text in Postgres and is no cursor (it was a 500; bug fixes 6c).
+    pub fn text_cursor(&self) -> Result<Option<&str>, crate::error::ApiError> {
+        match self.cursor.as_deref() {
+            Some(raw) if raw.contains('\0') => Err(crate::error::ApiError::validation(
+                "cursor",
+                "is not a valid cursor",
+            )),
+            cursor => Ok(cursor),
+        }
+    }
+
     /// The cursor of a list whose cursors are ids.
     pub fn id_cursor(&self) -> Result<Option<Uuid>, crate::error::ApiError> {
         self.cursor

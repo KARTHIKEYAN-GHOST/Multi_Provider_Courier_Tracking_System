@@ -28,6 +28,10 @@ pub enum CredentialError {
     UnknownProvider,
     #[error("invalid secret: {0}")]
     InvalidSecret(&'static str),
+    /// A label is shown in listings: control characters there could rewrite an
+    /// administrator's terminal (bug fixes 6c).
+    #[error("invalid label: {0}")]
+    InvalidLabel(&'static str),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error(transparent)]
@@ -154,6 +158,20 @@ impl SecretStore for PgSecretStore {
 }
 
 /// Checks the shape of a secret before it is stored.
+/// A login's label: 1 to 100 characters, none of them a control character or one that
+/// reorders text (bug fixes 6c).
+pub fn validate_label(label: &str) -> Result<(), CredentialError> {
+    if label.is_empty() || label.chars().count() > 100 {
+        return Err(CredentialError::InvalidLabel("1 to 100 characters"));
+    }
+    if label.chars().any(crate::text::unsafe_to_show) {
+        return Err(CredentialError::InvalidLabel(
+            "no control characters or text-direction marks",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_secret(secret: &SecretFields) -> Result<(), CredentialError> {
     let is_name = |name: &str| {
         let mut chars = name.chars();
@@ -322,6 +340,7 @@ pub(crate) async fn set_credential_in(
     actor: Actor<'_>,
 ) -> Result<(Uuid, bool), CredentialError> {
     validate_secret(secret)?;
+    validate_label(label)?;
     // Locking the provider row serializes two simultaneous replacements.
     let provider_id =
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM providers WHERE code = $1 FOR UPDATE")
@@ -433,9 +452,11 @@ pub async fn revoke_credential_for(
 /// the login is not tried again (repeated failed sign-ins can lock the account). Lookups that
 /// need it stop with `login_refused` until a new login is stored, which replaces this one.
 ///
-/// The login is the one in use for the shipment's scope that already existed when the attempt
-/// was dispatched; one stored after that has not been tried yet and is left alone. Returns the
-/// credential marked, if any (a second AUTH_INVALID for the same login marks nothing).
+/// The login is the one the Engine handed out for the attempt (the first, if several were): a
+/// login stored meanwhile has not been tried yet and is left alone, even if its transaction
+/// began before the dispatch (bug fixes 6c; it was found by time). One replaced or removed
+/// since is not marked. Returns the credential marked, if any (a second AUTH_INVALID for the
+/// same login marks nothing).
 pub async fn mark_refused(
     conn: &mut PgConnection,
     job_id: Uuid,
@@ -448,11 +469,8 @@ pub async fn mark_refused(
            FROM tracking_jobs j
            JOIN shipments s ON s.id = j.shipment_id
            JOIN job_attempts a ON a.job_id = j.id AND a.attempt = $2
-          WHERE j.id = $1 AND c.provider_id = s.provider_id
+          WHERE j.id = $1 AND c.id = a.credential_id AND c.provider_id = s.provider_id
             AND c.revoked_at IS NULL AND c.refused_at IS NULL
-            AND c.organization_id IS NOT DISTINCT FROM
-                (CASE WHEN s.access_scope LIKE 'org:%' THEN substr(s.access_scope, 5)::uuid END)
-            AND c.created_at <= a.dispatched_at
          RETURNING c.id, c.provider_id",
     )
     .bind(job_id)
@@ -550,8 +568,10 @@ async fn close_lookups_with(
 /// own login; for a new courier, the login of the organization that added it; for a repair,
 /// the login of an organization whose lookups failed with the broken adapter (the failure
 /// samples of the last `repairs::WINDOW_HOURS` before the task). Another organization's login
-/// is never used for work it did not ask for. `Ok(None)`: no such running claim, or no such
-/// login stored.
+/// is never used for work it did not ask for. Only a login of the owner chosen when the task
+/// was claimed (`repair_tasks.login_scope`) is given: the claim's samples and trial numbers
+/// are that owner's and shared shipments (bug fixes 6a). `Ok(None)`: no such running claim,
+/// or no such login stored.
 pub async fn login_for_repair(
     pool: &PgPool,
     store: &impl SecretStore,
@@ -559,29 +579,20 @@ pub async fn login_for_repair(
     claim_token: Uuid,
 ) -> Result<Option<SecretFields>, CredentialError> {
     let mut conn = pool.acquire().await?;
-    let found: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT p.id, c.id
-           FROM repair_tasks t
-           JOIN providers p ON p.id = COALESCE((SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
-                                               (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
-           JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
-                                       AND c.refused_at IS NULL
-          WHERE t.id = $1 AND t.status = 'running' AND t.claim_token = $2
-            AND (c.organization_id IS NULL
-                 OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
-                 OR (t.kind = 'repair' AND ('org:' || c.organization_id::text) IN (
-                        SELECT s.access_scope FROM adapter_failure_samples f
-                          JOIN tracking_jobs j ON j.id = f.job_id
-                          JOIN shipments s ON s.id = j.shipment_id
-                         WHERE f.adapter_key = t.adapter_key
-                           AND f.created_at <= t.created_at
-                           AND f.created_at > t.created_at - make_interval(hours => $3))))
+    let found: Option<(Uuid, Uuid)> = sqlx::query_as(concat!(
+        "SELECT p.id, c.id",
+        repair_logins!(),
+        " AND t.status = 'running' AND t.claim_token = $3
+          -- A task claimed before bug fixes 6a has no login_scope; it keeps the old choice.
+          AND (t.login_scope IS NULL OR t.login_scope = ",
+        login_scope!(),
+        ")
           ORDER BY (c.organization_id IS NULL) DESC, c.created_at DESC
-          LIMIT 1",
-    )
+          LIMIT 1"
+    ))
     .bind(task_id)
-    .bind(claim_token)
     .bind(super::repairs::WINDOW_HOURS)
+    .bind(claim_token)
     .fetch_optional(&mut *conn)
     .await?;
     let Some((provider_id, credential_id)) = found else {
@@ -638,7 +649,10 @@ pub struct ResolveRequest {
 
 #[derive(Debug)]
 pub enum Resolved {
-    Secret(SecretFields),
+    /// The secret and the id of the credential it is: the one in use now, which is not the
+    /// reference asked for if the login was replaced since. A worker hiding a login on a
+    /// resumed lookup tells from it that its session signed in with another one (bug fixes 6b).
+    Secret(SecretFields, Uuid),
     /// The reason is for the audit log and the Engine's own log, not for the caller.
     Denied(&'static str),
 }
@@ -680,7 +694,7 @@ pub async fn resolve(
 
     let mut provider_id = None;
     let mut credential_id = None;
-    let decision: Result<SecretFields, &'static str> = 'decide: {
+    let decision: Result<(SecretFields, Uuid), &'static str> = 'decide: {
         let Some(job) = job else {
             break 'decide Err("unknown_job");
         };
@@ -721,7 +735,20 @@ pub async fn resolve(
             break 'decide Err("credential_refused");
         }
         match store.get(&mut conn, active).await {
-            Ok(Some(secret)) => Ok(secret),
+            Ok(Some(secret)) => {
+                // The first login handed out for the attempt is the one its adapter signed in
+                // with: a refusal is that one's (bug fixes 6c, `mark_refused`).
+                sqlx::query(
+                    "UPDATE job_attempts SET credential_id = $3
+                      WHERE job_id = $1 AND attempt = $2 AND credential_id IS NULL",
+                )
+                .bind(request.job_id)
+                .bind(request.attempt)
+                .bind(active)
+                .execute(&mut *conn)
+                .await?;
+                Ok((secret, active))
+            }
             Ok(None) => Err("no_credential_in_use"),
             Err(CredentialError::Crypto(error)) => {
                 tracing::error!(%error, credential_id = %active, "stored credential cannot be decrypted");
@@ -749,7 +776,7 @@ pub async fn resolve(
     .await?;
 
     Ok(match decision {
-        Ok(secret) => Resolved::Secret(secret),
+        Ok((secret, credential_id)) => Resolved::Secret(secret, credential_id),
         Err(reason) => {
             tracing::warn!(reason, job_id = %request.job_id, adapter = %worker.adapter_key, "credential resolve denied");
             Resolved::Denied(reason)

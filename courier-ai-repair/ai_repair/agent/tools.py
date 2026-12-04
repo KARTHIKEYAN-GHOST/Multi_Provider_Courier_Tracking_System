@@ -285,6 +285,8 @@ class Toolbox:
         ]
         # Looked for at every position: overlapping values are all found.
         self._finder = re.compile("(?=(" + "|".join(parts) + "))") if parts else None
+        long = sorted(found, key=len, reverse=True)
+        self._long = re.compile("|".join(f"(?i:{re.escape(form)})" for form in long)) if long else None
         names = sorted(self._login, key=len, reverse=True)
         self._placeholders = (
             re.compile(r"\{\{login\.(?:" + "|".join(map(re.escape, names)) + r")\}\}") if names else None
@@ -335,6 +337,17 @@ class Toolbox:
             while at < len(text) and covered[at] is not None:
                 at += 1
         return "".join(out)
+
+    def holds_login(self, text: str) -> bool:
+        """Whether ``text`` holds a login value of ``_MIN_HIDDEN`` characters or more, or a
+        piece of one. For answers that are not text (bug fixes 6a): a shorter value, matched
+        as a word, is found by chance in most images."""
+        if self._long is not None and self._long.search(text):
+            return True
+        lowered = text.lower()
+        return any(
+            lowered[start : start + _PIECE] in self._pieces for start in range(len(lowered) - _PIECE + 1)
+        )
 
     def _placeholder_of(self, matched: str) -> str:
         """The placeholder of what the finder matched. The matcher ignores case differently

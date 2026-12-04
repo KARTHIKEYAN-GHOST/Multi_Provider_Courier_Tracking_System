@@ -36,7 +36,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:18290"
 
 class DemoVaultAdapter(Adapter):
     key: ClassVar[str] = "demovault"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.1.1"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None

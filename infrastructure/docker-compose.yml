@@ -70,8 +70,8 @@ services:
     command: ["redis-server", "--aclfile", "/etc/redis/users.acl", "--save", "", "--appendonly", "no",
               "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
     environment:
-      # The default keeps a .env written before Phase 8 working; set your own outside local development.
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-dev_redis_password}
+      # No default: a known password would open every worker's sessions (bug fixes 6d).
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     volumes:
       - ./worker-accounts/redis-users.acl:/etc/redis/users.acl:ro
     ports:
@@ -105,7 +105,7 @@ services:
       # Empty = no credential store: providers that need a credential stay unavailable.
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-}
       CREDENTIAL_KEY_VERSION: ${CREDENTIAL_KEY_VERSION:-1}
-      ENABLE_DUMMY_PROVIDER: ${ENABLE_DUMMY_PROVIDER:-true}
+      ENABLE_DUMMY_PROVIDER: ${ENABLE_DUMMY_PROVIDER:-false}
       LOG_FORMAT: json
     depends_on:
       postgres:

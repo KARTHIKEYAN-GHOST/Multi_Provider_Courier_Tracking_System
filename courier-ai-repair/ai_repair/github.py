@@ -223,6 +223,27 @@ class GitHub:
                     )
         return None
 
+    def open_from_branches(self, branch_prefix: str) -> PullRequest | None:
+        """This repository's open pull request from one of its own branches starting with
+        ``branch_prefix``, into any base and whatever commits it now holds: a person may have
+        rebased it, pushed to it or pointed it at another branch, and it still waits for review
+        (bug fixes 6c). Found through the branches, as ``closed_from``, so however many other
+        pull requests are open."""
+        owner = self._repo.split("/")[0]
+        refs = self._call("GET", f"/git/matching-refs/heads/{branch_prefix}")
+        for ref in refs if isinstance(refs, list) else []:
+            branch = str(ref.get("ref", "") if isinstance(ref, dict) else "").removeprefix("refs/heads/")
+            if not branch.startswith(branch_prefix):
+                continue
+            pulls = self._call("GET", "/pulls", params={"state": "open", "head": f"{owner}:{branch}"})
+            for pull in pulls if isinstance(pulls, list) else []:
+                if isinstance(pull, dict) and self._ours(pull) and pull.get("state") == "open":
+                    head = pull.get("head") or {}
+                    return PullRequest(
+                        int(pull["number"]), str(pull["html_url"]), branch, str(head.get("sha") or "")
+                    )
+        return None
+
     def _holds(self, number: int, sha: str) -> bool:
         """Whether pull request ``number`` holds commit ``sha`` (a person may have added
         commits after the AI's, so it need not be the last)."""

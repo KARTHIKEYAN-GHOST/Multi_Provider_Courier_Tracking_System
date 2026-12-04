@@ -60,7 +60,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .github import GitHub, GitHubError, repo_of
-from .guard import ADAPTERS, PROTECTED, TESTS, kind_of, valid_key
+from .guard import ADAPTERS, PROTECTED, TESTS, encoding_problem, kind_of, valid_key
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
 from .scaffold import valid_name
 
@@ -99,6 +99,11 @@ class Refused(Exception):
 
 def _git(repo: Path, *arguments: str) -> str:
     return subprocess.run(["git", *arguments], cwd=repo, capture_output=True, text=True, check=True).stdout
+
+
+def _show_bytes(repo: Path, commit: str, path: str) -> bytes | None:
+    done = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=repo, capture_output=True, check=False)
+    return done.stdout if done.returncode == 0 else None
 
 
 def _show(repo: Path, commit: str, path: str) -> str | None:
@@ -261,6 +266,11 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         if change.status != "D" and change.mode != _PLAIN:
             raise Refused(f"{change.path}: only plain files (mode {_PLAIN}), not mode {change.mode}")
         if kind_of(change.path, key) is not None:
+            # The file as Python will read it (bug fixes 6a): an encoding line such as utf-7
+            # hides code from the guard and from a person reading the pull request.
+            data = _show_bytes(repo, commit, change.path) if change.status != "D" else None
+            if data is not None and (problem := encoding_problem(data)) is not None:
+                raise Refused(f"{change.path}: {problem}")
             continue
         prefix = f"{TESTS}/fixtures/{key}/"
         if change.path.startswith(prefix) and _FIXTURE.match(change.path[len(prefix) :]):
@@ -523,7 +533,9 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
     environment = dict(os.environ)
     if "TEST_REDIS_URL" not in environment:
         settings = _dotenv(repo)
-        password = settings.get("REDIS_PASSWORD") or "dev_redis_password"
+        password = settings.get("REDIS_PASSWORD")
+        if not password:  # no known default (bug fixes 6d)
+            return "REDIS_PASSWORD is not set in .env: the session store tests cannot run"
         port = settings.get("REDIS_HOST_PORT") or "56379"
         environment["TEST_REDIS_URL"] = f"redis://:{password}@127.0.0.1:{port}/0"
     listed = subprocess.run(

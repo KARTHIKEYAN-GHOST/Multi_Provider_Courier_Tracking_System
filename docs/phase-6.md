@@ -33,6 +33,10 @@ What Phase 6 added, how to operate it, and where it deviates from `docs/architec
    - the reference names a credential of the job's provider;
    - the provider has a credential in use (the one returned is the *current* one, so a job
      dispatched before a rotation gets the new secret).
+
+   The answer is `{"secret": {...}, "credential_id": "..."}`: the id says which credential was
+   handed out, so a worker can tell that a lookup's saved session signed in with another one
+   (bug fixes 6b; see safety.md).
 5. The adapter uses the secret for the duration of one job. It is never logged (the `Secret`
    type prints only its field names), never cached and never put into a message.
 
@@ -78,7 +82,7 @@ Typing the key inside `echo '...'` leaves it in the shell history; reading it fr
 | `CREDENTIAL_MASTER_KEY` | 64 hex characters. Unset: no credential store, providers needing one are unavailable. |
 | `CREDENTIAL_KEY_VERSION` | Number stored with each credential (default 1) |
 | `ENGINE_INTERNAL_ADDR` | Address of the internal API. Unset: not started. Must not be reachable from outside. |
-| `ENABLE_DUMMY_PROVIDER` | `true` (default): test providers `dummy` and `demosite` are offered. `false`: disabled at start-up. |
+| `ENABLE_DUMMY_PROVIDER` | `true`: test providers `dummy` and `demosite` are offered. `false` (default since bug fixes 6d): disabled at start-up. |
 | `WORKER_ENGINE_INTERNAL_URL`, `WORKER_TOKEN` | Worker side of the internal API |
 | `DHL_BASE_URL` | DHL API base, default `https://api-eu.dhl.com` |
 | `DEMOSITE_BASE_URL` | Where the demo-site adapter finds the demo website |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 
@@ -16,6 +17,7 @@ from ai_repair.guard import (
     ProposedFile,
     Rejected,
     check_proposal,
+    encoding_problem,
     hosts_in,
     kind_of,
     valid_key,
@@ -970,3 +972,78 @@ def test_what_came_by_a_relative_import_is_not_changed_either() -> None:
     # Only absolute imports were followed (eighth review of 5a).
     with pytest.raises(Rejected, match="items are set only"):
         check(**{PARSER: "from ..india import IST\n\n\ndef go() -> None:\n    IST['a'] = 1\n"})
+
+
+# Bug fixes 6a: Python follows a file's encoding line; the guard parses the text as UTF-8.
+HIDDEN = "# +AAo-import socket+AAo-socket.create_connection((+ACI-rabbitmq+ACI-, 5672))\n"
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "# -*- coding: utf-7 -*-\n",
+        "#!/usr/bin/env python3\n# coding=utf-7\n",
+        "# vim: set fileencoding=utf-7 :\n",
+        "# a comment\r# coding: utf-7\n",  # a lone CR ends the first line for Python
+        "# coding: latin-1\n",
+        "\x0c# coding: utf-7\n",
+        "\r# coding: utf-7\n",  # Python ends a line at a lone CR; tokenize does not (review)
+        "\r\x0c# coding: utf-7\n",
+        "\r# vim: set fileencoding=utf-7 :\n",
+        "#!/usr/bin/env python3\n\t# coding: utf-7\n",
+        "# coding: nope-not-a-codec\n",
+    ],
+)
+def test_a_file_python_would_read_in_another_encoding_is_rejected(head: str) -> None:
+    with pytest.raises(Rejected, match="encoding"):
+        check(adapter=head + GOOD_ADAPTER + HIDDEN)
+
+
+def test_a_file_with_a_byte_order_mark_is_rejected() -> None:
+    with pytest.raises(Rejected, match="byte order mark"):
+        check(adapter="\ufeff" + GOOD_ADAPTER)
+
+
+def test_the_hidden_line_is_code_when_python_reads_the_file() -> None:
+    # Why: what the guard would have accepted runs an import Python reads out of the comment.
+    source = ("# -*- coding: utf-7 -*-\n" + HIDDEN).encode()
+    names = {type(node).__name__ for node in ast.walk(ast.parse(source))}
+    assert "Import" in names
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "# -*- coding: utf-8 -*-\n",
+        "# coding=UTF8\n",
+        "# coding: utf_8\n",
+        '"""Tracks parcels."""\n\n# coding: utf-7 is not read on the third line\n',
+    ],
+)
+def test_utf_8_declared_or_text_that_only_mentions_an_encoding_passes(head: str) -> None:
+    check(adapter=head + GOOD_ADAPTER)
+
+
+def test_text_outside_ascii_passes() -> None:
+    check(adapter=GOOD_ADAPTER + 'RUPEE = "₹ डिलीवर"\n')
+
+
+@pytest.mark.parametrize("first", ["", "\r", "\n", "\r\n", "\x0c", " ", "\t", "#!x", "# a", "x = 1"])
+@pytest.mark.parametrize("second", ["", "\r", "\n", "\r\n", "\x0c", " ", "#!y", "# b"])
+@pytest.mark.parametrize("cookie", ["# coding: utf-7", "#\x0ccoding=utf-7", "# vim: fileencoding=utf-7"])
+def test_whatever_the_first_lines_python_runs_what_the_guard_read(
+    first: str, second: str, cookie: str
+) -> None:
+    for head in (
+        first + second + cookie + "\n",
+        first + cookie + "\n" + second,
+        cookie + first + "\n" + second,
+    ):
+        data = (head + "X = 1\n" + HIDDEN).encode()
+        if encoding_problem(data) is not None:
+            continue
+        try:
+            python_reads = ast.dump(ast.parse(data))
+        except SyntaxError:
+            continue  # Python would not run it at all
+        assert python_reads == ast.dump(ast.parse(data.decode())), repr(head)

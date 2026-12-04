@@ -13,6 +13,20 @@
       "arguments": {}
     }
   ],
+  "policies": [
+    {
+      "vhost": "__VHOST__",
+      "name": "engine-events-length-limit",
+      "pattern": "^engine\\.events(\\.dlq)?$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "max-length": 100000,
+        "max-length-bytes": 268435456,
+        "overflow": "reject-publish"
+      }
+    }
+  ],
   "users": [
     { "name": "__ADMIN_USER__", "password": "__ADMIN_PASSWORD__", "tags": ["administrator"] },
     { "name": "__ENGINE_USER__", "password": "__ENGINE_PASSWORD__", "tags": [] }

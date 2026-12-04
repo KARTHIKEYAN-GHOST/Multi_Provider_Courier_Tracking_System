@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import zlib
+from collections.abc import AsyncIterator
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -19,14 +21,125 @@ MAX_RESPONSE_BYTES = 2_000_000
 
 
 def new_client(**options: Any) -> httpx.AsyncClient:
-    """An HTTP client with the SDK's defaults. Prefer ``ctx.http()``, which also closes it."""
-    headers = {"User-Agent": USER_AGENT, **options.pop("headers", {})}
+    """An HTTP client with the SDK's defaults. Prefer ``ctx.http()``, which also closes it.
+
+    No answer is read past ``MAX_RESPONSE_BYTES``, compressed or not (bug fixes 6b): the size
+    was checked once the whole answer was in memory, so a page of gigabytes, or a small one
+    that unpacks to gigabytes, ran the worker out of memory."""
+    # Only the encodings the SDK unpacks itself, counting what it unpacks.
+    headers = httpx.Headers({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"})
+    headers.update(options.pop("headers", {}))  # a name in any case replaces the default
     options.setdefault("timeout", DEFAULT_TIMEOUT)
     # Redirects are not followed: a tracking endpoint that redirects (usually to a login or
     # block page) is something the adapter should see and classify.
     options.setdefault("follow_redirects", False)
     # In a running worker the fence decides where its requests may go (see fence.py).
-    return httpx.AsyncClient(headers=headers, **fence.apply(options))
+    client = httpx.AsyncClient(headers=headers, **fence.apply(options))
+    client._transport = _SizeLimited(client._transport)
+    # Proxies (from the environment, without the fence) are transports of their own.
+    client._mounts = {
+        pattern: None if mounted is None else _SizeLimited(mounted)
+        for pattern, mounted in client._mounts.items()
+    }
+    return client
+
+
+class _SizeLimited(httpx.AsyncBaseTransport):
+    """Answers read up to ``MAX_RESPONSE_BYTES``, unpacked here (gzip, deflate) as they arrive."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._inner.handle_async_request(request)
+        coding = response.headers.get("Content-Encoding", "")
+        # As httpx: "identity" and names it does not know ("utf-8", "none" ...) leave the
+        # answer as it is.
+        codings = [name for name in (part.strip().lower() for part in coding.split(",")) if name in _CODINGS]
+        unpack: str | None = None
+        if len(codings) == 1 and codings[0] in ("gzip", "x-gzip", "deflate"):
+            unpack = codings[0]
+        elif codings:
+            # br, zstd, two at once: not asked for, and httpx would unpack some of them
+            # uncounted. Refused once a body arrives (a redirect or a 204 has none).
+            unpack = _REFUSE + coding[:40]
+        headers = response.headers.copy()
+        if unpack is not None:
+            del headers["Content-Encoding"]
+            headers.pop("Content-Length", None)
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        return httpx.Response(
+            response.status_code,
+            headers=headers,
+            stream=_Capped(response.stream, unpack),
+            extensions=response.extensions,
+            request=request,
+        )
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+#: Encodings httpx knows (br and zstd when their packages are installed), and x-gzip.
+_CODINGS = frozenset({"gzip", "x-gzip", "deflate", "br", "zstd"})
+_REFUSE = "refuse:"
+
+
+def _broken() -> ProviderServerError:
+    return ProviderServerError("the provider's compressed answer is broken")
+
+
+def _too_large() -> ProviderServerError:
+    return ProviderServerError("the provider's answer is too large to be a tracking result")
+
+
+class _Capped(httpx.AsyncByteStream):
+    def __init__(self, inner: httpx.AsyncByteStream, unpack: str | None) -> None:
+        self._inner, self._capped_coding = inner, unpack
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        left = MAX_RESPONSE_BYTES
+        # What arrives counts too: empty deflate blocks unpack to nothing, endlessly.
+        arriving = 2 * MAX_RESPONSE_BYTES
+        wbits = 16 + zlib.MAX_WBITS if self._capped_coding in ("gzip", "x-gzip") else zlib.MAX_WBITS
+        unpacker = zlib.decompressobj(wbits) if self._capped_coding in ("gzip", "x-gzip", "deflate") else None
+        first = True
+        async for chunk in self._inner:
+            if chunk and self._capped_coding is not None and self._capped_coding.startswith(_REFUSE):
+                refused = self._capped_coding.removeprefix(_REFUSE)
+                raise ProviderServerError(f"the provider answered in an encoding not asked for ({refused})")
+            arriving -= len(chunk)
+            if arriving < 0:
+                raise _too_large()
+            if unpacker is not None and unpacker.eof:
+                # Whatever follows the end of the compressed data is dropped, as httpx does,
+                # but counted: zlib would keep all of it.
+                left -= len(chunk)
+                chunk = b""
+            elif unpacker is not None:
+                # At most one byte over what is left: reaching that is already too large, and
+                # short of it all of the chunk has been unpacked.
+                try:
+                    chunk = unpacker.decompress(chunk, left + 1)
+                except zlib.error:
+                    if not (first and self._capped_coding == "deflate"):
+                        raise _broken() from None
+                    # "deflate" without the zlib wrapper, as some servers send it (httpx reads it too).
+                    unpacker = zlib.decompressobj(-zlib.MAX_WBITS)
+                    try:
+                        chunk = unpacker.decompress(chunk, left + 1)
+                    except zlib.error:
+                        raise _broken() from None
+                first = False
+                left -= len(unpacker.unused_data)  # what came after the end, in this chunk
+            left -= len(chunk)
+            if left < 0:
+                raise _too_large()
+            if chunk:
+                yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 def retry_after_ms(response: httpx.Response) -> int | None:

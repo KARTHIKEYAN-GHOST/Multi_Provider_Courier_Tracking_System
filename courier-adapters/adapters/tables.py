@@ -16,12 +16,18 @@ import re
 from dataclasses import dataclass, field
 
 from bs4 import BeautifulSoup, Tag
+from bs4.element import CData, NavigableString
 
 from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from .india import local_time, place, status_code
 
 _MAX_ROWS = 500
+#: Tables looked at, and how deep in other tables one may be. A page built to be slow to read
+#: (thousands of tables inside each other) took minutes, and held up every other lookup of the
+#: worker (bug fixes 6b). Real pages, laid out with tables, nest a handful.
+_MAX_TABLES = 1000
+_MAX_DEPTH = 12
 _DATE = re.compile(r"\bdate\b|\bdated\b|\bwhen\b")
 _TIME = re.compile(r"^time$")
 _STATUS = re.compile(r"status|activity|particulars|description|remarks|event")
@@ -35,23 +41,64 @@ _NOT_FOUND = re.compile(
 
 
 def _cells(row: Tag) -> list[str]:
-    return [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"], recursive=False)]
+    return [_cell_text(cell) for cell in row.find_all(["th", "td"], recursive=False)]
 
 
-def _rows(table: Tag) -> list[Tag]:
-    # Rows of this table only, not of a table nested inside one of its cells.
-    return [row for row in table.find_all("tr") if row.find_parent("table") is table]
+def _cell_text(cell: Tag) -> str:
+    """The cell's text, as ``get_text(" ", strip=True)``, without the rows of its own table
+    under it. A row's end tag may be left out, and the parser then puts the next row inside
+    this cell: with every cell's text holding all the rows after it, a page of such rows took
+    time that grew with its square (bug fixes 6b). A table inside the cell keeps its text."""
+    parts: list[str] = []
+    stack: list[tuple[object, bool]] = [(cell, False)]
+    while stack:
+        node, in_table = stack.pop()
+        if isinstance(node, Tag):
+            if node.name == "tr" and not in_table:
+                continue
+            inside = in_table or node.name == "table"
+            stack.extend((child, inside) for child in reversed(node.contents))
+        elif type(node) in (NavigableString, CData):
+            text = str(node).strip()
+            if text:
+                parts.append(text)
+    return " ".join(parts)
+
+
+def _tables(soup: BeautifulSoup) -> list[list[Tag]]:
+    """The rows of each table, in page order: a row belongs to the table nearest above it, not
+    to one around that (a table nested in a cell has its own rows). One walk over the page:
+    asking every table for its rows, and every row for its table, took time that grew with the
+    square of the page (bug fixes 6b)."""
+    tables: list[list[Tag]] = []
+    # Each element is handled when it is taken off the stack, which is page order.
+    stack: list[tuple[Tag, list[Tag] | None, int]] = [(soup, None, 0)]
+    while stack:
+        node, rows, depth = stack.pop()
+        if node.name == "table":
+            if depth >= _MAX_DEPTH or len(tables) >= _MAX_TABLES:
+                continue
+            rows, depth = [], depth + 1
+            tables.append(rows)
+        elif node.name == "tr" and rows is not None:
+            rows.append(node)
+        stack.extend((child, rows, depth) for child in reversed(node.contents) if isinstance(child, Tag))
+    return tables
 
 
 def _column(header: list[str], pattern: re.Pattern[str]) -> int | None:
     return next((i for i, name in enumerate(header) if pattern.search(name.lower())), None)
 
 
-def in_time_order(events: list[TrackingEvent]) -> list[TrackingEvent]:
+def in_time_order(events: list[TrackingEvent], newest_first: bool | None = None) -> list[TrackingEvent]:
     """Events in page order, put oldest first. Pages that list the newest scan first are
     reversed before sorting, so events of the same moment (a page that shows only the date)
-    keep their real order instead of the page's (bug fixes 2, item 5)."""
-    if len(events) > 1 and events[0].occurred_at > events[-1].occurred_at:
+    keep their real order instead of the page's (bug fixes 2, item 5). Unless the adapter
+    says which order its page has, it is told from the first and last events: if they share
+    a moment (a page of two events of one minute), the page order is kept (bug fixes 6b)."""
+    if newest_first is None:
+        newest_first = len(events) > 1 and events[0].occurred_at > events[-1].occurred_at
+    if newest_first:
         events = events[::-1]
     return sorted(events, key=lambda event: event.occurred_at)
 
@@ -83,9 +130,8 @@ class _Table:
         return self.rows > 0 and (bool(self.events) or self.scans * 2 > self.rows)
 
 
-def _table_events(table: Tag) -> _Table:
+def _table_events(rows: list[Tag]) -> _Table:
     found = _Table()
-    rows = _rows(table)
     if len(rows) < 2:
         return found
     header = _cells(rows[0])
@@ -138,7 +184,7 @@ def history_events(html: str) -> list[TrackingEvent]:
     ``SchemaDrift`` when it has neither a history table nor such a message.
     """
     soup = BeautifulSoup(html, "html.parser")
-    candidates = [t for t in (_table_events(table) for table in soup.find_all("table")) if t.is_candidate]
+    candidates = [t for t in (_table_events(rows) for rows in _tables(soup)) if t.is_candidate]
     if candidates:
         most = max(t.rows for t in candidates)
         largest = [t for t in candidates if t.rows == most]

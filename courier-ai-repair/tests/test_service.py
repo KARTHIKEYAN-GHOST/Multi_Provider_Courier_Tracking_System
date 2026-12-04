@@ -589,6 +589,23 @@ def test_the_models_summary_is_shown_as_plain_text_in_the_pull_request(
     assert block == f"`````text\n{sneaky}\n`````\n", "a fence longer than any run of backticks in it"
 
 
+def test_a_login_in_the_models_summary_is_hidden_in_the_commit_and_the_pull_request(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # Bug fixes 6a: the summary went as written into the commit message and the pull request.
+    secret = "Tr0ub4dor-and-3"
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
+    model = ScriptedModel(
+        [*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(f"signs in with {secret} now")]
+    )
+    done = Repairer(settings, model, sandbox).process(repair_task(), login={"password": secret})
+    body = str(pull_requests.opened[0]["body"])
+    message = git(remote, "log", "-1", "--format=%B", proposed(remote, pull_requests))
+    for text in (body, message, done.summary):
+        assert secret not in text
+        assert "signs in with {{login.password}} now" in text
+
+
 def test_the_service_never_pushes_to_the_base_branch(remote: Path, settings: Settings) -> None:
     ws = Workspace(f"file://{remote}", "main", settings.ai_repair_work_dir)
     try:

@@ -23,7 +23,11 @@ KEY = secrets.token_hex(32)
 REDIS_URLS = (
     [os.environ["TEST_REDIS_URL"]]
     if os.environ.get("TEST_REDIS_URL")
-    else ["redis://:dev_redis_password@127.0.0.1:56379/0", "redis://127.0.0.1:6379/0"]
+    else [
+        f"redis://:{os.environ.get('REDIS_PASSWORD', '')}"
+        f"@127.0.0.1:{os.environ.get('REDIS_HOST_PORT') or 56379}/0",
+        "redis://127.0.0.1:6379/0",
+    ]
 )
 SESSION = {"token": "abc", "cookies": {"sid": "s3cr3t-cookie"}}
 
