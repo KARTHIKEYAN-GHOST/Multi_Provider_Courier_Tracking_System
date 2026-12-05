@@ -201,10 +201,13 @@ picture is passed on unchanged and **never solved automatically**.
 ```
 make master-key        → CREDENTIAL_MASTER_KEY=…   (if not set already: answers are stored with it)
 make up                # each worker gets its own session-store account and session key
-                       # (infrastructure/worker-accounts/<key>.env); then, once:
-docker compose … exec engine courier-engine admin create-worker-token --adapter demosite
-                       → DEMOSITE_WORKER_TOKEN=…   then: make up   (recreates the worker)
+                       # (infrastructure/worker-accounts/<key>.env), and the demo-site worker
+                       # its token (make worker-tokens writes infrastructure/worker-tokens/demosite.env
+                       # and make up starts the worker again with it)
 ```
+
+The token is never in `.env` any more: an older `DEMOSITE_WORKER_TOKEN` line there is moved
+into the token file by `make worker-tokens` and can then be removed.
 
 Without the token, ordinary demo-site lookups still work; only
 `DEMO-OTP-` / `DEMO-CAPTCHA-` shipments fail (class `INTERNAL` or `AUTH_INVALID`).
@@ -212,7 +215,9 @@ Without the token, ordinary demo-site lookups still work; only
 Try it:
 
 1. Create a tracking request for provider `demosite`, number `DEMO-OTP-1` (or `DEMO-CAPTCHA-1`).
-2. Open the human interface, <http://localhost:8088>, and sign in with your API key.
+2. Open the human interface, <http://localhost:8088>, and sign in with an **admin's** API key.
+   Since Phase 11 only admins answer challenges; an organization user's key is refused there
+   (their lookups continue on their own once an admin has answered).
 3. For the one-time code, open the pretend phone inbox:
    <http://localhost:8090/inbox?number=DEMO-OTP-1>. For the CAPTCHA, read the picture.
 4. Send the answer; the request completes with status `IN_TRANSIT`.

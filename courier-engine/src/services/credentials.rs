@@ -8,7 +8,7 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -622,10 +622,10 @@ pub struct CredentialSummary {
     pub provider_code: String,
     pub label: String,
     pub key_version: i32,
-    pub created_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
     /// The courier refused this login (wrong or changed password).
-    pub refused_at: Option<DateTime<Utc>>,
+    pub refused_at: Option<Timestamp>,
 }
 
 pub async fn list_credentials(pool: &PgPool) -> Result<Vec<CredentialSummary>, sqlx::Error> {

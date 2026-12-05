@@ -12,10 +12,11 @@
 //!
 //! The answer is deleted as soon as the lookup has gone on with it or the challenge is over.
 
+use crate::timestamp::Timestamp;
 use base64::Engine as _;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+use time::Duration;
 use uuid::Uuid;
 
 use super::close_attempt::{ClosedBy, Closure, RetryPolicy, close_attempt};
@@ -177,7 +178,7 @@ pub(crate) async fn on_intervention_required(
     } else {
         "WAITING_FOR_OTP"
     };
-    let expires_at: DateTime<Utc> = sqlx::query_scalar(
+    let expires_at: Timestamp = sqlx::query_scalar(
         "UPDATE tracking_jobs SET
              status = $2::text::execution_status,
              intervention_deadline_at = clock_timestamp() + $3 * interval '1 second',
@@ -244,8 +245,8 @@ pub struct InterventionRow {
     pub status: String,
     pub response_format: Option<Value>,
     pub has_image: bool,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
+    pub created_at: Timestamp,
     pub provider_code: String,
     pub tracking_number: String,
 }
@@ -505,7 +506,7 @@ pub async fn submit(
 
     // The lookup continues on the same attempt. It is QUEUED again, so the ordinary
     // queue-wait deadline (and the reaper) covers a resume that no worker picks up.
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+    let now: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
     // The resume asks the courier like any lookup, so it takes the courier's next free slot
@@ -543,6 +544,9 @@ pub async fn submit(
             credential_ref: target.credential_ref(),
             intervention_id: Some(intervention_id),
             session_ref: Some(challenge.session_ref),
+            // At most an hour, as the contract allows (review of M18).
+            min_interval_ms: (target.min_dispatch_interval_ms > 0)
+                .then_some(target.min_dispatch_interval_ms.min(3_600_000)),
         },
     );
     outbox::enqueue_at(

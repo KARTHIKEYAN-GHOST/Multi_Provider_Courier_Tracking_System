@@ -95,7 +95,7 @@ async def test_no_more_than_the_configured_number_of_jobs_run_at_once() -> None:
     await until(lambda: adapter.running == 2)
     for _ in range(20):  # give a third job every chance to start, if the limit were broken
         await asyncio.sleep(0)
-    assert (adapter.running, worker.running, worker.free_slots) == (2, 2, 0)
+    assert (adapter.running, worker.running) == (2, 2)
     assert adapter.started == ["JOB-0", "JOB-1"]
 
     adapter.open(*(f"JOB-{n}" for n in range(5)))
@@ -105,7 +105,7 @@ async def test_no_more_than_the_configured_number_of_jobs_run_at_once() -> None:
 
     assert adapter.max_running == 2
     assert all(d.acked for d in deliveries)
-    assert worker.free_slots == 2
+    assert worker.running == 0
 
 
 async def test_a_blocked_job_does_not_delay_the_others_and_times_out_on_its_own() -> None:
@@ -136,7 +136,7 @@ async def test_a_blocked_job_does_not_delay_the_others_and_times_out_on_its_own(
     await until(lambda: worker.running == 0)
     assert "STUCK" in adapter.cleaned, "the cancelled job released its resources"
     assert stuck.acked, "a reported failure is acknowledged; the Engine decides about a retry"
-    assert (worker.free_slots, adapter.running) == (3, 0)
+    assert (worker.running, adapter.running) == (0, 0)
 
 
 async def test_the_execution_budget_starts_when_the_job_runs_not_while_it_waits() -> None:
@@ -177,7 +177,7 @@ async def test_cleanup_runs_after_success_error_timeout_and_cancellation() -> No
     assert sorted(adapter.cleaned) == ["BOOM", "CANCELLED", "GOOD", "TIMEOUT"]
     assert not cancelled.settled, "its message stays unacknowledged and returns to the queue"
     assert len(publisher.results) == 3
-    assert (worker.running, worker.free_slots) == (0, 4)
+    assert worker.running == 0
 
 
 async def test_cleanup_callbacks_run_in_reverse_order_and_a_failing_one_does_not_stop_the_rest() -> None:
@@ -215,7 +215,7 @@ async def test_a_cleanup_that_hangs_is_abandoned_after_the_cleanup_timeout() -> 
     await worker.submit(FakeDelivery(job_message("X")))
     await publisher.wait_for_results(1)
     await until(lambda: worker.running == 0, timeout_s=2)
-    assert worker.free_slots == 4
+    assert worker.running == 0
 
 
 # ----------------------------------------------------------------------------- shutdown
@@ -412,7 +412,7 @@ async def test_a_message_that_can_never_be_processed_is_rejected_to_the_dead_let
     assert (delivery.rejected, delivery.acked) == (True, False)
     assert adapter.started == []
     assert publisher.sent == []
-    assert worker.free_slots == 4
+    assert worker.running == 0
 
 
 # ----------------------------------------------------------------------------- broker trouble
@@ -542,7 +542,7 @@ async def test_an_answer_that_breaks_the_contract_is_reported_and_acknowledged()
     assert failure["error"]["retryable"] is False
     assert "events" in failure["error"]["message"]
     assert "secret" not in json.dumps(publisher.results), "no provider wording travels in the error"
-    await until(lambda: worker.free_slots == 1)
+    await until(lambda: worker.running == 0)
 
 
 async def test_an_unexpected_error_while_reporting_rejects_the_message(
@@ -559,4 +559,114 @@ async def test_an_unexpected_error_while_reporting_rejects_the_message(
     await submit(worker, delivery)
     await until(lambda: delivery.settled)
     assert (delivery.rejected, delivery.acked) == (True, False), "to the dead-letter queue, not left open"
-    await until(lambda: worker.free_slots == 1)
+    await until(lambda: worker.running == 0)
+
+
+# ----------------------------------------------------------------------------- spacing (M18)
+
+
+class TimedAdapter(Adapter):
+    """Records when each call to the courier started."""
+
+    key: ClassVar[str] = "dummy"
+    version: ClassVar[str] = "0.1.0"
+
+    def __init__(self) -> None:
+        self.started_at: list[float] = []
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        self.started_at.append(asyncio.get_running_loop().time())
+        return TrackingResult(RawResponse(content_type="text/plain", body="ok"), [])
+
+
+def spaced_message(number: str, interval_ms: int | None) -> dict[str, Any]:
+    message = job_message(number)
+    if interval_ms is not None:
+        message["payload"]["min_interval_ms"] = interval_ms
+    return message
+
+
+async def test_lookups_that_waited_together_are_spaced_by_the_couriers_interval() -> None:
+    """Audit 2026-12-04 M18: queued lookups of a rate-limited courier reached the worker
+    together and were called back to back, closer than the courier allows."""
+    adapter = TimedAdapter()
+    worker, _, publisher = make_worker(adapter, worker_concurrency=3)
+    deliveries = [FakeDelivery(spaced_message(f"DUMMY-OK-{n}", 200)) for n in range(3)]
+    await submit(worker, *deliveries)
+    await publisher.wait_for_results(3)
+    gaps = [b - a for a, b in zip(adapter.started_at, adapter.started_at[1:], strict=False)]
+    assert len(gaps) == 2
+    assert all(gap >= 0.19 for gap in gaps), gaps
+
+
+async def test_a_courier_without_a_limit_is_called_without_waiting() -> None:
+    adapter = TimedAdapter()
+    worker, _, publisher = make_worker(adapter, worker_concurrency=3)
+    deliveries = [FakeDelivery(spaced_message(f"DUMMY-OK-{n}", None)) for n in range(3)]
+    await submit(worker, *deliveries)
+    await publisher.wait_for_results(3)
+    assert adapter.started_at[-1] - adapter.started_at[0] < 0.15
+
+
+def test_a_zero_interval_is_refused_by_the_contract() -> None:
+    from pydantic import ValidationError
+
+    from courier_adapter_sdk.contracts.job import JobTrackEnvelope
+
+    with pytest.raises(ValidationError):
+        JobTrackEnvelope.model_validate(spaced_message("DUMMY-OK-1", 0))
+    assert JobTrackEnvelope.model_validate(spaced_message("DUMMY-OK-1", 700)).payload.min_interval_ms == 700
+
+
+async def test_the_spacing_is_waited_for_before_the_job_is_reported_started() -> None:
+    """Review of M18: a wait after job.started counted against the execution deadline, and
+    the Engine's reaper could start the job a second time."""
+    adapter = TimedAdapter()
+    worker, _, publisher = make_worker(adapter, worker_concurrency=2)
+    deliveries = [FakeDelivery(spaced_message(f"DUMMY-OK-{n}", 300)) for n in range(2)]
+    await submit(worker, *deliveries)
+    await publisher.wait_for_results(2)
+    started = sorted(
+        datetime.fromisoformat(m["payload"]["started_at"].replace("Z", "+00:00"))
+        for m in publisher.of("job.started")
+    )
+    assert len(started) == 2
+    assert (started[1] - started[0]).total_seconds() >= 0.29, started
+
+
+async def test_a_first_delivery_whose_spacing_ran_past_its_queue_deadline_is_dropped() -> None:
+    adapter = TimedAdapter()
+    worker, _, publisher = make_worker(adapter, worker_concurrency=2, worker_expiry_skew_s=0)
+    first = FakeDelivery(spaced_message("DUMMY-OK-1", 600))
+    late = spaced_message("DUMMY-OK-2", 600)
+    late["payload"]["expires_at"] = (datetime.now(UTC) + timedelta(seconds=0.2)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    second = FakeDelivery(late)
+    await submit(worker, first, second)
+    await publisher.wait_for_results(1)
+    await until(lambda: second.acked)
+    assert len(adapter.started_at) == 1, "the late one never called the courier"
+    assert len(publisher.of("job.started")) == 1
+
+
+async def test_an_answer_about_another_shipment_is_never_sent_with_the_failure() -> None:
+    """Review of bug fixes 9: a page about somebody else's shipment went to the Engine (and
+    to the AI repair) as evidence."""
+    from pathlib import Path
+
+    import httpx
+
+    from adapters.demosite.adapter import DemoSiteAdapter
+
+    page = (Path(__file__).parent / "fixtures" / "demosite" / "ok.html").read_text()  # about DEMO-OK-1
+    adapter = DemoSiteAdapter(
+        base_url="http://127.0.0.1:8090",
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text=page)),
+    )
+    worker, _, publisher = make_worker(adapter)
+    await submit(worker, FakeDelivery(job_message("DEMO-OK-2", adapter_key="demosite")))
+    await publisher.wait_for_results(1)
+    result = publisher.results[0]["payload"]
+    assert result["error"]["class"] == "PARSE_ERROR"
+    assert result.get("raw_response") is None, "the other shipment's page stays in the worker"

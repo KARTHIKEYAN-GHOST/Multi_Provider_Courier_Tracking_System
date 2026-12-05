@@ -245,6 +245,7 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     profiles: ["couriers", "{spec.code}"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.{spec.code}"]
     restart: unless-stopped
     stop_grace_period: 40s

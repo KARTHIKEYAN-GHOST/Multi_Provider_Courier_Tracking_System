@@ -53,15 +53,30 @@ def test_polling_backs_off_while_nothing_changes_and_stops_when_nobody_is_subscr
         wait_until(lambda: len(polls()) >= 5, 30, "five polls")
         times = [row["created_at"] for row in polls()][:5]
         gaps = [(b - a).total_seconds() for a, b in pairwise(times)]
-        assert gaps[0] < gaps[-1], f"the interval grows while nothing changes: {gaps}"
+        # Nominally 0.2, 0.4, 0.8, 0.8 s plus each lookup's own time. Two gaps against two, so
+        # one slow lookup on a busy machine does not decide it; the maximum is a lower bound
+        # only (a slow machine makes gaps longer, never shorter).
+        assert sum(gaps[:2]) < sum(gaps[-2:]), f"the interval grows while nothing changes: {gaps}"
         assert gaps[-1] >= 0.7, f"up to the maximum of 800 ms: {gaps}"
         assert user.request(request_id)["next_check_at"] is not None
+        (shipment,) = stack.query("SELECT shipment_id FROM tracking_requests WHERE id = %s", request_id)
 
-        # The only subscriber leaves: polling ends at the next due time.
+        # The only subscriber leaves: polling ends at the next due time. Waited for, not slept
+        # for: the scheduler has stopped the shipment and no lookup of it is still running.
         assert user.http.delete(f"/tracking-requests/{request_id}").status_code == 204
-        time.sleep(1.5)
+
+        def stopped() -> bool:
+            (row,) = stack.query(
+                "SELECT s.next_poll_at IS NULL AS stopped, EXISTS (SELECT 1 FROM tracking_jobs j"
+                " WHERE j.shipment_id = s.id AND j.status IN ('QUEUED','PROCESSING','RETRYING')) AS busy"
+                " FROM shipments s WHERE s.id = %s",
+                shipment["shipment_id"],
+            )
+            return bool(row["stopped"] and not row["busy"])
+
+        wait_until(stopped, 15, "polling to stop")
         settled = len(polls())
-        time.sleep(1.5)
+        time.sleep(1.5)  # nearly two maximum intervals: a poll that was still coming would show
         assert len(polls()) == settled
 
 

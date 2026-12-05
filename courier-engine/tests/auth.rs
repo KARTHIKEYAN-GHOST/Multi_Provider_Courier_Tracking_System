@@ -7,6 +7,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use common::{app, call, get, send, user};
+use courier_engine::timestamp::Timestamp;
 use courier_engine::{db, services::api_keys};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -172,7 +173,7 @@ async fn every_v1_route_requires_a_key(pool: PgPool) {
 async fn using_a_key_records_when_it_was_last_used(pool: PgPool) {
     let (user_id, key) = user(&pool, "a@example.com").await;
     let last_used = || async {
-        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        sqlx::query_scalar::<_, Option<Timestamp>>(
             "SELECT last_used_at FROM api_keys WHERE user_id = $1",
         )
         .bind(user_id)

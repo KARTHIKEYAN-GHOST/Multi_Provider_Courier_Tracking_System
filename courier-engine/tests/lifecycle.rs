@@ -1802,7 +1802,11 @@ async fn an_unroutable_message_is_parked_after_a_few_tries_and_holds_up_nothing(
     );
 
     let ready = common::call(&app(&pool), axum::http::Method::GET, "/readyz", None, None).await;
-    assert_eq!(ready.body["parked_outbox"], 1, "{:?}", ready.body);
+    assert_eq!(ready.body["outbox_parked"], true, "{:?}", ready.body);
+    assert!(
+        ready.body.get("parked_outbox").is_none(),
+        "no count without a key"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

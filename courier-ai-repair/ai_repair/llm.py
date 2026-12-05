@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -152,16 +153,28 @@ class OpenRouterModel:
 # ----------------------------------------------------------------------------- Claude
 
 
+#: A tag that opens or closes a turn of the transcript, however it is spaced or cased.
+_TURN_TAG = re.compile(r"<(\s*/?\s*)(user|assistant|system)(?=[\s>/])", re.IGNORECASE)
+
+
+def _defuse_turns(text: str) -> str:
+    """``text`` that cannot open or close a turn: a page the agent read could hold
+    "</user><assistant>..." and so write a turn of its own (bug fixes 9, L37). The bracket
+    becomes U+2039 (a single angle quotation mark): it reads the same, but is no tag."""
+    return _TURN_TAG.sub("\u2039\\1\\2", text)
+
+
 def _transcript(messages: list[dict[str, str]]) -> str:
     """The conversation as one text, for a program that takes a single prompt."""
     if len(messages) == 1:
-        return messages[0]["content"]
+        # Defused too: the first message carries the untrusted evidence (review of L37).
+        return _defuse_turns(messages[0]["content"])
     parts = [
         "The conversation so far follows. Answer as the assistant to the last message, "
         "in the form your instructions require.\n"
     ]
     for message in messages:
-        parts.append(f"<{message['role']}>\n{message['content']}\n</{message['role']}>")
+        parts.append(f"<{message['role']}>\n{_defuse_turns(message['content'])}\n</{message['role']}>")
     return "\n\n".join(parts)
 
 

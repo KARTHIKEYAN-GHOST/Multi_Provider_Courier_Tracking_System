@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, Tag
 from bs4.element import CData, NavigableString
 
-from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
+from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent, WrongShipment
 
 from .india import local_time, place, status_code
 
@@ -86,8 +86,10 @@ def _tables(soup: BeautifulSoup) -> list[list[Tag]]:
     return tables
 
 
-def _column(header: list[str], pattern: re.Pattern[str]) -> int | None:
-    return next((i for i, name in enumerate(header) if pattern.search(name.lower())), None)
+def _column(header: list[str], pattern: re.Pattern[str], besides: int | None = None) -> int | None:
+    """The first column whose name matches, other than ``besides`` (bug fixes 9: "Activity
+    Date" names both a date and a status, and was taken for both, so the table was skipped)."""
+    return next((i for i, name in enumerate(header) if i != besides and pattern.search(name.lower())), None)
 
 
 def in_time_order(events: list[TrackingEvent], newest_first: bool | None = None) -> list[TrackingEvent]:
@@ -101,6 +103,23 @@ def in_time_order(events: list[TrackingEvent], newest_first: bool | None = None)
     if newest_first:
         events = events[::-1]
     return sorted(events, key=lambda event: event.occurred_at)
+
+
+def _plain_number(number: str) -> str:
+    return re.sub(r"\s+", "", number).casefold()
+
+
+def check_number(found: object, requested: str | None) -> None:
+    """Raises ``WrongShipment`` (a ``ParseError`` sent without the page) when the page or
+    answer names a shipment other than the one asked for: its events must not be stored for
+    this one (bug fixes 9). Case and spaces do not count. Nothing is checked when the page
+    names none, or no number is given."""
+    if requested is None or isinstance(found, bool) or not isinstance(found, (str, int)):
+        return
+    named = str(found)
+    if named.strip() and _plain_number(named) != _plain_number(requested):
+        # Neither number is quoted: the page's goes nowhere, and the message leaves the worker.
+        raise WrongShipment("the answer is about another tracking number than the one asked for")
 
 
 #: The codes status_code() reduces recognized wording to.
@@ -135,8 +154,9 @@ def _table_events(rows: list[Tag]) -> _Table:
     if len(rows) < 2:
         return found
     header = _cells(rows[0])
-    date, status = _column(header, _DATE), _column(header, _STATUS)
-    if date is None or status is None or date == status:
+    date = _column(header, _DATE)
+    status = _column(header, _STATUS, besides=date)
+    if date is None or status is None:
         return found
     if any(_MONEY.search(name.lower()) for name in header):
         return found

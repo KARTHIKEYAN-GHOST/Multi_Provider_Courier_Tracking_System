@@ -14,9 +14,18 @@ cd "$(dirname "$0")/.."
 BASE=${1:?usage: check-migrations.sh BASE [HEAD]}
 HEAD=${2:-HEAD}
 DIR=courier-engine/migrations
+# No usable BASE (for example github.event.before on the first push of a new branch, which is
+# all zeros): compare with origin/main instead. With neither, refuse: a check that cannot
+# compare must not pass (bug fixes L58).
 if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-    echo "check-migrations: $BASE is not a commit here; nothing to compare with"
-    exit 0
+    if git cat-file -e "origin/main^{commit}" 2>/dev/null; then
+        echo "check-migrations: $BASE is not a commit here; comparing with origin/main instead"
+        BASE=origin/main
+    else
+        echo "check-migrations: $BASE is not a commit here, and there is no origin/main to compare with" >&2
+        echo "(fetch it first: git fetch origin main)" >&2
+        exit 1
+    fi
 fi
 failed=0
 while IFS=$'\t' read -r status path rest; do

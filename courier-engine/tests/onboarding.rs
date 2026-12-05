@@ -547,7 +547,7 @@ async fn only_admins_add_couriers_every_organization_shares(pool: PgPool) {
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_organizations_login_makes_the_courier_need_one_only_when_it_says_so(pool: PgPool) {
     let (_, acme) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
-    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, globex) = common::org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     let (_, admin) = common::admin(&pool, "pa@example.com").await;
     let app = app_with_store(&pool);
     let login = json!({ "api_key": PASSWORD });
@@ -617,7 +617,7 @@ async fn store_globex_login(pool: &PgPool, app: &Router, globex: &str, code: &st
 async fn the_build_is_told_of_a_login_only_if_it_may_use_it(pool: PgPool) {
     // Bug fixes 4c1: another organization's login is not the build's to use.
     let (_, acme) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
-    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, globex) = common::org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     let app = app_with_store(&pool);
     assert_eq!(
         add(&app, &acme, courier("Portal Courier")).await.status,
@@ -665,8 +665,8 @@ async fn an_organization_takes_back_only_its_own_login(pool: PgPool) {
     )
     .await
     .unwrap();
-    let (_, acme) = common::user_of(&pool, "a@acme.example.com", "Acme").await;
-    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, acme) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let (_, globex) = common::org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     let app = app_with_store(&pool);
     let path = "/v1/providers/keyed/login";
     for key in [&acme, &globex] {
@@ -1059,7 +1059,7 @@ async fn a_build_stopped_by_a_refused_login_starts_again_when_a_new_login_is_sto
 
     // Another organization's login does not restart the build: the build may not use it
     // (bug fixes 4c1).
-    let (_, globex) = common::user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, globex) = common::org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     store_globex_login(
         &pool,
         &app,

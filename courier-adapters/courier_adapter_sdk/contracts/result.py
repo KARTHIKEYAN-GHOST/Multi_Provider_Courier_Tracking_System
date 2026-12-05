@@ -109,4 +109,9 @@ class JobResultEnvelope(Envelope[JobResult]):
         # causation_id is the one field that is sent as an explicit null.
         data = self.model_dump(mode="json", by_alias=True, exclude_none=True)
         data.setdefault("causation_id", None)
+        # A raw answer's body is required, and may be null (an answer of JSON null): it was
+        # left out with the absent sections, and the Engine refused the result (bug fixes 9).
+        # Nulls inside a body are kept by the dump as they are.
+        if self.payload.raw_response is not None:
+            data["payload"]["raw_response"].setdefault("body", None)
         return json.dumps(data, separators=(",", ":")).encode()

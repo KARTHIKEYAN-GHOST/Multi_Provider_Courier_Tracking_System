@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use courier_engine::timestamp::Timestamp;
 use courier_engine::{
     db::{self, providers::DispatchTarget},
     domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger, ShipmentStatus, TrackingMethod},
@@ -23,6 +23,7 @@ use courier_engine::{
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
+use time::Duration;
 use uuid::Uuid;
 
 const MIGRATOR: &sqlx::migrate::Migrator = &db::MIGRATOR;
@@ -40,8 +41,8 @@ fn fixed_uuid(last: u8) -> Uuid {
 
 /// The message the Engine would send for the seeded dummy provider, with every input fixed.
 fn golden_job_track() -> String {
-    let dispatched_at: DateTime<Utc> =
-        Utc.with_ymd_and_hms(2026, 11, 24, 10, 0, 0).unwrap() + Duration::microseconds(123_456);
+    let dispatched_at: Timestamp =
+        Timestamp::parse_rfc3339("2026-11-24T10:00:00Z").unwrap() + Duration::microseconds(123_456);
     let target = DispatchTarget {
         provider_id: fixed_uuid(1),
         provider_code: "dummy".to_string(),

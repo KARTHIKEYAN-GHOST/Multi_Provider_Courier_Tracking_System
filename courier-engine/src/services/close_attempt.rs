@@ -12,7 +12,7 @@
 //! counter live inside that same statement, so neither can ever move without the attempt
 //! also being closed. Only the retry scheduler opens a new attempt.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -83,7 +83,7 @@ pub struct Closed {
     pub status: ExecutionStatus,
     pub shipment_id: Uuid,
     pub dead_letter_count: i32,
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: Option<Timestamp>,
 }
 
 // The retry decision, written once and used by every column that depends on it.

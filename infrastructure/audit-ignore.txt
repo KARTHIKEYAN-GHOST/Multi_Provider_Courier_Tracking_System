@@ -1,0 +1,3 @@
+# Advisories that were looked at and accepted (infrastructure/audit.sh skips them).
+# One per line: the ID (RUSTSEC-..., GHSA-..., PYSEC-..., CVE-...), then why it is accepted
+# and until when. Nothing is accepted yet.

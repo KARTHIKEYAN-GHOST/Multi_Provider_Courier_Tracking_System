@@ -45,11 +45,17 @@ def human_commit(repo: Path, subject: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def new_courier(repo: Path, key: str = "gatetest", login: bool = False, name: str = "Gate Test") -> None:
+def new_courier(
+    repo: Path,
+    key: str = "gatetest",
+    login: bool = False,
+    name: str = "Gate Test",
+    optional_login: bool = False,
+) -> None:
     """What the repair service writes for a new courier, without committing it."""
     spec = ProviderSpec.from_request(
         {"code": key, "name": name, "method": "scrape", "hosts": ["gate.example"],
-         "needs_credential": login}
+         "needs_credential": login, "login": optional_login}
     )  # fmt: skip
     scaffold(repo, spec)
     folder = repo / "courier-adapters" / "adapters" / key
@@ -73,6 +79,48 @@ def test_a_new_courier_written_by_the_templates_passes(repo: Path, login: bool) 
     new_courier(repo, login=login)
     ai_commit(repo, "AI: new adapter for Gate Test")
     assert run_gate(repo, start) == []
+
+
+def test_a_new_courier_with_an_optional_login_passes(repo: Path) -> None:
+    """The Engine sends "login": true without needs_credential (bug fixes 9, M11)."""
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, optional_login=True)
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    assert "requires_credential" in migration.read_text()
+    assert ", false, 2000)" in migration.read_text()
+    assert "worker-tokens/gatetest.env" in (repo / "infrastructure" / "docker-compose.yml").read_text()
+    ai_commit(repo, "AI: new adapter for Gate Test")
+    assert run_gate(repo, start) == []
+
+
+def test_a_new_courier_with_a_required_login_passes(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, login=True, optional_login=True)
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    assert ", true, 2000)" in migration.read_text()
+    ai_commit(repo, "AI: new adapter for Gate Test")
+    assert run_gate(repo, start) == []
+
+
+@pytest.mark.parametrize("login", [False, True])
+def test_a_migration_claiming_another_login_than_its_files_is_refused(repo: Path, login: bool) -> None:
+    """Required login whose migration says optional but keeps the required-only line, or no
+    login at all whose migration says a credential is required: neither is one of the three."""
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, login=login)
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    text = migration.read_text()
+    flipped = (
+        text.replace(", true, 2000)", ", false, 2000)")
+        if login
+        else text.replace(", false, 2000)", ", true, 2000)")
+    )
+    assert flipped != text
+    migration.write_text(flipped)
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert migration.name in reason
 
 
 def test_a_repair_of_one_adapter_passes(repo: Path) -> None:

@@ -82,5 +82,5 @@ class DemoVaultAdapter(Adapter):
         html = response.text
         if is_login_page(html):
             raise AuthExpired("the signed-in session ended")
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, request.tracking_number)
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)

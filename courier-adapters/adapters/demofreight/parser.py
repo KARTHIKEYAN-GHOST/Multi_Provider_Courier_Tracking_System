@@ -17,7 +17,7 @@ from typing import Any
 from courier_adapter_sdk import ParseError, SchemaDrift, TrackingEvent
 
 from ..india import local_time, place, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_EVENTS = 500
 #: The event codes named in the courier's API documentation.
@@ -51,7 +51,7 @@ def _event(item: Any) -> TrackingEvent:
     )
 
 
-def parse_tracking_answer(text: str) -> list[TrackingEvent]:
+def parse_tracking_answer(text: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``SchemaDrift`` when the answer no longer has the expected structure, and
@@ -63,6 +63,8 @@ def parse_tracking_answer(text: str) -> list[TrackingEvent]:
         raise SchemaDrift("the tracking answer is not JSON") from None
     if not isinstance(data, dict):
         raise SchemaDrift("the tracking answer is not an object")
+    # An answer about another shipment is not this one's history (bug fixes 9).
+    check_number(data.get("awb"), number)
     items = data.get("events")
     if not isinstance(items, list):
         raise SchemaDrift("the tracking answer has no list of events")

@@ -34,6 +34,7 @@ macro_rules! login_scope {
     };
 }
 
+pub mod alerts;
 pub mod api_keys;
 pub mod background;
 pub mod close_attempt;

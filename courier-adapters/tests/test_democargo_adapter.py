@@ -92,7 +92,7 @@ def test_text_in_the_page_is_data_and_markup_in_it_is_not_interpreted() -> None:
 
 def adapter_serving(body: str) -> DemoCargoAdapter:
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "127.0.0.1"
+        assert (request.url.host, request.url.port) == ("demo-site", 8090), "the compose service by default"
         assert request.url.path == "/track"
         assert request.url.params["number"] == "TRACKING0001"
         return httpx.Response(200, text=body, headers={"content-type": "text/html"})

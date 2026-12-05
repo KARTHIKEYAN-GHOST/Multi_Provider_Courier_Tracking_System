@@ -75,11 +75,10 @@ case ${1:-} in
             AUTO_UPDATE_DEPLOY="$HERE/stack.sh deploy" infrastructure/auto-update.sh "${@:2}" ;;
 esac
 
-# The rest needs the database and broker settings of .env. A line whose value starts with a
-# space is skipped: the shell would run that value as a command.
-set -a
-. <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=[^ ]' "$REPO/.env") 2>/dev/null
-set +a
+# The rest needs the database and broker settings of .env, read without running it as shell
+# code (bug fixes L49).
+. "$REPO/infrastructure/lib/dotenv.sh"
+dotenv_load "$REPO/.env"
 BASE=${DATABASE_URL%/*}
 DEV_DB=$DATABASE_URL   # only to create this stack's database; never changed
 export DATABASE_URL="$BASE/courier_$NAME"
@@ -91,6 +90,14 @@ PY=$REPO/courier-adapters/.venv/bin/python
 REDIS_URL="redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@127.0.0.1:${REDIS_HOST_PORT:-56379}/0"
 
 admin() { (cd "$REPO/courier-engine" && "$ENGINE" admin "$@"); }
+# psql with the password of a database URL in PGPASSWORD, never on its command line, where
+# every user of this machine could read it in the process list (bug fixes L50).
+pg() {  # url, psql arguments...
+    local url=$1 password; shift
+    [[ $url =~ ^([A-Za-z]+://[^:@/]+):([^@/]*)@(.*)$ ]] || { echo "unexpected database URL" >&2; return 1; }
+    password=${BASH_REMATCH[2]}
+    PGPASSWORD=$password psql "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" "$@"
+}
 # Starts a process in the background, in its own session, with only the environment given
 # (plus PATH and HOME) and its output in a log. "exec" leaves no shell behind that would
 # hold this terminal's output open.
@@ -126,7 +133,7 @@ start_workers() {
     for dir in "$REPO"/courier-adapters/adapters/*/; do
         key=$(basename "$dir")
         [ -f "$dir/__main__.py" ] || continue
-        [ "$(psql -qtA "$DATABASE_URL" -c "SELECT count(*) FROM adapters WHERE key = '$key'")" = 1 ] || continue
+        [ "$(pg "$DATABASE_URL" -qtA -v key="$key" <<<"SELECT count(*) FROM adapters WHERE key = :'key'")" = 1 ] || continue
         if [ ! -s "$RUN/$key.token" ]; then
             (umask 077; admin create-worker-token --adapter "$key" --name "$NAME-stack" 2>/dev/null \
                 | sed -n 's/^worker_token: //p' >"$RUN/$key.token")
@@ -152,8 +159,8 @@ start_ui() {
 
 case ${1:-} in
     start)
-        psql -qtA "$DEV_DB" -c "SELECT 1 FROM pg_database WHERE datname = 'courier_$NAME'" | grep -q 1 \
-            || { psql -q "$DEV_DB" -c "CREATE DATABASE courier_$NAME" && echo "database courier_$NAME created"; }
+        pg "$DEV_DB" -qtA -v db="courier_$NAME" <<<"SELECT 1 FROM pg_database WHERE datname = :'db'" | grep -q 1 \
+            || { pg "$DEV_DB" -q -v db="courier_$NAME" <<<'CREATE DATABASE :"db"' && echo "database courier_$NAME created"; }
         start_site
         [ -n "$(ours engine)" ] || start_engine
         [ -n "$(ours worker)" ] || start_workers
@@ -169,7 +176,11 @@ case ${1:-} in
             else args=(--email ops@manual.example --admin); fi
             (umask 077; admin create-user "${args[@]}" 2>/dev/null | grep -oE 'ctk_[A-Za-z0-9_]+' >"$RUN/$who.key")
             [ -s "$RUN/$who.key" ] && echo "$who created (key in run/$NAME/$who.key)" || echo "creating the $who failed"
-        done ;;
+        done
+        # The user stores the organization's courier logins (secure_login), which only an
+        # organization's admin may (audit 2026-12-04 M4).
+        admin set-role --email user@manual.example --role org-admin --organization "Manual Traders" >/dev/null 2>&1 \
+            || echo "making the user the organization's admin failed" ;;
     status)
         for part in site engine worker ui ai; do
             printf '%-8s %s\n' "$part" "$([ -n "$(ours $part)" ] && echo running || echo stopped)"

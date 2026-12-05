@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 from courier_adapter_sdk import Location, ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _DATE_FORMAT = "%d %b %Y, %H:%M IST"
@@ -44,7 +44,9 @@ def _child_text(item: Tag, name: str) -> str:
 def _location(place: str) -> Location | None:
     if not place:
         return None
-    city, _, country = (part.strip() for part in place.rpartition(","))
+    # "City, Country"; a place without a comma is a city (bug fixes 9: "Mumbai" was a country).
+    head, comma, tail = place.rpartition(",")
+    city, country = (head.strip(), tail.strip()) if comma else (place.strip(), "")
     # The contract allows 200 characters a field: a longer one failed the whole lookup (bug fixes 6b).
     return Location(city=city[:200] or None, country=country[:200] or None, raw=place[:500])
 
@@ -143,12 +145,13 @@ def _parse_table(table: Tag) -> list[TrackingEvent]:
     return in_time_order(events)
 
 
-def parse_tracking_page(html: str) -> list[TrackingEvent]:
+def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``ShipmentNotFound`` for the site's "no shipment found" page, ``SchemaDrift`` when
     the page no longer has the structure this parser was written for, and ``ParseError``
-    when the structure is right but a value cannot be understood.
+    when the structure is right but a value cannot be understood, or the page names another
+    shipment than ``number``.
     """
     page = BeautifulSoup(html, "html.parser")
     # Only a "not found" in the result area counts: one anywhere else (a template, a help
@@ -157,6 +160,10 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
     area = page.find(id="shipment") or page.find("main") or page
     if isinstance(area, Tag) and area.find(class_="not-found") is not None:
         raise ShipmentNotFound
+    # A page about another shipment is not this one's history (bug fixes 9).
+    shipment = page.find("section", id="shipment")
+    if isinstance(shipment, Tag):
+        check_number(shipment.get("data-number"), number)
     table = page.find("table", id="history")
     if isinstance(table, Tag):
         return _parse_table(table)

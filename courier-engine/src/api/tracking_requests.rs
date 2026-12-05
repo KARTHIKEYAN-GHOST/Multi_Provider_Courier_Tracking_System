@@ -5,7 +5,7 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -52,7 +52,8 @@ impl From<DispatchError> for ApiError {
             DispatchError::LoginRefused => ApiError::Conflict {
                 code: "login_refused",
                 message: "the courier refused the stored login (wrong or changed password); \
-                          store a new login for this courier, then look the shipment up again",
+                          an organization's admin must store a new login for this courier, then \
+                          look the shipment up again",
             },
             DispatchError::UnderRepair => ApiError::Conflict {
                 code: "provider_under_repair",
@@ -139,7 +140,7 @@ pub async fn create(
 pub async fn list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Query(params): Query<ListParams>,
+    super::ApiQuery(params): super::ApiQuery<ListParams>,
 ) -> Result<Response, ApiError> {
     let limit = params.page_size(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let before = params.id_cursor()?;
@@ -162,7 +163,7 @@ pub async fn list(
 pub async fn get_one(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
+    super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<Json<TrackingRequestView>, ApiError> {
     let row = tracking::find_request(&state.pool, caller.user_id, parse_id(&id)?)
         .await?
@@ -174,8 +175,8 @@ pub async fn get_one(
 pub async fn events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Query(params): Query<ListParams>,
+    super::ApiPath(id): super::ApiPath<String>,
+    super::ApiQuery(params): super::ApiQuery<ListParams>,
 ) -> Result<Response, ApiError> {
     let shipment_id =
         tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
@@ -191,8 +192,8 @@ pub async fn events(
 pub async fn jobs(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
-    Query(params): Query<ListParams>,
+    super::ApiPath(id): super::ApiPath<String>,
+    super::ApiQuery(params): super::ApiQuery<ListParams>,
 ) -> Result<Response, ApiError> {
     let shipment_id =
         tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
@@ -216,7 +217,7 @@ pub async fn refresh(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Extension(CorrelationId(correlation_id)): Extension<CorrelationId>,
-    Path(id): Path<String>,
+    super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let refreshed =
         dispatch::refresh(&state.pool, caller.user_id, parse_id(&id)?, correlation_id).await?;
@@ -240,7 +241,7 @@ pub async fn refresh(
 pub async fn cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
+    super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     if tracking::cancel_request(&state.pool, caller.user_id, parse_id(&id)?).await? {
         Ok(StatusCode::NO_CONTENT)

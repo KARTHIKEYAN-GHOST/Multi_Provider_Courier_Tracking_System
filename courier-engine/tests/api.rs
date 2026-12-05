@@ -7,8 +7,9 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use common::{add_event, app, call, complete_all_jobs, count, get, send, track, user};
+use common::{add_event, app, call, complete_all_jobs, count, get, org_admin, send, track, user};
 use courier_engine::db;
+use courier_engine::timestamp::Timestamp;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -188,8 +189,8 @@ async fn the_outbox_holds_a_job_track_message_that_matches_the_job(pool: PgPool)
     // message's expires_at; the execution deadline is not set until a worker starts.
     let (job_correlation, queue_deadline, execution_deadline): (
         uuid::Uuid,
-        chrono::DateTime<chrono::Utc>,
-        Option<chrono::DateTime<chrono::Utc>>,
+        Timestamp,
+        Option<Timestamp>,
     ) = sqlx::query_as(
         "SELECT correlation_id, queue_deadline_at, execution_deadline_at FROM tracking_jobs",
     )
@@ -199,15 +200,11 @@ async fn the_outbox_holds_a_job_track_message_that_matches_the_job(pool: PgPool)
     assert_eq!(job_correlation.to_string(), correlation);
     assert!(execution_deadline.is_none());
     let expires_at =
-        chrono::DateTime::parse_from_rfc3339(payload["payload"]["expires_at"].as_str().unwrap())
-            .unwrap();
-    assert_eq!(
-        expires_at.timestamp_micros(),
-        queue_deadline.timestamp_micros()
-    );
-    let wait = queue_deadline - chrono::Utc::now();
+        Timestamp::parse_rfc3339(payload["payload"]["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(expires_at.unix_micros(), queue_deadline.unix_micros());
+    let wait = queue_deadline - Timestamp::now();
     assert!(
-        wait.num_seconds() > 890 && wait.num_seconds() <= 900,
+        wait.whole_seconds() > 890 && wait.whole_seconds() <= 900,
         "queue-wait budget is 15 minutes"
     );
 }
@@ -348,7 +345,9 @@ async fn invalid_input_is_rejected_with_422_and_writes_nothing(pool: PgPool) {
     assert_eq!(count(&pool, "shipments").await, 0);
     assert_eq!(count(&pool, "tracking_requests").await, 0);
 
-    // A NUL in a courier's code in the address is not a courier: 404, not 500.
+    // A NUL in a courier's code in the address is not a courier: 404, not 500. Asked by an
+    // organization's admin: a plain user may not store logins at all (audit M4).
+    let (_, key) = org_admin(&pool, "boss@example.com").await;
     for method in [Method::PUT, Method::DELETE] {
         let body = (method == Method::PUT).then(|| json!({ "login": { "api_key": "k" } }));
         let reply = call(

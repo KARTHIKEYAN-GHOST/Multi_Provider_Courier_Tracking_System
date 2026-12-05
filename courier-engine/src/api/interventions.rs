@@ -6,7 +6,7 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -57,7 +57,7 @@ fn view(row: &InterventionRow) -> Value {
 pub async fn list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    axum::extract::Query(params): axum::extract::Query<super::dto::ListParams>,
+    super::ApiQuery(params): super::ApiQuery<super::dto::ListParams>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&caller)?;
     let limit = params.page_size(super::MAX_LIST_PAGE, super::MAX_LIST_PAGE)?;
@@ -76,7 +76,7 @@ pub async fn list(
 pub async fn get_one(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
+    super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&caller)?;
     let id = Uuid::parse_str(&id).map_err(|_| NOT_FOUND)?;
@@ -94,7 +94,9 @@ pub async fn get_one(
     Ok(Json(body))
 }
 
+/// Unknown fields are refused (audit 2026-12-04 L3).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResponseBody {
     response: String,
 }
@@ -103,7 +105,7 @@ pub struct ResponseBody {
 pub async fn respond(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(id): Path<String>,
+    super::ApiPath(id): super::ApiPath<String>,
     ApiJson(body): ApiJson<ResponseBody>,
 ) -> Result<Response, ApiError> {
     require_admin(&caller)?;

@@ -184,6 +184,13 @@ enum AdminCommand {
         #[arg(long)]
         reason: String,
     },
+    /// List the newest alerts (bug fixes 9b), optionally of one kind
+    ListAlerts {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
     /// List the raw-status mappings (optionally of one provider)
     ListStatusMappings {
         #[arg(long)]
@@ -574,11 +581,10 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         AdminCommand::ListCredentials => {
             for c in credentials::list_credentials(pool).await? {
                 let state = match (c.revoked_at, c.refused_at) {
-                    (Some(at), _) => format!("revoked {}", at.format("%Y-%m-%d")),
-                    (None, Some(at)) => format!(
-                        "REFUSED by the courier {} (store a new login)",
-                        at.format("%Y-%m-%d %H:%M")
-                    ),
+                    (Some(at), _) => format!("revoked {}", at.date()),
+                    (None, Some(at)) => {
+                        format!("REFUSED by the courier {} (store a new login)", at.minute())
+                    }
                     (None, None) => "in use".to_string(),
                 };
                 println!(
@@ -587,7 +593,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     c.provider_code,
                     shown(&c.label),
                     c.key_version,
-                    c.created_at.format("%Y-%m-%d"),
+                    c.created_at.date(),
                     state
                 );
             }
@@ -714,13 +720,14 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         }
         AdminCommand::ListRepairs => {
             for task in crate::services::repairs::list(pool, 50).await? {
+                let status = task.shown_status().to_string();
                 println!(
                     "{}  {}  {:<12} {:<14} {:<9} attempts={} {}",
-                    task.created_at.format("%Y-%m-%d %H:%M"),
+                    task.created_at.minute(),
                     task.id,
                     task.kind,
                     task.adapter_key,
-                    task.status,
+                    status,
                     task.attempts,
                     shown(
                         &task
@@ -760,7 +767,32 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     shown(&m.raw_status),
                     format!("{:?}", m.normalized_status),
                     m.source,
-                    m.updated_at.format("%Y-%m-%d")
+                    m.updated_at.date()
+                );
+            }
+        }
+        AdminCommand::ListAlerts { kind, limit } => {
+            if let Some(kind) = kind.as_deref()
+                && !crate::services::alerts::KINDS.contains(&kind)
+            {
+                bail!(
+                    "the kind must be one of {}",
+                    crate::services::alerts::KINDS.join(", ")
+                );
+            }
+            let alerts =
+                crate::services::alerts::list(pool, kind.as_deref(), None, limit.clamp(1, 1000))
+                    .await?;
+            if alerts.is_empty() {
+                println!("no alerts");
+            }
+            for a in alerts {
+                println!(
+                    "{}  {:<18} {:<12} {}",
+                    a.created_at.minute(),
+                    a.kind,
+                    a.provider_code.unwrap_or_default(),
+                    shown(&a.details.to_string()),
                 );
             }
         }
@@ -781,7 +813,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     u.raw_status,
                     u.events,
                     u.shipments,
-                    u.last_seen_at.format("%Y-%m-%d"),
+                    u.last_seen_at.date(),
                     sample
                 );
             }

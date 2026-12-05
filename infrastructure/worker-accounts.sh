@@ -39,7 +39,12 @@ for arg in "$@"; do
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
-setting() { sed -n "s/^$1=//p" .env | tail -1; }
+. infrastructure/lib/dotenv.sh
+dotenv_check .env
+# One level of quotes is removed, as Compose does (bug fixes L49).
+setting() { dotenv_get .env "$1" || true; }
+# Passwords that are still the values published in .env.example: loudly, never shown (M1).
+dotenv_warn_example_secrets .env .env.example || true
 vhost=$(setting RABBITMQ_VHOST)
 legacy=$(setting RABBITMQ_WORKER_USER)
 redis_password=$(setting REDIS_PASSWORD)

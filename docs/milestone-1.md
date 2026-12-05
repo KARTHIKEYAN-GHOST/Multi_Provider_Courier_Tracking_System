@@ -210,7 +210,7 @@ courier-tracking-system/
 Nothing system-wide; no `sudo`, `apt` or global `pip`. Versions are the latest stable at implementation time, pinned by `Cargo.lock` / `uv.lock`.
 
 - **Host, user-level:** `uv python install 3.13` (uv-managed interpreter in uv's own directory; system Python 3.14 untouched; each Python project has its own `.python-version` and `.venv`); `cargo install sqlx-cli --no-default-features --features rustls,postgres` (into `~/.cargo/bin`).
-- **Engine crates:** tokio, axum, tower, tower-http (trace, timeout, request-id), serde, serde_json, serde_yaml, sqlx (postgres, runtime-tokio, tls-rustls, uuid, chrono, json, migrate), lapin, uuid (v7), chrono, thiserror, anyhow, tracing, tracing-subscriber (json), envy, dotenvy, validator, sha2, subtle, rand, hex, tokio-util, futures-util, clap. Dev: jsonschema, reqwest.
+- **Engine crates:** tokio, axum, tower, tower-http (trace, timeout, request-id), serde, serde_json, serde_norway (YAML), sqlx (postgres, runtime-tokio, tls-rustls, uuid, time, json, migrate), lapin, uuid (v7), time (chrono until 2026-12-05: unmaintained), thiserror, anyhow, tracing, tracing-subscriber (json), envy, dotenvy, validator, sha2, subtle, rand, hex, tokio-util, futures-util, clap. Dev: jsonschema, reqwest.
 - **courier-adapters:** aio-pika, pydantic, pydantic-settings, structlog, pyyaml. Dev: pytest, pytest-asyncio, ruff, mypy, jsonschema, types-PyYAML.
 - **courier-contracts:** jsonschema, pytest. **tests-e2e:** pytest, pytest-asyncio, httpx, aio-pika, psycopg (read-only assertions).
 - **Images:** `postgres:17`, `rabbitmq:4-management`, `rust:1-slim` → `debian:stable-slim` (multi-stage), `python:3.13-slim`.
@@ -263,7 +263,7 @@ All `/v1` routes require `Authorization: Bearer <api-key>`. Every response carri
 | Method & path | Behaviour |
 |---|---|
 | `GET /healthz` | Process alive |
-| `GET /readyz` | Postgres and RabbitMQ reachable; also `parked_events`, the events the Engine refused and parked in `engine.events.dlq` (counted every minute, a warning is logged when it grows; see [safety.md](safety.md), S3 follow-up) |
+| `GET /readyz` | Postgres and RabbitMQ reachable; also `events_parked` (true or false), whether events the Engine refused are parked in `engine.events.dlq` (counted every minute; the count is in the warning logged when it grows; see [safety.md](safety.md), S3 follow-up) |
 | `GET /v1/providers` | Enabled providers the caller may see (see phase-12.md), by code, a page at a time (`limit`, up to 200, and `cursor`) |
 | `POST /v1/tracking-requests` | Body `{provider_code, tracking_number, reference?}`; transaction per 1.6. 201 for a new subscription, 200 if the caller already has one. 404 unknown provider, 422 invalid input |
 | `GET /v1/tracking-requests` | Caller's requests, cursor-paginated |
@@ -338,7 +338,7 @@ make test-contracts   # fixtures vs schemas
 make test-engine      # cargo fmt --check, clippy -D warnings, cargo test
 make test-adapters    # ruff, mypy, pytest
 make up               # full stack: + engine + adapter-dummy
-make e2e              # pytest in tests-e2e against the running stack
+make test-e2e         # pytest in tests-e2e against the running stack
 make down
 ```
 

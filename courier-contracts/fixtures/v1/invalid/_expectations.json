@@ -212,5 +212,13 @@
       "payload"
     ],
     "reason": "without the session the lookup cannot be continued"
+  },
+  "job.track.zero_min_interval.json": {
+    "keyword": "minimum",
+    "path": [
+      "payload",
+      "min_interval_ms"
+    ],
+    "reason": "a courier without a limit sends no min_interval_ms; zero is not a limit"
   }
 }

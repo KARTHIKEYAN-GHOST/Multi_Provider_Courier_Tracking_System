@@ -11,7 +11,8 @@ a name once, refuses it if any of its addresses is inside, and the connection go
 the address that was checked. A name that answers with a public address first and a local one
 later (DNS rebinding) gains nothing. The agent's HTTP client (``checked_transport``) and the
 browser (through ``FenceProxy``, which every connection of the browser passes, redirect hops
-and WebSockets included) connect only this way.
+and WebSockets included) connect only this way. The proxy also connects only to an approved
+host, or to a public host the page gate let a static part come from (``Net.proxy_allowed``).
 """
 
 from __future__ import annotations
@@ -106,6 +107,9 @@ class Net:
     ) -> None:
         self.hosts = {host.lower() for host in hosts}
         self._origins = origins or set()
+        #: Public hosts the page gate let a static part load from (``static_allowed``): the
+        #: browser's proxy connects to these besides the approved hosts.
+        self._static_hosts: set[str] = set()
         self._left, self._pause_s, self._last = max_requests, pause_s, 0.0
 
     def allowed(self, url: str) -> bool:
@@ -161,7 +165,18 @@ class Net:
         except ValueError:
             return False
         host = (parts.hostname or "").lower()
-        return kind in STATIC_KINDS and parts.scheme == "https" and bool(host) and not _inside(host)
+        if kind in STATIC_KINDS and parts.scheme == "https" and bool(host) and not _inside(host):
+            self._static_hosts.add(host)
+            return True
+        return False
+
+    def proxy_allowed(self, host: str) -> bool:
+        """May the browser's proxy connect to ``host`` at all (bug fixes 9, L35)? An approved
+        host, or a public one the page gate let a static part come from. The page gate never
+        sees a redirect hop or a WebSocket; without this the proxy reached any public host.
+        Where it may then connect is still decided by ``connect_address``."""
+        host = host.lower().strip("[]")
+        return host in {h.strip("[]") for h in self.hosts} or host in self._static_hosts
 
     def spend(self, url: str) -> None:
         """Counts one request of the agent and keeps a polite distance to the last one."""
@@ -232,6 +247,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 if parts.scheme != "http" or not parts.hostname:
                     raise ValueError(target)
                 host, port = parts.hostname, parts.port or 80
+            if not self.server.net.proxy_allowed(host):
+                raise NetRefused(f"not an approved host: {host.lower()}")
             address = self.server.net.connect_address(host, port)
             upstream = socket.create_connection((address, port), timeout=15)
         except (NetRefused, ValueError, OSError) as error:

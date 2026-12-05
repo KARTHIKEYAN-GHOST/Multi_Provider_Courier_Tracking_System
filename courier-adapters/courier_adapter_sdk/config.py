@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # courier-adapters/courier_adapter_sdk/config.py → repository root
@@ -53,6 +53,15 @@ class WorkerSettings(BaseSettings):
     worker_topology_prefix: str = ""
     topology_path: Path = _REPO_ROOT / "courier-contracts" / "topology.yaml"
     log_format: str = "json"
+
+    @field_validator("worker_id")
+    @classmethod
+    def _worker_id_fits(cls, value: str) -> str:
+        # Every message names the worker in 100 characters at most: a longer name failed every
+        # job (bug fixes 9). Refused here, so the worker does not start with it.
+        if len(value) > 100:
+            raise ValueError(f"WORKER_ID is {len(value)} characters long; it may have at most 100")
+        return value
 
     @model_validator(mode="after")
     def _defaults(self) -> WorkerSettings:

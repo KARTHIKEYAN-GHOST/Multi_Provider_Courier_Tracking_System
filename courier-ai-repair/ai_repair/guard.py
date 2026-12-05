@@ -177,6 +177,9 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # Audit 2026-12-04: the SDK's new evidence check, slot waiters, worker id check and call
+    # spacing.
+    {"_last_call_at", "_sendable", "_spaced", "_spacing", "_waiting", "_worker_id_fits"} |
     # Bug fixes 6b: the login the context keeps and hides, and the size limit's parts.
     {"_broken", "_capped_coding", "_fit_after_hiding", "_hide_cloudflare", "_hide_event", "_hide_tail",
      "_cleanup_failed", "_ordinary_word_or_number",

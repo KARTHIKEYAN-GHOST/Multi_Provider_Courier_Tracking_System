@@ -5,6 +5,7 @@
 //! with the same `message_id`; consumers deduplicate on that ID. A message is therefore
 //! never lost, and may occasionally be delivered twice.
 
+use crate::timestamp::Timestamp;
 use std::future::Future;
 
 use serde_json::Value;
@@ -24,10 +25,10 @@ pub struct OutboxMessage {
     /// Tries the broker could not route (no queue bound); these alone lead to parking.
     pub unroutable_attempts: i32,
     /// When it became publishable (the claim's order).
-    pub available_at: chrono::DateTime<chrono::Utc>,
+    pub available_at: Timestamp,
     /// Until when this relay's claim holds: it identifies the claim, so a relay whose lease
     /// ran out does not overwrite what another one did with the row since (bug fixes 3c).
-    pub lease_until: chrono::DateTime<chrono::Utc>,
+    pub lease_until: Timestamp,
 }
 
 /// Something that can deliver a message to the broker and wait for its confirmation.
@@ -108,7 +109,7 @@ pub async fn relay_once<P: Publish>(
                 if park {
                     tracing::error!(message_id = %message.message_id, routing_key = %message.routing_key,
                         attempts = message.attempts + 1, %error,
-                        "no queue takes this message; parked (see /readyz parked_outbox)");
+                        "no queue takes this message; parked (see /readyz outbox_parked)");
                 } else {
                     tracing::warn!(message_id = %message.message_id, attempts = message.attempts + 1, %error, "publish failed; will retry");
                 }
@@ -150,7 +151,7 @@ pub async fn relay_once<P: Publish>(
     Ok(stats)
 }
 
-/// Messages parked because no queue takes them (shown by `/readyz` as `parked_outbox`).
+/// Messages parked because no queue takes them (`/readyz` shows whether there are any).
 pub async fn parked_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM outbox_messages WHERE status = 'parked'")
         .fetch_one(pool)

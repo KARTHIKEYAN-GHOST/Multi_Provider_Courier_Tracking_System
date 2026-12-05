@@ -11,9 +11,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from human_interface.app import COOKIE, answer_field, create_app, image_src
-from human_interface.config import Settings
-from human_interface.signins import SignIns
+from human_interface.app import COOKIE, LOGIN_COOKIE, answer_field, create_app, image_src
+from human_interface.config import Settings, insecure_cookie_warning
+from human_interface.signins import LoginThrottle, SignIns
 
 KEY_A, KEY_B = "ctk_aaaaaaaaaaaa_" + "a" * 64, "ctk_bbbbbbbbbbbb_" + "b" * 64
 KEY_ORG = "ctk_cccccccccccc_" + "c" * 64
@@ -54,11 +54,16 @@ class FakeEngine:
         self.requests: list[httpx.Request] = []
         self.page_size = 200
         self.limited = False
+        #: A 200 body that is not the expected JSON object (L45), or None.
+        self.odd_body: bytes | None = None
+        self.answer_body: bytes | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.down:
             raise httpx.ConnectError("refused")
+        if self.odd_body is not None:
+            return httpx.Response(200, content=self.odd_body)
         if self.limited:
             return httpx.Response(429, headers={"retry-after": "7"}, json={"error": {"code": "rate_limited"}})
         key = request.headers.get("authorization", "").removeprefix("Bearer ")
@@ -73,8 +78,9 @@ class FakeEngine:
             ids = [item["id"] for item in listed]
             cursor = request.url.params.get("cursor")
             start = ids.index(cursor) + 1 if cursor in ids else 0
-            page = listed[start : start + self.page_size]
-            more = start + self.page_size < len(listed)
+            size = min(self.page_size, int(request.url.params.get("limit", self.page_size)))
+            page = listed[start : start + size]
+            more = start + size < len(listed)
             return httpx.Response(200, json={"items": page, "next_cursor": page[-1]["id"] if more else None})
         intervention_id = path.split("/")[3]
         if intervention_id not in mine:
@@ -84,6 +90,8 @@ class FakeEngine:
         self.answers.append((intervention_id, json.loads(request.content)["response"]))
         if self.answer_status == 202:
             mine[intervention_id]["status"] = "answered"
+        if self.answer_body is not None:
+            return httpx.Response(self.answer_status, content=self.answer_body)
         return httpx.Response(self.answer_status, json={"error": {"code": self.answer_code}})
 
 
@@ -98,8 +106,20 @@ def site(engine: FakeEngine) -> TestClient:
     return TestClient(app, follow_redirects=False)
 
 
+def login_token(site: TestClient) -> str:
+    found = re.search(r'name="csrf" value="([^"]+)"', site.get("/login").text)
+    assert found
+    return found.group(1)
+
+
+def log_in(site: TestClient, key: str) -> httpx.Response:
+    """Sends the sign-in form the way a browser does: with the form's token and its cookie."""
+    response: httpx.Response = site.post("/login", data={"api_key": key, "csrf": login_token(site)})
+    return response
+
+
 def sign_in(site: TestClient, key: str = KEY_A) -> None:
-    response = site.post("/login", data={"api_key": key})
+    response = log_in(site, key)
     assert response.status_code == 303, response.text
     assert response.headers["location"] == "/interventions"
 
@@ -122,7 +142,7 @@ def test_nothing_is_shown_without_signing_in(site: TestClient, engine: FakeEngin
 
 
 def test_a_wrong_api_key_is_refused_and_no_session_is_created(site: TestClient) -> None:
-    response = site.post("/login", data={"api_key": "ctk_wrong"})
+    response = log_in(site, "ctk_wrong")
     assert response.status_code == 401
     assert "not accepted" in response.text
     assert COOKIE not in response.cookies
@@ -130,7 +150,7 @@ def test_a_wrong_api_key_is_refused_and_no_session_is_created(site: TestClient) 
 
 
 def test_the_cookie_is_a_random_id_not_the_api_key(site: TestClient) -> None:
-    response = site.post("/login", data={"api_key": KEY_A})
+    response = log_in(site, KEY_A)
     header = response.headers["set-cookie"]
     assert KEY_A not in header
     assert "HttpOnly" in header
@@ -141,7 +161,12 @@ def test_the_cookie_is_a_random_id_not_the_api_key(site: TestClient) -> None:
 def test_the_cookie_is_marked_secure_when_configured(engine: FakeEngine) -> None:
     settings = Settings(_env_file=None, cookie_secure=True)  # type: ignore[call-arg]
     client = TestClient(create_app(settings, httpx.MockTransport(engine)), follow_redirects=False)
-    assert "Secure" in client.post("/login", data={"api_key": KEY_A}).headers["set-cookie"]
+    page = client.get("/login")
+    assert "Secure" in page.headers["set-cookie"], "the form's token cookie too"
+    token = login_token(client)
+    client.cookies.clear()
+    client.cookies.set(LOGIN_COOKIE, token)  # the test client sends no Secure cookie over http
+    assert "Secure" in client.post("/login", data={"api_key": KEY_A, "csrf": token}).headers["set-cookie"]
 
 
 def test_the_list_shows_the_users_open_challenges(site: TestClient) -> None:
@@ -249,7 +274,7 @@ def test_a_revoked_key_signs_the_user_out(site: TestClient, engine: FakeEngine) 
 
 
 def test_an_organization_user_is_told_that_only_admins_answer(site: TestClient) -> None:
-    response = site.post("/login", data={"api_key": KEY_ORG})
+    response = log_in(site, KEY_ORG)
     assert response.status_code == 403
     assert "Only admins answer verification requests." in response.text
     assert COOKIE not in response.cookies
@@ -272,7 +297,7 @@ def test_an_unreachable_engine_is_reported_without_details(site: TestClient, eng
     assert "ConnectError" not in page.text
     response = site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token})
     assert response.headers["location"] == "/interventions?notice=unavailable"
-    assert site.post("/login", data={"api_key": KEY_A}).status_code == 503
+    assert log_in(site, KEY_A).status_code == 503
 
 
 def test_the_engines_rate_limit_is_shown_as_unavailable_for_now(site: TestClient, engine: FakeEngine) -> None:
@@ -371,3 +396,174 @@ def test_every_page_of_open_challenges_is_shown(site: TestClient, engine: FakeEn
     assert CAPTCHA_ID in page
     listed = [r for r in engine.requests if r.url.path == "/v1/interventions"]
     assert [r.url.params.get("cursor") for r in listed][-2:] == [None, OTP_ID]
+
+
+# --- Bug fixes L44-L48 -----------------------------------------------------------------------
+
+
+def test_signing_in_checks_the_key_with_one_small_request(site: TestClient, engine: FakeEngine) -> None:
+    # L44: the list's pages (up to ten, each with its own timeout) are not read to sign in.
+    engine.page_size = 1
+    sign_in(site)
+    assert [str(r.url) for r in engine.requests] == ["http://127.0.0.1:8080/v1/interventions?limit=1"]
+    # Neighbour: the list itself still follows every page.
+    page = site.get("/interventions").text
+    assert OTP_ID in page
+    assert CAPTCHA_ID in page
+
+
+@pytest.mark.parametrize("body", [b"<html>proxy error</html>", b"[1, 2]", b'"text"', b"\xff\xfe", b""])
+def test_a_body_that_is_not_a_json_object_is_the_engine_failing(
+    site: TestClient, engine: FakeEngine, body: bytes
+) -> None:
+    # L45: a 200 with a body that is not a JSON object was an unhandled 500.
+    sign_in(site)
+    token = csrf(site)
+    engine.odd_body = body
+    page = site.get("/interventions")
+    assert page.status_code == 503
+    assert "cannot be reached" in page.text
+    assert site.get(f"/interventions/{OTP_ID}").headers["location"] == "/interventions?notice=unavailable"
+    assert log_in(site, KEY_A).status_code == 503
+    engine.odd_body = None
+    # Neighbour: the same sign-in works again once the Engine answers properly.
+    assert site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token}).status_code == 303
+
+
+def test_a_list_whose_items_are_not_a_list_is_the_engine_failing(
+    site: TestClient, engine: FakeEngine
+) -> None:
+    sign_in(site)
+    engine.odd_body = b'{"items": 5}'
+    assert site.get("/interventions").status_code == 503
+
+
+def test_a_refusal_with_an_odd_body_is_still_explained(site: TestClient, engine: FakeEngine) -> None:
+    # L45, _error_code: a 409 whose body is a JSON list was an AttributeError.
+    sign_in(site)
+    token = csrf(site)
+    engine.answer_status, engine.answer_body = 409, b"[]"
+    response = site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "csrf": token})
+    assert response.headers["location"] == "/interventions?notice=already_answered"
+
+
+def test_the_sign_in_form_carries_a_token_that_must_come_back(site: TestClient, engine: FakeEngine) -> None:
+    # L46: without the form's token (a forged form from another site) the Engine is not asked.
+    assert site.post("/login", data={"api_key": KEY_A}).status_code == 403
+    token = login_token(site)
+    assert site.post("/login", data={"api_key": KEY_A, "csrf": "guess"}).status_code == 403
+    other = TestClient(site.app, follow_redirects=False)  # another browser: no token cookie
+    response = other.post("/login", data={"api_key": KEY_A, "csrf": token})
+    assert response.status_code == 403
+    assert "expired" in response.text
+    assert COOKIE not in response.cookies
+    assert engine.requests == []
+    # Neighbour: the form as served signs in, and its token cookie is short-lived and scoped.
+    header = site.get("/login").headers["set-cookie"]
+    assert f"{LOGIN_COOKIE}=" in header
+    assert "Max-Age=600" in header
+    assert "Path=/login" in header
+    assert "HttpOnly" in header
+    sign_in(site)
+
+
+def test_failed_sign_ins_are_throttled_per_address_before_the_engine(engine: FakeEngine) -> None:
+    # L46: one client's wrong keys must not use up the Engine's allowance for everyone.
+    app = create_app(Settings(_env_file=None), httpx.MockTransport(engine))  # type: ignore[call-arg]
+    attacker = TestClient(app, follow_redirects=False, client=("203.0.113.9", 1))
+    for _ in range(20):
+        assert log_in(attacker, "ctk_wrong").status_code == 401
+    asked = len(engine.requests)
+    response = log_in(attacker, KEY_A)
+    assert response.status_code == 429
+    assert "Too many attempts" in response.text
+    assert len(engine.requests) == asked, "refused before the Engine is asked"
+    # Neighbour: another address still signs in.
+    sign_in(TestClient(app, follow_redirects=False, client=("198.51.100.7", 1)))
+
+
+def test_nineteen_failures_still_allow_the_right_key(site: TestClient) -> None:
+    for _ in range(19):
+        assert log_in(site, "ctk_wrong").status_code == 401
+    sign_in(site)
+
+
+def test_the_throttle_forgets_failures_after_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("human_interface.signins.time.monotonic", lambda: now[0])
+    throttle = LoginThrottle(limit=2, window_s=60)
+    throttle.failed("a")
+    throttle.failed("a")
+    assert throttle.blocked("a")
+    assert not throttle.blocked("b")
+    now[0] += 61
+    assert not throttle.blocked("a")
+
+
+def test_attempts_sent_at_once_cannot_all_pass_the_throttle() -> None:
+    # Review of L46: the place is taken before the Engine is asked, so attempts waiting for
+    # its answer count already.
+    throttle = LoginThrottle(limit=2, window_s=60)
+    first, second = throttle.begin("a"), throttle.begin("a")
+    assert first is not None
+    assert second is not None
+    assert throttle.begin("a") is None, "a third, while two wait, is refused"
+    # A right key frees its place; a wrong one keeps it.
+    throttle.succeeded("a", first)
+    assert throttle.begin("a") is not None
+    assert throttle.begin("b") is not None, "another address is its own"
+
+
+def test_the_engines_rate_limit_at_sign_in_says_try_again_later(site: TestClient, engine: FakeEngine) -> None:
+    # L46: a 429 from the Engine is "too many attempts", not "cannot be reached".
+    engine.limited = True
+    response = log_in(site, KEY_A)
+    assert response.status_code == 429
+    assert "Too many attempts. Please try again in a minute." in response.text
+    assert "cannot be reached" not in response.text
+    engine.limited = False
+    sign_in(site)
+
+
+def test_signing_in_again_ends_the_old_session(site: TestClient) -> None:
+    # L47: the session the browser already carried is deleted on the server.
+    sign_in(site)
+    old = site.cookies[COOKIE]
+    sign_in(site)
+    new = site.cookies[COOKIE]
+    assert new != old
+    assert site.get("/interventions").status_code == 200, "the new session works"
+    site.cookies.set(COOKIE, old)
+    assert site.get("/interventions").headers["location"] == "/login"
+
+
+def test_signing_out_deletes_the_session_on_the_server(site: TestClient) -> None:
+    # L47: replaying the old cookie after signing out does not work.
+    sign_in(site)
+    old = site.cookies[COOKIE]
+    assert site.post("/logout", data={"csrf": csrf(site)}).status_code == 303
+    site.cookies.set(COOKIE, old)
+    assert site.get("/interventions").headers["location"] == "/login"
+
+
+@pytest.mark.parametrize(
+    ("host", "secure", "warns"),
+    [
+        ("127.0.0.1", False, False),
+        ("localhost", False, False),
+        ("::1", False, False),
+        ("[::1]", False, False),
+        ("0.0.0.0", False, True),
+        ("::", False, True),
+        ("192.0.2.4", False, True),
+        ("web.example", False, True),
+        ("0.0.0.0", True, False),
+    ],
+)
+def test_an_insecure_cookie_on_a_public_address_is_warned_about(host: str, secure: bool, warns: bool) -> None:
+    # L48: the local default stays quiet; anything else without Secure cookies is reported.
+    settings = Settings(_env_file=None, host=host, cookie_secure=secure)  # type: ignore[call-arg]
+    warning = insecure_cookie_warning(settings)
+    assert (warning is not None) == warns
+    if warning:
+        assert "HUMAN_INTERFACE_COOKIE_SECURE" in warning

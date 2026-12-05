@@ -87,6 +87,12 @@ class ParseError(AdapterError):
     retryable = False
 
 
+class WrongShipment(ParseError):
+    """The answer is about another shipment than the one asked for. Still a parse error (a
+    repair looks at it if it keeps happening), but the answer is never sent with it: it holds
+    somebody else's shipment (review of bug fixes 9)."""
+
+
 class SchemaDrift(AdapterError):
     """The response no longer has the structure the adapter was written for."""
 

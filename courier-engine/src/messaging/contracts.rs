@@ -1,7 +1,7 @@
 //! Rust mirror of the JSON Schemas in `courier-contracts/schemas/v1`.
 //! The schemas are the source of truth; tests validate what this module produces against them.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ pub struct Envelope<P> {
     pub message_type: String,
     pub schema_version: String,
     #[serde(with = "utc_timestamp")]
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     /// Constant across everything caused by one API request.
     pub correlation_id: Uuid,
     pub causation_id: Option<Uuid>,
@@ -32,7 +32,7 @@ impl<P> Envelope<P> {
     pub fn new(
         message_type: &str,
         correlation_id: Uuid,
-        occurred_at: DateTime<Utc>,
+        occurred_at: Timestamp,
         payload: P,
     ) -> Self {
         Self::with_id(
@@ -50,7 +50,7 @@ impl<P> Envelope<P> {
         message_id: Uuid,
         message_type: &str,
         correlation_id: Uuid,
-        occurred_at: DateTime<Utc>,
+        occurred_at: Timestamp,
         payload: P,
     ) -> Self {
         Envelope {
@@ -79,7 +79,7 @@ pub struct JobTrack {
     pub timeout_ms: i32,
     /// Queue-wait deadline; independent of `timeout_ms`.
     #[serde(with = "utc_timestamp")]
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Opaque reference to the credential the adapter needs. Never the secret itself: the
     /// worker exchanges it for the secret over the Engine's internal API. Absent when the
     /// provider needs no credential.
@@ -92,6 +92,12 @@ pub struct JobTrack {
     /// `job.resume` only: the session reference the worker sent with its challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ref: Option<Uuid>,
+    /// The courier's least time between two calls, for a rate-limited courier. The Engine
+    /// publishes each lookup at its own slot, but lookups that wait in the queue reach a
+    /// worker together; the worker keeps this much time between the calls it starts to the
+    /// courier (audit 2026-12-04 M18). Absent when the courier has no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<i32>,
 }
 
 /// `job.resume`: continues a lookup that stopped for a human answer. Same payload as
@@ -111,9 +117,9 @@ pub struct InterventionRequired {
     pub adapter_key: String,
     pub adapter_version: String,
     #[serde(with = "utc_timestamp")]
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     #[serde(with = "utc_timestamp")]
-    pub finished_at: DateTime<Utc>,
+    pub finished_at: Timestamp,
     /// `otp` or `captcha`.
     pub kind: String,
     pub prompt: String,
@@ -159,7 +165,7 @@ pub struct JobStarted {
     pub adapter_key: String,
     pub adapter_version: String,
     #[serde(with = "utc_timestamp")]
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 /// `job.result`: the outcome of one physical execution. Complete on its own: it carries
@@ -174,9 +180,9 @@ pub struct JobResult {
     pub adapter_key: String,
     pub adapter_version: String,
     #[serde(with = "utc_timestamp")]
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     #[serde(with = "utc_timestamp")]
-    pub finished_at: DateTime<Utc>,
+    pub finished_at: Timestamp,
     pub outcome: JobOutcome,
     #[serde(default)]
     pub raw_response: Option<RawResponse>,
@@ -202,7 +208,7 @@ pub struct ProviderEvent {
     #[serde(default)]
     pub raw_description: Option<String>,
     #[serde(with = "utc_timestamp")]
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     #[serde(default)]
     pub location: Option<serde_json::Value>,
 }
@@ -416,7 +422,7 @@ mod validate {
             || (fraction[0] == b'.'
                 && (2..=10).contains(&fraction.len())
                 && fraction[1..].iter().all(u8::is_ascii_digit));
-        shape && fraction_ok && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+        shape && fraction_ok && crate::timestamp::Timestamp::parse_rfc3339(text).is_ok()
     }
 
     /// `^[a-z][a-z0-9_]{0,49}$`
@@ -533,6 +539,9 @@ mod validate {
             return fail(path, "params must be an object");
         }
         integer(p, "timeout_ms", path, 1, 600_000)?;
+        if p.get("min_interval_ms").is_some() {
+            integer(p, "min_interval_ms", path, 1, 3_600_000)?;
+        }
         if p.get("credential_ref").is_some() {
             uuid_field(p, "credential_ref", path)?;
         }
@@ -678,7 +687,8 @@ mod validate {
             let class: Option<ErrorClass> =
                 serde_json::from_value(error.get("class").cloned().unwrap_or(Value::Null)).ok();
             match class {
-                // The three Engine-assigned classes are not in the worker's vocabulary.
+                // The Engine-assigned classes (`ErrorClass::is_engine_assigned`) are not in the
+                // worker's vocabulary.
                 Some(class) if !class.is_engine_assigned() => {}
                 _ => return fail(path, "class is missing or not a class a worker may report"),
             }
@@ -726,39 +736,31 @@ mod validate {
 
 /// The contract requires UTC timestamps with a `Z` suffix (never `+00:00`).
 pub mod utc_timestamp {
-    use chrono::{DateTime, SecondsFormat, Utc};
+    use crate::timestamp::Timestamp;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(
-        value: &DateTime<Utc>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&value.to_rfc3339_opts(SecondsFormat::Micros, true))
+    pub fn serialize<S: Serializer>(value: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_rfc3339_micros())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<DateTime<Utc>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
         let text = String::deserialize(deserializer)?;
         if !text.ends_with('Z') {
             return Err(serde::de::Error::custom(
                 "timestamp must be UTC with a Z suffix",
             ));
         }
-        DateTime::parse_from_rfc3339(&text)
-            .map(|t| t.with_timezone(&Utc))
-            .map_err(serde::de::Error::custom)
+        Timestamp::parse_rfc3339(&text).map_err(serde::de::Error::custom)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn timestamps_serialize_with_a_z_suffix() {
-        let at = Utc.with_ymd_and_hms(2026, 11, 24, 10, 0, 0).unwrap();
+        let at = Timestamp::parse_rfc3339("2026-11-24T10:00:00Z").unwrap();
         let envelope = Envelope::new(JOB_TRACK, Uuid::now_v7(), at, serde_json::json!({}));
         let json = serde_json::to_value(&envelope).unwrap();
         assert_eq!(json["occurred_at"], "2026-11-24T10:00:00.000000Z");

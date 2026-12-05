@@ -111,7 +111,9 @@ impl IntoResponse for ApiError {
             ),
             ApiError::Internal(e) => {
                 // The cause is logged, never sent to the client.
-                tracing::error!(error = ?e, "internal error");
+                // The messages of the chain only: the Debug form of a database error carries
+                // its detail, which can hold the values of a row (audit 2026-12-04 L9).
+                tracing::error!(error = %format_args!("{e:#}"), "internal error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",

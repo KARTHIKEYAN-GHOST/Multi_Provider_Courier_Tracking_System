@@ -147,8 +147,12 @@ def retry_after_ms(response: httpx.Response) -> int | None:
     value = response.headers.get("Retry-After", "").strip()
     if not value:
         return None
-    if value.isdigit():
-        return min(int(value), 86_400) * 1000
+    if value.isascii() and value.isdigit():
+        # ASCII digits only: "²" is a digit to str.isdigit() but no number to int() (bug fixes 9).
+        try:
+            return min(int(value), 86_400) * 1000
+        except ValueError:
+            return None
     try:
         wait = (parsedate_to_datetime(value) - utc_now()).total_seconds()
     except (TypeError, ValueError):
@@ -160,7 +164,9 @@ def check_status(response: httpx.Response) -> None:
     """Raises the right adapter error for a response the provider did not answer normally.
 
     404 is deliberately not handled here: whether it means "shipment unknown" depends on
-    the provider, so the adapter decides.
+    the provider, so the adapter decides. A 400, 404 or 410 the parser cannot read is schema
+    drift: a courier that moved its page answers 404, and that is what a repair is for (an
+    audit fix that made them retried server errors hid such a move; undone after review).
     """
     status = response.status_code
     if status == 429:

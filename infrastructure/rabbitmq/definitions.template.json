@@ -42,9 +42,9 @@
     {
       "user": "__ENGINE_USER__",
       "vhost": "__VHOST__",
-      "configure": ".*",
-      "write": ".*",
-      "read": ".*"
+      "configure": "^([A-Za-z0-9_-]+\\.)?(courier|adapter|engine)\\.",
+      "write": "^([A-Za-z0-9_-]+\\.)?(courier|adapter|engine)\\.",
+      "read": "^([A-Za-z0-9_-]+\\.)?(courier|adapter|engine)\\."
     }
   ]
 }

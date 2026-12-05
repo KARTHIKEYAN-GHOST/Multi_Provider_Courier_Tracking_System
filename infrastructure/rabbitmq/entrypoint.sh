@@ -6,7 +6,10 @@
 # courier-contracts/topology.yaml. The one exception is the courier.events exchange,
 # declared exactly as the Engine does: the workers' topic permissions name it, and RabbitMQ
 # refuses those for an exchange that does not exist yet. This file also creates the vhost, the
-# administrator and the Engine's account. Each worker gets an account of its own from
+# administrator and the Engine's account. The Engine may configure, write and read only the
+# names of the topology (courier.*, adapter.*, engine.*), with or without the one-part prefix
+# the tests and the test stack put in front of them (e2e-<run>., test-<id>., manual.; bug
+# fixes L54). Each worker gets an account of its own from
 # infrastructure/worker-accounts.sh (make worker-accounts), with a password only it has.
 set -eu
 

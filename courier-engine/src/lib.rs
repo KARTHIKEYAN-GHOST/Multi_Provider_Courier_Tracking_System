@@ -14,3 +14,4 @@ pub mod services;
 pub mod state;
 pub mod telemetry;
 pub mod text;
+pub mod timestamp;

@@ -33,6 +33,9 @@ class JobTrack(Contract):
     # Set only in job.resume (see contracts/intervention.py).
     intervention_id: UuidStr | None = None
     session_ref: UuidStr | None = None
+    # A rate-limited courier's least time between two calls; the worker spaces the calls it
+    # starts by it (audit 2026-12-04 M18). Absent when the courier has no limit.
+    min_interval_ms: Annotated[int, Field(ge=1, le=3_600_000, strict=True)] | None = None
 
 
 class JobTrackEnvelope(Envelope[JobTrack]):

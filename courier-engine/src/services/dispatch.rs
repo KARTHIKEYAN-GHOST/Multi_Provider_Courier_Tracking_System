@@ -8,8 +8,9 @@
 //!   - `ux_tracking_requests_active`  one active subscription per (user, shipment)
 //!   - `ux_tracking_jobs_one_active`  one non-terminal job per shipment
 
-use chrono::{DateTime, Duration, Utc};
+use crate::timestamp::Timestamp;
 use sqlx::{PgConnection, PgPool};
+use time::Duration;
 use uuid::Uuid;
 
 use crate::db::{
@@ -339,7 +340,7 @@ pub(crate) async fn ensure_job(
     // relay will later compare against now(): the queue-wait deadline, the message's
     // expires_at and the outbox available_at. The Engine's own clock is not used, so clock
     // skew between the Engine host and the database cannot shift a deadline.
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+    let now: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
     // Queue-wait deadline: how long this attempt may wait for a worker to start it.
@@ -389,7 +390,7 @@ pub(crate) async fn enqueue_job_track(
     attempt: i32,
     tracking_number: &str,
     correlation_id: Uuid,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), sqlx::Error> {
     let slot = if target.min_dispatch_interval_ms > 0 {
         db::providers::reserve_dispatch_slot(conn, target.provider_id, now).await?
@@ -438,8 +439,8 @@ pub fn job_track_message(
     attempt: i32,
     tracking_number: &str,
     correlation_id: Uuid,
-    dispatched_at: DateTime<Utc>,
-    queue_deadline_at: DateTime<Utc>,
+    dispatched_at: Timestamp,
+    queue_deadline_at: Timestamp,
 ) -> Envelope<JobTrack> {
     Envelope::with_id(
         message_id,
@@ -459,6 +460,9 @@ pub fn job_track_message(
             credential_ref: target.credential_ref(),
             intervention_id: None,
             session_ref: None,
+            // At most an hour, as the contract allows (review of M18).
+            min_interval_ms: (target.min_dispatch_interval_ms > 0)
+                .then_some(target.min_dispatch_interval_ms.min(3_600_000)),
         },
     )
 }

@@ -240,7 +240,12 @@ T(["Method and path", "Behaviour"], [
   ["GET .../{id}/events", "Event history with raw and normalized status."],
   ["GET .../{id}/jobs", "Lookup jobs with status, attempt, error class."],
   ["POST .../{id}/refresh", "Ask for a fresh lookup: 202 job_created, or 200 job_already_active. 409 if the shipment is archived."],
-  ["DELETE .../{id}", "Cancel the caller's own subscription. 204."]], [52, 114])
+  ["DELETE .../{id}", "Cancel the caller's own subscription. 204."],
+  ["GET /v1/status-mappings", "Platform admins: the status mappings (?provider_code=, ?limit=, ?cursor=)."],
+  ["GET /v1/status-mappings/unmapped", "Platform admins: wordings no mapping covers, most frequent first."],
+  ["PUT /v1/status-mappings", "Platform admins: {provider_code, raw_status, normalized_status}; applied to stored events, audited."],
+  ["DELETE /v1/status-mappings", "Platform admins: ?provider_code=&raw_status=; the events become UNKNOWN again."],
+  ["GET /v1/alerts", "Platform admins: alerts, newest first (?kind=, ?cursor=, ?limit=)."]], [52, 114])
 H2("API keys")
 B("Format: ctk_&lt;12-character prefix&gt;_&lt;256-bit random secret&gt;.",
   "Created with the command line (admin create-user / create-api-key) and printed exactly once.",
@@ -804,7 +809,7 @@ M("infrastructure/worker-accounts.sh", "Each worker must reach only its own cour
   "Gives every adapter-<key> service in the Compose file the account adapter-<key> with a random password kept only in infrastructure/worker-accounts/<key>.env (mode 600, not in Git), passed to RabbitMQ on standard input. Rights: read only adapter.<key>.jobs/resume/control, write only courier.events with the three worker event routing keys, create nothing. Removes the old shared account and accounts of removed workers. make up, up-ai, deploy and check-update run it.")
 M("SDK AmqpPublisher (user_id); Engine Sender and sender_may_report", "A worker could otherwise still report on another courier's job through courier.events.",
   "The worker stamps each event with its account as user_id; RabbitMQ refuses a user_id that is not the connection's own. The Engine maps user_id to an adapter and, before the inbox, rejects an event whose adapter_key is not the sender's or whose job does not belong to the sender's provider. An event naming no known account is parked in the dead-letter queue.")
-M("messaging/broker.rs: watch_parked; /readyz parked_events", "Events the Engine refuses are parked in engine.events.dlq, which nothing consumes; a refused worker must not go unnoticed.",
+M("messaging/broker.rs: watch_parked; /readyz events_parked", "Events the Engine refuses are parked in engine.events.dlq, which nothing consumes; a refused worker must not go unnoticed.",
   "Counts the queues marked consumer: none every minute, logs a warning when the number grows, and reports it in /readyz. The test suites also put their start time in their queue prefix and delete stale topologies of killed runs (older than an hour, unused).")
 H2("Bug fixes from the first review (B1 to B5)")
 P("Five bugs the review found, each fixed and tested. Details: docs/safety.md.")
@@ -841,7 +846,7 @@ M("context.py: MAX_EVIDENCE_BYTES; worker.py: _publish_result", "6: evidence was
 M("worker.py: AmqpPublisher, AnswerAlreadyUsed", "7: one failed publish tore down every running job, a resume could submit a one-time code twice, and a closed consume channel went unnoticed.",
   "A publish is retried on a fresh channel and, if refused again, only that job is rejected. An answer is marked used before the courier gets it, so a later copy asks for a new code instead. A closed consume channel reconnects.")
 M("retry and polling schedulers; messaging/relay.rs", "8: one bad job undid a whole batch, two schedulers could deadlock, and an unroutable message held the relay for ever.",
-  "Each job runs in its own savepoint; provider rows are locked in one order; the relay claims rows with a lease, carries on past an unroutable message and parks it after 5 tries (parked_outbox in /readyz).")
+  "Each job runs in its own savepoint; provider rows are locked in one order; the relay claims rows with a lease, carries on past an unroutable message and parks it after 5 tries (outbox_parked in /readyz).")
 M("repairs::claim (claim_token, MAX_CLAIMS); __main__.py", "9: a repair could run twice and a late result of an old claim was accepted.",
   "Results and logins need the current claim's token; a task is handed out at most 3 times; the service retries its report and, when claimed again, reports its existing pull request instead of redoing the work.")
 M("credentials::login_for_repair", "10: the AI could be given any organization's login for a courier.",
@@ -953,6 +958,19 @@ H2("Bug fixes 8: repair reliability")
 M("worker.crashed_on_answer; repairs::record_failure", "An adapter whose own code crashed on a changed page (INTERNAL) was retried and never repaired.", "The page goes with such a crash (not with the SDK's, the courier's or the machine's errors) and counts toward a repair.")
 M("repairs::merged; repairs::look_up_again", "The lookups whose failures opened a repair waited for their next poll, or for ever on a courier that is not polled.", "Once the fix is merged, they are polled again 15 minutes later, under polling's usual rules.")
 M("repairs::claim_limited; repairs::needs_person", "Nothing capped how often the AI ran; nobody learned when a repair was no longer possible.", "At most AI_TASKS_PER_DAY tasks (20) a day; repair.cap_reached and repair.needs_person are audited once a day.")
+H2("Bug fixes 9: status mappings and alerts")
+M("api::status_mappings", "Only the command line could list the wordings no mapping covers and map them.", "Platform admins list, set and remove mappings over /v1/status-mappings; audited with the admin.")
+M("migration 0038; services::alerts", "Nothing told anyone when something needed a person.", "Four alerts, raised once each by triggers, without courier text: an adapter keeps failing, its repair was merged, a build failed, a challenge waits. GET /v1/alerts lists them to platform admins.")
+H2("Audit 2026-12-04: the whole system read through")
+P("A read-only audit found 18 medium and 71 low problems and no high one; all were fixed in one round and then reviewed independently. The details are in docs/safety.md.")
+M("api::providers set_login / revoke_login", "Any user of an organization could replace its working courier login.", "Only an organization's admin (or a platform admin) stores or takes back a login.")
+M("migration 0039; repairs::finish", "A dry run of the AI service was listed as a failed repair.", "It is stored and listed as a dry run.")
+M("job.track min_interval_ms; worker._spaced", "Lookups of a rate-limited courier that waited in the queue were called back to back.", "The worker waits the courier's interval between calls, before it reports the job started.")
+M("adapters/tables.py check_number; WrongShipment", "A page about another shipment was read as this one's.", "It is refused, and the page is not sent on (it is somebody else's).")
+M("ai_repair/scrub.py", "Numbers in JSON answers and some phone forms reached the model; a 10-digit AWB became a phone placeholder.", "Every known tracking number is replaced first; JSON numbers and more phone forms are scrubbed.")
+M("ai_repair/deploy_gate.py", "Every new courier with an optional login was refused by the gate.", "The gate rebuilds the request the way the service made it.")
+M("human_interface sign-in", "No form token, no limit on wrong keys, old session kept.", "Form token, a throttle that counts before the Engine is asked, a new session at each sign-in.")
+M("infrastructure: make env, rotate-passwords, compose networks", "Published passwords, the Engine on the database superuser, one flat network.", "Random passwords, an Engine database account without superuser rights, data stores on an internal network; the owner rotates the live passwords.")
 H1("19. The whole system tested live, with Claude")
 P("On 2026-11-27 everything ran together on one machine: the real Engine, real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service with Claude (claude-opus-5-5) pushing to GitHub, and the automatic update pulling, checking and deploying. The test used its own database (courier_systest), queue prefix and ports, so the development stack was not touched. The full report is docs/system-test.md.")
 T(["Scenario", "What happened", "Result"], [

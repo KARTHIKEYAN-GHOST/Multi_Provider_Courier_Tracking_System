@@ -66,6 +66,12 @@
         "session_ref": {
           "description": "The session reference the worker sent in job.intervention_required.",
           "$ref": "common.schema.json#/$defs/uuid"
+        },
+        "min_interval_ms": {
+          "description": "As in job.track: a rate-limited courier's least time between two calls.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600000
         }
       }
     }

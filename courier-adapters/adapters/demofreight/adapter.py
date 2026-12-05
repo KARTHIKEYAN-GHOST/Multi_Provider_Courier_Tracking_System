@@ -33,7 +33,7 @@ from courier_adapter_sdk.http import check_status
 
 from .parser import parse_tracking_answer
 
-DEFAULT_BASE_URL = "http://127.0.0.1:18390"
+DEFAULT_BASE_URL = "http://demo-site:8090"
 
 
 def _error_code(response: httpx.Response) -> str | None:
@@ -68,15 +68,17 @@ class DemoFreightAdapter(Adapter):
         )
         if response.status_code in (401, 403):
             raise AuthInvalid("Demo Freight refused the stored API key")
-        if response.status_code == 404 and _error_code(response) == "not_found":
-            raise ShipmentNotFound
-        check_status(response)
         return response
 
     async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
         response = await self.fetch(request.tracking_number, ctx)
+        # Kept first: a "not found" travels with the answer that said so, so that a misread
+        # one can be repaired against it (bug fixes 9, as demotrans).
         ctx.keep_evidence(response)
+        if response.status_code == 404 and _error_code(response) == "not_found":
+            raise ShipmentNotFound
+        check_status(response)
         body = response.text
-        events = parse_tracking_answer(body)
+        events = parse_tracking_answer(body, request.tracking_number)
         # The answer is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="application/json", body=body), events)

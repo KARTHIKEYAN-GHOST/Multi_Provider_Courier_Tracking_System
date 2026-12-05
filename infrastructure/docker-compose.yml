@@ -6,18 +6,49 @@
 #   make up-deps   PostgreSQL + RabbitMQ + Redis only (for development and the test suites)
 #   make up        everything above
 #   make up-ai     additionally the AI repair service
+#
+# Networks (bug fixes M3): each service is on the networks of what it talks to, and no more.
+#   data     (internal, no way out) PostgreSQL, RabbitMQ, Redis, the Engine and its migration
+#   default  RabbitMQ, Redis, the Engine, the demo site and every adapter worker: the workers
+#            reach the broker, their session store, the Engine's internal API (their tokens;
+#            the network cannot tell its ports apart) and the couriers on the internet, never
+#            PostgreSQL. A worker the AI repair service adds lands here by itself.
+#   edge     the Engine and the human interface, which uses the Engine's public API
+#   ai       the AI repair service, the Engine (internal API) and the demo site (trial runs);
+#            it reaches the internet (GitHub, the model's API), never PostgreSQL, RabbitMQ or Redis
+#   db-host  PostgreSQL alone: only so its port can be published to this machine (Docker
+#            publishes no port of a container that is on internal networks only)
+# Every published port is bound to 127.0.0.1: nothing is reachable from the local network.
 
 name: courier
 
+# Hardening of the Engine, the workers, the demo site and the human interface (bug fixes L51):
+# no Linux capability (they run as unprivileged users and listen above port 1024), no gaining
+# privileges through setuid programs, and limits on memory and processes. The data stores keep
+# their images' defaults: their entrypoints change users and file owners, which needs some.
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+# A worker uses about 30 MB; 11 of them, at most 256 MB each, fit the machine with the rest.
+x-worker-hardening: &worker-hardening
+  <<: *hardening
+  mem_limit: ${WORKER_MEM_LIMIT:-256m}
+  pids_limit: 128
+
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.12@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf   # pinned (L52)
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_TEST_DB: ${POSTGRES_TEST_DB}
+      # The Engine's own account, which init.sh creates in a new database (bug fixes M2); an
+      # existing database gets it from infrastructure/rotate-passwords.sh.
+      ENGINE_DB_USER: ${ENGINE_DB_USER:-courier_engine}
+      ENGINE_DB_PASSWORD: ${ENGINE_DB_PASSWORD:-}
+    networks: [data, db-host]
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT}:5432"
     volumes:
@@ -31,7 +62,7 @@ services:
       start_period: 5s
 
   rabbitmq:
-    image: rabbitmq:4-management
+    image: rabbitmq:4.4.1-management@sha256:61f90c401a5b5ed2486771973ea92ad66046471eacab9c9149f1a6e091c91677   # pinned (L52)
     restart: unless-stopped
     hostname: courier-rabbitmq   # stable node name, so the data volume survives container re-creation
     entrypoint: ["/bin/sh", "/opt/courier/entrypoint.sh"]
@@ -42,6 +73,7 @@ services:
       RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD}
       RABBITMQ_ENGINE_USER: ${RABBITMQ_ENGINE_USER}
       RABBITMQ_ENGINE_PASSWORD: ${RABBITMQ_ENGINE_PASSWORD}
+    networks: [data, default]
     ports:
       - "127.0.0.1:${RABBITMQ_HOST_PORT}:5672"
       - "127.0.0.1:${RABBITMQ_MGMT_HOST_PORT}:15672"
@@ -61,7 +93,7 @@ services:
   # answered a one-time code or CAPTCHA. Only workers use it; the Engine never connects.
   # Sessions are encrypted by the workers and expire, so nothing is persisted to disk.
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe   # pinned (L52)
     restart: unless-stopped
     # Accounts from infrastructure/worker-accounts/redis-users.acl (worker-accounts.sh writes it;
     # make up-deps does so before Redis starts): the default user with REDIS_PASSWORD, and one
@@ -72,6 +104,7 @@ services:
     environment:
       # No default: a known password would open every worker's sessions (bug fixes 6d).
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    networks: [data, default]
     volumes:
       - ./worker-accounts/redis-users.acl:/etc/redis/users.acl:ro
     ports:
@@ -92,8 +125,14 @@ services:
     image: courier-engine:local
     command: ["migrate"]
     restart: "no"
+    <<: *hardening
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [data]
     environment: &engine-environment
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # The Engine's own account, not the superuser (bug fixes M2): it owns the database and
+      # runs the migrations, and can create no roles and no databases.
+      DATABASE_URL: postgres://${ENGINE_DB_USER:-courier_engine}:${ENGINE_DB_PASSWORD:?ENGINE_DB_PASSWORD is not set in .env; run make rotate-passwords (it creates the Engine database account)}@postgres:5432/${POSTGRES_DB}
       ENGINE_AMQP_URL: amqp://${RABBITMQ_ENGINE_USER}:${RABBITMQ_ENGINE_PASSWORD}@rabbitmq:5672/${RABBITMQ_VHOST}
       ENGINE_HTTP_ADDR: 0.0.0.0:8080
       # Internal API for adapter workers (credential resolve) and the AI repair service.
@@ -121,6 +160,10 @@ services:
     image: courier-engine:local
     restart: unless-stopped
     environment: *engine-environment
+    <<: *hardening
+    mem_limit: ${ENGINE_MEM_LIMIT:-512m}
+    pids_limit: 256
+    networks: [data, default, edge, ai]
     ports:
       - "127.0.0.1:${ENGINE_HOST_PORT:-8080}:8080"
       # For the AI repair service, which runs on this machine outside Compose.
@@ -131,8 +174,9 @@ services:
       rabbitmq:
         condition: service_healthy
     healthcheck:
-      # The image has no curl; opening the port is enough to know the API is up.
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      # Ready = the API answers and the database and RabbitMQ are reachable (/readyz; L53).
+      # The image has no curl: one HTTP request by hand, through bash's /dev/tcp.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /readyz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -145,6 +189,7 @@ services:
       context: ..
       dockerfile: courier-adapters/Dockerfile
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.dummy"]
     restart: unless-stopped   # a crashed worker comes back and RabbitMQ redelivers its jobs
     stop_grace_period: 40s    # longer than WORKER_SHUTDOWN_GRACE_S, so in-flight jobs can finish
@@ -167,6 +212,10 @@ services:
     image: courier-adapter-worker:local
     command: ["-m", "demo_site"]
     restart: unless-stopped
+    <<: *hardening
+    mem_limit: 192m
+    pids_limit: 64
+    networks: [default, ai]
     environment:
       DEMO_SITE_HOST: 0.0.0.0
       DEMO_SITE_PORT: "8090"
@@ -189,22 +238,25 @@ services:
   adapter-demosite:
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demosite"]
     restart: unless-stopped
     stop_grace_period: 40s
     env_file:
       - path: ./worker-accounts/demosite.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
+      # Its token, as for every worker with one: make worker-tokens writes it (L55).
+      - path: ./worker-tokens/demosite.env
+        required: false
     environment:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       DEMOSITE_BASE_URL: http://demo-site:8090
       # For shipments behind a one-time code or CAPTCHA (DEMO-OTP-, DEMO-CAPTCHA-): the
       # session store and the key that encrypts sessions in it come from its account file
       # (its own Redis account and key); the worker's token fetches the user's answer from the
-      # Engine. Without the token, ordinary lookups still work and only those shipments fail.
-      # See docs/phase-8.md.
+      # Engine (infrastructure/worker-tokens/demosite.env). Without the token, ordinary lookups
+      # still work and only those shipments fail. See docs/phase-8.md.
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      WORKER_TOKEN: ${DEMOSITE_WORKER_TOKEN:-}
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -222,6 +274,10 @@ services:
       dockerfile: courier-human-interface/Dockerfile
     image: courier-human-interface:local
     restart: unless-stopped
+    <<: *hardening
+    mem_limit: 192m
+    pids_limit: 64
+    networks: [edge]
     environment:
       HUMAN_INTERFACE_ENGINE_URL: http://engine:8080
       HUMAN_INTERFACE_COOKIE_SECURE: ${HUMAN_INTERFACE_COOKIE_SECURE:-false}
@@ -262,19 +318,38 @@ services:
       AI_REPAIR_GITHUB_REPO: ${AI_REPAIR_GITHUB_REPO:-}
       AI_REPAIR_GITHUB_TOKEN: ${AI_REPAIR_GITHUB_TOKEN:-}
       AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-true}
+      # The same values the automatic update (deploy_gate, on this machine, from .env) reads,
+      # with the defaults of ai_repair/config.py, so the two never disagree (bug fixes M14).
+      AI_REPAIR_BRANCH_PREFIX: ${AI_REPAIR_BRANCH_PREFIX:-ai-repair/}
+      AI_REPAIR_PUSH_BRANCH: ${AI_REPAIR_PUSH_BRANCH:-main}
+      AI_REPAIR_GIT_EMAIL: ${AI_REPAIR_GIT_EMAIL:-courier-ai-repair@users.noreply.github.com}
+      # Where a trial run reaches a courier: the address its worker uses (below), else this.
+      AI_REPAIR_TRIAL_BASE_URL: ${AI_REPAIR_TRIAL_BASE_URL:-}
+      DEMOSITE_BASE_URL: http://demo-site:8090
+      DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
+      DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
+      DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
+      DEMOVAULT_BASE_URL: ${DEMOVAULT_BASE_URL:-http://demo-site:8090}
+      DEMOLOCKER_BASE_URL: ${DEMOLOCKER_BASE_URL:-http://demo-site:8090}
+      DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
+      DEMOFREIGHT_BASE_URL: ${DEMOFREIGHT_BASE_URL:-http://demo-site:8090}
+      DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
+      DEMOTRANS_BASE_URL: ${DEMOTRANS_BASE_URL:-}
+    networks: [ai]
     # The container runs as an unprivileged user without any capability. Generated code and
     # the browser run inside bubblewrap, which creates user, PID and mount namespaces:
     # - seccomp: Docker's default profile plus only those calls (seccomp/ai-repair.json,
     #   made by seccomp/make_ai_profile.py); inside, ai_repair/seccomp.py narrows it again;
     # - apparmor: Docker's default AppArmor profile forbids every mount, so bubblewrap cannot
     #   work under it. Our own (infrastructure/apparmor/courier-ai-repair: docker-default plus
-    #   only what bubblewrap needs) is used once loaded on the host (make apparmor, with sudo)
-    #   and named in AI_REPAIR_APPARMOR=courier-ai-repair; until then, unconfined;
+    #   only what bubblewrap needs) is the default (bug fixes L36). Load it into the kernel
+    #   once with `sudo make apparmor` before make up-ai: without it the container does not
+    #   start. AI_REPAIR_APPARMOR in .env names another profile (unconfined turns it off);
     # - systempaths: lets bubblewrap give the sandbox and the browser a /proc of their own,
     #   so they cannot see the service's processes (Docker's masks prevent a new /proc).
     security_opt:
       - seccomp=./seccomp/ai-repair.json
-      - apparmor=${AI_REPAIR_APPARMOR:-unconfined}
+      - apparmor=${AI_REPAIR_APPARMOR:-courier-ai-repair}
       - systempaths=unconfined
     cap_drop: ["ALL"]
     # bubblewrap and git leave orphaned processes behind; a small init (tini) reaps them.
@@ -293,6 +368,7 @@ services:
     profiles: ["couriers", "demoexpress"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demoexpress"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -314,6 +390,7 @@ services:
     profiles: ["couriers", "demosecure"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demosecure"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -338,6 +415,7 @@ services:
     profiles: ["couriers", "demoparcel"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demoparcel"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -359,6 +437,7 @@ services:
     profiles: ["couriers", "demovault"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demovault"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -383,6 +462,7 @@ services:
     profiles: ["couriers", "demolocker"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demolocker"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -407,6 +487,7 @@ services:
     profiles: ["couriers", "democargo"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.democargo"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -428,6 +509,7 @@ services:
     profiles: ["couriers", "demofreight"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demofreight"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -452,6 +534,7 @@ services:
     profiles: ["couriers", "demopost"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demopost"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -473,6 +556,7 @@ services:
     profiles: ["couriers", "demotrans"]
     build: *worker-build
     image: courier-adapter-worker:local
+    <<: *worker-hardening
     command: ["-m", "adapters.demotrans"]
     restart: unless-stopped
     stop_grace_period: 40s
@@ -495,3 +579,11 @@ services:
 volumes:
   postgres-data:
   rabbitmq-data:
+
+networks:
+  data:
+    internal: true
+  default: {}
+  edge: {}
+  ai: {}
+  db-host: {}

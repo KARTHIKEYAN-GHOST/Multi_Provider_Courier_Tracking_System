@@ -41,7 +41,7 @@ from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Model, ModelError
 from .sandbox import Sandbox
 from .scaffold import ProviderSpec, ScaffoldError, scaffold, tracking_origin, write_migration
-from .scrub import scrub
+from .scrub import scrub, scrub_all
 from .trial import Case, Trial
 from .workspace import GitError, Workspace
 
@@ -245,7 +245,10 @@ class Repairer:
             )
 
         browser = Browser(net) if settings.ai_repair_agent_browser else None
-        tools = Toolbox(ws, key, net, verify, browser=browser, login=login, ask_method=ask_method)
+        tools = Toolbox(
+            ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
+            known_numbers=[case.number for case in cases or []],
+        )  # fmt: skip
         agent = Agent(self._model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
         if tools.login_fields:
@@ -327,7 +330,11 @@ class Repairer:
                 body: Any = json.loads(spec.sample)
             except ValueError:
                 body = spec.sample
-            path, text = _fixture(key, "sample", scrub(body))
+            # The trial numbers are the ones the person who added the courier knows: the sample
+            # is likely the answer for one of them (bug fixes 9, M13).
+            path, text = _fixture(
+                key, "sample", scrub_all(body, (n.tracking_number for n in task.trial_numbers))
+            )
             ws.write(path, text)
             fixture_paths, fixture_names = [path], [Path(path).name]
             sample = (Path(path).name, prompts.as_text(text))
@@ -405,12 +412,26 @@ class Repairer:
         except GitHubError as error:
             # GitHub may have opened it before the answer was lost (a timeout): then it is
             # reported, not left without a task (bug fixes 4b).
+            known_absent = False
             with contextlib.suppress(GitHubError):
                 opened = self.github().open_from(branch)
                 if opened is not None:
                     return opened.url
+                known_absent = True
+            # No pull request for it: the branch would stay on GitHub with nobody to review
+            # it (bug fixes 9, L39). Only when GitHub said so: if it could not be asked, a
+            # pull request may exist, and deleting its branch would close it.
+            left = "it is still there"
+            if known_absent:
+                try:
+                    ws.delete_branch(branch)
+                    left = "the branch was deleted again"
+                except GitError as failed:  # its text never holds the token
+                    log.warning(
+                        "pushed_branch_not_deleted", task=task.id, branch=branch, error=str(failed)[:300]
+                    )
             raise TaskFailed(
-                f"the work was pushed to {branch}, but no pull request could be opened: {error}"
+                f"the work was pushed to {branch}, but no pull request could be opened: {error}; {left}"
             ) from None
         return pull.url
 

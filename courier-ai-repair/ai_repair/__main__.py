@@ -80,7 +80,7 @@ def run_once(engine: EngineClient, repairer: Repairer) -> bool:
         if done.pushed:
             _report_published(engine, task, done.commit_sha, done.summary)
         else:
-            engine.failed(task, "dry run: checked and committed locally, not pushed")
+            engine.failed(task, "dry run: checked and committed locally, not pushed", dry_run=True)
     return True
 
 

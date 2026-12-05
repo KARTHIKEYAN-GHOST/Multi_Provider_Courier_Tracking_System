@@ -38,8 +38,13 @@ def test_abnormal_statuses_become_adapter_errors(
     assert raised.value.retryable is retryable
 
 
-@pytest.mark.parametrize("status", [200, 201, 204, 404])
-def test_normal_statuses_and_404_are_left_to_the_adapter(status: int) -> None:
+@pytest.mark.parametrize("status", [200, 201, 204])
+def test_normal_statuses_are_left_to_the_adapter(status: int) -> None:
+    check_status(response(status))
+
+
+@pytest.mark.parametrize("status", [400, 402, 404, 405, 409, 410, 418, 422])
+def test_other_client_statuses_are_still_left_to_the_adapter(status: int) -> None:
     check_status(response(status))
 
 

@@ -15,7 +15,7 @@ from typing import Any
 from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, place, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_EVENTS = 500
 #: The event codes the API documentation names, in its own words.
@@ -44,7 +44,7 @@ def is_not_found(body: str) -> bool:
     return isinstance(data, dict) and data.get("error") == "not_found"
 
 
-def parse_tracking_answer(body: str) -> list[TrackingEvent]:
+def parse_tracking_answer(body: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened (the API lists them newest first).
 
     Raises ``ShipmentNotFound`` for the API's "not_found" answer, ``SchemaDrift`` when the
@@ -56,6 +56,8 @@ def parse_tracking_answer(body: str) -> list[TrackingEvent]:
         raise SchemaDrift("the answer is not a JSON object")
     if data.get("error") == "not_found":
         raise ShipmentNotFound
+    # An answer about another shipment is not this one's history (bug fixes 9).
+    check_number(data.get("awb"), number)
     items = data.get("events")
     if not isinstance(items, list):
         raise SchemaDrift("the answer has no list of events")

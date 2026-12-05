@@ -38,7 +38,7 @@ pub struct Queue {
     pub durable: bool,
     pub consumer: String,
     #[serde(default)]
-    pub arguments: BTreeMap<String, serde_yaml_ng::Value>,
+    pub arguments: BTreeMap<String, serde_norway::Value>,
     #[serde(default)]
     pub bindings: Vec<Binding>,
 }
@@ -64,7 +64,7 @@ impl Topology {
 
     pub fn parse(yaml: &str) -> Result<Self, String> {
         let topology: Topology =
-            serde_yaml_ng::from_str(yaml).map_err(|e| format!("invalid topology.yaml: {e}"))?;
+            serde_norway::from_str(yaml).map_err(|e| format!("invalid topology.yaml: {e}"))?;
         for queue in &topology.queues {
             for value in queue.arguments.values() {
                 if !(value.is_string() || value.is_i64()) {

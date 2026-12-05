@@ -156,6 +156,45 @@ def test_the_proxy_refuses_what_the_net_refuses(courier: int, internal: int) -> 
         proxy.close()
 
 
+def test_the_proxy_connects_only_to_approved_hosts(courier: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug fixes 9, L35: a redirect hop or a WebSocket to another public host is refused; it
+    never even gets to be resolved and connected."""
+    net = courier_net(courier)
+    asked: list[str] = []
+    real = Net.connect_address
+
+    def recording(self: Net, host: str, port: int) -> str:
+        asked.append(host)
+        return real(self, host, port)
+
+    monkeypatch.setattr(Net, "connect_address", recording)
+    proxy = FenceProxy(net)
+    try:
+        with httpx.Client(proxy=proxy.url) as client:
+            assert client.get("http://elsewhere.example/ws").status_code == 403
+            with pytest.raises(httpx.ProxyError):
+                client.get("https://elsewhere.example/")
+            # Neighbour: the approved courier is still reached.
+            assert "tracking page" in client.get(f"http://127.0.0.1:{courier}/").text
+        refused = proxy.refused()
+        assert len(refused) == 2
+        assert all("not an approved host: elsewhere.example" in line for line in refused)
+        assert asked == ["127.0.0.1"]
+    finally:
+        proxy.close()
+
+
+def test_a_public_host_a_static_part_came_from_may_be_connected_to() -> None:
+    net = Net({"track.example"}, pause_s=0)
+    assert net.proxy_allowed("track.example")
+    assert net.proxy_allowed("TRACK.example")
+    assert not net.proxy_allowed("cdn.example.net")
+    assert not net.static_allowed("https://cdn.example.net/collect", "xhr")
+    assert not net.proxy_allowed("cdn.example.net"), "a refused part does not open the host"
+    assert net.static_allowed("https://cdn.example.net/jquery.js", "script")
+    assert net.proxy_allowed("cdn.example.net")
+
+
 # ------------------------------------------------------------------ a long login, cut off
 
 

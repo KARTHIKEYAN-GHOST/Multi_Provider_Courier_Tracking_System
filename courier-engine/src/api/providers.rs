@@ -7,7 +7,7 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -32,7 +32,7 @@ use crate::{
 pub async fn list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    axum::extract::Query(params): axum::extract::Query<super::dto::ListParams>,
+    super::ApiQuery(params): super::ApiQuery<super::dto::ListParams>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = params.page_size(super::MAX_LIST_PAGE, super::MAX_LIST_PAGE)?;
     let rows = db::providers::list_visible(
@@ -167,9 +167,15 @@ pub struct LoginBody {
 pub async fn set_login(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(code): Path<String>,
+    super::ApiPath(code): super::ApiPath<String>,
     ApiJson(body): ApiJson<LoginBody>,
 ) -> Result<StatusCode, ApiError> {
+    if !caller.may_manage_logins() {
+        return Err(ApiError::Forbidden {
+            code: "not_allowed_to_manage_logins",
+            message: "only an organization's admin may store or take back its courier login; ask yours",
+        });
+    }
     // No courier's code holds a NUL; PostgreSQL would refuse it with a 500 (bug fixes 4c2b).
     if code.contains('\0') {
         return Err(ApiError::NotFound("provider"));
@@ -215,8 +221,14 @@ pub async fn set_login(
 pub async fn revoke_login(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
-    Path(code): Path<String>,
+    super::ApiPath(code): super::ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
+    if !caller.may_manage_logins() {
+        return Err(ApiError::Forbidden {
+            code: "not_allowed_to_manage_logins",
+            message: "only an organization's admin may store or take back its courier login; ask yours",
+        });
+    }
     // No courier's code holds a NUL; PostgreSQL would refuse it with a 500 (bug fixes 4c2b).
     if code.contains('\0') {
         return Err(ApiError::NotFound("provider"));

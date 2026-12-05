@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -43,8 +45,18 @@ def demo(sandbox: Bubblewrap, source: Path, cases: list[Case], handler: object, 
     return trial(sandbox, handler, **options).run(source, "demosite", cases, [], new=False)  # type: ignore[arg-type]
 
 
-def page(name: str, status: int = 200) -> object:
-    return lambda request: httpx.Response(status, text=(PAGES / name).read_text())
+def page(name: str, status: int = 200) -> Callable[[httpx.Request], httpx.Response]:
+    """A recorded page, about the number asked for, as the real site answers (the adapters
+    refuse a page about another number: audit 2026-12-04 M7)."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        text = (PAGES / name).read_text()
+        number = request.url.params.get("number")
+        if number:
+            text = re.sub(r'data-number="[^"]*"', f'data-number="{number}"', text)
+        return httpx.Response(status, text=text)
+
+    return answer
 
 
 def test_a_shipment_read_before_is_read_again(sandbox: Bubblewrap, source: Path) -> None:
@@ -166,7 +178,7 @@ def test_the_trial_goes_where_the_workers_are_pointed(sandbox: Bubblewrap, sourc
 
     def handler(request: httpx.Request) -> httpx.Response:
         reached.append(f"{request.url.host}:{request.url.port}")
-        return httpx.Response(200, text=(PAGES / "ok.html").read_text())
+        return page("ok.html")(request)
 
     tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None)
     moved = Trial(
@@ -310,7 +322,7 @@ def test_a_malformed_request_from_inside_is_refused_not_an_error(
     # An error here ended the run without stopping the sandboxed program (bug fixes 4b).
     made = trial(sandbox, page("ok.html"))
     net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
-    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:  # type: ignore[arg-type]
+    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:
         assert made._forward(client, net, request_, []) == {"refused": "not reached"}
 
 
@@ -318,7 +330,7 @@ def test_a_tab_in_a_header_value_is_sent(sandbox: Bubblewrap) -> None:
     made = trial(sandbox, page("ok.html"))
     net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
     request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": [["x-a", "b\tc"]]}
-    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:  # type: ignore[arg-type]
+    with httpx.Client(transport=httpx.MockTransport(page("ok.html"))) as client:
         assert made._forward(client, net, request_, [])["status"] == 200
 
 

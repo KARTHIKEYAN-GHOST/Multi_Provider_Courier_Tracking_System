@@ -3,7 +3,7 @@
 //! Responses expose a shipment only through the caller's own request. They never contain
 //! other subscribers, raw provider responses or internal shipment IDs.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::db::tracking::{EventRow, JobRow, RequestRow};
 use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger, ShipmentStatus};
 
+/// A misspelt field (`refrence`) is refused, not silently dropped (audit 2026-12-04 L3).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTrackingRequest {
     pub provider_code: String,
     pub tracking_number: String,
@@ -97,8 +99,8 @@ pub struct JobView {
     pub last_error_class: Option<ErrorClass>,
     /// Physical executions across all attempts (redeliveries included).
     pub execution_count: i32,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 impl From<JobRow> for JobView {
@@ -129,14 +131,14 @@ pub struct TrackingRequestView {
     pub reference: Option<String>,
     /// Normalized shipment status — where the parcel is.
     pub shipment_status: ShipmentStatus,
-    pub last_event_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<Timestamp>,
     /// When the Engine will look the shipment up again by itself; null when it will not
     /// (finished, archived, or the provider is not polled).
-    pub next_check_at: Option<DateTime<Utc>>,
+    pub next_check_at: Option<Timestamp>,
     /// Set when this shipment is a closed generation of its tracking number: it no longer
     /// changes, and a new request for the same number starts a new shipment.
-    pub archived_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub archived_at: Option<Timestamp>,
+    pub created_at: Timestamp,
     /// The shipment's most recent lookup job — how the lookup is going.
     pub latest_job: Option<JobView>,
 }
@@ -196,7 +198,7 @@ pub struct EventView {
     pub raw_status: String,
     pub raw_description: Option<String>,
     pub normalized_status: ShipmentStatus,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub location: Option<Value>,
 }
 

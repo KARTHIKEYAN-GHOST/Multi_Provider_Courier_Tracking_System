@@ -7,11 +7,17 @@ them (bug fixes 7c): a JSON field named for a person or an address ("consignee_n
 "delivery_address", or any name or address under "receiver"), and in a page the value after
 such a label ("Received by: ...", "<td>Consignee</td><td>...</td>"). A name the page does not
 label, or a table whose header row holds the labels, is not recognized; see docs/phase-9.md.
+
+A JSON number is checked too (bug fixes 9): one that is the tracking number becomes the text
+placeholder, one that is a phone number the number 9000000000. Not recognized: a number that
+holds the tracking number only as a part, a phone number written without any separator after
+a landline's STD code ("02212345678"), and a phone number from outside India.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 TRACKING_PLACEHOLDER = "TRACKING0001"
@@ -20,8 +26,23 @@ TRACKING_PLACEHOLDER = "TRACKING0001"
 _EMAIL = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){1,8}"
 )
-# Indian mobile numbers, with or without the country code.
-_PHONE = re.compile(r"(?<![\dA-Za-z])(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?![\dA-Za-z])")
+# Indian phone numbers (bug fixes 9, L43). Mobile numbers, with or without the country code
+# or a leading 0, as 5-5, 3-3-4, 4-3-3 or 2-2-2-2-2 digits ("98765 43210", "987-654-3210",
+# "98 76 54 32 10"); landlines with their STD code, which must be marked by a leading 0 or
+# the country code and followed by a space or "-" ("022-12345678", "011 2345 6789",
+# "0422-2345678", "+91 22 1234 5678"). Every part is a fixed run of digits with at most one
+# separator between parts, so a match is tried in constant time at each place: linear.
+_MOBILE = (
+    r"(?:\+?91[\s-]?|0)?[6-9]"
+    r"(?:\d{4}[\s-]?\d{5}|\d{2}[\s-]?\d{3}[\s-]?\d{4}|\d{3}[\s-]?\d{3}[\s-]?\d{3}|\d(?:[\s-]?\d{2}){4}"
+    r"|\d[\s-]?\d{3}[\s-]?\d{5})"
+)
+_LANDLINE = (
+    r"(?:\+?91[\s-]?|0[\s-]?)"
+    r"(?:[1-9]\d[\s-]\d{4}[\s-]?\d{4}|[1-9]\d{2}[\s-]\d{3}[\s-]?\d{4}|[1-9]\d{3}[\s-]\d{3}[\s-]?\d{3})"
+)
+_PHONE = re.compile(rf"(?<![\dA-Za-z])(?:{_MOBILE}|{_LANDLINE})(?![\dA-Za-z])")
+PHONE_PLACEHOLDER = "9000000000"
 
 
 PERSON_PLACEHOLDER = "Person Name"
@@ -127,34 +148,85 @@ def _hide_fields(body: Any, group: bool = False, top: bool = True) -> Any:
     return hidden
 
 
+def _numbers(tracking_numbers: Iterable[str | None]) -> tuple[str, ...]:
+    """The tracking numbers worth replacing, the longest first so one that holds another is
+    replaced whole."""
+    return tuple(
+        sorted({n.strip() for n in tracking_numbers if n and len(n.strip()) >= 4}, key=lambda n: (-len(n), n))
+    )
+
+
 def scrub_text(text: str, tracking_number: str | None = None) -> str:
-    if tracking_number and len(tracking_number) >= 4:
-        text = re.sub(re.escape(tracking_number), TRACKING_PLACEHOLDER, text, flags=re.IGNORECASE)
+    return _scrub_text(text, _numbers([tracking_number]))
+
+
+def _scrub_text(text: str, numbers: tuple[str, ...]) -> str:
+    # Every tracking number first, before the phone rule could take one that looks like a
+    # phone number (review of bug fixes 9: a 10-digit AWB became 9000000000).
+    for number in numbers:
+        text = re.sub(re.escape(number), TRACKING_PLACEHOLDER, text, flags=re.IGNORECASE)
     text = _EMAIL.sub("person@example.com", text)
-    text = _PHONE.sub("9000000000", text)
+    text = _PHONE.sub(PHONE_PLACEHOLDER, text)
     return _LABELLED.sub(_hide_labelled, text)
 
 
 def scrub(body: Any, tracking_number: str | None = None) -> Any:
     """The same answer without the tracking number, e-mail addresses, phone numbers, and the
     names and addresses it labels."""
+    return scrub_all(body, [tracking_number])
+
+
+def scrub_all(body: Any, tracking_numbers: Iterable[str | None]) -> Any:
+    """``scrub`` for every tracking number at once: all of them are replaced before any other
+    rule runs, so a number shaped like a phone number still becomes ``TRACKING0001``."""
+    numbers = _numbers(tracking_numbers)
     if isinstance(body, str):
-        return scrub_text(body, tracking_number)
-    return _scrub_leaves(_hide_fields(body), tracking_number)
+        return _scrub_text(body, numbers)
+    return _scrub_leaves(_hide_fields(body), numbers)
 
 
-def _scrub_leaves(body: Any, tracking_number: str | None) -> Any:
+def _scrub_leaves(body: Any, tracking_number: tuple[str, ...]) -> Any:
     """Each text of a JSON document scrubbed on its own: a pattern run over the document's
     text could reach across its quotes and commas (bug fixes 7c)."""
     if isinstance(body, str):
-        return scrub_text(body, tracking_number)
+        return _scrub_text(body, tracking_number)
+    if isinstance(body, (int, float)) and not isinstance(body, bool):
+        return _scrub_number(body, tracking_number)
     if isinstance(body, list):
         return [_scrub_leaves(item, tracking_number) for item in body]
     if isinstance(body, dict):
         return {
-            (scrub_text(key, tracking_number) if isinstance(key, str) else key): _scrub_leaves(
+            (_scrub_text(key, tracking_number) if isinstance(key, str) else key): _scrub_leaves(
                 value, tracking_number
             )
             for key, value in body.items()
         }
     return body
+
+
+def _scrub_number(value: float, tracking_numbers: tuple[str, ...]) -> Any:
+    """A JSON number that is the tracking number or a phone number (bug fixes 9, M12): an
+    answer may send either without quotes, and the text rules never saw it.
+
+    The tracking number becomes the text ``TRACKING0001``, the placeholder every fixture's
+    test looks the courier up with, so an adapter that compares the two still matches. A
+    phone number stays a number of the same type (``9000000000`` or ``9000000000.0``): the
+    fixture still parses, and an adapter that reads the field as a number still can. Other
+    numbers (a pin code, a weight, a time stamp) are left as they are."""
+    if isinstance(value, float):
+        if not value.is_integer() or not abs(value) < 1e16:
+            return value
+        digits = str(int(value))
+    else:
+        digits = str(value)
+    if digits.startswith("-"):
+        return value
+    for number in tracking_numbers:
+        # A number has no leading zeros, a tracking number may: "0012345678" arrives as
+        # 12345678. What is left must still be a long number: "0009" is no weight of 9.
+        stripped = number.lstrip("0")
+        if number.isdigit() and stripped == digits and (stripped == number or len(stripped) >= 6):
+            return TRACKING_PLACEHOLDER
+    if _PHONE.fullmatch(digits):
+        return type(value)(PHONE_PLACEHOLDER)
+    return value

@@ -7,25 +7,34 @@ SHELL := /bin/bash
 # Override if your user cannot reach the Docker daemon directly: make up-deps DOCKER="sudo docker"
 DOCKER  ?= docker
 COMPOSE := $(DOCKER) compose --env-file .env -f infrastructure/docker-compose.yml -p courier
+# For the targets that run the Engine on this machine: DATABASE_URL with the Engine's own
+# database account instead of the superuser (bug fixes M2). .env is read, never run (L49).
+ENGINE_DB := . infrastructure/lib/dotenv.sh && dotenv_load .env && DATABASE_URL=$$(dotenv_engine_url) && export DATABASE_URL
 
-.PHONY: apparmor check-ai check-ai-push help env setup compose-config up-deps verify-deps down destroy ps logs migrate run-engine update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-tokens deploy check-update
+.PHONY: apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-env: ## Create .env from .env.example if it does not exist, with a random Redis password
-	@# No known Redis password (bug fixes 6d): an empty one or the published example value is
-	@# replaced by a random one; worker-accounts.sh refuses both. The value is never printed.
-	@test -f .env || (umask 077 && cp .env.example .env && \
-	  sed -i "s/^REDIS_PASSWORD=\(dev_redis_password\)\{0,1\}$$/REDIS_PASSWORD=$$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')/" .env && \
-	  echo "created .env from .env.example, with a random REDIS_PASSWORD")
+env: ## Create .env from .env.example if it does not exist, with random passwords (never printed)
+	@# Every password, not only Redis's (bug fixes M1); see infrastructure/make-env.sh.
+	@infrastructure/make-env.sh
+
+rotate-passwords: ## Change the PostgreSQL and RabbitMQ passwords of the running setup and create the Engine's own database account; then run make up
+	infrastructure/rotate-passwords.sh
+
+cleanup-test-leftovers: ## Remove leftover test queues and exchanges, and those of removed couriers (asks first; ARGS="--yes --purge-events-dlq")
+	DOCKER="$(DOCKER)" infrastructure/cleanup-test-leftovers.sh $(ARGS)
 
 setup: env ## Install project-local Python environments (uv-managed Python 3.13; system Python untouched)
 	cd courier-contracts && uv sync
 	cd courier-adapters && uv sync
 	cd tests-e2e && uv sync
 	cd courier-human-interface && uv sync
-	cd courier-ai-repair && uv sync && uv run playwright install chromium-headless-shell
+	cd courier-ai-repair && uv sync
+
+setup-browser: setup ## Additionally install the AI repair agent's browser (only the AI repair service needs it; L60)
+	cd courier-ai-repair && uv run playwright install chromium-headless-shell
 
 compose-config: env ## Validate the Compose file (does not need a running Docker daemon)
 	$(COMPOSE) config --quiet && echo "compose file OK"
@@ -42,25 +51,33 @@ up: env ## Build and start the stack: PostgreSQL, RabbitMQ, Redis, Engine, dummy
 	$(MAKE) up-deps
 	$(MAKE) worker-accounts
 	$(COMPOSE) up -d --build --wait
+	@# The demo-site worker's token comes from infrastructure/worker-tokens/ (L55), which the
+	@# running Engine makes; a worker whose token file changed is then started again with it.
+	$(MAKE) worker-tokens
+	$(COMPOSE) up -d --wait
 
 up-ai: env ## Additionally start the AI repair service with its agent in a container (see docs/phase-10.md)
 	$(MAKE) up-deps
 	$(MAKE) worker-accounts
 	$(COMPOSE) --profile ai up -d --build --wait
+	$(MAKE) worker-tokens
+	$(COMPOSE) --profile ai up -d --wait
 
 check-ai: ## Check the running AI repair container without any model: sandbox and browser (needs make up-ai)
 	@# The demo site by its IP address: the agent reaches a private-network address only when
-	@# it is written as one (a name like demo-site could be registered by any user).
+	@# it is written as one (a name like demo-site could be registered by any user). Its
+	@# address on the network "ai", which the AI container shares with it (M3).
 	tar --exclude=.venv --exclude=__pycache__ --exclude='.*_cache' -cf - courier-adapters courier-contracts \
 		| $(DOCKER) exec -i courier-ai-repair-1 sh -c 'rm -rf /tmp/selfcheck && mkdir /tmp/selfcheck && tar -C /tmp/selfcheck -xf -'
 	$(DOCKER) exec courier-ai-repair-1 /app/courier-ai-repair/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck \
-		"http://$$($(DOCKER) inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' courier-demo-site-1):8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
+		"http://$$($(DOCKER) inspect -f '{{(index .NetworkSettings.Networks "courier_ai").IPAddress}}' courier-demo-site-1):8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
 
 check-ai-push: ## Like check-ai, and also pushes a test branch and opens (then closes) a pull request, as a finished repair does
 	$(MAKE) check-ai SELFCHECK_FLAGS=--push
 
-apparmor: ## Load the AI container's AppArmor profile into the kernel (needs sudo; once, it stays across reboots)
-	@# Then set AI_REPAIR_APPARMOR=courier-ai-repair in .env and run make up-ai (bug fixes 7d).
+apparmor: ## Load the AI container's AppArmor profile into the kernel (needs sudo; once, before the first make up-ai)
+	@# The AI container uses this profile by default (bug fixes L36) and does not start until
+	@# it is loaded. AI_REPAIR_APPARMOR in .env names another one.
 	sudo install -m 644 infrastructure/apparmor/courier-ai-repair /etc/apparmor.d/courier-ai-repair
 	sudo apparmor_parser -r -W /etc/apparmor.d/courier-ai-repair
 	@echo "AppArmor profile courier-ai-repair loaded"
@@ -90,7 +107,7 @@ run-ai-repair: env ## Run the AI repair service (needs a running Engine and the 
 	cd courier-ai-repair && AI_REPAIR_ADAPTERS_VENV=$(CURDIR)/courier-adapters/.venv uv run python -m ai_repair
 
 repairs: env ## List the most recent AI repair tasks and their outcome
-	cd courier-engine && cargo run --quiet -- admin list-repairs
+	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin list-repairs
 
 test-ai-repair: ## AI repair service: ruff, mypy, pytest (the sandbox tests need bubblewrap and courier-adapters/.venv)
 	cd courier-ai-repair && uv run ruff format --check .
@@ -98,18 +115,14 @@ test-ai-repair: ## AI repair service: ruff, mypy, pytest (the sandbox tests need
 	cd courier-ai-repair && uv run mypy
 	cd courier-ai-repair && uv run pytest
 
-seed-test-data: env ## Put the test organizations, users and shipments of infrastructure/test-data.sql into the database and print their API keys
-	set -a; . ./.env; set +a; \
-	$(COMPOSE) exec -T postgres psql -q -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" < infrastructure/test-data.sql
-	@cd courier-engine && for email in asha@acme.example.com ravi@acme.example.com meena@globex.example.com arun@globex.example.com ops@platform.example.com; do \
-	    printf '%-28s ' "$$email"; cargo run --quiet -- admin create-api-key --email "$$email" --name test-data | sed -n 's/^api_key: //p'; \
-	done
+seed-test-data: env ## Put the test organizations, users and shipments of infrastructure/test-data.sql into the database and print the API keys of users that have none yet
+	@COMPOSE="$(COMPOSE)" infrastructure/seed-test-data.sh
 
 maintenance: env ## Run archiving and retention once, now (the Engine also does this periodically)
-	cd courier-engine && cargo run --quiet -- admin run-maintenance
+	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin run-maintenance
 
 unmapped: env ## List provider statuses that have no mapping yet
-	cd courier-engine && cargo run --quiet -- admin list-unmapped-statuses
+	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin list-unmapped-statuses
 
 run-demo-site: ## Run the demo courier website on http://127.0.0.1:8090 (target of the demo-site adapter)
 	cd courier-adapters && uv run python -m demo_site
@@ -132,11 +145,14 @@ logs: ## Follow container logs
 test-contracts: ## Validate schemas, fixtures and topology
 	cd courier-contracts && uv run pytest
 
-migrate: env ## Apply database migrations (needs PostgreSQL: make up-deps)
-	cd courier-engine && cargo run --quiet -- migrate
+migrate: env ## Apply database migrations as the Engine's own database account (needs PostgreSQL: make up-deps)
+	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- migrate
 
-run-engine: env ## Run the Engine (API, outbox relay, consumers, scheduler, reaper) on ENGINE_HTTP_ADDR
-	cd courier-engine && cargo run -- serve
+run-engine: env ## Run the Engine (API, outbox relay, consumers, scheduler, reaper) on ENGINE_HTTP_ADDR, as its own database account
+	@$(ENGINE_DB) && cd courier-engine && cargo run -- serve
+
+audit: ## shellcheck on every script, cargo audit and pip-audit on the locked dependencies (accepted advisories: infrastructure/audit-ignore.txt)
+	infrastructure/audit.sh
 
 check-migrations: ## Refuse changed, removed or reused migration numbers (compared with origin/main; BASE=<commit> to choose)
 	infrastructure/check-migrations.sh $${BASE:-origin/main}
@@ -144,7 +160,8 @@ check-migrations: ## Refuse changed, removed or reused migration numbers (compar
 test-engine: env ## Engine: format check, lints as errors, unit + integration tests (needs PostgreSQL and RabbitMQ: make up-deps)
 	cd courier-engine && cargo fmt --check
 	cd courier-engine && cargo clippy --all-targets -- -D warnings
-	cd courier-engine && set -a && . ../.env && set +a && cargo test
+	@# The tests keep the superuser's DATABASE_URL: sqlx::test creates temporary databases.
+	. infrastructure/lib/dotenv.sh && dotenv_load .env && cd courier-engine && cargo test
 
 update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (developer action; review and commit the diff)
 	@test -z "$$CI" || (echo "refusing to regenerate contract fixtures in CI" && exit 1)
@@ -158,8 +175,8 @@ test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs Ra
 	$(MAKE) worker-accounts
 	cd courier-adapters && uv run pytest
 
-run-worker: env ## Run the dummy adapter worker (needs RabbitMQ and a running Engine, which declares the queues)
-	cd courier-adapters && uv run python -m adapters.dummy
+run-worker: env ## Run the dummy adapter worker with its own accounts (needs make worker-accounts and a running Engine; ADAPTER=<key> for another)
+	infrastructure/run-worker.sh $(or $(ADAPTER),dummy)
 
 test-e2e: env ## End-to-end: real Engine + worker processes on a private database and queues (needs make up-deps)
 	cd courier-engine && cargo build --quiet

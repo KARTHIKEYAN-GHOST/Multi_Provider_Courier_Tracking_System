@@ -21,6 +21,10 @@ class EngineUnavailable(Exception):
     """The Engine could not be reached or failed."""
 
 
+class EngineRateLimited(EngineUnavailable):
+    """The Engine answered 429: too many requests from this site's address for now."""
+
+
 @dataclass(frozen=True)
 class Submitted:
     #: accepted | invalid | already_answered | cannot_continue | held_for_repair | expired | not_found
@@ -29,10 +33,23 @@ class Submitted:
 
 def _error_code(response: httpx.Response) -> str:
     try:
-        error = response.json().get("error")
+        body = response.json()
     except ValueError:
         return ""
+    error = body.get("error") if isinstance(body, dict) else None
     return str(error.get("code", "")) if isinstance(error, dict) else ""
+
+
+def _object(response: httpx.Response) -> dict[str, Any]:
+    """The body as a JSON object. Anything else (not JSON, a list, a number) is the Engine
+    failing, the same as a connection error, never a crash of this site (L45)."""
+    try:
+        body = response.json()
+    except ValueError:  # also a body that is not UTF-8 (UnicodeDecodeError)
+        raise EngineUnavailable("not JSON") from None
+    if not isinstance(body, dict):
+        raise EngineUnavailable("not a JSON object")
+    return body
 
 
 #: Pages of open challenges read for one list: 2000 challenges, far more than can be open.
@@ -57,9 +74,19 @@ class EngineClient:
             raise NotSignedIn
         if response.status_code == 403:
             raise NotAnAdmin
+        if response.status_code == 429:
+            raise EngineRateLimited
         if response.status_code >= 500:
             raise EngineUnavailable(f"HTTP {response.status_code}")
         return response
+
+    async def check_key(self, api_key: str) -> None:
+        """Raises unless the key is an admin's. One request for one item: signing in does not
+        wait for the whole list (L44)."""
+        response = await self._call("GET", "/v1/interventions?limit=1", api_key)
+        if response.status_code != 200:
+            raise EngineUnavailable(f"HTTP {response.status_code}")
+        _object(response)
 
     async def pending(self, api_key: str) -> list[dict[str, Any]]:
         """Every open challenge. The Engine answers a page at a time (bug fixes 4c4); the pages
@@ -70,8 +97,11 @@ class EngineClient:
             response = await self._call("GET", path, api_key)
             if response.status_code != 200:
                 raise EngineUnavailable(f"HTTP {response.status_code}")
-            body = response.json()
-            found.extend(item for item in body.get("items", []) if isinstance(item, dict))
+            body = _object(response)
+            items = body.get("items", [])
+            if not isinstance(items, list):
+                raise EngineUnavailable("items is not a list")
+            found.extend(item for item in items if isinstance(item, dict))
             cursor = body.get("next_cursor")
             if not isinstance(cursor, str) or not cursor:
                 break
@@ -84,8 +114,7 @@ class EngineClient:
             return None
         if response.status_code != 200:
             raise EngineUnavailable(f"HTTP {response.status_code}")
-        found: dict[str, Any] = response.json()
-        return found
+        return _object(response)
 
     async def answer(self, api_key: str, intervention_id: str, answer: str) -> Submitted:
         response = await self._call(

@@ -9,7 +9,8 @@ It contacts only the configured Demo Parcel site. Scraping a courier's website n
 courier's permission, recorded in the Engine before any job is dispatched.
 
 A courier that cannot be reached (connection refused, no answer in time) is the courier
-being down, reported as ``ProviderServerError``, not a crash of the adapter.
+being down, reported as the SDK's network failure (``NetworkConnectError``,
+``NetworkTimeout``), not a crash of the adapter.
 """
 
 from __future__ import annotations
@@ -22,7 +23,8 @@ import httpx
 from courier_adapter_sdk import (
     Adapter,
     JobContext,
-    ProviderServerError,
+    NetworkConnectError,
+    NetworkTimeout,
     RawResponse,
     TrackingResult,
     TrackRequest,
@@ -48,8 +50,10 @@ class DemoParcelAdapter(Adapter):
         client = ctx.http(transport=self._transport)
         try:
             response = await client.get(f"{self.base_url}/track", params={"number": tracking_number})
-        except (httpx.ConnectError, httpx.TimeoutException) as error:
-            raise ProviderServerError("the courier could not be reached") from error
+        except httpx.TimeoutException as error:
+            raise NetworkTimeout("the courier did not answer in time") from error
+        except httpx.ConnectError as error:
+            raise NetworkConnectError("the courier could not be reached") from error
         check_status(response)
         return response
 
@@ -57,6 +61,6 @@ class DemoParcelAdapter(Adapter):
         response = await self.fetch(request.tracking_number, ctx)
         ctx.keep_evidence(response)
         html = response.text
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, request.tracking_number)
         # The page is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)

@@ -48,6 +48,58 @@ struct Broker {
     connection: Connection,
     channel: Channel,
     topology: Topology,
+    /// Set by `delete`. A test that fails before it ends still deletes its topology, in `Drop`
+    /// (audit 2026-12-04 #65: hundreds of test queues were left on the shared broker).
+    deleted: bool,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        if self.deleted {
+            return;
+        }
+        let queues: Vec<String> = self
+            .topology
+            .queues
+            .iter()
+            .map(|q| self.name(&q.name))
+            .collect();
+        let exchanges: Vec<String> = self
+            .topology
+            .exchanges
+            .iter()
+            .map(|e| self.name(&e.name))
+            .collect();
+        // The test's own runtime may be ending (a panic): clean up on a thread of our own.
+        let cleanup = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok(connection) = broker::connect(&amqp_url()).await else {
+                    return;
+                };
+                let Ok(channel) = connection.create_channel().await else {
+                    return;
+                };
+                for queue in queues {
+                    let _ = channel
+                        .queue_delete(queue.into(), QueueDeleteOptions::default())
+                        .await;
+                }
+                for exchange in exchanges {
+                    let _ = channel
+                        .exchange_delete(exchange.into(), ExchangeDeleteOptions::default())
+                        .await;
+                }
+                let _ = connection.close(200, "cleaned up".into()).await;
+            });
+        });
+        let _ = cleanup.join();
+    }
 }
 
 impl Broker {
@@ -63,6 +115,7 @@ impl Broker {
             connection,
             channel,
             topology,
+            deleted: false,
         }
     }
 
@@ -148,7 +201,8 @@ impl Broker {
             .unwrap();
     }
 
-    async fn delete(self) {
+    async fn delete(mut self) {
+        self.deleted = true;
         for queue in &self.topology.queues {
             let _ = self
                 .channel
@@ -764,12 +818,13 @@ async fn a_dead_letter_that_cannot_be_recorded_is_dropped_after_a_few_tries(pool
     .execute(&pool)
     .await
     .unwrap();
-    // As if RabbitMQ had dead-lettered it.
+    // As if RabbitMQ had dead-lettered it: through the dead-letter exchange with the queue's
+    // dead-letter routing key (the Engine's account may not write to the default exchange).
     broker
         .channel
         .basic_publish(
-            "".into(),
-            broker.name("adapter.dummy.jobs.dlq").into(),
+            broker.name("courier.dlx").into(),
+            "adapter.dummy.jobs".into(),
             BasicPublishOptions::default(),
             &body,
             BasicProperties::default().with_delivery_mode(2),

@@ -25,7 +25,7 @@ from courier_adapter_sdk.http import check_status
 
 from .parser import parse_tracking_page
 
-DEFAULT_BASE_URL = "http://127.0.0.1:18390"
+DEFAULT_BASE_URL = "http://demo-site:8090"
 
 
 class DemoCargoAdapter(Adapter):
@@ -48,6 +48,6 @@ class DemoCargoAdapter(Adapter):
         response = await self.fetch(request.tracking_number, ctx)
         ctx.keep_evidence(response)
         html = response.text
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, request.tracking_number)
         # The page is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)

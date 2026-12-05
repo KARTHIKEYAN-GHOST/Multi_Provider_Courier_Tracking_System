@@ -2,6 +2,28 @@
 
 A multi-provider courier tracking system: a Rust Engine that owns the database and business logic, Python adapter workers that talk to courier providers, and RabbitMQ between them.
 
+## Architecture
+
+In the owner's words:
+
+> There are three separate parts: Engine, Adapter and Agent. The Engine connects with the DB,
+> the adapters and the agent. The Engine takes the data from the DB and looks for the adapter.
+> If the adapter is available, the data is given to it; a working adapter fetches the data from
+> the courier site and sends it back to the Engine. If the adapter is not working, the problem is
+> returned to the Engine, which sends the data and the problem to the agent; the agent analyses
+> the problem and fixes the adapter, and the adapter is updated. If no adapter is found, the data
+> is given to the agent, which creates a new adapter and adds it to the system.
+
+The supporting pieces:
+
+- **RabbitMQ** carries the jobs from the Engine to the adapters and their results back; each adapter's worker has an account of its own that reads only its own queue.
+- **The human interface** is the page where an admin answers a one-time code or a CAPTCHA that a courier asks for in the middle of a lookup; the same lookup then continues.
+- **The automatic update** follows GitHub and deploys an adapter fix or a new adapter once a person has merged the agent's pull request.
+
+More in [docs/architecture.md](docs/architecture.md).
+
+## Documents
+
 - [docs/architecture.md](docs/architecture.md) — system-wide architecture
 - [docs/contracts.md](docs/contracts.md) — the messages between Engine and workers
 - [docs/milestone-1.md](docs/milestone-1.md) — Milestone 1 plan and acceptance criteria
@@ -16,6 +38,7 @@ A multi-provider courier tracking system: a Rust Engine that owns the database a
 - [docs/safety.md](docs/safety.md) — fixes from the first review: the automatic update gates every AI commit and runs AI-written tests only in the sandbox (S1); the guard, the agent's network (redirect hops, DNS rebinding), the worker's fence and the sandbox's limits (S2); a kernel filter for the sandbox and the browser, and a seccomp profile for the AI container (S2b); one RabbitMQ account per worker, and the Engine accepts a result only from the job's own worker (S3); the AI opens pull requests instead of pushing to main, and this machine pulls only merged ones (S4); bug fixes B1–B5: "not delivered" is never read as delivered, a bad answer no longer stalls a worker, a courier no longer stays "building" once its pull request is closed, released migrations cannot change, and each worker has its own session-store account and key
 - [docs/system-test.md](docs/system-test.md) — the whole system tested live with Claude: working adapters, a person answering a code and a CAPTCHA, an adapter repaired and a new one built, pushed, pulled and deployed by themselves
 - [docs/manual-test.md](docs/manual-test.md) — testing the whole system by hand, step by step, on a separate stack (`infrastructure/test-stack/`)
+- [docs/phase-13.md](docs/phase-13.md) — a new courier needs only what its users have: no method and no permission to give, the AI finds out how the courier answers
 
 ## Adapters that ship with the system
 
@@ -45,6 +68,7 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | 10 — The agent: browser, HTTP client and the adapter's files, with any chat model | done |
 | 11 — Organizations and roles, Claude as the agent's model, automatic update from GitHub | done |
 | 12 — Couriers added before they have an adapter; the AI builds it, logs in with the stored login, it is deployed by itself | done |
+| 13 — A new courier needs only its name, address and login; the AI finds out how to track it | done |
 | Only the test couriers ship; the hand-written courier adapters removed (migration 0021) | done |
 
 ## Layout
@@ -69,15 +93,15 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 ## Quick start
 
 ```
-make setup            # project-local Python environments
+make setup            # project-local Python environments (make setup-browser: also the AI agent's browser)
 make test-contracts   # schemas, fixtures and topology
-make up-deps          # PostgreSQL + RabbitMQ, waits until healthy
+make up-deps          # PostgreSQL + RabbitMQ + Redis, waits until healthy
 make verify-deps      # databases, vhost, users, permissions
 make migrate          # apply database migrations
 make test-engine      # Engine: fmt, clippy, unit + integration tests
 make test-adapters    # Adapter SDK + adapters: ruff, mypy, pytest
 make test-e2e         # Engine + workers end to end (about 3 min)
-make up               # full stack in containers: + Engine, dummy and demo-site workers, demo website
+make up               # full stack in containers: + Engine, dummy and demo-site workers, demo website, human interface
 make master-key       # a new CREDENTIAL_MASTER_KEY (needed to store couriers' logins; see docs/phase-6.md)
 make smoke            # one tracking request through the containers
 make update-contract-fixtures   # only after intentionally changing a message the Engine sends
@@ -90,7 +114,7 @@ make down             # stop (data kept); make destroy also deletes the volumes
 cd courier-engine
 cargo run -- admin create-organization --name "Acme Traders"
 cargo run -- admin create-user --email you@example.com --organization "Acme Traders"   # prints an API key once
-cargo run -- serve                                         # http://127.0.0.1:8080
+cd .. && make run-engine                                   # http://127.0.0.1:8080, as the Engine's own database account
 
 curl -H "Authorization: Bearer <key>" -H 'content-type: application/json' \
      -d '{"provider_code":"dummy","tracking_number":"DUMMY-OK-1"}' \
@@ -100,12 +124,17 @@ curl -H "Authorization: Bearer <key>" -H 'content-type: application/json' \
 The Engine publishes each job to `adapter.dummy.jobs`. Start the dummy worker in a second terminal to process it:
 
 ```
-make run-worker       # WORKER_CONCURRENCY=4 by default
+make worker-accounts  # once: the worker's own RabbitMQ and Redis accounts (infrastructure/worker-accounts/dummy.env)
+make run-worker       # the dummy worker with those accounts; WORKER_CONCURRENCY=4 by default
 ```
 
 The tracking-number prefix selects the dummy adapter's behaviour: `DUMMY-OK-`, `DUMMY-TRANSIT-`, `DUMMY-ODD-`, `DUMMY-NOTFOUND-`, `DUMMY-FAIL-`, `DUMMY-FATAL-`, `DUMMY-FLAKY-`, `DUMMY-SLOW-`, `DUMMY-DELAY-<ms>-`. The fault prefixes `DUMMY-HANG-`, `DUMMY-CRASHONCE-`, `DUMMY-CRASH-` and `DUMMY-DUP-` only act when the worker runs with `WORKER_ALLOW_FAULT_INJECTION=true`; otherwise they are reported as an `INTERNAL` failure. Without a running worker a job stays `QUEUED` until its queue-wait deadline (15 minutes), is retried, and finally ends `FAILED` with `QUEUE_WAIT_EXCEEDED`.
 
-`make help` lists every target. Configuration lives in `.env`, created from `.env.example` on first use.
+`make help` lists every target. Configuration lives in `.env`, created from `.env.example` on first use, with random passwords (never printed). A setup whose `.env` still has the passwords of `.env.example`, or that was made before the Engine had a database account of its own, needs `make rotate-passwords` once, then `make up`.
+
+The AI repair container (`make up-ai`) runs under its own AppArmor profile: load it once with `sudo make apparmor` before the first `make up-ai`, or the container does not start (`AI_REPAIR_APPARMOR` in `.env` names another profile).
+
+`make audit` runs shellcheck, cargo audit and pip-audit (CI runs it too); `make cleanup-test-leftovers` removes queues that interrupted test runs left in RabbitMQ.
 
 PostgreSQL is published on host port **55432** (not 5432, which a local PostgreSQL often occupies). The RabbitMQ management UI is at http://localhost:15672.
 

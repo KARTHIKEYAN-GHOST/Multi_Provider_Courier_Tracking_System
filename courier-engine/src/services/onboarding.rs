@@ -239,7 +239,8 @@ pub async fn add_courier<S: SecretStore>(
         ));
     }
     let url = input.tracking_url.trim();
-    if url.len() > 500 {
+    // Characters, as the message says and as PostgreSQL's length() counts (audit L7).
+    if url.chars().count() > 500 {
         return Err(OnboardError::Invalid(
             "tracking_url: at most 500 characters",
         ));
@@ -284,7 +285,7 @@ pub async fn add_courier<S: SecretStore>(
         return Err(OnboardError::Invalid("hosts: at most five"));
     }
     let notes = input.notes.trim();
-    if notes.len() > 4000 {
+    if notes.chars().count() > 4000 {
         return Err(OnboardError::Invalid("notes: at most 4000 characters"));
     }
     let notes = if notes.is_empty() {
@@ -292,7 +293,11 @@ pub async fn add_courier<S: SecretStore>(
     } else {
         notes.to_string()
     };
-    if input.sample.as_ref().is_some_and(|s| s.len() > 100_000) {
+    if input
+        .sample
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > 100_000)
+    {
         return Err(OnboardError::Invalid("sample: at most 100000 characters"));
     }
     if let Some(login) = &input.login {

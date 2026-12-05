@@ -42,6 +42,9 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
     assert worker["command"] == ["-m", "adapters.fastship"]
     assert worker["profiles"] == ["couriers", "fastship"]
     assert worker["build"] == model["build"]
+    # Hardened like every other worker: no privileges, no capabilities, limits (audit L51).
+    for key in ("security_opt", "cap_drop", "mem_limit", "pids_limit"):
+        assert worker[key] == model[key], key
     # What every worker needs, and the Engine's address for resolving the login.
     assert set(worker["environment"]) == {
         "WORKER_CONCURRENCY", "WORKER_ENGINE_INTERNAL_URL", "LOG_FORMAT",

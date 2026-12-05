@@ -748,6 +748,15 @@ async fn jobs_for_a_rate_limited_provider_are_spaced_by_its_interval(pool: PgPoo
     .await
     .unwrap();
     assert!(agree);
+    // Lookups that wait in the queue reach a worker together: each message carries the
+    // interval, and the worker spaces its calls by it (audit M18).
+    let intervals: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT (payload -> 'payload' ->> 'min_interval_ms')::bigint FROM outbox_messages",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intervals, [Some(2000); 4]);
 
     // Only the first message is publishable now.
     let due: i64 = sqlx::query_scalar(
@@ -866,4 +875,27 @@ async fn the_audit_log_cannot_be_changed_or_deleted(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_courier_without_a_limit_sends_no_interval(pool: PgPool) {
+    let app = common::app(&pool);
+    let (_, key) = common::user(&pool, "a@example.com").await;
+    let body = json!({ "provider_code": "dummy", "tracking_number": "DUMMY-OK-1" });
+    let reply = call(
+        &app,
+        Method::POST,
+        "/v1/tracking-requests",
+        Some(&key),
+        Some(body),
+    )
+    .await;
+    assert_eq!(reply.status, 201);
+    let absent: bool = sqlx::query_scalar(
+        "SELECT bool_and(NOT (payload -> 'payload' ? 'min_interval_ms')) FROM outbox_messages",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(absent);
 }

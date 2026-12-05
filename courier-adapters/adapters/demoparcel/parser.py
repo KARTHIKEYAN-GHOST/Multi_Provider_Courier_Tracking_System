@@ -24,7 +24,7 @@ from bs4 import BeautifulSoup, Tag
 from courier_adapter_sdk import ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, place, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_ROWS = 500
 
@@ -95,7 +95,7 @@ def _timeline_events(timeline: Tag) -> list[TrackingEvent]:
     return events
 
 
-def parse_tracking_page(html: str) -> list[TrackingEvent]:
+def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``ShipmentNotFound`` for the site's "no shipment found" page, ``SchemaDrift`` when
@@ -103,8 +103,16 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
     when the structure is right but a value cannot be understood.
     """
     page = BeautifulSoup(html, "html.parser")
-    if page.find(class_="not-found") is not None:
+    # Only a "not found" in the result area counts: one anywhere else (a template, a help box)
+    # would hide a changed page from repair (bug fixes 9, as demosite). A bare page without a
+    # result area is all message.
+    area = page.find(id="shipment") or page.find("main") or page
+    if isinstance(area, Tag) and area.find(class_="not-found") is not None:
         raise ShipmentNotFound
+    # A page about another shipment is not this one's history (bug fixes 9).
+    shipment = page.find("section", id="shipment")
+    if isinstance(shipment, Tag):
+        check_number(shipment.get("data-number"), number)
     table = page.find("table", id="history")
     if isinstance(table, Tag):
         events = _table_events(table)
