@@ -12,7 +12,7 @@ import pytest
 
 from adapters.demosecure import DemoSecureAdapter
 from adapters.demosecure.parser import is_login_page, login_form_token, parse_tracking_page
-from courier_adapter_sdk import AuthInvalid, SchemaDrift, ShipmentNotFound
+from courier_adapter_sdk import AuthExpired, AuthInvalid, SchemaDrift, ShipmentNotFound
 
 from .adapter_support import run_track
 
@@ -166,7 +166,8 @@ async def test_a_sign_in_answered_with_401_is_auth_invalid() -> None:
         await run_track(adapter, NUMBER, SECRET)
 
 
-async def test_a_sign_in_the_site_does_not_keep_is_auth_invalid() -> None:
+async def test_a_sign_in_the_site_does_not_keep_is_auth_expired_not_a_refused_login() -> None:
+    # Bug fixes 9 (L20): a lost session is no refused login; AuthInvalid locked the login.
     adapter = DemoSecureAdapter(base_url=BASE_URL, transport=site([], signed_in=False))
-    with pytest.raises(AuthInvalid):
+    with pytest.raises(AuthExpired):
         await run_track(adapter, NUMBER, SECRET)

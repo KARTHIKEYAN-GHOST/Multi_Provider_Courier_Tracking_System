@@ -37,6 +37,12 @@
           "description": "Queue-wait deadline. A worker drops a FIRST delivery received after this instant; redeliveries are always executed. Independent of timeout_ms.",
           "$ref": "common.schema.json#/$defs/timestamp"
         },
+        "min_interval_ms": {
+          "description": "For a rate-limited courier: the least time in milliseconds between two calls a worker starts to the courier. Lookups that waited in the queue reach a worker together; the worker spaces them. Absent when the courier has no limit.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600000
+        },
         "credential_ref": {
           "description": "Opaque reference to the credential the adapter needs; never the secret. The worker exchanges it for the secret over the Engine's internal API. Absent when no credential is needed.",
           "$ref": "common.schema.json#/$defs/uuid"

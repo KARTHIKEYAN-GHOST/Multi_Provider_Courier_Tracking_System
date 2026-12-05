@@ -245,7 +245,7 @@ fn claim_token(headers: &axum::http::HeaderMap) -> Result<Uuid, ApiError> {
 /// there is none or the claim is not the task's current one. Never cached.
 async fn repair_login(
     State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let token = claim_token(&headers)?;
@@ -273,7 +273,7 @@ async fn repair_login(
 /// 404 when the task is not running or is held by another claim.
 async fn finish_repair(
     State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
     headers: axum::http::HeaderMap,
     ApiJson(outcome): ApiJson<Finish>,
 ) -> Result<Response, ApiError> {
@@ -342,7 +342,7 @@ async fn repairs_awaiting_review(State(state): State<AppState>) -> Result<Respon
 /// is no such published task, so telling it again is harmless.
 async fn repair_not_merged(
     State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
     ApiJson(body): ApiJson<NotMerged>,
 ) -> Result<Response, ApiError> {
     let outcome = if body.unlinked {
@@ -359,7 +359,7 @@ async fn repair_not_merged(
 /// harmless.
 async fn repair_merged(
     State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
     ApiJson(body): ApiJson<Merged>,
 ) -> Result<Response, ApiError> {
     let outcome = repairs::merged(&state.pool, id, &body.commit_sha).await?;

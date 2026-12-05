@@ -8,7 +8,8 @@ Credential: the email and password of a business account on the website, stored 
 fields ``email`` and ``password``. The adapter signs in with them on every lookup: it reads
 the sign-in form's hidden one-time ``form_token``, posts it with the email and password, and
 fetches the tracking page with the session cookie the site answers with. A refused sign-in
-(the form comes back with its error, or the site answers 401/403) is ``AuthInvalid``.
+(the form comes back with its error, or the site answers 401/403) is ``AuthInvalid``; a
+session lost right after signing in is ``AuthExpired``.
 
 PROVISIONAL: the reading of the answer is unconfirmed. It was written from one tracking page,
 one "not found" page and one refused sign-in, each seen once, and no example answer was
@@ -28,6 +29,7 @@ import httpx
 
 from courier_adapter_sdk import (
     Adapter,
+    AuthExpired,
     AuthInvalid,
     JobContext,
     RawResponse,
@@ -79,7 +81,9 @@ class DemoSecureAdapter(Adapter):
         await self._sign_in(client, ctx)
         response = await client.get(f"{self.base_url}/secure/track", params={"number": tracking_number})
         if response.is_redirect and "/secure/login" in response.headers.get("location", ""):
-            raise AuthInvalid("the site did not keep the sign-in")
+            # Signed in a moment ago: the session was lost, the login was not refused (bug
+            # fixes 9, as demovault and demolocker). AuthInvalid would mark the login refused.
+            raise AuthExpired("the site did not keep the sign-in")
         check_status(response)
         return response
 
@@ -87,7 +91,11 @@ class DemoSecureAdapter(Adapter):
         response = await self.fetch(request.tracking_number, ctx)
         ctx.keep_evidence(response)
         html = response.text
-        events = parse_tracking_page(html)
+        if is_login_page(html):
+            # The sign-in form instead of the tracking page, right after signing in: the
+            # session was lost, as for the redirect above (bug fixes 9).
+            raise AuthExpired("the site asked to sign in again")
+        events = parse_tracking_page(html, request.tracking_number)
         # The page is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)
 

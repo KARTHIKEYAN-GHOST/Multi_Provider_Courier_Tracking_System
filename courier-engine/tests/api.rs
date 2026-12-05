@@ -7,7 +7,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use common::{add_event, app, call, complete_all_jobs, count, get, send, track, user};
+use common::{add_event, app, call, complete_all_jobs, count, get, org_admin, send, track, user};
 use courier_engine::db;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -348,7 +348,9 @@ async fn invalid_input_is_rejected_with_422_and_writes_nothing(pool: PgPool) {
     assert_eq!(count(&pool, "shipments").await, 0);
     assert_eq!(count(&pool, "tracking_requests").await, 0);
 
-    // A NUL in a courier's code in the address is not a courier: 404, not 500.
+    // A NUL in a courier's code in the address is not a courier: 404, not 500. Asked by an
+    // organization's admin: a plain user may not store logins at all (audit M4).
+    let (_, key) = org_admin(&pool, "boss@example.com").await;
     for method in [Method::PUT, Method::DELETE] {
         let body = (method == Method::PUT).then(|| json!({ "login": { "api_key": "k" } }));
         let reply = call(

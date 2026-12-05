@@ -459,6 +459,9 @@ pub fn job_track_message(
             credential_ref: target.credential_ref(),
             intervention_id: None,
             session_ref: None,
+            // At most an hour, as the contract allows (review of M18).
+            min_interval_ms: (target.min_dispatch_interval_ms > 0)
+                .then_some(target.min_dispatch_interval_ms.min(3_600_000)),
         },
     )
 }

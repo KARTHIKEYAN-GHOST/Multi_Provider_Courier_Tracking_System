@@ -57,7 +57,7 @@ class DemoSiteAdapter(Adapter):
     async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
         response = await self.fetch(request.tracking_number, ctx)
         ctx.keep_evidence(response)
-        return await self._answer(response.text, ctx)
+        return await self._answer(response.text, ctx, request.tracking_number)
 
     async def resume(
         self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
@@ -77,14 +77,14 @@ class DemoSiteAdapter(Adapter):
             raise SchemaDrift("the site refused the verification answer (HTTP 400)")
         check_status(page)
         ctx.keep_evidence(page)
-        return await self._answer(page.text, ctx)
+        return await self._answer(page.text, ctx, request.tracking_number)
 
-    async def _answer(self, html: str, ctx: JobContext) -> TrackingResult:
+    async def _answer(self, html: str, ctx: JobContext, number: str) -> TrackingResult:
         """A tracking page becomes a result; a verification page becomes a question."""
         verification = find_verification(html)
         if verification is not None:
             raise await self._challenge(verification, ctx)
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, number)
         # The page is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)
 

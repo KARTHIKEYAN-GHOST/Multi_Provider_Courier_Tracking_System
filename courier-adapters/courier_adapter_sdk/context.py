@@ -34,9 +34,11 @@ def _encoded_size(body: Any) -> int:
     return len(json.dumps(body, ensure_ascii=False).encode(errors="replace"))
 
 
-#: Deeper than this a JSON document cannot be sent (the contract models stop at 255 levels):
-#: it is kept as text instead (bug fixes 3).
-MAX_EVIDENCE_DEPTH = 200
+#: Deeper than this a JSON document cannot be sent: it is kept as text instead (bug fixes 3).
+#: The Engine's JSON reader refuses a message nested deeper than 128 levels in all, and the
+#: result message puts the body about 3 levels down (bug fixes 9: 200 let a result through
+#: that the Engine then refused).
+MAX_EVIDENCE_DEPTH = 100
 
 
 def _deeper_than(body: Any, limit: int) -> bool:
@@ -76,6 +78,28 @@ def cut_to_encoded_bytes(text: str, limit: int = MAX_EVIDENCE_BYTES) -> str:
         else:
             high = middle - 1
     return text[:low]
+
+
+def _sendable(raw: RawResponse) -> RawResponse:
+    """A raw answer whose document is nested too deep to be sent is kept as cut text, as
+    ``keep_evidence`` keeps such an answer (bug fixes 9: a successful lookup's own answer was
+    sent as it was, and the Engine refused the whole result). A lone surrogate ("\\ud83d"
+    without its pair) becomes "?" as in ``keep_evidence``: it is no UTF-8 and the Engine
+    refused the result too (review of bug fixes 9)."""
+    if isinstance(raw.body, str):
+        clean = raw.body.encode(errors="replace").decode()
+        return raw if clean == raw.body else raw.model_copy(update={"body": clean})
+    if not _deeper_than(raw.body, MAX_EVIDENCE_DEPTH):
+        try:
+            clean = _without_lone_surrogates(raw.body)
+        except (ValueError, TypeError, RecursionError):
+            return raw
+        return raw if clean is raw.body else raw.model_copy(update={"body": clean})
+    try:
+        text = json.dumps(raw.body, ensure_ascii=False, default=str)
+    except (ValueError, TypeError, RecursionError):
+        text = "the provider's answer is nested too deep to be kept"
+    return raw.model_copy(update={"body": cut_to_encoded_bytes(text)})
 
 
 @dataclass
@@ -196,7 +220,7 @@ class JobContext:
             raw = RawResponse.model_validate(raw)
         except pydantic.ValidationError:
             return raw
-        return self._login_hider.raw(raw)
+        return self._login_hider.raw(_sendable(raw))
 
     def evidence_without_login(self) -> RawResponse | None:
         """The evidence kept, without the login; none if the login is not known (a withheld

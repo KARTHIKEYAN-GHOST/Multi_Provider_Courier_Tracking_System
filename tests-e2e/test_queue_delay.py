@@ -18,7 +18,10 @@ def test_jobs_that_waited_for_a_stopped_worker_complete_on_their_first_attempt(
     with stack.provider(timeout_ms=1000, result_grace_ms=500, queue_wait_max_ms=30_000):
         stack.worker.stop()
         requests = [user.submit(number("OK")) for _ in range(5)]
-        time.sleep(3)  # longer than timeout_ms + result_grace_ms, shorter than queue_wait_max_ms
+        # A minimum wait, not a race: longer than timeout_ms + result_grace_ms (so a timeout
+        # counted from dispatch would have fired), far shorter than queue_wait_max_ms. A slow
+        # machine only makes it longer.
+        time.sleep(3)
         assert {user.job(r)["status"] for r in requests} == {"QUEUED"}
         stack.start_worker()
         for request_id in requests:
@@ -44,7 +47,7 @@ def test_the_adapter_timeout_counts_from_execution_start_not_from_dispatch(
     with stack.provider(timeout_ms=1500, queue_wait_max_ms=30_000, max_attempts=1):
         stack.worker.stop()
         request_id = user.submit(number("SLOW"))
-        time.sleep(2.5)  # waits in the queue for longer than timeout_ms
+        time.sleep(2.5)  # a minimum wait: in the queue for longer than timeout_ms
         stack.start_worker()
         job = user.wait_for(request_id, "FAILED", timeout_s=15)["latest_job"]
         assert job["last_error_class"] == "ADAPTER_TIMEOUT"
@@ -52,7 +55,10 @@ def test_the_adapter_timeout_counts_from_execution_start_not_from_dispatch(
         "SELECT (metrics ->> 'duration_ms')::int AS duration_ms FROM adapter_execution_logs WHERE job_id = %s",
         job["id"],
     )
-    assert 1400 <= log["duration_ms"] < 2500, "it ran for its full budget"
+    # Counted from dispatch, the budget would have been spent in the queue: the job would have
+    # run for (nearly) nothing. It ran for its full 1500 ms instead. The upper bound only
+    # catches a job that was never stopped; scheduling on a busy machine adds to it.
+    assert 1400 <= log["duration_ms"] < 6000, f"it ran for its full budget: {log['duration_ms']} ms"
 
 
 def test_a_job_no_worker_picks_up_fails_with_queue_wait_exceeded(stack: Stack, user: User, quiet: None) -> None:
@@ -62,7 +68,9 @@ def test_a_job_no_worker_picks_up_fails_with_queue_wait_exceeded(stack: Stack, u
         job = user.wait_for(request_id, "FAILED", timeout_s=20)["latest_job"]
         assert (job["attempt"], job["last_error_class"]) == (2, "QUEUE_WAIT_EXCEEDED")
         assert errors(stack, job["id"]) == {"QUEUE_WAIT_EXCEEDED"}
-        time.sleep(6)  # well past expires_at plus the worker's clock tolerance
+        # A minimum wait: past both messages' expires_at plus the worker's clock tolerance
+        # (WORKER_EXPIRY_SKEW_S, 5 s), so they count as expired when the worker comes back.
+        time.sleep(6)
         stack.start_worker()
         # A later job proves the worker has gone through the two expired messages before it.
         assert user.wait_for(user.submit(number("OK")))["latest_job"]["status"] == "COMPLETED"

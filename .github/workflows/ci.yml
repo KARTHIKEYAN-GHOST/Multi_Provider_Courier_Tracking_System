@@ -17,8 +17,8 @@ jobs:
     name: Contracts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Schemas, fixtures and topology
         run: make setup test-contracts
 
@@ -26,7 +26,7 @@ jobs:
     name: Infrastructure
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
       - name: Validate Compose file
         run: make compose-config
       - name: Start PostgreSQL, RabbitMQ and Redis
@@ -46,17 +46,22 @@ jobs:
     name: Engine
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
         with:
           fetch-depth: 0   # the migration check compares with the commit before this push
+      # github.event.before is all zeros on the first push of a branch: the script then
+      # compares with origin/main, fetched here, and fails if there is no base at all (L58).
+      - name: Fetch main for the migration check
+        run: git fetch --no-tags origin main:refs/remotes/origin/main
       - name: Released migrations are never changed or removed
         env:
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: infrastructure/check-migrations.sh "$BASE"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc   # master, 2026-12-04
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
         with:
           workspaces: courier-engine
       - name: Start PostgreSQL, RabbitMQ and Redis
@@ -73,8 +78,8 @@ jobs:
     name: Adapters
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Start RabbitMQ and Redis
         run: make up-deps
       - name: Format, lint, type-check, test
@@ -87,8 +92,8 @@ jobs:
     name: Human interface
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Format, lint, type-check, test
         run: make setup test-human-interface
 
@@ -96,8 +101,8 @@ jobs:
     name: AI repair service
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       # The end-to-end tests run generated code in a bubblewrap sandbox, and the seccomp
       # tests read the kernel's system call numbers (linux-libc-dev).
       - name: Install bubblewrap and the kernel headers
@@ -109,7 +114,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       # The agent's browser with the system libraries it needs.
-      - name: Install the agent's browser
+      - name: Install the agent's browser (only this job needs it)
         run: cd courier-ai-repair && uv sync && uv run playwright install --with-deps chromium-headless-shell
       # Every test must run here: a sandbox or browser test that skips fails (bug fixes 7a).
       - name: Format, lint, type-check, test
@@ -117,19 +122,46 @@ jobs:
           REQUIRE_EVERY_TEST: "1"
         run: make setup test-ai-repair
 
+  audit:
+    name: Audit (shellcheck, cargo audit, pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc   # master, 2026-12-04
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
+        with:
+          workspaces: courier-engine
+          cache-targets: false
+      - name: Install shellcheck and cargo-audit (pinned)
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          cargo install cargo-audit --locked --version 0.23.0
+      # Fails on any finding; accepted advisories are listed in infrastructure/audit-ignore.txt.
+      - name: Shell scripts, Rust and Python dependencies
+        env:
+          PIP_AUDIT_VERSION: "2.10.1"
+        run: make audit
+
   e2e:
     name: End-to-end
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc   # master, 2026-12-04
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
         with:
           workspaces: courier-engine
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Start PostgreSQL, RabbitMQ and Redis
         run: make up-deps
       - name: Engine and worker processes, end to end
+        env:
+          E2E_REQUIRE_REDIS: "1"   # a test that needs Redis fails instead of skipping (L62)
         run: make setup test-e2e
       - name: Engine and worker logs on failure
         if: failure()
@@ -142,7 +174,7 @@ jobs:
     name: Container stack
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
       # As the automatic update deploys: the stack, the workers' tokens, every courier's
       # worker, and a second look that each container stays up (bug fixes 7a).
       - name: Build and start the Engine and every worker

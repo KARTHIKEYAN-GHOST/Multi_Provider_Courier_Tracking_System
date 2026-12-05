@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup, Tag
 from courier_adapter_sdk import Location, ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_ROWS = 500
 
@@ -32,11 +32,14 @@ def _text(row: Tag, css_class: str) -> str:
 def _location(place: str) -> Location | None:
     if not place:
         return None
-    city, _, country = (part.strip() for part in place.rpartition(","))
-    return Location(city=city or None, country=country or None, raw=place[:500])
+    # "City, Country"; a place without a comma is a city (bug fixes 9: "Mumbai" was a country).
+    head, comma, tail = place.rpartition(",")
+    city, country = (head.strip(), tail.strip()) if comma else (place.strip(), "")
+    # The contract allows 200 characters a field: a longer one failed the whole lookup.
+    return Location(city=city[:200] or None, country=country[:200] or None, raw=place[:500])
 
 
-def parse_tracking_page(html: str) -> list[TrackingEvent]:
+def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``ShipmentNotFound`` for the site's "no shipment found" page, ``SchemaDrift`` when
@@ -44,8 +47,16 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
     read.
     """
     page = BeautifulSoup(html, "html.parser")
-    if page.find(class_="not-found") is not None:
+    # Only a "not found" in the result area counts: one anywhere else (a template, a help box)
+    # would hide a changed page from repair (bug fixes 9, as demosite). A bare page without a
+    # result area is all message.
+    area = page.find(id="shipment") or page.find("main") or page
+    if isinstance(area, Tag) and area.find(class_="not-found") is not None:
         raise ShipmentNotFound
+    # A page about another shipment is not this one's history (bug fixes 9).
+    shipment = page.find("section", id="shipment")
+    if isinstance(shipment, Tag):
+        check_number(shipment.get("data-number"), number)
     table = page.find("table", id="history")
     if not isinstance(table, Tag):
         raise SchemaDrift("the page has no history table")

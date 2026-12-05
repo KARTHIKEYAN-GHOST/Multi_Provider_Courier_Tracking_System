@@ -108,7 +108,7 @@ pub async fn relay_once<P: Publish>(
                 if park {
                     tracing::error!(message_id = %message.message_id, routing_key = %message.routing_key,
                         attempts = message.attempts + 1, %error,
-                        "no queue takes this message; parked (see /readyz parked_outbox)");
+                        "no queue takes this message; parked (see /readyz outbox_parked)");
                 } else {
                     tracing::warn!(message_id = %message.message_id, attempts = message.attempts + 1, %error, "publish failed; will retry");
                 }
@@ -150,7 +150,7 @@ pub async fn relay_once<P: Publish>(
     Ok(stats)
 }
 
-/// Messages parked because no queue takes them (shown by `/readyz` as `parked_outbox`).
+/// Messages parked because no queue takes them (`/readyz` shows whether there are any).
 pub async fn parked_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM outbox_messages WHERE status = 'parked'")
         .fetch_one(pool)

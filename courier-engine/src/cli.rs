@@ -184,6 +184,13 @@ enum AdminCommand {
         #[arg(long)]
         reason: String,
     },
+    /// List the newest alerts (bug fixes 9b), optionally of one kind
+    ListAlerts {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
     /// List the raw-status mappings (optionally of one provider)
     ListStatusMappings {
         #[arg(long)]
@@ -714,13 +721,14 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         }
         AdminCommand::ListRepairs => {
             for task in crate::services::repairs::list(pool, 50).await? {
+                let status = task.shown_status().to_string();
                 println!(
                     "{}  {}  {:<12} {:<14} {:<9} attempts={} {}",
                     task.created_at.format("%Y-%m-%d %H:%M"),
                     task.id,
                     task.kind,
                     task.adapter_key,
-                    task.status,
+                    status,
                     task.attempts,
                     shown(
                         &task
@@ -761,6 +769,31 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     format!("{:?}", m.normalized_status),
                     m.source,
                     m.updated_at.format("%Y-%m-%d")
+                );
+            }
+        }
+        AdminCommand::ListAlerts { kind, limit } => {
+            if let Some(kind) = kind.as_deref()
+                && !crate::services::alerts::KINDS.contains(&kind)
+            {
+                bail!(
+                    "the kind must be one of {}",
+                    crate::services::alerts::KINDS.join(", ")
+                );
+            }
+            let alerts =
+                crate::services::alerts::list(pool, kind.as_deref(), None, limit.clamp(1, 1000))
+                    .await?;
+            if alerts.is_empty() {
+                println!("no alerts");
+            }
+            for a in alerts {
+                println!(
+                    "{}  {:<18} {:<12} {}",
+                    a.created_at.format("%Y-%m-%d %H:%M"),
+                    a.kind,
+                    a.provider_code.unwrap_or_default(),
+                    shown(&a.details.to_string()),
                 );
             }
         }

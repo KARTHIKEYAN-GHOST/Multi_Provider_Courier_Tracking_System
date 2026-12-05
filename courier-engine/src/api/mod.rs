@@ -1,5 +1,6 @@
 //! Public HTTP API.
 
+pub mod alerts;
 pub mod auth;
 pub mod dto;
 pub mod health;
@@ -7,13 +8,14 @@ pub mod internal;
 pub mod interventions;
 pub mod providers;
 pub mod rate_limit;
+pub mod status_mappings;
 pub mod tracking_requests;
 
 use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, Request, State},
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{HeaderName, HeaderValue},
     middleware::{self, Next},
     response::Response,
@@ -60,6 +62,14 @@ pub fn router(state: AppState) -> Router {
         .route("/interventions", get(interventions::list))
         .route("/interventions/{id}", get(interventions::get_one))
         .route("/interventions/{id}/response", post(interventions::respond))
+        .route(
+            "/status-mappings",
+            get(status_mappings::list)
+                .put(status_mappings::set)
+                .delete(status_mappings::remove),
+        )
+        .route("/status-mappings/unmapped", get(status_mappings::unmapped))
+        .route("/alerts", get(alerts::list))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
@@ -77,15 +87,15 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The largest page of the lists other than the tracking requests' own (bug fixes 4c4: they
+/// had no limit); also their default.
+pub(crate) const MAX_LIST_PAGE: i64 = 200;
+
 /// Outermost middleware: assigns the correlation ID, enforces the request timeout, logs one
 /// line per request, and returns the correlation ID to the client.
 ///
 /// A caller may supply its own `X-Correlation-Id` (must be a UUID); otherwise one is generated.
 /// Request headers and bodies are never logged, so API keys cannot leak into logs.
-/// The largest page of the lists other than the tracking requests' own (bug fixes 4c4: they
-/// had no limit); also their default.
-pub(crate) const MAX_LIST_PAGE: i64 = 200;
-
 pub(crate) async fn request_context(
     State(state): State<AppState>,
     mut request: Request,
@@ -129,6 +139,51 @@ pub(crate) async fn request_context(
         HeaderValue::from_str(&correlation_id.to_string()).expect("a UUID is a valid header value"),
     );
     response
+}
+
+/// Query-string extractor that answers a malformed or unknown parameter in the API's own
+/// error shape (422), not with axum's plain-text 400 (audit 2026-12-04 L2).
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(value)| ApiQuery(value))
+            .map_err(|rejection| ApiError::validation("query", rejection.body_text()))
+    }
+}
+
+/// Path extractor: a path segment that is not what the route names (an id that is no UUID,
+/// text that is not UTF-8) names nothing, so the answer is the API's own 404, not axum's
+/// plain-text 400 (audit 2026-12-04 L2).
+pub struct ApiPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Path(value)| ApiPath(value))
+            .map_err(|_| ApiError::NotFound("resource"))
+    }
 }
 
 /// JSON body extractor that reports malformed or mistyped bodies in the API's own error

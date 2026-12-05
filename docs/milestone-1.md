@@ -263,7 +263,7 @@ All `/v1` routes require `Authorization: Bearer <api-key>`. Every response carri
 | Method & path | Behaviour |
 |---|---|
 | `GET /healthz` | Process alive |
-| `GET /readyz` | Postgres and RabbitMQ reachable; also `parked_events`, the events the Engine refused and parked in `engine.events.dlq` (counted every minute, a warning is logged when it grows; see [safety.md](safety.md), S3 follow-up) |
+| `GET /readyz` | Postgres and RabbitMQ reachable; also `events_parked` (true or false), whether events the Engine refused are parked in `engine.events.dlq` (counted every minute; the count is in the warning logged when it grows; see [safety.md](safety.md), S3 follow-up) |
 | `GET /v1/providers` | Enabled providers the caller may see (see phase-12.md), by code, a page at a time (`limit`, up to 200, and `cursor`) |
 | `POST /v1/tracking-requests` | Body `{provider_code, tracking_number, reference?}`; transaction per 1.6. 201 for a new subscription, 200 if the caller already has one. 404 unknown provider, 422 invalid input |
 | `GET /v1/tracking-requests` | Caller's requests, cursor-paginated |
@@ -338,7 +338,7 @@ make test-contracts   # fixtures vs schemas
 make test-engine      # cargo fmt --check, clippy -D warnings, cargo test
 make test-adapters    # ruff, mypy, pytest
 make up               # full stack: + engine + adapter-dummy
-make e2e              # pytest in tests-e2e against the running stack
+make test-e2e         # pytest in tests-e2e against the running stack
 make down
 ```
 

@@ -92,6 +92,12 @@ pub struct JobTrack {
     /// `job.resume` only: the session reference the worker sent with its challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ref: Option<Uuid>,
+    /// The courier's least time between two calls, for a rate-limited courier. The Engine
+    /// publishes each lookup at its own slot, but lookups that wait in the queue reach a
+    /// worker together; the worker keeps this much time between the calls it starts to the
+    /// courier (audit 2026-12-04 M18). Absent when the courier has no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<i32>,
 }
 
 /// `job.resume`: continues a lookup that stopped for a human answer. Same payload as
@@ -533,6 +539,9 @@ mod validate {
             return fail(path, "params must be an object");
         }
         integer(p, "timeout_ms", path, 1, 600_000)?;
+        if p.get("min_interval_ms").is_some() {
+            integer(p, "min_interval_ms", path, 1, 3_600_000)?;
+        }
         if p.get("credential_ref").is_some() {
             uuid_field(p, "credential_ref", path)?;
         }
@@ -678,7 +687,8 @@ mod validate {
             let class: Option<ErrorClass> =
                 serde_json::from_value(error.get("class").cloned().unwrap_or(Value::Null)).ok();
             match class {
-                // The three Engine-assigned classes are not in the worker's vocabulary.
+                // The Engine-assigned classes (`ErrorClass::is_engine_assigned`) are not in the
+                // worker's vocabulary.
                 Some(class) if !class.is_engine_assigned() => {}
                 _ => return fail(path, "class is missing or not a class a worker may report"),
             }

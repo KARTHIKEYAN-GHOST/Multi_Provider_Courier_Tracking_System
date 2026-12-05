@@ -24,10 +24,13 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse,
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .config import Settings
-from .engine import EngineClient, EngineUnavailable, NotAnAdmin, NotSignedIn
-from .signins import SignIn, SignIns
+from .engine import EngineClient, EngineRateLimited, EngineUnavailable, NotAnAdmin, NotSignedIn
+from .signins import LoginThrottle, SignIn, SignIns
 
 COOKIE = "hi_session"
+#: Holds the sign-in form's token until the form is sent (double-submit forgery guard, L46).
+LOGIN_COOKIE = "hi_login_csrf"
+LOGIN_TOKEN_TTL_S = 600
 _HERE = Path(__file__).parent
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _BASE64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
@@ -65,6 +68,8 @@ _NOTICES = {
         "error",
     ),
     "unavailable": ("The tracking service cannot be reached right now. Please try again.", "error"),
+    "too_many": ("Too many attempts. Please try again in a minute.", "error"),
+    "login_expired": ("The sign-in form had expired. Please enter your API key again.", "error"),
 }
 
 
@@ -103,6 +108,7 @@ def answer_field(response_format: Any) -> dict[str, Any]:
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     engine = EngineClient(settings.engine_url, transport)
     signins = SignIns(settings.session_ttl_s)
+    throttle = LoginThrottle()
     templates = Environment(
         loader=FileSystemLoader(_HERE / "templates"), autoescape=select_autoescape(default=True)
     )
@@ -156,22 +162,55 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
     async def home() -> RedirectResponse:
         return to("/interventions")
 
+    def login_page(status: int = 200, notice: str | None = None) -> HTMLResponse:
+        """The sign-in form with a fresh token, which the browser also keeps in a short-lived
+        cookie; a forged form from another site cannot know it (L46)."""
+        token = secrets.token_urlsafe(32)
+        response = page("login.html", status, notice=notice, csrf=None, login_csrf=token)
+        response.set_cookie(
+            LOGIN_COOKIE,
+            token,
+            max_age=LOGIN_TOKEN_TTL_S,
+            path="/login",
+            httponly=True,
+            samesite="strict",
+            secure=settings.cookie_secure,
+        )
+        return response
+
     @app.get("/login")
     async def login_form(notice: str | None = None) -> HTMLResponse:
-        return page("login.html", notice=notice, csrf=None)
+        return login_page(notice=notice)
 
     @app.post("/login")
-    async def login(api_key: str = Form(max_length=200)) -> Response:
+    async def login(
+        request: Request,
+        api_key: str = Form(max_length=200),
+        csrf: str = Form(default="", max_length=200),
+    ) -> Response:
+        expected = request.cookies.get(LOGIN_COOKIE, "")
+        if not expected or not secrets.compare_digest(expected.encode(), csrf.encode()):
+            return login_page(403, "login_expired")
+        address = request.client.host if request.client else ""
+        attempt = throttle.begin(address)
+        if attempt is None:
+            return login_page(429, "too_many")
         # The key is checked by using it: the Engine is the only judge of API keys.
         try:
-            await engine.pending(api_key.strip())
-        except NotAnAdmin:
-            return page("login.html", 403, notice="admins_only", csrf=None)
-        except NotSignedIn:
-            return page("login.html", 401, notice="bad_key", csrf=None)
+            await engine.check_key(api_key.strip())
+        except NotSignedIn as refused:
+            # Stays counted as a failure.
+            return login_page(403 if isinstance(refused, NotAnAdmin) else 401, refusal(refused))
+        except EngineRateLimited:
+            return login_page(429, "too_many")
         except EngineUnavailable:
-            return page("login.html", 503, notice="unavailable", csrf=None)
+            throttle.succeeded(address, attempt)  # no key was judged
+            return login_page(503, "unavailable")
+        throttle.succeeded(address, attempt)
+        # A new sign-in never keeps the one the browser may already carry (L47).
+        signins.remove(request.cookies.get(COOKIE))
         response = to("/interventions")
+        response.delete_cookie(LOGIN_COOKIE, path="/login")
         response.set_cookie(
             COOKIE,
             signins.add(api_key.strip()),

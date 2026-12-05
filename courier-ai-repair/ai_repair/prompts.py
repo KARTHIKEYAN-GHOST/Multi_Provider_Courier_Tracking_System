@@ -90,6 +90,16 @@ def as_text(body: Any, limit: int = 30_000) -> str:
     return text if len(text) <= limit else text[:limit] + "\n[... cut ...]"
 
 
+#: The error classes a failure the Engine stores for a repair can have: a worker's
+#: (courier-contracts/schemas/v1/common.schema.json, ``workerErrorClass``) and the Engine's own
+#: NOT_FOUND for a shipment the courier no longer knows. Anything else is shown as UNKNOWN.
+ERROR_CLASSES = frozenset(
+    {"NETWORK_TIMEOUT", "NETWORK_CONNECT", "HTTP_5XX", "RATE_LIMITED", "BLOCKED", "AUTH_INVALID",
+     "AUTH_EXPIRED", "PARSE_ERROR", "SCHEMA_DRIFT", "ADAPTER_TIMEOUT", "INTERNAL", "UNKNOWN",
+     "SESSION_LOST", "NOT_FOUND"}
+)  # fmt: skip
+
+
 def repair(
     key: str,
     files: dict[str, str],
@@ -120,6 +130,8 @@ def repair(
     if context:
         parts.append("For reference only (you cannot change these):\n\n" + _files(context))
     for name, error_class, message, answer in failures:
+        # Outside the untrusted block: only a name the Engine and the SDK use (bug fixes 9, L41).
+        error_class = error_class if error_class in ERROR_CLASSES else "UNKNOWN"
         parts.append(
             f"Recorded answer, saved for your tests as courier-adapters/tests/fixtures/{key}/{name} "
             f"(the consignment number in it was replaced by TRACKING0001). "

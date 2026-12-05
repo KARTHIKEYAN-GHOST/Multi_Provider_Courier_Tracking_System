@@ -84,6 +84,25 @@ pub async fn defer_for_repair(
     Ok(())
 }
 
+/// A lookup somebody asked for, held back (by a repair or a build) for a courier that is never
+/// polled, and now blocked (switched off, no login): the ordinary schedule would drop it, as
+/// the courier is never polled. It is held instead and looked at again later, so it happens
+/// once the courier is available (audit 2026-12-04 L8). The caller holds the shipment lock.
+async fn keep_held_lookup(conn: &mut PgConnection, shipment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE shipments s SET next_poll_at = clock_timestamp() + $2 * interval '1 second'
+           FROM providers p
+          WHERE s.id = $1 AND p.id = s.provider_id AND s.next_poll_at IS NULL
+            AND p.poll_interval_ms = 0 AND s.archived_at IS NULL
+            AND s.current_status NOT IN ('DELIVERED', 'RETURNED')",
+    )
+    .bind(shipment_id)
+    .bind(REPAIR_RECHECK_SECONDS)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// How long a lookup for a courier whose adapter is being built waits before the scheduler
 /// looks again. Short: the adapter goes live when its migration is applied, at any moment.
 const BUILD_RECHECK_SECONDS: i32 = 60;
@@ -244,6 +263,9 @@ async fn poll_one(
         stats.postponed += 1;
         return Ok(());
     }
+    // Blocked: switched off (no dispatch target at all), or without a usable login. Review of
+    // L8: a switched-off courier dropped the held lookup too.
+    let blocked = target.as_ref().is_none_or(|t| t.blocked_reason().is_some());
     let job_id = match target {
         // A disabled provider, a missing credential or a refused login pauses polling; it
         // resumes by itself once the provider is available again.
@@ -269,6 +291,9 @@ async fn poll_one(
         None => {
             // `ensure_job` schedules the next lookup only when it creates a job.
             schedule_next_poll(conn, shipment.id).await?;
+            if blocked {
+                keep_held_lookup(conn, shipment.id).await?;
+            }
             stats.postponed += 1;
         }
     }

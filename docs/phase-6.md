@@ -69,8 +69,10 @@ cargo run -- admin revoke-credential --provider dhl
 (`admin set-scraping-authorized` was removed in Phase 13: no permission is recorded any more.)
 
 With containers, prefix the admin commands with
-`docker compose ... exec -T engine courier-engine` instead of `cargo run --`, put the worker
-token in `.env` as `DHL_WORKER_TOKEN`, and start the DHL worker with `make up-dhl`.
+`docker compose ... exec -T engine courier-engine` instead of `cargo run --`. (The DHL adapter
+of this phase was removed later, with its `make up-dhl` target and `DHL_WORKER_TOKEN`; a
+worker that needs a token now gets it in `infrastructure/worker-tokens/<adapter>.env`, which
+`make worker-tokens` writes.)
 
 Typing the key inside `echo '...'` leaves it in the shell history; reading it from a file
 (`< dhl.json`) that is deleted afterwards avoids that.

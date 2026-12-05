@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup, Tag
 from courier_adapter_sdk import AuthInvalid, ParseError, SchemaDrift, ShipmentNotFound, TrackingEvent
 
 from ..india import local_time, place, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_ROWS = 500
 _FORM_TOKEN = re.compile(r"^[0-9a-f]{32}$")
@@ -61,7 +61,7 @@ def _span(scan: Tag, css_class: str) -> str:
     return cell.get_text(" ", strip=True)
 
 
-def parse_tracking_page(html: str) -> list[TrackingEvent]:
+def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``ShipmentNotFound`` for the "consignment not found" page, ``SchemaDrift`` when
@@ -71,6 +71,10 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
     empty = page.find("div", class_="empty")
     if isinstance(empty, Tag) and "not found" in empty.get_text(" ", strip=True).lower():
         raise ShipmentNotFound
+    consignment = page.find("div", class_="consignment")
+    if isinstance(consignment, Tag):
+        # A page about another consignment is not this one's history (bug fixes 9).
+        check_number(consignment.get("data-ref"), number)
     scans_list = page.find("ol", class_="scans")
     if not isinstance(scans_list, Tag):
         raise SchemaDrift("the page has no list of scans")

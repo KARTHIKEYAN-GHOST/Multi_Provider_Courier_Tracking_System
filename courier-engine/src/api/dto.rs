@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::db::tracking::{EventRow, JobRow, RequestRow};
 use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger, ShipmentStatus};
 
+/// A misspelt field (`refrence`) is refused, not silently dropped (audit 2026-12-04 L3).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTrackingRequest {
     pub provider_code: String,
     pub tracking_number: String,

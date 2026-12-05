@@ -122,9 +122,9 @@ def repaired_adapter(source: Path) -> str:
     fixed = (
         code.replace(f'version: ClassVar[str] = "{current}"', f'version: ClassVar[str] = "{bumped}"')
         .replace(
-            "        events = parse_tracking_page(html)\n",
+            "        events = parse_tracking_page(html, number)\n",
             '        if "is not in our records" in html:\n            raise ShipmentNotFound\n'
-            "        events = parse_tracking_page(html)\n",
+            "        events = parse_tracking_page(html, number)\n",
         )
         .replace("    SchemaDrift,\n", "    SchemaDrift,\n    ShipmentNotFound,\n", 1)
     )
@@ -606,6 +606,33 @@ def test_a_login_in_the_models_summary_is_hidden_in_the_commit_and_the_pull_requ
         assert "signs in with {{login.password}} now" in text
 
 
+def test_a_link_anywhere_on_the_path_is_refused_and_plain_paths_still_work(tmp_path: Path) -> None:
+    """Bug fixes 9, L38: a folder that is a link to another folder inside the repository."""
+    ws = Workspace("file:///nowhere", "main", tmp_path)
+    try:
+        ws.repo.mkdir()
+        other = ws.repo / "courier-adapters" / "adapters" / "other"
+        other.mkdir(parents=True)
+        (other / "adapter.py").write_text("OTHER = 1\n")
+        (ws.repo / "courier-adapters" / "adapters" / "acme").symlink_to(other)
+        with pytest.raises(GitError, match="symbolic link"):
+            ws.write("courier-adapters/adapters/acme/adapter.py", "X = 1\n")
+        assert (other / "adapter.py").read_text() == "OTHER = 1\n"
+        assert ws.read("courier-adapters/adapters/acme/adapter.py") is None
+        (ws.repo / "linked.py").symlink_to(other / "adapter.py")
+        with pytest.raises(GitError, match="symbolic link"):
+            ws.write("linked.py", "X = 1\n")
+        assert ws.read("linked.py") is None
+        # Neighbours: a plain path is written and read, a new folder made; outside is refused.
+        ws.write("courier-adapters/adapters/fresh/adapter.py", "Y = 2\n")
+        assert ws.read("courier-adapters/adapters/fresh/adapter.py") == "Y = 2\n"
+        assert ws.read("courier-adapters/adapters/other/adapter.py") == "OTHER = 1\n"
+        with pytest.raises(GitError, match="outside"):
+            ws.write("../escape.py", "Z = 3\n")
+    finally:
+        ws.remove()
+
+
 def test_the_service_never_pushes_to_the_base_branch(remote: Path, settings: Settings) -> None:
     ws = Workspace(f"file://{remote}", "main", settings.ai_repair_work_dir)
     try:
@@ -644,6 +671,43 @@ def test_without_a_pull_request_the_task_fails_and_says_where_the_work_is(
     assert head(remote) == before
 
 
+@pytest.mark.parametrize("listing_fails", [False, True])
+def test_a_branch_without_a_pull_request_is_deleted_unless_one_may_exist(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests, listing_fails: bool
+) -> None:
+    """Bug fixes 9, L39: no pull request could be opened, so the pushed branch goes again;
+    but if GitHub cannot say whether one exists, it stays (deleting it would close one)."""
+    pull_requests.refuse = 403
+    if listing_fails:
+        answer = pull_requests.answer
+
+        def failing(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(502, json={"message": "Bad Gateway"})
+            return answer(request)
+
+        pull_requests.answer = failing  # type: ignore[method-assign]
+    ws = Workspace(f"file://{remote}", "main", settings.ai_repair_work_dir)
+    try:
+        ws.clone()
+        ws.write("x.txt", "x\n")
+        sha = ws.commit(["x.txt"], "work")
+        repairer = Repairer(settings, ScriptedModel([]), sandbox)
+        with pytest.raises(
+            TaskFailed, match=r"pushed to ai-repair/task-1-\d+, but no pull request"
+        ) as failed:
+            repairer._propose(ws, repair_task(), "AI repair", "summary", sha)
+    finally:
+        ws.remove()
+    branches = git(remote, "branch", "--list", "ai-repair/*")
+    if listing_fails:
+        assert "still there" in str(failed.value)
+        assert "ai-repair/task-1-" in branches
+    else:
+        assert "deleted again" in str(failed.value)
+        assert branches == ""
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -660,7 +724,13 @@ def test_a_cut_connection_to_github_is_tried_again(message: str) -> None:
 # ----------------------------------------------------------------------------- the trial run
 
 GOOD = "DEMO-GOOD-4711"
-OK_PAGE = (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "ok.html").read_text()
+# The page about GOOD, as the real site answers: the adapters refuse a page about another
+# number (audit 2026-12-04 M7).
+OK_PAGE = (
+    (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "ok.html")
+    .read_text()
+    .replace('data-number="DEMO-OK-1"', f'data-number="{GOOD}"')
+)
 NOT_FOUND_PAGE = (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "notfound.html").read_text()
 
 

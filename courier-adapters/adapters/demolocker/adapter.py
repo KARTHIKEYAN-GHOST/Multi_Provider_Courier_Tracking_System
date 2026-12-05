@@ -33,7 +33,7 @@ from courier_adapter_sdk.http import check_status
 
 from .parser import is_login_page, login_form_token, login_refused, parse_tracking_page
 
-DEFAULT_BASE_URL = "http://127.0.0.1:18390"
+DEFAULT_BASE_URL = "http://demo-site:8090"
 
 
 class DemoLockerAdapter(Adapter):
@@ -83,5 +83,5 @@ class DemoLockerAdapter(Adapter):
         html = response.text
         if is_login_page(html):
             raise AuthExpired("the site asked to sign in again")
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, request.tracking_number)
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)

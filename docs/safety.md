@@ -505,7 +505,8 @@ What changed:
 - the Engine counts the queues the topology marks `consumer: none` every minute
   (`watch_parked` in `messaging/broker.rs`);
 - it logs a warning whenever the count grows;
-- `/readyz` reports the count as `parked_events`. The Engine stays "ready", because
+- `/readyz` reports whether there are any as `events_parked` (audit 2026-12-04 L6: only true
+  or false, as the answer needs no key; the count is in the warning). The Engine stays "ready", because
   everything else still works.
 
 Tested:
@@ -754,7 +755,7 @@ open or had come back.
    so they cannot deadlock each other. The outbox relay claims rows with a 60-second lease
    instead of holding row locks while it waits for the broker; an unroutable message (no queue
    bound) no longer ends the batch and is parked after 5 tries (`status = 'parked'`, counted in
-   `/readyz` as `parked_outbox`, logged). Once the cause is fixed, set them back to `pending`.
+   `/readyz` as `outbox_parked`, logged). Once the cause is fixed, set them back to `pending`.
 9. **Repairs ran twice.** Each claim gets a token (`claim_token`); the result and the login
    are accepted only with the current claim's `X-Claim-Token`, so a late result of a claim that
    went silent is refused. A task is handed out at most 3 times (`MAX_CLAIMS`), then fails.
@@ -2286,3 +2287,183 @@ instead; one waiting out a pause, or whose third repair is waiting, is not recor
 mutations, all caught; removing the
 lock is caught by the twelve claims at once in two runs out of three (a race), never missed
 with it in place.
+
+## Bug fixes 9a: the status mappings over the API
+
+Section 3 of the review ("One common result"): a courier's wording that no mapping covers is
+stored as UNKNOWN until someone maps it, and only the command line could list such wordings and
+map them. Now platform admins can over the API (`courier-engine/src/api/status_mappings.rs`):
+
+| Route | What it does |
+|---|---|
+| `GET /v1/status-mappings[?provider_code=&limit=&cursor=]` | the mappings, page by page |
+| `GET /v1/status-mappings/unmapped[?provider_code=&limit=&cursor=]` | wordings no mapping covers, most frequent first, with an example description, page by page |
+| `PUT /v1/status-mappings` `{provider_code, raw_status, normalized_status}` | maps a wording (creating or replacing the mapping) and applies it to the stored events and shipments |
+| `DELETE /v1/status-mappings?provider_code=&raw_status=` | removes a mapping; the events become UNKNOWN again |
+
+The field names are the ones the rest of the API and the database use (`provider_code`,
+`normalized_status`). A list answers `{items, next_cursor}`; `next_cursor` is given only when
+another page exists, and is passed back as `cursor`.
+
+- **Only platform admins.** A mapping belongs to a courier every organization shares, so an
+  organization's users and admins get 403 (`admins_only`).
+- **The same code as the command line** (`services::mappings`): the stored events and the
+  shipments' statuses follow in the same transaction, and each change is audited, now with the
+  admin who made it (`actor_id` is the admin's user id, as other actions record a user; the
+  command line records none).
+- **Input.** `status` must be one of the eight statuses, written in capitals; `raw_status` 1 to
+  200 characters; unknown fields, a limit outside 1-200 and NUL characters (also as `%00` in a
+  query) are refused with 422. Lists hold at most 200 rows.
+- **Courier text.** `raw_status` is returned exactly as stored, since a mapping must name it
+  exactly (JSON escapes any control character); the example description is courier text and
+  is shown without control characters, at most 200 characters.
+- **Large remaps.** A change is applied to every stored event and shipment with that wording
+  in one transaction, within the API's request time (`REQUEST_TIMEOUT_MS`, 10 s). A wording
+  carried by tens of thousands of shipments may take longer: the API then answers 504
+  `timeout` and the whole change is rolled back (nothing applied; results of that courier
+  waited meanwhile). Such a remap is done with the command line (`admin set-status-mapping`),
+  which has no time limit. (Found by the review; left so, as a longer limit for one route
+  would let it hold a courier's results longer.)
+- **AI-proposed mappings: not built**, by the owner's choice. The adapters turn a courier's
+  wording into seven fixed codes that every courier's migration maps, so an unmapped wording
+  means an adapter put out something unexpected: an admin maps it here or asks for a repair.
+
+Tested: `courier-engine/tests/bug_fixes_9a.rs` (members and organization admins get 403 on
+every route and change nothing, no key 401; an admin lists an unmapped wording with control
+characters exactly, its example without them, maps it, the stored event follows, the audit
+names the admin, the list shows it and the unmapped list is empty, removing it makes the event
+UNKNOWN again, removing it twice is 404; an unknown courier 404; an empty, too long or NUL
+wording, an unknown or lower-case status, an unknown field, a bad limit and NUL in a query
+are refused and change nothing). Seven mutations, all caught.
+
+## Bug fixes 9b: alerts
+
+Section 3 of the review ("Alerts"): nothing told anyone when something needed a person. The
+Engine now raises an alert, stores it, and lists it to platform admins
+(`GET /v1/alerts[?kind=&cursor=&limit=]`, `admin list-alerts [--kind]`).
+
+Four kinds, kept simple by the owner's choice (2026-12-04). A first version had nine kinds and
+a periodic scan for adapters failing below the repair threshold; every review round found a
+new edge case in when that scan should alert, so it was dropped.
+
+| Kind | Raised when |
+|---|---|
+| `adapter_failing` | an adapter keeps failing: the Engine opened a repair for it |
+| `adapter_repaired` | that repair's pull request was merged |
+| `build_failed` | a new courier's adapter could not be built (every time it becomes failed) |
+| `challenge_waiting` | a CAPTCHA or one-time code waits for a person's answer |
+
+- **Triggers, so none is forgotten** (migration 0038). A build is marked failed in four
+  places; a trigger sees every one, in the same transaction as the change.
+- **An alert never stops the change.** `raise_alert` catches its own errors (PostgreSQL logs a
+  warning).
+- **Raised once.** Each alert has a unique key (the kind and the id of what it is about).
+- **No courier text or personal data.** An alert holds codes and ids only: no tracking number,
+  wording, prompt, failure message or login.
+- **Platform admins only**; organization users and admins get 403. `kind`, `limit` (1-200)
+  and `cursor` are checked (422), unknown parameters refused. A cursor whose alert was deleted
+  gives an empty page, as the other lists do. `next_cursor` is given only when another page
+  exists.
+- **Kept 90 days**, then deleted by the maintenance pass.
+
+Tested: `courier-engine/tests/bug_fixes_9b.rs` (three failures raise one `adapter_failing`,
+two do not; a merge raises one `adapter_repaired`, twice reported still one; a new courier's
+build task is no failing adapter; two build failures with a rebuild between give two alerts,
+staying failed none, no failure text copied; a challenge raises one without its prompt; an
+alert that cannot be stored leaves the change in place; 90-day deletion; the API: 403 for
+others, 401 without a key, paging returns every alert once, newest first, with no empty last
+page, bad parameters 422).
+
+
+## Audit 2026-12-04: the whole system read through
+
+A read-only audit of every part found 18 medium and 71 low problems and no high one. All were
+fixed in one round, except where noted. Owner's decisions: only organization admins store
+courier logins; new setups get random passwords and a non-superuser database account for the
+Engine, and the owner rotates the live ones (`make rotate-passwords`); alerts cut to four kinds
+(bug fixes 9b above).
+
+**Engine**
+- M4: storing or taking back a courier login needs an organization's admin (or a platform
+  admin); a plain user gets 403 `not_allowed_to_manage_logins`.
+- M16: a repair the AI service checked in dry run is stored with `dry_run` (migration 0039)
+  and listed as "dry run", not as a failed repair. It still counts as a try without a fix.
+- M18: lookups of a rate-limited courier that waited in the queue reached the worker together
+  and were called back to back. `job.track`/`job.resume` now carry `min_interval_ms` (at most
+  an hour), and the worker waits that long between the calls it starts, before it reports
+  the job started (so the wait is queue time, not execution time); a first delivery whose
+  wait ran past its queue deadline is dropped, as one that arrived late.
+- M15: the two events parked in `engine.events.dlq` were the forged results of the S3 attack
+  test, refused as they should be. `make cleanup-test-leftovers ARGS=--purge-events-dlq` purges
+  them; without that flag the queue is kept, as it is also where real refused events wait.
+- Bad query strings answer 422 in the API's own shape, bad paths 404 (were plain-text 400);
+  unknown fields in a tracking request or an answer are refused; internal errors are logged
+  with their messages, not their Debug form (which holds a database row's detail); `/readyz`
+  says only whether something is parked; text limits count characters; unreadable dead letters
+  are stored once and dead letters are deleted with the shipments' retention; a lookup somebody
+  asked for, held back for a never-polled courier that is switched off or has no usable login,
+  is held instead of dropped; the broker tests delete their queues when they fail.
+- Not changed (L1): a wrong key is checked against the database before the per-address limit.
+  Checking the address first would let one client's wrong keys lock out every valid key from a
+  shared address (bug fixes 7b); the cost left is one indexed lookup.
+
+**Adapters and SDK**
+- A page or answer about another tracking number than the one asked for is refused
+  (`WrongShipment`, a parse error sent without the page: it is somebody else's shipment).
+- The evidence depth fits the Engine's JSON limit, and a success answer too deep or holding a
+  lone surrogate is sent as valid text (the Engine refused the whole result).
+- A worker shutting down starts no delivery that was waiting for a slot.
+- "Not found" is looked for in the shipment's own section; a place without a comma is a city;
+  more Indian date forms; the status column is never the date column; a lost session is
+  `AUTH_EXPIRED`; a network failure is a network error; a session too large to store fails
+  without a retry (each retry sent a new SMS); a WORKER_ID over 100 characters stops the worker
+  at start; `body: null` is sent; demo couriers default to `http://demo-site:8090`.
+- Undone after review (L21): 400/404/410 were made retried server errors so as not to open
+  repairs; that hid a courier that moved its page (which answers 404), so they go to the parser
+  again and a repair, as before.
+
+**AI repair**
+- The deploy gate accepts a new courier whose login is optional (it refused every one).
+- Numbers in JSON answers are scrubbed (a numeric AWB or phone reached the model); fixtures are
+  scrubbed of every number the task knows, all before the phone rule (a 10-digit AWB became the
+  phone placeholder); more phone and landline forms; a turn tag in a page cannot forge a turn;
+  an error class outside the known names is shown as UNKNOWN; the browser proxy connects only
+  to hosts the page gate allows; symlinks in the workspace are refused; a branch whose pull
+  request could not be opened is deleted when GitHub confirms none exists; the Claude Code
+  version in the image is pinned (the install script itself is still fetched unpinned).
+- Left for the owner: a courier that redirects to another host name needs it approved; a CDN
+  host that served a static file is reachable by the browser afterwards; the gate cannot tell a
+  required login from an optional one when both give the same compose file (the reviewer of
+  the pull request sees the migration).
+
+**Human interface**
+- Sign-in has a form token and a throttle of failed sign-ins (20 a minute; behind Docker's
+  port mapping every browser shares it, as all reach the Engine from one address anyway; an
+  attempt takes its place before the Engine is asked); the Engine's 429 says "try again in a
+  minute"; signing in ends the earlier session; one small request checks a key; an odd Engine
+  answer is "unavailable", not a crash; a warning at start when cookies are not Secure on a
+  public address.
+
+**Setup, CI and tests**
+- `make env` makes random PostgreSQL and RabbitMQ passwords too; scripts warn when a password
+  is still the published example; `make rotate-passwords` rotates the live ones and creates
+  the Engine's own database account (`courier_engine`, no superuser), which the Engine and its
+  migrations now use.
+- Networks: the data stores are on an internal network; workers and the AI container cannot
+  reach PostgreSQL, and the AI container not Redis or RabbitMQ either. Workers still reach the
+  Engine's internal port (they need it for logins and answers).
+- `.env` is read by one parser that never runs it as shell; secrets are kept off command lines;
+  containers drop capabilities and have memory and process limits; images and CI actions are
+  pinned; the Engine's RabbitMQ account may touch only the topology's own names; the AI
+  container's AppArmor profile is the default; CI has a dependency and shell audit; e2e fails
+  instead of skipping without Redis, and its timing checks are less tight.
+- `make cleanup-test-leftovers` removes test queues, the queues of removed couriers and, only
+  with `--purge-events-dlq`, the two forged events (the owner runs it, after looking at them).
+- Left: per-worker RabbitMQ accounts in e2e (needs an Engine change); worker health checks (the
+  SDK has no health signal).
+
+Tested: each fix has a test of the broken case and a neighbouring one; security-relevant fixes
+were mutation-checked (the fix removed, a test failed, restored). An independent review of all
+changes found 2 medium problems per part; they are fixed above (scrubbing order, throttle
+race, 404s hidden, spacing after job.started, switched-off couriers' held lookups, the manual
+test stack's user).

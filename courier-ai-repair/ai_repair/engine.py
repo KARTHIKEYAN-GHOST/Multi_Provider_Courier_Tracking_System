@@ -174,10 +174,13 @@ class EngineClient:
             task, {"status": "published", "commit_sha": commit_sha, "summary": summary.replace("\x00", "")}
         )
 
-    def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+    def failed(self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
         if login_refused:
             body["login_refused"] = True
+        if dry_run:
+            # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
+            body["dry_run"] = True
         self._finish(task, body)
 
     def awaiting_review(self) -> list[AwaitingReview]:
@@ -244,7 +247,12 @@ class EngineClient:
 
     def _finish(self, task: Task, body: dict[str, Any]) -> None:
         response = self._post(f"/internal/v1/repairs/{task.id}/result", body, claim_token=task.claim_token)
-        if response.status_code not in (204, 404):
+        if response.status_code == 404:
+            # The claim is gone (it expired, or another claim took the task): the result is
+            # dropped. An operator should see that (bug fixes 9, L40); the task id only.
+            log.warning("result_not_accepted_claim_gone", task=task.id)
+            return
+        if response.status_code != 204:
             raise EngineUnavailable(f"unexpected answer to a result (HTTP {response.status_code})")
 
     def close(self) -> None:

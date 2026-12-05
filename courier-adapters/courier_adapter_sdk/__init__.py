@@ -17,6 +17,7 @@ from .errors import (
     SavedSessionLost,
     SchemaDrift,
     ShipmentNotFound,
+    WrongShipment,
 )
 from .interventions import NeedsHuman, captcha_required, otp_required
 from .runner import run
@@ -44,6 +45,7 @@ __all__ = [
     "TrackRequest",
     "TrackingEvent",
     "TrackingResult",
+    "WrongShipment",
     "captcha_required",
     "otp_required",
     "run",

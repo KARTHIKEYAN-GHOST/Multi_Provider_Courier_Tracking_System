@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 
 from pydantic import Field
@@ -25,3 +26,24 @@ class Settings(BaseSettings):
     session_ttl_s: int = Field(default=8 * 3600, ge=60, le=7 * 86_400)
     #: Seconds between automatic reloads of the list of open challenges.
     refresh_s: int = Field(default=15, ge=5, le=600)
+
+
+def insecure_cookie_warning(settings: Settings) -> str | None:
+    """A warning when the sign-in cookie may travel over plain HTTP to another machine: the
+    cookie is not marked Secure and the site listens on more than the loopback address (L48).
+    The default (127.0.0.1, not Secure) is the local development set-up and stays quiet."""
+    if settings.cookie_secure:
+        return None
+    host = settings.host.strip().strip("[]")
+    if host.lower() == "localhost":
+        return None
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass  # a host name: it may resolve to anything
+    return (
+        f"HUMAN_INTERFACE_COOKIE_SECURE is false but the site listens on {settings.host}: the "
+        "sign-in cookie is sent over plain HTTP too. Serve the site over HTTPS and set "
+        "HUMAN_INTERFACE_COOKIE_SECURE=true, unless only this machine can reach the port."
+    )

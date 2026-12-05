@@ -74,7 +74,7 @@ from .contracts import (
     utc_now,
 )
 from .credentials import CredentialDenied, CredentialResolver, HttpCredentialResolver
-from .errors import AdapterError, SavedSessionLost, ShipmentNotFound, describe
+from .errors import AdapterError, SavedSessionLost, ShipmentNotFound, WrongShipment, describe
 from .interventions import Challenge, NeedsHuman
 from .logging import get_logger
 from .sessions import LOGIN_REF_KEY, RedisSessionStore, SessionStore, SessionStoreUnavailable
@@ -158,6 +158,15 @@ class AnswerAlreadyUsed(AdapterError):
     retryable = True
 
 
+class SessionNotStorable(AdapterError):
+    """The session of an adapter's challenge cannot be saved (over the size limit, or not
+    JSON). A bug of the adapter that no retry mends: retried, each try asked the courier for a
+    new code or CAPTCHA (bug fixes 9)."""
+
+    error_class = ErrorClass.INTERNAL
+    retryable = False
+
+
 class _AlreadyReported(Exception):
     """This resume's outcome already reached the broker; the delivery is a leftover copy."""
 
@@ -207,6 +216,14 @@ class Worker:
         self.log = get_logger(worker_id=self.worker_id, adapter_key=adapter.key)
         self._slots = asyncio.Semaphore(settings.worker_concurrency)
         self._tasks: set[asyncio.Task[None]] = set()
+        #: Deliveries waiting for a slot (see ``submit``).
+        self._waiting: set[asyncio.Future[Any]] = set()
+        #: Set when shutdown or a reconnect begins: no delivery starts a job after that.
+        self._closing = False
+        #: When this worker last started a call to the courier, and the lock that spaces the
+        #: calls of a rate-limited courier (``_spaced``).
+        self._last_call_at: float | None = None
+        self._spacing = asyncio.Lock()
         self._exit_process = exit_process
         #: Set when a result could not be published; the session owner must reconnect.
         self.session_lost = asyncio.Event()
@@ -219,16 +236,31 @@ class Worker:
         """Number of jobs executing right now."""
         return len(self._tasks)
 
-    @property
-    def free_slots(self) -> int:
-        return self.settings.worker_concurrency - self.running
-
     async def submit(self, delivery: Delivery) -> None:
         """Starts a job for the delivery as soon as a concurrency slot is free.
 
-        Returns once the job has *started*; it never waits for the job to finish.
+        Returns once the job has *started*; it never waits for the job to finish. Once
+        shutdown or a reconnect has begun (``close``), a delivery starts no job, also one that
+        was waiting for a slot: it is left unacknowledged, and RabbitMQ hands it out again when
+        the connection closes. Started on a closing connection, its result could not be
+        acknowledged, and the redelivered copy ran the job a second time (bug fixes 9).
         """
-        await self._slots.acquire()
+        if self._closing:
+            return
+        waiting = asyncio.ensure_future(self._slots.acquire())
+        self._waiting.add(waiting)
+        try:
+            await waiting
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not self._closing or (current is not None and current.cancelling()):
+                raise  # this call itself was cancelled, not only its wait
+            return  # close() gave up on this delivery: it stays unacknowledged
+        finally:
+            self._waiting.discard(waiting)
+        if self._closing:
+            self._slots.release()
+            return
         task = asyncio.create_task(self._run(delivery))
         self._tasks.add(task)
         task.add_done_callback(self._finished)
@@ -239,9 +271,20 @@ class Worker:
         if not task.cancelled() and (error := task.exception()) is not None:
             self.log.error("job_task_crashed", error=repr(error))
 
+    def close(self) -> None:
+        """Shutdown or a reconnect has begun: no delivery starts a job from now on. Deliveries
+        waiting for a slot are given up at once and stay unacknowledged; RabbitMQ hands them
+        out again when the connection closes (bug fixes 9). Call it before ``drain``."""
+        self._closing = True
+        for waiting in list(self._waiting):
+            waiting.cancel()
+
     async def drain(self, grace_s: float) -> None:
         """Waits up to ``grace_s`` for running jobs, then cancels the rest. Cleanup still runs
-        for cancelled jobs; their messages stay unacknowledged and return to the queue."""
+        for cancelled jobs; their messages stay unacknowledged and return to the queue.
+        After ``close`` it also gives up deliveries that began waiting for a slot since."""
+        if self._closing:
+            self.close()
         if not self._tasks:
             return
         _, pending = await asyncio.wait(set(self._tasks), timeout=grace_s)
@@ -258,6 +301,17 @@ class Worker:
         if execution is None:
             return
         job = execution.envelope.payload
+        # The courier's spacing is waited for before job.started: it is queue time, which the
+        # Engine's queue deadline covers, not part of the execution's own deadline (review of
+        # M18: a long wait after job.started let the reaper start the job a second time).
+        await self._spaced(job.min_interval_ms)
+        if delivery.delivery_count == 0 and utc_now() > job.expires_at + timedelta(
+            seconds=self.settings.worker_expiry_skew_s
+        ):
+            # Waited past the queue deadline: the Engine closes this attempt itself.
+            execution.log.info("job_dropped_expired", expires_at=job.expires_at.isoformat())
+            await delivery.ack()
+            return
         ctx = JobContext(
             job_id=job.job_id,
             attempt=job.attempt,
@@ -481,6 +535,19 @@ class Worker:
             envelope, execution_id, delivery.delivery_count, log.bind(execution_id=execution_id)
         )
 
+    async def _spaced(self, min_interval_ms: int | None) -> None:
+        """Waits until ``min_interval_ms`` has passed since this worker last started a call to
+        a rate-limited courier (audit 2026-12-04 M18). The Engine publishes each lookup at its
+        own slot, but lookups that waited in the queue (the worker was busy or down) arrive
+        together and were called back to back. The wait is not part of the job's budget."""
+        async with self._spacing:
+            loop = asyncio.get_running_loop()
+            if min_interval_ms and self._last_call_at is not None:
+                wait = self._last_call_at + min_interval_ms / 1000 - loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            self._last_call_at = loop.time()
+
     async def _execute(self, execution: _Execution, ctx: JobContext) -> tuple[bool, _Outcome] | None:
         """Runs the adapter under the job's execution budget and classifies what happened.
 
@@ -561,7 +628,9 @@ class Worker:
             # repair of the adapter is written against. So does the answer an adapter crashed
             # on (bug fixes 8a): an unexpected exception in its own code while reading it is a
             # bug a repair can fix. Other failures carry nothing.
+            # An answer about another shipment is never sent: it is somebody else's.
             unreadable = info.error_class in (ErrorClass.PARSE_ERROR, ErrorClass.SCHEMA_DRIFT)
+            unreadable = unreadable and not isinstance(error, WrongShipment)
             evidence = ctx.evidence_without_login() if unreadable or crashed_on_answer(error) else None
             return False, _Outcome(Outcome.FAILURE, error=info, evidence=evidence)
 
@@ -610,7 +679,14 @@ class Worker:
         # Which login the session may be signed in with (a reference, not the secret): the one
         # the adapter was given, or, asked again after a resume, the one it went on with.
         session = challenge.session if login_ref is None else {**challenge.session, LOGIN_REF_KEY: login_ref}
-        await self.sessions.save(session_ref, session, ttl_s)
+        try:
+            await self.sessions.save(session_ref, session, ttl_s)
+        except (ValueError, TypeError, RecursionError) as error:
+            # Too large, or not JSON: every try fails the same way, and each one would have
+            # sent the person a new code or CAPTCHA first (bug fixes 9).
+            raise SessionNotStorable(
+                f"the adapter's session cannot be saved ({type(error).__name__}: too large or not JSON)"
+            ) from None
         return _Outcome(None, challenge=challenge, session_ref=session_ref)
 
     # ------------------------------------------------------------------ messages
@@ -641,13 +717,15 @@ class Worker:
         }
 
     async def _publish_started(self, execution: _Execution, started_at: datetime) -> None:
-        message = JobStartedEnvelope.model_validate(
-            {
-                **self._envelope(execution, JOB_STARTED),
-                "payload": JobStarted.model_validate(self._identity(execution, started_at)),
-            }
-        )
         try:
+            # Built inside: a notice that does not fit the contract is lost like an unsent one,
+            # it does not fail the job (bug fixes 9).
+            message = JobStartedEnvelope.model_validate(
+                {
+                    **self._envelope(execution, JOB_STARTED),
+                    "payload": JobStarted.model_validate(self._identity(execution, started_at)),
+                }
+            )
             await self.publisher.publish(
                 JOB_STARTED, message.to_bytes(), message.message_id, message.correlation_id
             )
@@ -1094,6 +1172,9 @@ class WorkerProcess:
 
             if consume_channel.is_closed and not self._stopping.is_set():
                 self.log.error("consume_channel_closed")
+            # From here no delivery starts a job, also not one waiting for a slot: it could
+            # not be acknowledged on this connection, and would run again (bug fixes 9).
+            worker.close()
             if self._stopping.is_set() and not connection.is_closed and not consume_channel.is_closed:
                 # Graceful: stop taking new jobs, let the running ones finish and report.
                 await queue.cancel(consumer_tag)

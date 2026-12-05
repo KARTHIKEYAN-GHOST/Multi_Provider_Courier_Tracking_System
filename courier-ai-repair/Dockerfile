@@ -8,8 +8,9 @@
 # --build-arg CLAUDE_CODE=false). It holds no source of the
 # adapters: every task works on a fresh clone from GitHub.
 
-FROM python:3.13-slim
-COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
+# pinned to the version the images run (audit L52)
+FROM python:3.13.18-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.33 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PYTHONUNBUFFERED=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
 
@@ -34,8 +35,15 @@ COPY courier-ai-repair/ai_repair ai_repair
 RUN useradd --system --uid 10003 --create-home agent
 USER agent
 # Claude Code's own installer, into /home/agent/.local/bin. It never updates itself here.
+# A fixed version (bug fixes 9, L42): the installer's version argument; the installer checks
+# the program it downloads against the release's checksum. The build fails unless exactly
+# that version answers. Change it with --build-arg CLAUDE_CODE_VERSION=<version>.
 ARG CLAUDE_CODE=true
-RUN if [ "$CLAUDE_CODE" = "true" ]; then curl -fsSL https://claude.ai/install.sh | bash; fi
+ARG CLAUDE_CODE_VERSION=2.1.336
+RUN if [ "$CLAUDE_CODE" = "true" ]; then \
+        curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_CODE_VERSION" \
+        && /home/agent/.local/bin/claude --version | grep -qxF "$CLAUDE_CODE_VERSION (Claude Code)"; \
+    fi
 # No secret is baked in: the tokens come from the environment.
 ENV AI_REPAIR_ADAPTERS_VENV=/app/courier-adapters/.venv \
     AI_REPAIR_WORK_DIR=/tmp/courier-ai-repair \

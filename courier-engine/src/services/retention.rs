@@ -37,6 +37,7 @@ pub struct MaintenanceReport {
     pub raw_responses_deleted: u64,
     pub outbox_rows_deleted: u64,
     pub inbox_rows_deleted: u64,
+    pub dead_letters_deleted: u64,
 }
 
 impl MaintenanceReport {
@@ -176,6 +177,29 @@ pub async fn clean_messages(
     Ok((outbox, inbox))
 }
 
+/// Deletes dead letters older than the shipments' retention (audit 2026-12-04 L4: they were
+/// kept for ever, with the tracking numbers of their messages). None when shipments are
+/// never deleted.
+pub async fn purge_dead_letters(
+    pool: &PgPool,
+    settings: &RetentionSettings,
+) -> Result<u64, sqlx::Error> {
+    if settings.retention_days <= 0 {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "DELETE FROM dead_letters WHERE id IN (
+             SELECT id FROM dead_letters
+              WHERE created_at < clock_timestamp() - $1 * interval '1 day'
+              LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(settings.retention_days)
+    .bind(settings.batch)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 /// One complete maintenance pass: repeats every step until nothing is left to do.
 pub async fn run_maintenance(
     pool: &PgPool,
@@ -204,6 +228,13 @@ pub async fn run_maintenance(
         report.outbox_rows_deleted += outbox;
         report.inbox_rows_deleted += inbox;
         if (outbox as i64) < settings.batch && (inbox as i64) < settings.batch {
+            break;
+        }
+    }
+    loop {
+        let deleted = purge_dead_letters(pool, settings).await?;
+        report.dead_letters_deleted += deleted;
+        if (deleted as i64) < settings.batch {
             break;
         }
     }

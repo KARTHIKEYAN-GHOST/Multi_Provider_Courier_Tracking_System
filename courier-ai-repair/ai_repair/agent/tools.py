@@ -14,7 +14,7 @@ import html.entities
 import json
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,7 +22,7 @@ import httpx
 
 from .. import guard
 from ..guard import TESTS
-from ..scrub import scrub
+from ..scrub import scrub_all
 from .actions import Action, BadAction
 from .browser import Browser, BrowserUnavailable
 from .net import Net, NetRefused, checked_transport
@@ -190,8 +190,12 @@ class Toolbox:
         transport: httpx.BaseTransport | None = None,
         login: dict[str, str] | None = None,
         ask_method: bool = False,
+        known_numbers: Sequence[str] = (),
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: The task's own consignment numbers (trial numbers, the samples' numbers): removed
+        #: from every fixture even when the model does not name the one it used (bug fixes 9).
+        self._known_numbers = [str(n).strip()[:60] for n in known_numbers if str(n).strip()]
         #: A new courier: finish must say whether the adapter uses an API or the website.
         self._ask_method = ask_method
         #: "api" or "scrape", as the agent said when its work was accepted.
@@ -488,20 +492,23 @@ class Toolbox:
             parsed: Any = json.loads(body) if "json" in kind else None
         except ValueError:
             parsed = None
+        # Every number the task knows, not only the one the model named: it may name none, or
+        # another (bug fixes 9, M13).
+        known = [n for n in (number and number.strip(), *self.numbers, *self._known_numbers) if n]
         if parsed is not None:
             file, text = (
                 f"{name}.json",
-                json.dumps(scrub(parsed, number), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(scrub_all(parsed, known), indent=2, ensure_ascii=False) + "\n",
             )
         else:
             suffix = "html" if "<" in body[:2000] else "txt"
-            file, text = f"{name}.{suffix}", str(scrub(body, number)).rstrip("\n") + "\n"
+            file, text = f"{name}.{suffix}", str(scrub_all(body, known)).rstrip("\n") + "\n"
         if file not in self.fixtures and len(self.fixtures) >= _MAX_FIXTURES:
             raise BadAction(f"at most {_MAX_FIXTURES} fixtures per task")
         path = f"{TESTS}/fixtures/{self._key}/{file}"
         self._files.write(path, text)
         self.fixtures[file] = path
-        note = " The consignment number in it is now TRACKING0001." if number else ""
+        note = " The consignment number in it is now TRACKING0001." if known else ""
         return (
             f"saved as {path} ({len(text)} characters).{note} Read it in your tests with "
             f'Path(__file__).parent / "fixtures" / "{self._key}" / "{file}".'

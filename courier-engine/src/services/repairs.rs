@@ -503,12 +503,17 @@ pub enum Finish {
         /// tries, and storing one starts the build again.
         #[serde(default)]
         login_refused: bool,
+        /// The service ran in dry run: it checked and committed the work locally and pushed
+        /// nothing (audit M16: shown as a dry run, not as a failed repair).
+        #[serde(default)]
+        dry_run: bool,
     },
 }
 
 /// What a courier whose build stopped on a refused login shows to its users.
-pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; store a new \
-     login for it and the adapter is built again by itself";
+pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; an \
+     organization's admin must store a new login for it (store a new login), and the adapter is \
+     built again by itself";
 
 /// Closes a running task. Returns false when there is no such running task, or when it is
 /// held by another claim than `claim_token` (bug fixes 2, item 9).
@@ -530,10 +535,12 @@ pub async fn finish(
         ),
         Finish::Failed { reason, .. } => ("failed", None, None, Some(clip(reason, 2000))),
     };
+    let dry_run = matches!(outcome, Finish::Failed { dry_run: true, .. });
     let mut tx = pool.begin().await?;
     let task: Option<(String, String)> = sqlx::query_as(
         "UPDATE repair_tasks SET status = $2, commit_sha = $3, summary = $4, failure_reason = $5,
-                                 finished_at = now(), updated_at = now(), claim_token = NULL
+                                 finished_at = now(), updated_at = now(), claim_token = NULL,
+                                 dry_run = $7
           WHERE id = $1 AND status = 'running' AND claim_token = $6 RETURNING adapter_key, kind",
     )
     .bind(id)
@@ -542,6 +549,7 @@ pub async fn finish(
     .bind(&summary)
     .bind(&reason)
     .bind(claim_token)
+    .bind(dry_run)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((adapter_key, kind)) = task else {
@@ -561,7 +569,11 @@ pub async fn finish(
             actor_id: Some("ai-repair".into()),
             action: "repair.finished",
             allowed: status == "published",
-            reason: (status == "failed").then_some("repair_failed"),
+            reason: if dry_run {
+                Some("dry_run")
+            } else {
+                (status == "failed").then_some("repair_failed")
+            },
             details: Some(
                 json!({ "task_id": id, "adapter_key": adapter_key, "commit_sha": commit_sha }),
             ),
@@ -1090,12 +1102,17 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
             "hosts: one to five host names such as api.example.com (no scheme, no path)",
         ));
     }
-    if spec.notes.trim().is_empty() || spec.notes.len() > MAX_NOTES {
+    // Characters, as the messages say (audit L7).
+    if spec.notes.trim().is_empty() || spec.notes.chars().count() > MAX_NOTES {
         return Err(RequestError::Invalid(
             "notes: say how the provider is tracked (at most 4000 characters)",
         ));
     }
-    if spec.sample.as_ref().is_some_and(|s| s.len() > MAX_SAMPLE) {
+    if spec
+        .sample
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > MAX_SAMPLE)
+    {
         return Err(RequestError::Invalid("sample: at most 100000 characters"));
     }
     let exists: bool = sqlx::query_scalar(
@@ -1248,15 +1265,27 @@ pub struct TaskRow {
     pub commit_sha: Option<String>,
     pub summary: Option<String>,
     pub failure_reason: Option<String>,
+    pub dry_run: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TaskRow {
+    /// The status shown to a person: a dry run is not a failed repair (audit M16).
+    pub fn shown_status(&self) -> &str {
+        if self.dry_run {
+            "dry run"
+        } else {
+            &self.status
+        }
+    }
 }
 
 /// The most recent tasks, newest first.
 pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<TaskRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, kind, adapter_key, adapter_version, status, attempts, commit_sha, summary,
-                failure_reason, created_at, finished_at
+                failure_reason, dry_run, created_at, finished_at
            FROM repair_tasks ORDER BY created_at DESC, id DESC LIMIT $1",
     )
     .bind(limit)

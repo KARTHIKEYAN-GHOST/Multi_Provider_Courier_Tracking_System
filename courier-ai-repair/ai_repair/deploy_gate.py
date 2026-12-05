@@ -178,11 +178,18 @@ def _templates(repo: Path, commit: str, workdir: Path) -> types.ModuleType:
     return importlib.import_module(f"{name}.scaffold")
 
 
-def _spec(templates: types.ModuleType, key: str, name: str, method: str, login: bool) -> object:
+#: The three ways the Engine can ask for a courier's login (``ProviderSpec.from_request``):
+#: none; required for every lookup (``needs_credential``); or one only some organizations
+#: have (``login`` without ``needs_credential``: the worker gets the Engine's address and
+#: token, but the provider does not require a credential). The scaffold writes each of them
+#: differently, and the gate accepts the files only if they are exactly one of them.
+_LOGINS: tuple[dict[str, bool], ...] = ({}, {"needs_credential": True}, {"login": True})
+
+
+def _spec(templates: types.ModuleType, key: str, name: str, method: str, login: dict[str, bool]) -> object:
     return templates.ProviderSpec.from_request(
-        {"code": key, "name": name, "method": method, "hosts": ["gate.invalid"],
-         "needs_credential": login, "notes": ""}
-    )  # fmt: skip
+        {"code": key, "name": name, "method": method, "hosts": ["gate.invalid"], "notes": "", **login}
+    )
 
 
 def _check_scaffold(
@@ -220,16 +227,21 @@ def _check_scaffold(
     # scaffold wrote a name with U+2028 that YAML takes as a line break (5a).
     if not valid_name(name):
         raise Refused(f"{COMPOSE}: the name of '{key}' has characters a courier's name may not have")
-    for login in (False, True):
+    # Compose and migration must both come from the same one of the three (bug fixes 9, M11):
+    # a login only some organizations have shares its worker service with a required one.
+    compose_matched = False
+    for login in _LOGINS:
         try:
             spec = _spec(templates, key, name, method, login)
         except Exception as error:
             raise Refused(f"the templates refuse the courier '{key}': {type(error).__name__}") from None
         if templates._compose(before[COMPOSE], spec) != after[COMPOSE]:
             continue
+        compose_matched = True
         written = _UUID.sub("<id>", templates._migration(spec))
         if _UUID.sub("<id>", after[migration]) == written:
             return
+    if compose_matched:
         raise Refused(f"{migration}: not what the template writes for '{key}'")
     raise Refused(f"{COMPOSE}: not what the template writes for '{key}'")
 

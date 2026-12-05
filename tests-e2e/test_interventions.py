@@ -6,7 +6,7 @@ it through the API (or the human interface), and the same attempt continues. Org
 users track shipments but never see challenges.
 
 These tests need a Redis for the workers' sessions (``make up-deps``); without one they are
-skipped.
+skipped, or fail when ``E2E_REQUIRE_REDIS=1`` (as in CI).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import re
 import httpx
 import pytest
 
-from harness import Stack, User, number, wait_until
+from harness import Stack, User, number, redis_required, wait_until
 
 OTP, CAPTCHA = "WAITING_FOR_OTP", "WAITING_FOR_CAPTCHA"
 
@@ -26,6 +26,8 @@ OTP, CAPTCHA = "WAITING_FOR_OTP", "WAITING_FOR_CAPTCHA"
 @pytest.fixture(autouse=True)
 def _needs_redis(stack: Stack) -> None:
     if stack.redis_url is None:
+        if redis_required():
+            pytest.fail("no Redis reachable, and E2E_REQUIRE_REDIS=1 forbids skipping")
         pytest.skip("no Redis reachable: start it with `make up-deps`")
 
 
@@ -325,9 +327,21 @@ def test_the_human_interface_lets_an_admin_sign_in_and_answer(stack: Stack, user
     challenge = challenge_for(stack, tracking_number)
 
     with httpx.Client(base_url=stack.interface_url, follow_redirects=True, timeout=15) as browser:
-        assert "Sign in" in browser.get("/").text
-        assert browser.post("/login", data={"api_key": "ctk_not_a_real_key"}).status_code == 401
-        listing = browser.post("/login", data={"api_key": stack.answerer().api_key})
+        form = browser.get("/")
+        assert "Sign in" in form.text
+
+        def login_token(page: httpx.Response) -> str:
+            found = re.search(r'name="csrf" value="([^"]+)"', page.text)
+            assert found, "the sign-in form carries a token"
+            return found.group(1)
+
+        # Without the form's token a sign-in is refused before the Engine is asked.
+        refused = browser.post("/login", data={"api_key": "ctk_not_a_real_key"})
+        assert refused.status_code == 403
+        # The refusal shows a fresh form with a new token, as a browser would then use.
+        wrong = browser.post("/login", data={"api_key": "ctk_not_a_real_key", "csrf": login_token(refused)})
+        assert wrong.status_code == 401
+        listing = browser.post("/login", data={"api_key": stack.answerer().api_key, "csrf": login_token(wrong)})
         assert f'href="/interventions/{challenge["id"]}"' in listing.text
         assert stack.answerer().api_key not in "".join(f"{c.name}={c.value}" for c in browser.cookies.jar)
 

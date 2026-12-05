@@ -77,7 +77,9 @@ def wait_until[T](probe: Callable[[], T], timeout_s: float, what: str, interval_
 
 def find_redis(settings: dict[str, str]) -> str | None:
     """A Redis for the workers' sessions: the one named in the environment or ``.env``, else
-    the development stack's, else a local one. ``None`` if none answers (those tests skip)."""
+    the development stack's (with its password). ``None`` if none answers: the tests that need
+    it skip, or fail when ``E2E_REQUIRE_REDIS=1`` (CI). A Redis without a password, such as any
+    one that happens to listen on 127.0.0.1:6379, is never used: it is not this project's."""
     candidates = [
         os.environ.get("E2E_REDIS_URL"),
         settings.get("WORKER_SESSION_STORE_URL"),
@@ -86,7 +88,6 @@ def find_redis(settings: dict[str, str]) -> str | None:
             if settings.get("REDIS_PASSWORD")
             else None
         ),
-        "redis://127.0.0.1:6379/0",
     ]
     for url in filter(None, candidates):
         client = redis.Redis.from_url(url, socket_connect_timeout=1, socket_timeout=2)
@@ -98,6 +99,11 @@ def find_redis(settings: dict[str, str]) -> str | None:
         finally:
             client.close()
     return None
+
+
+def redis_required() -> bool:
+    """CI sets ``E2E_REQUIRE_REDIS=1``: a test that needs Redis fails instead of skipping."""
+    return os.environ.get("E2E_REQUIRE_REDIS", "").strip().lower() in ("1", "true", "yes")
 
 
 class Supervised:

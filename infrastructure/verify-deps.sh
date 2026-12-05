@@ -5,7 +5,8 @@ set -euo pipefail
 
 DOCKER="${1:-docker}"
 cd "$(dirname "$0")/.."
-set -a; . ./.env; set +a
+. infrastructure/lib/dotenv.sh
+dotenv_load .env   # read, never run as shell code (bug fixes L49)
 COMPOSE="$DOCKER compose --env-file .env -f infrastructure/docker-compose.yml -p courier"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -17,6 +18,21 @@ for db in "$POSTGRES_DB" "$POSTGRES_TEST_DB"; do
     || fail "database $db is not reachable"
   ok "database $db reachable"
 done
+
+# The Engine's own account (bug fixes M2): no superuser, cannot create roles or databases,
+# owns the application database. Names reach psql as variables, on standard input.
+ENGINE_DB_USER=${ENGINE_DB_USER:-courier_engine}
+engine_role=$($COMPOSE exec -T postgres psql -X -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -v role="$ENGINE_DB_USER" -v db="$POSTGRES_DB" 2>/dev/null <<'SQL' || true
+SELECT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole AND NOT r.rolcreatedb
+       AND d.datdba = r.oid
+  FROM pg_roles r, pg_database d
+ WHERE r.rolname = :'role' AND d.datname = :'db';
+SQL
+)
+[ "$engine_role" = t ] \
+  || fail "the Engine's database account $ENGINE_DB_USER is missing, too powerful or not the owner of $POSTGRES_DB (run: make rotate-passwords)"
+ok "the Engine's database account $ENGINE_DB_USER is no superuser and owns $POSTGRES_DB"
 
 # --- RabbitMQ -----------------------------------------------------------------
 rmq() { $COMPOSE exec -T --interactive=false rabbitmq "$@"; }
@@ -35,9 +51,13 @@ check_user "$RABBITMQ_ADMIN_USER"  "$RABBITMQ_ADMIN_PASSWORD"
 check_user "$RABBITMQ_ENGINE_USER" "$RABBITMQ_ENGINE_PASSWORD"
 
 perms="$(rmq rabbitmqctl -q list_permissions -p "$RABBITMQ_VHOST")"
-echo "$perms" | awk -v u="$RABBITMQ_ENGINE_USER" '$1==u && $2==".*" && $3==".*" && $4==".*" {f=1} END {exit !f}' \
-  || fail "engine permissions are not full within the vhost"
-ok "engine has full rights in the vhost"
+# The Engine declares the topology, so it may configure; but only the topology's own names,
+# with or without the prefix of a test run (definitions.template.json; bug fixes L54).
+engine_names='^([A-Za-z0-9_-]+\.)?(courier|adapter|engine)\.'
+tab=$'\t'
+printf '%s\n' "$perms" | grep -qxF "$RABBITMQ_ENGINE_USER$tab$engine_names$tab$engine_names$tab$engine_names" \
+  || fail "the Engine's rights in the vhost are not exactly the topology's names (restart RabbitMQ to load definitions.template.json)"
+ok "the Engine may configure, write and read only the topology's names"
 
 # Each worker's own account (make worker-accounts): its password works, and it may read only
 # its adapter's queues and publish only the worker events.
@@ -51,7 +71,6 @@ for file in infrastructure/worker-accounts/*.env; do
   [ -n "$password" ] || fail "$file holds no URL for $user"
   check_user "$user" "$password"
   # Compared as exact text lines (awk -v would eat the backslashes of the patterns).
-  tab=$'\t'
   printf '%s\n' "$perms" | grep -qxF "$user$tab^\$$tab^courier\\.events\$$tab^adapter\\.$key\\.(jobs|resume|control)\$" \
     || fail "permissions of $user are not exactly its own queues and courier.events"
   printf '%s\n' "$topics" | grep -qxF "$user${tab}courier.events$tab^job\\.(started|result|intervention_required)\\.v1\$$tab^\$" \
@@ -79,5 +98,9 @@ if rmq rabbitmqctl -q list_users | awk '$1=="guest" {f=1} END {exit !f}'; then
   fail "default guest user exists"
 fi
 ok "no default guest user"
+
+dotenv_warn_example_secrets .env .env.example \
+  || fail "passwords published in .env.example are in use (run: make rotate-passwords)"
+ok "no password is the value published in .env.example"
 
 echo "all dependency checks passed"

@@ -39,6 +39,14 @@ impl Caller {
     pub fn may_add_couriers(&self) -> bool {
         matches!(self.role, Role::Admin | Role::OrgAdmin)
     }
+
+    /// Whether the caller may store or take back a courier login: a platform admin (the
+    /// platform's), or an organization's admin (the organization's). A plain user may not:
+    /// one wrong password stopped every lookup of the organization (audit 2026-12-04 M4,
+    /// decided by the owner).
+    pub fn may_manage_logins(&self) -> bool {
+        matches!(self.role, Role::Admin | Role::OrgAdmin)
+    }
 }
 
 #[derive(Clone)]

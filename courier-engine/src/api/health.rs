@@ -37,11 +37,13 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         })?;
     // Parked events and messages do not make the Engine unready (everything else keeps
     // working), but they are shown here so that a refused worker or a missing queue does not
-    // go unnoticed.
+    // go unnoticed. Only whether there are any: this answer needs no key (audit 2026-12-04
+    // L6). The parked events' count is in the Engine's warnings, each parked outbox message
+    // is logged, and `relay::parked_count` counts them.
     Ok(Json(json!({
         "status": "ready",
         "checks": { "database": "ok", "broker": broker },
-        "parked_events": parked,
-        "parked_outbox": parked_outbox,
+        "events_parked": parked.map(|count| count > 0),
+        "outbox_parked": parked_outbox > 0,
     })))
 }

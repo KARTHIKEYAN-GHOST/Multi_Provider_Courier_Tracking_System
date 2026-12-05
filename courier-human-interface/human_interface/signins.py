@@ -44,3 +44,61 @@ class SignIns:
 
     def remove(self, session_id: str | None) -> None:
         self._by_id.pop(session_id or "", None)
+
+
+#: Failed sign-ins one client address may make in ``FAILED_LOGIN_WINDOW_S`` (L46). Every
+#: sign-in reaches the Engine from this site's one address, and the Engine refuses wrong keys
+#: at 30 a minute per address, so one client must not use up everybody's allowance.
+#:
+#: Behind Docker's port mapping (or a proxy) every browser arrives from one address, so this
+#: counts the site's sign-ins together. The Engine already did (all of them reach it from this
+#: site): the limit stays below its 30, and no forwarded address is trusted.
+MAX_FAILED_LOGINS = 20
+FAILED_LOGIN_WINDOW_S = 60.0
+#: Client addresses remembered at most; the oldest is forgotten first.
+MAX_TRACKED_ADDRESSES = 10_000
+
+
+class LoginThrottle:
+    """Counts failed sign-ins per client address over a sliding window."""
+
+    def __init__(self, limit: int = MAX_FAILED_LOGINS, window_s: float = FAILED_LOGIN_WINDOW_S) -> None:
+        self._limit = limit
+        self._window_s = window_s
+        self._failures: dict[str, list[float]] = {}
+
+    def _recent(self, address: str, now: float) -> list[float]:
+        recent = [t for t in self._failures.get(address, []) if t > now - self._window_s]
+        if recent:
+            self._failures[address] = recent
+        else:
+            self._failures.pop(address, None)
+        return recent
+
+    def blocked(self, address: str) -> bool:
+        return len(self._recent(address, time.monotonic())) >= self._limit
+
+    def begin(self, address: str) -> float | None:
+        """Takes a place for a sign-in attempt, counted as failed until ``succeeded``; None
+        when the address has no place left. Taken before the Engine is asked, so attempts
+        sent at the same moment cannot all pass (review of L46)."""
+        if self.blocked(address):
+            return None
+        self.failed(address)
+        return self._failures[address][-1]
+
+    def succeeded(self, address: str, at: float) -> None:
+        """The attempt that took its place at ``at`` was no wrong key: it is not counted."""
+        recent = self._failures.get(address)
+        if recent and at in recent:
+            recent.remove(at)
+            if not recent:
+                del self._failures[address]
+
+    def failed(self, address: str) -> None:
+        now = time.monotonic()
+        recent = self._recent(address, now)
+        if address not in self._failures and len(self._failures) >= MAX_TRACKED_ADDRESSES:
+            # Forget the address whose last failure is oldest.
+            del self._failures[min(self._failures, key=lambda a: self._failures[a][-1])]
+        self._failures[address] = [*recent, now]

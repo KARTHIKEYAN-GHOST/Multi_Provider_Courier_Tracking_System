@@ -43,6 +43,6 @@ class DemoExpressAdapter(Adapter):
         response = await self.fetch(request.tracking_number, ctx)
         ctx.keep_evidence(response)
         html = response.text
-        events = parse_tracking_page(html)
+        events = parse_tracking_page(html, request.tracking_number)
         # The page is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)

@@ -25,7 +25,6 @@ class WorkerRoutes:
     started_routing_key: str
     result_routing_key: str
     intervention_routing_key: str
-    max_message_bytes: int
 
 
 def load_raw(path: Path) -> dict[str, Any]:
@@ -73,5 +72,4 @@ def routes_for(adapter_key: str, path: Path, prefix: str = "") -> WorkerRoutes:
         started_routing_key=routing[JOB_STARTED]["routing_key"],
         result_routing_key=routing[JOB_RESULT]["routing_key"],
         intervention_routing_key=routing[JOB_INTERVENTION_REQUIRED]["routing_key"],
-        max_message_bytes=int(topology["limits"]["max_message_bytes"]),
     )

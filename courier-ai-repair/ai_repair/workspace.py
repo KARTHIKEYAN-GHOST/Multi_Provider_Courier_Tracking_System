@@ -87,17 +87,30 @@ class Workspace:
         self._git("config", "commit.gpgsign", "false")
         return self._git("rev-parse", "HEAD")
 
+    def _through_link(self, path: str) -> bool:
+        """Whether any part of ``path`` under the repository is a symbolic link. Checked on
+        the path as written: once resolved, no part of it is a link any more (bug fixes 9,
+        L38), and a link inside the repository could lead to another adapter's files."""
+        current = self.repo
+        for part in Path(path).parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return False
+
     def read(self, path: str) -> str | None:
         file = self.repo / path
-        return file.read_text(encoding="utf-8") if file.is_file() and not file.is_symlink() else None
+        if self._through_link(path) or not file.is_file():
+            return None
+        return file.read_text(encoding="utf-8")
 
     def write(self, path: str, content: str) -> None:
         file = (self.repo / path).resolve()
         if not file.is_relative_to(self.repo.resolve()) or ".git" in Path(path).parts:
             raise GitError("a path outside the repository was refused")
-        file.parent.mkdir(parents=True, exist_ok=True)
-        if file.is_symlink():
+        if self._through_link(path):
             raise GitError("a symbolic link was refused")
+        file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(content, encoding="utf-8")
 
     def discard(self, path: str, original: str | None) -> None:

@@ -18,7 +18,7 @@ use crate::domain::ShipmentStatus;
 pub enum MappingError {
     #[error("no provider with this code")]
     UnknownProvider,
-    #[error("the raw status must be 1 to 200 characters")]
+    #[error("the raw status must be 1 to 200 characters, without NUL")]
     InvalidRawStatus,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -37,14 +37,28 @@ pub async fn list_mappings(
     pool: &PgPool,
     provider_code: Option<&str>,
 ) -> Result<Vec<MappingRow>, sqlx::Error> {
+    list_mappings_page(pool, provider_code, 0, i64::MAX).await
+}
+
+/// `list_mappings`, at most `limit` of them after the first `offset` (the API's page, bug
+/// fixes 9a).
+pub async fn list_mappings_page(
+    pool: &PgPool,
+    provider_code: Option<&str>,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<MappingRow>, sqlx::Error> {
     sqlx::query_as::<_, MappingRow>(
         "SELECT p.code AS provider_code, m.raw_status, m.normalized_status, m.source, m.updated_at
          FROM provider_status_mappings m
          JOIN providers p ON p.id = m.provider_id
          WHERE $1::text IS NULL OR p.code = $1
-         ORDER BY p.code, m.raw_status",
+         ORDER BY p.code, m.raw_status
+         OFFSET $2 LIMIT $3",
     )
     .bind(provider_code)
+    .bind(offset)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -67,6 +81,17 @@ pub async fn list_unmapped(
     pool: &PgPool,
     provider_code: Option<&str>,
 ) -> Result<Vec<UnmappedStatus>, sqlx::Error> {
+    list_unmapped_page(pool, provider_code, 0, i64::MAX).await
+}
+
+/// `list_unmapped`, at most `limit` of them after the first `offset` (the API's page, bug
+/// fixes 9a).
+pub async fn list_unmapped_page(
+    pool: &PgPool,
+    provider_code: Option<&str>,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<UnmappedStatus>, sqlx::Error> {
     sqlx::query_as::<_, UnmappedStatus>(
         "SELECT p.code AS provider_code, e.raw_status,
                 count(*) AS events, count(DISTINCT e.shipment_id) AS shipments,
@@ -79,9 +104,12 @@ pub async fn list_unmapped(
            AND NOT EXISTS (SELECT 1 FROM provider_status_mappings m
                            WHERE m.provider_id = p.id AND m.raw_status = e.raw_status)
          GROUP BY p.code, e.raw_status
-         ORDER BY count(*) DESC, p.code, e.raw_status",
+         ORDER BY count(*) DESC, p.code, e.raw_status
+         OFFSET $2 LIMIT $3",
     )
     .bind(provider_code)
+    .bind(offset)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -102,7 +130,21 @@ pub async fn set_mapping(
     normalized: ShipmentStatus,
     source: &str,
 ) -> Result<Applied, MappingError> {
-    if raw_status.is_empty() || raw_status.chars().count() > 200 {
+    set_mapping_as(pool, provider_code, raw_status, normalized, source, None).await
+}
+
+/// `set_mapping`, audited as done by `actor` (the admin's user id, as other actions record it;
+/// bug fixes 9a; `None` from the command line).
+pub async fn set_mapping_as(
+    pool: &PgPool,
+    provider_code: &str,
+    raw_status: &str,
+    normalized: ShipmentStatus,
+    source: &str,
+    actor: Option<String>,
+) -> Result<Applied, MappingError> {
+    // PostgreSQL stores no NUL character; the API refuses it earlier, the command line here.
+    if raw_status.is_empty() || raw_status.chars().count() > 200 || raw_status.contains('\0') {
         return Err(MappingError::InvalidRawStatus);
     }
     let mut tx = pool.begin().await?;
@@ -135,6 +177,7 @@ pub async fn set_mapping(
         &mut tx,
         Audit {
             actor_type: "admin",
+            actor_id: actor,
             action: "status_mapping.set",
             provider_id: Some(provider_id),
             details: Some(serde_json::json!({
@@ -157,6 +200,16 @@ pub async fn remove_mapping(
     provider_code: &str,
     raw_status: &str,
 ) -> Result<Option<Applied>, MappingError> {
+    remove_mapping_as(pool, provider_code, raw_status, None).await
+}
+
+/// `remove_mapping`, audited as done by `actor` (see `set_mapping_as`).
+pub async fn remove_mapping_as(
+    pool: &PgPool,
+    provider_code: &str,
+    raw_status: &str,
+    actor: Option<String>,
+) -> Result<Option<Applied>, MappingError> {
     let mut tx = pool.begin().await?;
     let provider_id = provider_id(&mut tx, provider_code).await?;
     let previous: Option<ShipmentStatus> = sqlx::query_scalar(
@@ -175,6 +228,7 @@ pub async fn remove_mapping(
         &mut tx,
         Audit {
             actor_type: "admin",
+            actor_id: actor,
             action: "status_mapping.remove",
             provider_id: Some(provider_id),
             details: Some(serde_json::json!({

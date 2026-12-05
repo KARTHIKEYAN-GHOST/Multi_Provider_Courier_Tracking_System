@@ -31,7 +31,7 @@ from courier_adapter_sdk import (
 )
 
 from ..india import local_time, place, status_code
-from ..tables import in_time_order
+from ..tables import check_number, in_time_order
 
 _MAX_ROWS = 500
 _FORM_TOKEN = re.compile(r"^[0-9A-Za-z_-]{8,128}$")
@@ -140,7 +140,7 @@ def _child_text(item: Tag, css_class: str) -> str:
     return child.get_text(" ", strip=True)
 
 
-def parse_tracking_page(html: str) -> list[TrackingEvent]:
+def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
     """Events in the order they happened.
 
     Raises ``ShipmentNotFound`` for the site's "not found" page, ``RateLimited``, ``Blocked``
@@ -157,6 +157,10 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
             raise ShipmentNotFound
         _not_about_the_shipment(page)
         raise SchemaDrift("the page has no list of scans")
+    consignment = page.find("div", class_="consignment")
+    if isinstance(consignment, Tag):
+        # A page about another consignment is not this one's history (bug fixes 9).
+        check_number(consignment.get("data-ref"), number)
     items = [item for item in scans.find_all("li", class_="scan") if isinstance(item, Tag)]
     if not items:
         raise SchemaDrift("the list of scans is empty")
@@ -175,5 +179,6 @@ def parse_tracking_page(html: str) -> list[TrackingEvent]:
                 location=place(loc),
             )
         )
-    # Newest first on the page: same-minute scans keep their real order (bug fixes 2, item 5).
-    return in_time_order(events)
+    # Newest first on the page (the docstring above): said, not guessed from the first and last
+    # scans, so same-minute scans keep their real order (bug fixes 2, item 5; bug fixes 9).
+    return in_time_order(events, newest_first=True)

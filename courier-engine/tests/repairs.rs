@@ -240,6 +240,7 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
     let failed = Finish::Failed {
         reason: "tests did not pass".into(),
         login_refused: false,
+        dry_run: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -475,6 +476,7 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
     let failed = Finish::Failed {
         reason: "no".into(),
         login_refused: false,
+        dry_run: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -2046,4 +2048,51 @@ async fn a_repair_uses_only_the_login_of_an_organization_whose_lookups_failed(po
             .unwrap()
             .is_none()
     );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dry_run_is_shown_as_a_dry_run_not_as_a_failed_repair(pool: PgPool) {
+    // Audit 2026-12-04 M16. The service reports it as it arrives over the internal API.
+    let dry: Finish = serde_json::from_value(json!({
+        "status": "failed", "reason": "dry run: checked and committed locally, not pushed",
+        "dry_run": true,
+    }))
+    .unwrap();
+    let failed: Finish =
+        serde_json::from_value(json!({ "status": "failed", "reason": "tests did not pass" }))
+            .unwrap();
+    drift(&pool, "DUMMY-DRY", "0.1.0", 3).await;
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &dry)
+            .await
+            .unwrap()
+    );
+    let rows = repairs::list(&pool, 10).await.unwrap();
+    let row = rows.iter().find(|r| r.id == task.id).unwrap();
+    assert_eq!(
+        row.status, "failed",
+        "it still ends without a fix, and the repair waits"
+    );
+    assert!(row.dry_run);
+    assert_eq!(row.shown_status(), "dry run");
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM audit_log WHERE action = 'repair.finished' ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason.as_deref(), Some("dry_run"));
+
+    // A real failure is still shown as one.
+    repairs::request_repair(&pool, "dummy").await.unwrap();
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert!(
+        repairs::finish(&pool, task.id, task.claim_token, &failed)
+            .await
+            .unwrap()
+    );
+    let rows = repairs::list(&pool, 10).await.unwrap();
+    let row = rows.iter().find(|r| r.id == task.id).unwrap();
+    assert_eq!(row.shown_status(), "failed");
 }

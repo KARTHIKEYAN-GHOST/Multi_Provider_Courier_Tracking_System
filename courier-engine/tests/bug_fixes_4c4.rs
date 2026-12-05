@@ -144,7 +144,7 @@ async fn a_courier_another_organization_is_building_or_one_switched_off_is_unkno
     // L6 and L8.
     let (_, acme) = org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let (_, acme_user) = user_of(&pool, "u@acme.example.com", "Acme").await;
-    let (_, globex) = user_of(&pool, "g@globex.example.com", "Globex").await;
+    let (_, globex) = org_admin_of(&pool, "g@globex.example.com", "Globex").await;
     let (_, admin) = common::admin(&pool, "admin@example.com").await;
     let app = app_with_store(&pool);
     assert_eq!(
@@ -268,12 +268,14 @@ async fn a_courier_another_organization_is_building_or_one_switched_off_is_unkno
             .await
             .contains(&"acmecourier".to_string())
     );
-    assert_eq!(put_login(&app, &acme_user, "acmecourier").await.status, 404);
+    assert_eq!(put_login(&app, &acme, "acmecourier").await.status, 404);
+    // A plain member may store no login at all (audit M4).
+    assert_eq!(put_login(&app, &acme_user, "acmecourier").await.status, 403);
     assert_eq!(delete_login(&app, &globex, "acmecourier").await.status, 204);
     let again = delete_login(&app, &globex, "acmecourier").await;
     assert_eq!(again.body["error"]["message"], "provider not found");
     assert_eq!(put_login(&app, &admin, "acmecourier").await.status, 204);
-    let reply = delete_login(&app, &acme_user, "acmecourier").await;
+    let reply = delete_login(&app, &acme, "acmecourier").await;
     assert_eq!(reply.body["error"]["message"], "provider not found");
 }
 

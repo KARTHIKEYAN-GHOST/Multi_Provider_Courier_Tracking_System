@@ -37,7 +37,7 @@ from courier_adapter_sdk.http import check_status
 
 from .parser import is_not_found, parse_tracking_answer
 
-DEFAULT_BASE_URL = "http://172.18.0.2:8090"
+DEFAULT_BASE_URL = "http://demo-site:8090"
 
 
 class DemoTransAdapter(Adapter):
@@ -70,6 +70,6 @@ class DemoTransAdapter(Adapter):
             raise ShipmentNotFound
         check_status(response)
         body = response.text
-        events = parse_tracking_answer(body)
+        events = parse_tracking_answer(body, request.tracking_number)
         # The answer is kept exactly as received, for debugging a parser that stops working.
         return TrackingResult(RawResponse(content_type="application/json", body=body), events)

@@ -2,7 +2,8 @@
 #   docker build -f courier-engine/Dockerfile .
 # (the Engine embeds courier-contracts/topology.yaml at compile time)
 
-FROM rust:1-slim AS build
+# pinned (audit L52); the same Debian as below
+FROM rust:1.100.0-slim-trixie AS build
 WORKDIR /src
 COPY courier-contracts/topology.yaml courier-contracts/topology.yaml
 COPY courier-engine courier-engine
@@ -12,7 +13,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
     && cp target/release/courier-engine /usr/local/bin/courier-engine
 
-FROM debian:stable-slim
+# pinned to Debian 13 (audit L52)
+FROM debian:trixie-slim
 RUN useradd --system --uid 10001 --no-create-home engine
 COPY --from=build /usr/local/bin/courier-engine /usr/local/bin/courier-engine
 USER engine

@@ -6,6 +6,7 @@
 //! else, with the dead-letter counter incremented inside that statement.
 
 use serde_json::Value;
+use sha2::Digest;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -55,20 +56,29 @@ pub async fn handle_dead_letter(
             // PostgreSQL stores no NUL: without this the record failed and was dropped.
             let mut payload = payload;
             crate::messaging::contracts::without_nul(&mut payload);
-            insert_record(
-                &mut tx,
-                None,
-                source_queue,
-                Some(&invalid.0),
-                None,
-                None,
-                false,
-                &payload,
-                headers,
+            // Known by its queue and body: a redelivery is not stored twice (audit L4).
+            let hash: [u8; 32] = sha2::Sha256::digest(body).into();
+            let stored = sqlx::query(
+                "INSERT INTO dead_letters (id, source_queue, reason, applied, payload, headers,
+                                           body_sha256)
+                 VALUES ($1, $2, $3, false, $4, $5, $6)
+                 ON CONFLICT (source_queue, body_sha256) WHERE body_sha256 IS NOT NULL DO NOTHING",
             )
-            .await?;
+            .bind(Uuid::now_v7())
+            .bind(source_queue)
+            .bind(&invalid.0)
+            .bind(&payload)
+            .bind(headers)
+            .bind(hash.as_slice())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
             tx.commit().await?;
-            return Ok(DeadLetterHandled::RecordedOnly);
+            return Ok(if stored == 1 {
+                DeadLetterHandled::RecordedOnly
+            } else {
+                DeadLetterHandled::Duplicate
+            });
         }
     };
     let (job_id, attempt) = (envelope.payload.job_id, envelope.payload.attempt);

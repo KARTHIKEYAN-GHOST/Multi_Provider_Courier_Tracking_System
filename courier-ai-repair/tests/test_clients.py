@@ -45,16 +45,45 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     assert json.loads(seen[1].content) == {"status": "published", "commit_sha": "abc", "summary": "fixed"}
     assert len(json.loads(seen[2].content)["reason"]) == 2000
     assert "login_refused" not in json.loads(seen[2].content)
+    assert "dry_run" not in json.loads(seen[2].content)
     engine.failed(claimed, "the courier refused the stored login", login_refused=True)
     assert json.loads(seen[3].content) == {
         "status": "failed", "reason": "the courier refused the stored login", "login_refused": True,
     }  # fmt: skip
+    # Audit 2026-12-04 M16: a dry run is told apart from a failed repair.
+    engine.failed(claimed, "dry run: checked and committed locally, not pushed", dry_run=True)
+    assert json.loads(seen[-1].content)["dry_run"] is True
+    seen.pop()
     # Bug fixes 4c2b: the Engine refuses a NUL (422), which left the task unfinished; the
     # text may come from a courier's page or the sandbox.
     engine.published(claimed, "abc", "fixed\x00 it")
     engine.failed(claimed, "page said \x00no")
     assert json.loads(seen[4].content)["summary"] == "fixed it"
     assert json.loads(seen[5].content)["reason"] == "page said no"
+
+
+def test_a_result_the_engine_no_longer_expects_is_logged_with_the_task_id_only() -> None:
+    """Bug fixes 9, L40: a 404 (the claim is gone) is not an error, but an operator sees it."""
+    from structlog.testing import capture_logs
+
+    status = 404
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status)
+
+    engine = EngineClient("http://engine.internal:8081/", TOKEN, transport=httpx.MockTransport(handler))
+    task = Task("t9", "repair", "demosite", None, 1, {}, claim_token="claim-secret")
+    with capture_logs() as logs:
+        engine.failed(task, "the reason")
+    assert logs == [{"event": "result_not_accepted_claim_gone", "task": "t9", "log_level": "warning"}]
+    # Neighbour: an accepted result logs nothing; anything else is still an error.
+    status = 204
+    with capture_logs() as logs:
+        engine.published(task, "abc", "fixed")
+    assert logs == []
+    status = 500
+    with pytest.raises(EngineUnavailable):
+        engine.failed(task, "x")
 
 
 def test_no_task_a_refusal_and_an_outage() -> None:
@@ -232,7 +261,9 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
                 id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+        def failed(
+            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+        ) -> None:
             self.reported.append((task.id, reason))
 
         def login(self, task: Task) -> None:
@@ -275,7 +306,9 @@ def test_a_refused_login_is_reported_as_such() -> None:
                 id="t1", kind="new_provider", adapter_key="acme", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+        def failed(
+            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+        ) -> None:
             self.reported.append((reason, login_refused))
 
         def login(self, task: Task) -> dict[str, str]:
@@ -353,7 +386,9 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
                 id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=1, request={}
             )
 
-        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+        def failed(
+            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+        ) -> None:
             self.reported.append(reason)
 
         def login(self, task: Task) -> None:
@@ -386,7 +421,9 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
                 id="t1", kind="repair", adapter_key="demosite", adapter_version=None, attempts=2, request={}
             )
 
-        def failed(self, task: Task, reason: str, *, login_refused: bool = False) -> None:
+        def failed(
+            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+        ) -> None:
             self.reported.append(reason)
 
         def login(self, task: Task) -> None:

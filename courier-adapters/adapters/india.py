@@ -22,10 +22,14 @@ _FORMATS = (
     "%d-%m-%Y %I:%M:%S %p",
     "%d-%m-%Y %I:%M %p",
     "%d-%m-%Y",
+    "%d-%m-%y %H:%M:%S",
     "%d-%m-%y %H:%M",
+    "%d-%m-%y %I:%M:%S %p",
+    "%d-%m-%y %I:%M %p",
     "%d-%m-%y",
     "%d %b %Y %H:%M:%S",
     "%d %b %Y %H:%M",
+    "%d %b %Y %I:%M:%S %p",
     "%d %b %Y %I:%M %p",
     "%d %b %Y",
     "%d %B %Y %H:%M",
@@ -38,7 +42,8 @@ def local_time(value: Any) -> datetime:
     if not isinstance(value, str) or not value.strip():
         raise SchemaDrift("an event has no date")
     text = re.sub(r"\s+", " ", value.replace(",", " ")).strip()
-    text = re.sub(r"\s*\b(IST|hrs|Hrs)\b\.?$", "", text)
+    # "IST", "hrs", "Hrs", "HRS" (bug fixes 9: the last was not read).
+    text = re.sub(r"(?i)\s*\b(ist|hrs)\b\.?$", "", text)
     parsed: datetime | None = None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -47,6 +52,8 @@ def local_time(value: Any) -> datetime:
         plain = re.sub(r"(?<=\d)[/.](?=\d)", "-", text)
         plain = re.sub(r"(?<=\d)-(?=[A-Za-z])|(?<=[A-Za-z])-(?=\d)", " ", plain)
         plain = re.sub(r"(?i)(?<=\d)(am|pm)$", r" \1", plain)
+        # "Sept" is how September is often shortened; strptime knows only "Sep" (bug fixes 9).
+        plain = re.sub(r"(?i)\bsept\b", "Sep", plain)
         for layout in _FORMATS:
             try:
                 parsed = datetime.strptime(plain, layout)
@@ -195,4 +202,7 @@ def place(value: Any) -> Location | None:
     if not isinstance(value, str) or not value.strip():
         return None
     text = re.sub(r"\s+", " ", value).strip()
-    return Location(city=text[:200], country="IN", raw=text[:500])
+    # The country is said once, in its own field: "Coimbatore, IN" is the city Coimbatore
+    # (bug fixes 9). The provider's own wording stays in raw.
+    city = re.sub(r"(?i),\s*(in|india)$", "", text).strip() or text
+    return Location(city=city[:200], country="IN", raw=text[:500])

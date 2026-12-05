@@ -93,6 +93,12 @@ pub async fn run_maintenance_loop(
             Ok(_) => {}
             Err(error) => tracing::error!(%error, "maintenance failed"),
         }
+        // Old alerts deleted (bug fixes 9b).
+        match super::alerts::delete_old(&pool).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "old alerts deleted"),
+            Err(error) => tracing::error!(%error, "deleting old alerts failed"),
+        }
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(interval) => {}
