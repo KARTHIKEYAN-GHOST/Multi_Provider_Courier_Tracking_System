@@ -9,6 +9,9 @@
 //! 3. The AI's adapter arrives with a migration that inserts the adapter row and sets the
 //!    courier 'live'. Tracking requests that waited start by themselves.
 //! 4. After three failed tries the courier is 'failed'; `admin retry-provider` starts again.
+//!
+//! Added by its name only (no tracking address), its site is found first and approved by a
+//! platform admin (Phase 1 of the Review_1 features; see [`crate::services::discovery`]).
 //!    The adapter is proposed in a pull request (S4) and may wait for a person's review as
 //!    long as it takes; a pull request closed without merging fails the courier
 //!    ([`crate::services::repairs::not_merged`]).
@@ -52,7 +55,8 @@ pub struct NewCourier {
     /// `api` or `scrape` if the adder happens to know; usually not given: the AI finds out
     /// how the courier is tracked, and its adapter's migration records it.
     pub method: Option<String>,
-    /// The tracking page, website or API address the AI starts from.
+    /// The tracking page, website or API address the AI starts from. Empty: not known; the
+    /// courier's site is searched for and approved by a platform admin first (discovery).
     pub tracking_url: String,
     /// Further hosts it may contact, beside the tracking address's own.
     pub hosts: Vec<String>,
@@ -85,6 +89,8 @@ pub enum OnboardError {
 pub struct Added {
     pub code: String,
     pub provider_id: Uuid,
+    /// Added without an address: its site is searched for first.
+    pub discovery: bool,
 }
 
 /// A code from a name: its letters and digits in lower case, starting with a letter.
@@ -192,6 +198,14 @@ fn names_an_address(host: &str) -> bool {
 /// SQL and a YAML comment: no quotes or backslashes, and no control, format, private or
 /// unassigned character, no line or paragraph separator and no space but " ". YAML takes
 /// U+2028 as a line break: a name wrote a service of its own into the Compose file (5a).
+/// Whether the search for a courier's site has something to match: the AI service matches
+/// the name's Latin letters and digits against domains and pages. Plain ASCII is asked for:
+/// a name made only of accented letters needs its address (the service would fold the
+/// accents, but such names are rare enough not to fold them here too).
+pub(crate) fn searchable_name(name: &str) -> bool {
+    name.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
 pub(crate) fn valid_name(name: &str) -> bool {
     use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
     let name = name.trim();
@@ -245,11 +259,28 @@ pub async fn add_courier<S: SecretStore>(
             "tracking_url: at most 500 characters",
         ));
     }
-    let Some(own_host) = host_of(url).filter(|h| public_host(h)) else {
+    // No address: the courier's site is searched for first (discovery). Hosts belong to an
+    // address; without one there is nothing they could add to.
+    let discover = url.is_empty();
+    if discover && input.hosts.iter().any(|h| !h.trim().is_empty()) {
         return Err(OnboardError::Invalid(
+            "hosts: give them together with tracking_url (without it, the courier's site is \
+             searched for and approved by a platform admin)",
+        ));
+    }
+    if discover && !searchable_name(&input.name) {
+        return Err(OnboardError::Invalid(
+            "tracking_url: needed for a name without Latin letters or digits (the search for \
+             the courier's site matches the name in Latin letters)",
+        ));
+    }
+    let own_host = if discover {
+        None
+    } else {
+        Some(host_of(url).filter(|h| public_host(h)).ok_or(OnboardError::Invalid(
             "tracking_url: the http(s) address of the courier's tracking page, website or API, \
              on a public host",
-        ));
+        ))?)
     };
     let code = match input
         .code
@@ -268,8 +299,8 @@ pub async fn add_courier<S: SecretStore>(
             "code: the name has no letters to make a code from; give a code",
         ))?,
     };
-    let mut hosts = vec![own_host];
-    for host in &input.hosts {
+    let mut hosts: Vec<String> = own_host.into_iter().collect();
+    for host in input.hosts.iter().filter(|_| !discover) {
         let host = host.trim().to_ascii_lowercase();
         if !public_host(&host) {
             return Err(OnboardError::Invalid(
@@ -288,7 +319,7 @@ pub async fn add_courier<S: SecretStore>(
     if notes.chars().count() > 4000 {
         return Err(OnboardError::Invalid("notes: at most 4000 characters"));
     }
-    let notes = if notes.is_empty() {
+    let notes = if notes.is_empty() && !discover {
         format!("Tracked at {url}")
     } else {
         notes.to_string()
@@ -343,9 +374,10 @@ pub async fn add_courier<S: SecretStore>(
              (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
               max_attempts, retry_base_ms, retry_max_ms, requires_credential,
               min_dispatch_interval_ms, status, tracking_url, hosts, notes, added_by,
-              added_by_organization, build_started_at, build_sample)
+              added_by_organization, build_started_at, build_sample, discovery)
          VALUES ($1, $2, $3, $4::tracking_method, 20000, 900000, 30000, 3, 5000, 300000, $5,
-                 2000, 'building', $6, $7, $8, $9, $10, now(), $11)",
+                 2000, 'building', NULLIF($6, ''), $7, NULLIF($8, ''), $9, $10, now(), $11,
+                 CASE WHEN $12 THEN 'searching' END)",
     )
     .bind(provider_id)
     .bind(&code)
@@ -362,6 +394,7 @@ pub async fn add_courier<S: SecretStore>(
     .bind(adder.user_id)
     .bind(adder.organization_id)
     .bind(&input.sample)
+    .bind(discover)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -384,7 +417,7 @@ pub async fn add_courier<S: SecretStore>(
             provider_id: Some(provider_id),
             details: Some(json!({ "code": code, "method": method, "hosts": hosts,
                                   "organization_id": adder.organization_id,
-                                  "login": input.login.is_some() })),
+                                  "login": input.login.is_some(), "discovery": discover })),
             ..Audit::default()
         },
     )
@@ -419,7 +452,11 @@ pub async fn add_courier<S: SecretStore>(
     if let Err(error) = open_build_tasks(pool).await {
         tracing::error!(%error, %code, "the build of an added courier is asked for later");
     }
-    Ok(Added { code, provider_id })
+    Ok(Added {
+        code,
+        provider_id,
+        discovery: discover,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -480,6 +517,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     for (provider_id, code) in undeployed {
         tracing::warn!(%provider_id, courier = %code, "merged adapter not deployed in time; courier marked failed");
     }
+    open_discovery_tasks(pool).await?;
 
     let due = sqlx::query_as::<_, Building>(
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,
@@ -503,6 +541,11 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                                 OR c.organization_id = p.added_by_organization)) AS login
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
+            -- A courier whose site is still searched for or waits for approval is not built.
+            AND (p.discovery IS NULL OR p.discovery = 'approved')
+            -- Nor while any task of it is open (a discovery task finishing, say).
+            AND NOT EXISTS (SELECT 1 FROM repair_tasks t
+                             WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
                              WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                                AND (t.status IN ('pending', 'running')
@@ -580,6 +623,97 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     Ok(opened)
 }
 
+#[derive(sqlx::FromRow)]
+struct Searching {
+    id: Uuid,
+    code: String,
+    name: String,
+    rejected: Vec<String>,
+    failed: i64,
+    last_failure: Option<String>,
+    waiting: bool,
+}
+
+/// Opens a discovery task for every courier whose site is searched for and that has no task
+/// open; a courier inserted by hand with its name only (building, no address, no hosts) is
+/// searched for too. A failed search counts as a failed try: after `MAX_BUILD_TRIES` in this
+/// round the courier is marked failed.
+async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE providers SET discovery = 'searching', updated_at = now()
+          WHERE status = 'building' AND discovery IS NULL AND tracking_url IS NULL
+            AND cardinality(hosts) = 0",
+    )
+    .execute(pool)
+    .await?;
+    let due = sqlx::query_as::<_, Searching>(
+        "SELECT p.id, p.code, p.name, p.discovery_rejected AS rejected,
+                (SELECT count(*) FROM repair_tasks t
+                  WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
+                    AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
+                (SELECT t.failure_reason FROM repair_tasks t
+                  WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
+                  ORDER BY t.finished_at DESC NULLS LAST LIMIT 1) AS last_failure,
+                EXISTS (SELECT 1 FROM repair_tasks t
+                         WHERE t.adapter_key = p.code AND t.kind = 'discover'
+                           AND t.status = 'failed'
+                           AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
+                           AND t.finished_at > now() - make_interval(mins => $1)) AS waiting
+           FROM providers p
+          WHERE p.status = 'building' AND p.enabled AND p.discovery = 'searching'
+            AND NOT EXISTS (SELECT 1 FROM repair_tasks t
+                             WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))",
+    )
+    .bind(RETRY_AFTER_MINUTES)
+    .fetch_all(pool)
+    .await?;
+    for courier in due {
+        if courier.failed >= MAX_BUILD_TRIES {
+            let reason = format!(
+                "the courier's site could not be found ({}); add the courier with its tracking \
+                 address, or start the search again (admin retry-provider)",
+                courier.last_failure.as_deref().unwrap_or("no reason given")
+            );
+            give_up(pool, courier.id, Some(&reason)).await?;
+            continue;
+        }
+        if courier.waiting {
+            continue;
+        }
+        if !searchable_name(&courier.name) {
+            give_up(
+                pool,
+                courier.id,
+                Some(
+                    "the courier's name has no Latin letters or digits to search for; add it \
+                     with its tracking address",
+                ),
+            )
+            .await?;
+            continue;
+        }
+        if !valid_name(&courier.name) || !valid_code(&courier.code) {
+            give_up(
+                pool,
+                courier.id,
+                Some("the courier has no usable name or code"),
+            )
+            .await?;
+            continue;
+        }
+        let request = json!({
+            "code": courier.code,
+            "name": courier.name.trim(),
+            "rejected_hosts": courier.rejected,
+        });
+        match repairs::open_as(pool, "discover", &courier.code, None, request, "engine").await {
+            Ok(_) | Err(RequestError::AlreadyOpen) | Err(RequestError::Invalid(_)) => {}
+            Err(RequestError::Database(error)) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 async fn give_up(pool: &PgPool, id: Uuid, reason: Option<&str>) -> Result<(), sqlx::Error> {
     let reason = reason.unwrap_or("the AI could not build an adapter");
     sqlx::query(
@@ -600,7 +734,18 @@ pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE providers SET status = 'building', build_failure = NULL, build_started_at = now(),
-                              waiting_for_login = false, updated_at = now()
+                              waiting_for_login = false, updated_at = now(),
+                              -- A courier whose site was not approved is searched for again.
+                              discovery = CASE WHEN discovery IN ('searching', 'waiting')
+                                               THEN 'searching' ELSE discovery END,
+                              discovered_url = CASE WHEN discovery IN ('searching', 'waiting')
+                                                    THEN NULL ELSE discovered_url END,
+                              discovery_evidence = CASE WHEN discovery IN ('searching', 'waiting')
+                                                        THEN NULL ELSE discovery_evidence END,
+                              -- Rejected hosts stay rejected: a look-alike an admin turned
+                              -- down is never proposed again (each round allows
+                              -- discovery::MAX_REJECTIONS more rejections).
+                              discovery_rejected = discovery_rejected
           WHERE code = $1 AND status = 'failed' RETURNING id",
     )
     .bind(code)

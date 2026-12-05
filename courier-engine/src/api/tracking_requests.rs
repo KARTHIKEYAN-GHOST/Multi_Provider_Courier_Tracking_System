@@ -22,6 +22,7 @@ use crate::{
     services::{
         api_keys::Caller,
         dispatch::{self, DispatchError, NewTrackingRequest, RefreshResult},
+        onboarding::{self, Adder, NewCourier, OnboardError},
     },
     state::AppState,
 };
@@ -111,19 +112,27 @@ pub async fn create(
         ));
     }
 
-    let subscribed = dispatch::create_tracking_request(
-        &state.pool,
-        &NewTrackingRequest {
-            user_id: caller.user_id,
-            organization_id: caller.organization_id,
-            sees_everything: caller.is_admin(),
-            provider_code: &body.provider_code,
-            tracking_number: &body.tracking_number,
-            reference,
-            correlation_id,
-        },
-    )
-    .await?;
+    let request = NewTrackingRequest {
+        user_id: caller.user_id,
+        organization_id: caller.organization_id,
+        sees_everything: caller.is_admin(),
+        provider_code: &body.provider_code,
+        tracking_number: &body.tracking_number,
+        reference,
+        correlation_id,
+    };
+    let subscribed = match dispatch::create_tracking_request(&state.pool, &request).await {
+        // A courier nobody has added: an organization's admin or a platform admin starts it
+        // here (Phase 1), and the lookup waits for it like any courier being built. A plain
+        // user's request starts nothing: a typo must not start a search and an AI build.
+        Err(DispatchError::UnknownProvider) if caller.may_add_couriers() => {
+            add_unknown_courier(&state, &caller, &body).await?;
+            // Another organization's courier being built stays as unknown as before (bug
+            // fixes 4c4, L6): 404, without saying that someone is adding it.
+            dispatch::create_tracking_request(&state.pool, &request).await?
+        }
+        other => other?,
+    };
 
     let row = tracking::find_request(&state.pool, caller.user_id, subscribed.request_id)
         .await?
@@ -134,6 +143,51 @@ pub async fn create(
         StatusCode::OK
     };
     Ok((status, Json(TrackingRequestView::from(row))).into_response())
+}
+
+/// Adds the courier a tracking request names but nobody has added, by its name only: its site
+/// is searched for, a platform admin approves it, and its adapter is built.
+async fn add_unknown_courier(
+    state: &AppState,
+    caller: &Caller,
+    body: &CreateTrackingRequest,
+) -> Result<(), ApiError> {
+    let name = body
+        .provider_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&body.provider_code);
+    let added = onboarding::add_courier(
+        &state.pool,
+        state.secrets.as_deref(),
+        Adder {
+            user_id: Some(caller.user_id),
+            organization_id: caller.organization_id,
+            is_admin: caller.is_admin(),
+        },
+        NewCourier {
+            code: Some(body.provider_code.clone()),
+            name: name.to_string(),
+            ..NewCourier::default()
+        },
+    )
+    .await;
+    match added {
+        Ok(_) => Ok(()),
+        // Added by someone else meanwhile, or there already (switched off, or another
+        // organization's being built): the lookup is tried once more and answers as it does.
+        Err(OnboardError::Exists(_)) => Ok(()),
+        // A bad name, or one that cannot be searched for: the caller's to fix.
+        Err(OnboardError::Invalid(problem))
+            if problem.starts_with("name") || problem.starts_with("tracking_url") =>
+        {
+            Err(ApiError::validation("provider_name", problem))
+        }
+        // A code no courier can have (reserved, too long, an underscore): as unknown as before.
+        Err(OnboardError::Invalid(_)) => Err(ApiError::NotFound("provider")),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// GET /v1/tracking-requests — the caller's own requests, newest first.

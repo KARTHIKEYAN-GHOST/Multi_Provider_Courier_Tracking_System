@@ -21,6 +21,7 @@ use crate::{
     error::ApiError,
     services::{
         credentials::{self, ResolveRequest, Resolved},
+        discovery::{self, DiscoveryError, Found},
         interventions::{self, ResponseRequest, ResponseResolved},
         repairs::{self, Finish},
         worker_tokens::{self, WorkerIdentity},
@@ -33,6 +34,7 @@ pub fn router(state: AppState) -> Router {
     let repair = Router::new()
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
+        .route("/internal/v1/repairs/{id}/found", post(site_found))
         .route("/internal/v1/repairs/{id}/login", post(repair_login))
         .route(
             "/internal/v1/repairs/{id}/not-merged",
@@ -290,6 +292,37 @@ async fn finish_repair(
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("repair task"))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteFound {
+    url: String,
+    evidence: serde_json::Value,
+}
+
+/// POST /internal/v1/repairs/{id}/found
+/// The site a discovery task found for its courier (Phase 1). 204: recorded (the courier now
+/// waits for a platform admin, or no longer searches); 404: no such running discovery task for
+/// this claim; 422: an address that is not a public https one, or one an admin rejected (the
+/// service then reports the task failed).
+async fn site_found(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<SiteFound>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    match discovery::found(&state.pool, id, token, &body.url, &body.evidence).await {
+        Ok(Found::Waiting | Found::NoLongerSearching) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(DiscoveryError::NoTask) => Err(ApiError::NotFound("repair task")),
+        Err(DiscoveryError::Invalid(problem)) => {
+            let field = problem.split(':').next().unwrap_or("body");
+            Err(ApiError::validation(field, problem))
+        }
+        Err(DiscoveryError::NotWaiting) => Err(ApiError::NotFound("repair task")),
+        Err(DiscoveryError::Database(error)) => Err(error.into()),
     }
 }
 

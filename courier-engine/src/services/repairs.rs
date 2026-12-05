@@ -325,7 +325,8 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
 /// `claim`, handing out at most `per_day` tasks in 24 hours (bug fixes 8c; 0: no limit). Each
 /// task is a run of the AI model: a flood of broken adapters or new couriers must not become
 /// a flood of paid or rate-limited runs. When the day's tasks are used up, the tasks wait;
-/// that a person is needed is audited once a day (`repair.cap_reached`).
+/// that a person is needed is audited once a day (`repair.cap_reached`). A search for a
+/// courier's site (kind `discover`) runs no model: it is not counted and does not wait.
 pub async fn claim_limited(
     pool: &PgPool,
     per_day: u32,
@@ -360,20 +361,21 @@ pub async fn claim_limited(
         )
         .await?;
     }
-    if per_day > 0 && day_used_up(&mut tx, per_day).await? {
-        tx.commit().await?;
-        return Ok(None);
-    }
+    // A search for a courier's site uses no model: it neither counts toward the day's tasks
+    // nor waits for them (Phase 1).
+    let only_discovery = per_day > 0 && day_used_up(&mut tx, per_day).await?;
     let row: Option<ClaimRow> = sqlx::query_as(
         "UPDATE repair_tasks SET status = 'running', claimed_at = now(), updated_at = now(),
                                  attempts = attempts + 1, claim_token = gen_random_uuid()
           WHERE id = (SELECT id FROM repair_tasks
-                       WHERE status = 'pending'
-                          OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1))
+                       WHERE (status = 'pending'
+                              OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1)))
+                         AND (NOT $2 OR kind = 'discover')
                        ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
          RETURNING id, claim_token, kind, adapter_key, adapter_version, attempts, request",
     )
     .bind(CLAIM_TIMEOUT_HOURS)
+    .bind(only_discovery)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, claim_token, kind, adapter_key, adapter_version, attempts, request)) = row else {
@@ -455,7 +457,10 @@ async fn trial_numbers(
     adapter_key: &str,
     scope: &str,
 ) -> Result<Vec<TrialNumber>, sqlx::Error> {
-    if kind == "repair" {
+    if kind == "discover" {
+        // A search for a courier's site looks nothing up (Phase 1).
+        Ok(Vec::new())
+    } else if kind == "repair" {
         sqlx::query_as(
             "SELECT s.tracking_number, 'found' AS expect,
                     (SELECT count(*) FROM tracking_events e WHERE e.shipment_id = s.id) AS events
@@ -542,7 +547,11 @@ pub async fn finish(
         "UPDATE repair_tasks SET status = $2, commit_sha = $3, summary = $4, failure_reason = $5,
                                  finished_at = now(), updated_at = now(), claim_token = NULL,
                                  dry_run = $7
-          WHERE id = $1 AND status = 'running' AND claim_token = $6 RETURNING adapter_key, kind",
+          WHERE id = $1 AND status = 'running' AND claim_token = $6
+            -- A discovery task ends with the site it found (`discovery::found`), never with a
+            -- commit: it has no pull request (Phase 1).
+            AND NOT (kind = 'discover' AND $2 = 'published')
+          RETURNING adapter_key, kind",
     )
     .bind(id)
     .bind(status)
@@ -664,7 +673,8 @@ async fn day_used_up(conn: &mut PgConnection, per_day: u32) -> Result<bool, sqlx
         .execute(&mut *conn)
         .await?;
     let handed_out: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM repair_tasks WHERE claimed_at > now() - interval '24 hours'",
+        "SELECT count(*) FROM repair_tasks
+          WHERE claimed_at > now() - interval '24 hours' AND kind <> 'discover'",
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -672,8 +682,8 @@ async fn day_used_up(conn: &mut PgConnection, per_day: u32) -> Result<bool, sqlx
         return Ok(false);
     }
     let waiting: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM repair_tasks WHERE status = 'pending'
-            OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1))",
+        "SELECT count(*) FROM repair_tasks WHERE kind <> 'discover' AND (status = 'pending'
+            OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1)))",
     )
     .bind(CLAIM_TIMEOUT_HOURS)
     .fetch_one(&mut *conn)

@@ -41,6 +41,7 @@ pub mod close_attempt;
 pub mod credentials;
 pub mod crypto;
 pub mod dead_letter;
+pub mod discovery;
 pub mod dispatch;
 pub mod events;
 pub mod interventions;

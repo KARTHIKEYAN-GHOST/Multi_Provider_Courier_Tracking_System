@@ -12,6 +12,7 @@ from pathlib import Path
 import structlog
 
 from .config import Settings
+from .discover import DiscoveryFailed, Finder
 from .engine import EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError, Reviewed
 from .llm import build_model
@@ -44,11 +45,40 @@ def _report_published(engine: EngineClient, task: Task, commit_sha: str, summary
     )
 
 
-def run_once(engine: EngineClient, repairer: Repairer) -> bool:
+def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> None:
+    """Finds the site of a courier added by its name only (Phase 1). No clone, no login, no
+    model: see ``discover``. Runs in a dry run too (it publishes nothing; a person approves)."""
+    try:
+        if finder is None:
+            raise DiscoveryFailed("finding a courier's site needs BRAVE_SEARCH_API_KEY, which is not set")
+        found = finder.find(task)
+    except KeyboardInterrupt:
+        log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
+        with contextlib.suppress(EngineUnavailable):
+            engine.failed(task, "the repair service was stopped while working on this task")
+        raise
+    except DiscoveryFailed as error:
+        log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
+        engine.failed(task, str(error))
+        return
+    except Exception as error:
+        log.error("task_crashed", task=task.id, error=type(error).__name__)
+        engine.failed(task, f"unexpected error in the repair service ({type(error).__name__})")
+        return
+    refused = engine.discovered(task, found.url, found.evidence)
+    if refused is not None:
+        log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=refused)
+        engine.failed(task, refused)
+
+
+def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = None) -> bool:
     """Claims and does one task. Returns False when there was none."""
     task = engine.claim()
     if task is None:
         return False
+    if task.kind == "discover":
+        discover_once(engine, task, finder)
+        return True
     # Only a push for this claim leaves the task claimed when stopped.
     if hasattr(repairer, "pushed_task"):
         repairer.pushed_task = None
@@ -197,6 +227,8 @@ def main() -> int:
             settings = settings.model_copy(update={"ai_repair_agent_browser": False})
     engine = EngineClient(settings.ai_repair_engine_url, settings.engine_repair_token.get_secret_value())
     repairer = Repairer(settings, model, sandbox)
+    search_key = settings.brave_search_api_key.get_secret_value()
+    finder = Finder(search_key, settings.ai_repair_search_url) if search_key else None
     once = "--once" in sys.argv[1:]
     log.info(
         "repair_service_started",
@@ -217,7 +249,7 @@ def main() -> int:
     try:
         while True:
             try:
-                worked = run_once(engine, repairer)
+                worked = run_once(engine, repairer, finder)
             except EngineUnavailable as error:
                 log.warning("engine_unavailable", reason=str(error))
                 worked, idle_reported = False, False

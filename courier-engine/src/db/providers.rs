@@ -13,6 +13,10 @@ pub struct ProviderView {
     pub tracking_method: Option<TrackingMethod>,
     /// building, live or failed (Phase 12).
     pub status: String,
+    /// For a courier added by its name only (Phase 1): searching (its site is searched for),
+    /// waiting (a platform admin approves the site found) or approved. Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<String>,
 }
 
 // Who sees a courier (bug fixes 4c4): a switched-off one, nobody (it is as unknown as one that
@@ -36,7 +40,7 @@ pub async fn list_visible(
     limit: i64,
 ) -> Result<Vec<ProviderView>, sqlx::Error> {
     sqlx::query_as::<_, ProviderView>(concat!(
-        "SELECT p.code, p.name, p.tracking_method, p.status FROM providers p
+        "SELECT p.code, p.name, p.tracking_method, p.status, p.discovery FROM providers p
           WHERE (($4 AND p.enabled) OR ",
         visible_to!(),
         ") AND ($2::text IS NULL OR p.code > $2) ORDER BY p.code LIMIT $3"

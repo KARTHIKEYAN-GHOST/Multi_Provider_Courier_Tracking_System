@@ -90,6 +90,12 @@ class Settings(BaseSettings):
     #: address for every adapter without one. Empty: the adapter's own address.
     ai_repair_trial_base_url: str = ""
 
+    #: Finding the site of a courier added by its name only (Phase 1): a Brave Search API key
+    #: (api.search.brave.com). Without it such tasks fail with a clear reason; nothing else
+    #: needs it.
+    brave_search_api_key: SecretStr = SecretStr("")
+    ai_repair_search_url: str = "https://api.search.brave.com/res/v1/web/search"
+
     ai_repair_poll_s: float = Field(default=60.0, ge=1, le=3600)
     ai_repair_sandbox_timeout_s: float = Field(default=300.0, ge=10, le=1800)
     #: Where clones are made. Each task gets its own directory, removed afterwards.
