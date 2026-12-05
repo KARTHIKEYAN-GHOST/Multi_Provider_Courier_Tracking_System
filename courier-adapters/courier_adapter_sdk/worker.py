@@ -74,10 +74,17 @@ from .contracts import (
     utc_now,
 )
 from .credentials import CredentialDenied, CredentialResolver, HttpCredentialResolver
-from .errors import AdapterError, SavedSessionLost, ShipmentNotFound, WrongShipment, describe
-from .interventions import Challenge, NeedsHuman
+from .errors import AdapterError, AuthExpired, SavedSessionLost, ShipmentNotFound, WrongShipment, describe
+from .interventions import Challenge, NeedsHuman, relogin_required
 from .logging import get_logger
-from .sessions import LOGIN_REF_KEY, RedisSessionStore, SessionStore, SessionStoreUnavailable
+from .saved_logins import LoginStore, login_key
+from .sessions import (
+    LOGIN_REF_KEY,
+    RELOGIN_KEY,
+    RedisSessionStore,
+    SessionStore,
+    SessionStoreUnavailable,
+)
 from .testing import FaultInjection, SimulateCrash, SimulateDuplicateResult, SimulateHang
 from .topology import WorkerRoutes, routes_for
 
@@ -205,6 +212,7 @@ class Worker:
         *,
         resolver: CredentialResolver | None = None,
         sessions: SessionStore | None = None,
+        logins: LoginStore | None = None,
         exit_process: Callable[[int], NoReturn] = _hard_exit,
     ) -> None:
         self.adapter = adapter
@@ -212,6 +220,10 @@ class Worker:
         self.publisher = publisher
         self.resolver = resolver
         self.sessions = sessions
+        #: Saved logins (``ctx.saved_login``): only with a store and the session key.
+        session_key = settings.worker_session_key.get_secret_value() if settings.worker_session_key else ""
+        self._logins = logins if session_key else None
+        self._login_key = login_key(session_key) if self._logins is not None else None
         self.worker_id = settings.worker_id or f"{adapter.key}-{secrets.token_hex(4)}"
         self.log = get_logger(worker_id=self.worker_id, adapter_key=adapter.key)
         self._slots = asyncio.Semaphore(settings.worker_concurrency)
@@ -321,6 +333,8 @@ class Worker:
             log=execution.log,
             credential_ref=job.credential_ref,
             _resolver=self.resolver,
+            _logins=self._logins,
+            _login_key=self._login_key,
         )
         lease: _Lease | None = None
         try:
@@ -640,7 +654,7 @@ class Worker:
         call: it is not logged, not stored and not put into any message."""
         if not isinstance(job, JobResume):
             ctx.adapter_started = True
-            return await self.adapter.track(request, ctx)
+            return await self._relogin_if_ended(self.adapter.track(request, ctx), request, ctx, retry=True)
         if self.sessions is None:
             raise RuntimeError("this worker has no session store; it cannot resume a lookup")
         if self.resolver is None:
@@ -661,11 +675,58 @@ class Worker:
         response = await self.resolver.intervention_response(
             job.intervention_id, job.session_ref, job.job_id, job.attempt
         )
+        if isinstance(response, dict):
+            # A login a person typed is never kept for other lookups: it could be anybody's.
+            ctx.saved_login.typed_by_a_person()
+            # Nor does it leave in evidence, a failure's text or events (a page that echoes
+            # the user name, a token): hidden like a stored login.
+            ctx._login_hider.add(response)
         # Marked before the provider sees the answer: a copy of this resume that runs after
         # an unreported outcome must not submit it again.
         await self.sessions.mark_answer_used(job.session_ref, self.settings.worker_session_ttl_s)
         ctx.adapter_started = True
-        return await self.adapter.resume(request, ctx, session, response)
+        return await self._relogin_if_ended(
+            self.adapter.resume(request, ctx, session, response), request, ctx, retry=False
+        )
+
+    async def _relogin_if_ended(
+        self, call: Awaitable[TrackingResult], request: TrackRequest, ctx: JobContext, *, retry: bool
+    ) -> TrackingResult:
+        """The courier ended the session (``AuthExpired``). If the lookup used a saved login, that
+        login is forgotten and a new lookup (``retry``) runs ``track`` once more, which signs in
+        afresh. If that does not help either, an adapter with ``relogin_fields`` asks a person
+        to sign in again (a ``relogin`` challenge); any other fails with AUTH_EXPIRED."""
+        try:
+            return await call
+        except AuthExpired:
+            if not ctx.saved_login.used:
+                self._raise_relogin(ctx)
+                raise
+            await self._forget_saved_login(ctx)
+            if not retry:
+                self._raise_relogin(ctx)
+                raise
+        ctx.log.info("saved_login_expired", action="signing in afresh")
+        try:
+            return await self.adapter.track(request, ctx)
+        except AuthExpired:
+            # Whatever the fresh sign-in saved does not work either.
+            await self._forget_saved_login(ctx)
+            self._raise_relogin(ctx)
+            raise
+
+    async def _forget_saved_login(self, ctx: JobContext) -> None:
+        ctx.saved_login.used = False
+        try:
+            await ctx.saved_login.forget()
+        except Exception as error:  # it expires by itself
+            ctx.log.warning("saved_login_not_forgotten", error_type=type(error).__name__)
+
+    def _raise_relogin(self, ctx: JobContext) -> None:
+        """Raises a ``relogin`` challenge if the adapter says what to ask; otherwise returns."""
+        fields = type(self.adapter).relogin_fields
+        if fields:
+            raise relogin_required(type(self.adapter).relogin_prompt, fields, {RELOGIN_KEY: True}) from None
 
     async def _pause(self, challenge: Challenge, login_ref: str | None) -> _Outcome:
         """Saves the adapter's session under a fresh reference. Only then may the Engine be
@@ -751,6 +812,9 @@ class Worker:
             expires_in_s=challenge.expires_in_s,
             response_format=challenge.response_format,
             image=challenge.image,
+            fields=[dataclasses.asdict(f) for f in challenge.fields]
+            if challenge.fields is not None
+            else None,
         )
         message = InterventionRequiredEnvelope.model_validate(
             {**self._envelope(execution, JOB_INTERVENTION_REQUIRED), "payload": payload}
@@ -1070,6 +1134,7 @@ class WorkerProcess:
                 session_key,
                 prefix=f"{settings.worker_topology_prefix}courier:session:{adapter.key}:",
                 control_prefix=f"{settings.worker_topology_prefix}courier:resume:{adapter.key}:",
+                login_prefix=f"{settings.worker_topology_prefix}courier:login:{adapter.key}:",
             )
         elif store_url or session_key:
             # Half configured: the worker runs, but a lookup that needs a person will fail.
@@ -1135,6 +1200,7 @@ class WorkerProcess:
                 ),
                 resolver=self.resolver,
                 sessions=self.sessions,
+                logins=self.sessions if isinstance(self.sessions, RedisSessionStore) else None,
                 exit_process=self._exit_process,
             )
 

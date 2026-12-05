@@ -73,8 +73,9 @@ class CredentialResolver(Protocol):
 
     async def intervention_response(
         self, intervention_id: str, session_ref: str, job_id: str, attempt: int
-    ) -> str:
-        """The user's answer to a challenge, for the job being resumed.
+    ) -> str | dict[str, str]:
+        """The user's answer to a challenge, for the job being resumed: one text (a one-time
+        code, a CAPTCHA) or the named values of a login, relogin or session.
 
         ``session_ref`` names the session the worker is about to continue. The Engine hands
         the answer out only if it is the session that challenge was raised with."""
@@ -110,7 +111,7 @@ class HttpCredentialResolver:
 
     async def intervention_response(
         self, intervention_id: str, session_ref: str, job_id: str, attempt: int
-    ) -> str:
+    ) -> str | dict[str, str]:
         body: dict[str, object] = {
             "intervention_id": intervention_id,
             "session_ref": session_ref,
@@ -119,12 +120,22 @@ class HttpCredentialResolver:
         }
         response = await self._post("/internal/v1/interventions/resolve", body)
         if response.status_code == 200:
+            # {"response": "<text>"} for a code or a CAPTCHA, {"answer": {...}} for named
+            # values. Never both; the values are not quoted in any error.
             try:
-                answer = response.json()["response"]
-            except (ValueError, KeyError, TypeError):
-                answer = None
-            if isinstance(answer, str) and answer:
-                return answer
+                found = response.json()
+            except ValueError:
+                found = None
+            if isinstance(found, dict) and ("response" in found) != ("answer" in found):
+                text, named = found.get("response"), found.get("answer")
+                if isinstance(text, str) and text:
+                    return text
+                if (
+                    isinstance(named, dict)
+                    and named
+                    and all(isinstance(k, str) and isinstance(v, str) for k, v in named.items())
+                ):
+                    return dict(named)
             raise CredentialServiceUnavailable("the Engine returned an unreadable answer")
         if response.status_code >= 500:
             raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")

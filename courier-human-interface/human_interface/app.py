@@ -6,7 +6,9 @@ What this site must get right
     * A CAPTCHA picture is displayed as a picture and nothing else: only PNG, JPEG, GIF and
       WebP, embedded as data. All text (prompts come from adapters) is escaped.
     * An answer is forwarded to the Engine and then forgotten. It is not logged, not kept in
-      the sign-in, and never shown again.
+      the sign-in, and never shown again. A login (Review_1 part 2) is typed into one input per
+      value the challenge names; a secret one is a password input, and no value is ever put
+      back into a page, not even after the Engine refused the answer.
 """
 
 from __future__ import annotations
@@ -36,6 +38,22 @@ _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 _BASE64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 _MAX_IMAGE_CHARS = 140_000
+#: The kinds answered with one text, and those answered with named values (``fields``).
+_TEXT_KINDS = ("otp", "captcha")
+_FIELD_KINDS = ("login", "relogin", "session")
+_FIELD_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_MAX_FIELDS = 8
+#: The longest one text answer, and the largest answer form accepted (8 values of up to 4096
+#: characters, each possibly percent-encoded, with room for the token).
+_MAX_TEXT_ANSWER = 64
+_MAX_FORM_BYTES = 128 * 1024
+_TITLES = {
+    "otp": "One-time code",
+    "captcha": "Picture code (CAPTCHA)",
+    "login": "Sign-in",
+    "relogin": "Sign in again",
+    "session": "Session details",
+}
 _HEADERS = {
     # No scripts at all; pictures only as embedded data; forms only back to this site.
     "Content-Security-Policy": (
@@ -63,10 +81,7 @@ _NOTICES = {
     "expired": ("This request is no longer open.", "error"),
     "signed_out": ("You are signed out.", "info"),
     "bad_key": ("That API key was not accepted.", "error"),
-    "admins_only": (
-        "Only admins answer verification requests. Your organization's lookups continue on their own.",
-        "error",
-    ),
+    "not_allowed": ("This API key may not see or answer verification requests.", "error"),
     "unavailable": ("The tracking service cannot be reached right now. Please try again.", "error"),
     "too_many": ("Too many attempts. Please try again in a minute.", "error"),
     "login_expired": ("The sign-in form had expired. Please enter your API key again.", "error"),
@@ -75,7 +90,7 @@ _NOTICES = {
 
 def refusal(error: NotSignedIn) -> str:
     """The notice shown after signing a user out."""
-    return "admins_only" if isinstance(error, NotAnAdmin) else "bad_key"
+    return "not_allowed" if isinstance(error, NotAnAdmin) else "bad_key"
 
 
 def image_src(image: Any) -> str | None:
@@ -103,6 +118,57 @@ def answer_field(response_format: Any) -> dict[str, Any]:
     elif response_format.get("charset") == "alphanumeric":
         field.update(pattern="[A-Za-z0-9]*")
     return field
+
+
+def answer_fields(fields: Any) -> list[dict[str, Any]] | None:
+    """The inputs of a login, relogin or session challenge, from its ``fields``, or None if
+    they are not what the contract allows (then the page offers no form). Secret unless said
+    otherwise; the Engine still validates the answer."""
+    if not isinstance(fields, list) or not 1 <= len(fields) <= _MAX_FIELDS:
+        return None
+    shown: list[dict[str, Any]] = []
+    for field in fields:
+        if not isinstance(field, dict):
+            return None
+        name, label = field.get("name"), field.get("label")
+        secret, optional, longest = (
+            field.get("secret", True),
+            field.get("optional", False),
+            field.get("max_length", 256),
+        )
+        if not isinstance(name, str) or not _FIELD_NAME.match(name):
+            return None
+        if not isinstance(label, str) or not 1 <= len(label) <= 80:
+            return None
+        if not isinstance(secret, bool) or not isinstance(optional, bool):
+            return None
+        if type(longest) is not int or not 1 <= longest <= 4096:
+            return None
+        shown.append(
+            {"name": name, "label": label, "secret": secret, "optional": optional, "max_length": longest}
+        )
+    if len({field["name"] for field in shown}) != len(shown):
+        return None
+    return shown
+
+
+def named_answer(fields: list[dict[str, Any]], form: dict[str, str]) -> dict[str, str] | None:
+    """The answer to send: each declared value from its input ``f_<name>``; an empty optional
+    one left out. None if a value is longer than its field allows or holds a control
+    character (the Engine refuses those anyway; nothing is sent)."""
+    answer: dict[str, str] = {}
+    for field in fields:
+        value = form.get(f"f_{field['name']}", "")
+        if not field["secret"]:
+            value = value.strip()  # a secret is sent exactly as typed
+        # Control characters as the Engine counts them: C0, DEL and C1.
+        if len(value) > field["max_length"] or any(
+            ord(char) < 32 or 127 <= ord(char) <= 159 for char in value
+        ):
+            return None
+        if value or not field["optional"]:
+            answer[field["name"]] = value
+    return answer
 
 
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
@@ -241,10 +307,23 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             return sign_out(request, refusal(refused))
         except EngineUnavailable:
             return page(
-                "list.html", 503, notice="unavailable", items=[], csrf=user.csrf, refresh_s=settings.refresh_s
+                "list.html",
+                503,
+                notice="unavailable",
+                items=[],
+                titles=_TITLES,
+                csrf=user.csrf,
+                refresh_s=settings.refresh_s,
             )
         shown = [item for item in items if _UUID.match(str(item.get("id", "")))]
-        return page("list.html", notice=notice, items=shown, csrf=user.csrf, refresh_s=settings.refresh_s)
+        return page(
+            "list.html",
+            notice=notice,
+            items=shown,
+            titles=_TITLES,
+            csrf=user.csrf,
+            refresh_s=settings.refresh_s,
+        )
 
     async def detail(
         user: SignIn, intervention_id: str, status: int = 200, notice: str | None = None
@@ -267,6 +346,9 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             item=item,
             image_src=image_src(item.get("image")),
             field=answer_field(item.get("response_format")),
+            fields=answer_fields(item.get("fields")) if item.get("kind") in _FIELD_KINDS else None,
+            title=_TITLES.get(str(item.get("kind")), "Verification"),
+            text_answer=item.get("kind") in _TEXT_KINDS,
             csrf=user.csrf,
         )
 
@@ -282,17 +364,45 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         except EngineUnavailable:
             return to("/interventions?notice=unavailable")
 
+    def not_found(user: SignIn) -> HTMLResponse:
+        return page(
+            "message.html", 404, heading="Not found", text="There is no such request for you.", csrf=user.csrf
+        )
+
+    async def read_form(request: Request) -> dict[str, str] | None:
+        """The answer form, or None if it is larger than any answer can be or not one."""
+        # Refused before it is read whole: every signed-in user may post here.
+        declared = request.headers.get("content-length", "")
+        if declared and (not declared.isdigit() or int(declared) > _MAX_FORM_BYTES):
+            return None
+        try:
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > _MAX_FORM_BYTES:
+                    return None
+                chunks.append(chunk)
+            # The form is parsed from what was read (Starlette reads a kept body again).
+            request._body = b"".join(chunks)
+            form = await request.form(max_files=0, max_fields=2 * _MAX_FIELDS + 4)
+        except Exception:  # a malformed body, or more parts than allowed
+            return None
+        values = {key: value for key, value in form.items() if isinstance(value, str)}
+        await form.close()
+        return values
+
     @app.post("/interventions/{intervention_id}")
-    async def respond(
-        request: Request,
-        intervention_id: str,
-        answer: str = Form(max_length=64),
-        csrf: str = Form(default="", max_length=200),
-    ) -> Response:
+    async def respond(request: Request, intervention_id: str) -> Response:
         user = signed_in(request)
         if user is None:
             return to("/login")
-        if not csrf_ok(user, csrf):
+        form = await read_form(request)
+        if form is None:
+            return page(
+                "message.html", 413, heading="Too large", text="That answer is too large.", csrf=user.csrf
+            )
+        if not csrf_ok(user, form.get("csrf", "")[:200]):
             return page(
                 "message.html",
                 403,
@@ -301,27 +411,31 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
                 csrf=user.csrf,
             )
         if not _UUID.match(intervention_id):
-            return page(
-                "message.html",
-                404,
-                heading="Not found",
-                text="There is no such request for you.",
-                csrf=user.csrf,
-            )
+            return not_found(user)
         try:
-            submitted = await engine.answer(user.api_key, intervention_id, answer.strip())
+            # What is asked decides what is sent: one text, or the named values.
+            item = await engine.one(user.api_key, intervention_id)
+            if item is None:
+                return not_found(user)
+            if item.get("status") != "pending":
+                return to("/interventions?notice=already_answered")
+            answer: str | dict[str, str] | None
+            if item.get("kind") in _TEXT_KINDS:
+                text = form.get("answer", "").strip()
+                answer = text if 0 < len(text) <= _MAX_TEXT_ANSWER else None
+            elif item.get("kind") in _FIELD_KINDS and (fields := answer_fields(item.get("fields"))):
+                answer = named_answer(fields, form)
+            else:
+                return not_found(user)  # a kind this site does not know how to ask
+            if answer is None:
+                return await detail(user, intervention_id, 422, "invalid")
+            submitted = await engine.answer(user.api_key, intervention_id, answer)
             if submitted.outcome == "accepted":
                 return to("/interventions?notice=sent")
             if submitted.outcome == "invalid":
                 return await detail(user, intervention_id, 422, "invalid")
             if submitted.outcome == "not_found":
-                return page(
-                    "message.html",
-                    404,
-                    heading="Not found",
-                    text="There is no such request for you.",
-                    csrf=user.csrf,
-                )
+                return not_found(user)
             return to(f"/interventions?notice={submitted.outcome}")
         except NotSignedIn as refused:
             return sign_out(request, refusal(refused))

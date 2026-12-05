@@ -35,6 +35,7 @@ macro_rules! login_scope {
 }
 
 pub mod alerts;
+pub mod answers;
 pub mod api_keys;
 pub mod background;
 pub mod close_attempt;
@@ -52,4 +53,5 @@ pub mod reaper;
 pub mod repairs;
 pub mod retention;
 pub mod retry_scheduler;
+pub mod webhooks;
 pub mod worker_tokens;

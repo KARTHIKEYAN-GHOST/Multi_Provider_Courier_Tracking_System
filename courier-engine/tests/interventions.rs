@@ -198,7 +198,8 @@ async fn fetch_with_session(
         .await
         .unwrap()
     {
-        ResponseResolved::Response(answer) => Ok(answer),
+        ResponseResolved::Response(interventions::Answer::Text(answer)) => Ok(answer),
+        ResponseResolved::Response(other) => panic!("a text answer was expected, not {other:?}"),
         ResponseResolved::Denied(reason) => Err(reason),
     }
 }
@@ -214,7 +215,9 @@ async fn fetch_answer(pool: &PgPool, adapter: &str, job_id: Uuid, id: &str) -> O
 // ----------------------------------------------------------------------------- waiting
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_challenge_parks_the_job_and_only_admins_see_it(pool: PgPool) {
+async fn a_challenge_parks_the_job_and_only_platform_admins_see_one_on_the_platforms_login(
+    pool: PgPool,
+) {
     let (owner, key, _, id) = waiting_job_with_owner(&pool, json!({})).await;
 
     assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
@@ -248,18 +251,18 @@ async fn a_challenge_parks_the_job_and_only_admins_see_it(pool: PgPool) {
         assert!(one.body.get(hidden).is_none(), "{hidden} is exposed");
     }
 
-    // Organization users, the one who asked included, do not see challenges at all.
+    // The lookup used the platform's login (the organization has none of its own), so its
+    // challenge is the platform admins' alone: organization users, the one who asked
+    // included, do not see it (Review_1 part 2: an organization answers challenges on its own
+    // login only; see phase2_people.rs).
     let (_, stranger) = user_of(&pool, "stranger@example.com", "Other organization").await;
     for org_user in [&owner, &stranger] {
-        for path in [
-            "/v1/interventions".to_string(),
-            format!("/v1/interventions/{id}"),
-        ] {
-            let reply = get(&app(&pool), &path, org_user).await;
-            assert_eq!(reply.status, 403, "{path}");
-            assert_eq!(reply.body["error"]["code"], "admins_only");
-        }
-        assert_eq!(answer(&pool, org_user, &id, ANSWER).await.status, 403);
+        let list = get(&app(&pool), "/v1/interventions", org_user).await;
+        assert_eq!(list.status, 200);
+        assert_eq!(list.body["items"], json!([]));
+        let one = get(&app(&pool), &format!("/v1/interventions/{id}"), org_user).await;
+        assert_eq!(one.status, 404);
+        assert_eq!(answer(&pool, org_user, &id, ANSWER).await.status, 404);
     }
     assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
     assert_eq!(
@@ -799,12 +802,10 @@ async fn an_admin_sees_and_answers_every_organizations_challenges(pool: PgPool) 
         .await
         .unwrap()
     );
-    assert_eq!(
-        get(&app(&pool), "/v1/interventions", &second_admin)
-            .await
-            .status,
-        403
-    );
+    // Now an organization user: the platform's challenges are no longer theirs to see.
+    let demoted = get(&app(&pool), "/v1/interventions", &second_admin).await;
+    assert_eq!(demoted.status, 200);
+    assert_eq!(demoted.body["items"], json!([]));
 
     // The admin answers; who did is recorded, and one answer is all a challenge takes.
     assert_eq!(answer(&pool, &admin_key, &first, ANSWER).await.status, 202);

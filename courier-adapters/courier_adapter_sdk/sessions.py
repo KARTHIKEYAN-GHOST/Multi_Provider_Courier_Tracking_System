@@ -48,6 +48,9 @@ MAX_SESSION_BYTES = 64 * 1024
 #: reference, not the secret; bug fixes 6b). Not a name an adapter would use; taken out before
 #: the adapter sees the session, and not counted against the adapter's limit.
 LOGIN_REF_KEY = "courier-sdk:login-ref"
+#: The session ``resume`` gets after the worker asked a person to sign in again
+#: (``Adapter.relogin_fields``): ``{RELOGIN_KEY: True}``. Seen by the adapter.
+RELOGIN_KEY = "courier-sdk:relogin"
 _LOGIN_REF_ROOM = 128
 _NONCE_BYTES = 12
 
@@ -144,10 +147,12 @@ class RedisSessionStore:
         *,
         prefix: str = "courier:session:",
         control_prefix: str = "courier:resume:",
+        login_prefix: str = "courier:login:",
     ) -> None:
         self._cipher = SessionCipher(key_hex)
         self._redis = Redis.from_url(url, socket_timeout=5, socket_connect_timeout=5)
         self._prefix = prefix
+        self._logins = login_prefix
         self._lease = control_prefix + "lease:"
         self._done = control_prefix + "done:"
         self._used = control_prefix + "used:"
@@ -223,6 +228,30 @@ class RedisSessionStore:
         with contextlib.suppress(RedisError, OSError):  # it expires by itself anyway
             await self._redis.delete(self._prefix + session_ref)
 
+    # Saved logins (``saved_logins``): ``name`` is already the keyed digest; the full Redis key
+    # is also what the stored value is bound to, so a value copied under another name does not
+    # open.
+
+    async def save_login(self, name: str, data: dict[str, str], ttl_s: int) -> None:
+        key = self._logins + name
+        sealed = self._cipher.seal(key, data)
+        try:
+            await self._redis.set(key, sealed, ex=max(1, ttl_s))
+        except (RedisError, OSError) as error:
+            raise _unreachable(error) from None
+
+    async def load_login(self, name: str) -> dict[str, Any] | None:
+        key = self._logins + name
+        try:
+            stored = await self._redis.get(key)
+        except (RedisError, OSError) as error:
+            raise _unreachable(error) from None
+        return self._cipher.open(key, stored) if isinstance(stored, bytes) else None
+
+    async def forget_login(self, name: str) -> None:
+        with contextlib.suppress(RedisError, OSError):  # it expires by itself anyway
+            await self._redis.delete(self._logins + name)
+
     async def aclose(self) -> None:
         await self._redis.aclose()
 
@@ -237,6 +266,21 @@ class MemorySessionStore:
         self._leases: dict[str, tuple[float, str]] = {}
         self._reported: dict[str, float] = {}
         self._used: dict[str, float] = {}
+        self._logins: dict[str, tuple[float, str]] = {}
+
+    async def save_login(self, name: str, data: dict[str, str], ttl_s: int) -> None:
+        self._logins[name] = (self._clock() + ttl_s, json.dumps(data))
+
+    async def load_login(self, name: str) -> dict[str, Any] | None:
+        entry = self._logins.get(name)
+        if entry is None or entry[0] <= self._clock():
+            self._logins.pop(name, None)
+            return None
+        loaded: dict[str, Any] = json.loads(entry[1])
+        return loaded
+
+    async def forget_login(self, name: str) -> None:
+        self._logins.pop(name, None)
 
     async def acquire_lease(self, session_ref: str, ttl_s: float) -> str | None:
         held = self._leases.get(session_ref)
@@ -284,6 +328,7 @@ class MemorySessionStore:
         self._leases.clear()
         self._reported.clear()
         self._used.clear()
+        self._logins.clear()
 
     def __len__(self) -> int:
         return len(self._sessions)

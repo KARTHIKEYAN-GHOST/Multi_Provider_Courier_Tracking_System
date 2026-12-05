@@ -9,9 +9,9 @@
   <tbody>
   {% for item in items %}
     <tr>
-      <td>{{ "Picture code (CAPTCHA)" if item.kind == "captcha" else "One-time code" }}</td>
+      <td>{{ titles.get(item.kind, "Verification") }}</td>
       <td>{{ item.provider_code }}</td>
-      <td>{{ item.tracking_number }}</td>
+      <td>{{ "(the AI building this courier asks)" if item.purpose == "build" else item.tracking_number }}</td>
       <td>{{ item.expires_at }}</td>
       <td><a class="button" href="/interventions/{{ item.id }}">Answer</a></td>
     </tr>

@@ -267,7 +267,7 @@ def test_a_lost_session_restarts_the_lookup_and_asks_again(stack: Stack, user: U
         assert user.wait_for(request_id)["latest_job"]["status"] == "COMPLETED"
 
 
-def test_only_admins_see_and_answer_challenges_of_every_organization(stack: Stack, user: User) -> None:
+def test_only_platform_admins_see_and_answer_challenges_on_the_platforms_login(stack: Stack, user: User) -> None:
     other_org = stack.new_user(organization="E2E second organization")
     tracking_number, theirs = number("OTP", "DEMO"), number("OTP", "DEMO")
     request_id = user.submit(tracking_number, "demosite")
@@ -275,13 +275,15 @@ def test_only_admins_see_and_answer_challenges_of_every_organization(stack: Stac
     challenge = challenge_for(stack, tracking_number)
     second = challenge_for(stack, theirs)
 
-    # Organization users, the one who asked included, are refused.
+    # The lookups use the platform's login (neither organization has its own), so organization
+    # users, the one who asked included, see nothing of them (Review_1 part 2: an organization
+    # answers the challenges on its own login only).
     for org_user in (user, other_org):
         listing = org_user.http.get("/interventions")
-        assert listing.status_code == 403
-        assert listing.json()["error"]["code"] == "admins_only"
-        assert org_user.http.get(f"/interventions/{challenge['id']}").status_code == 403
-        assert answer(stack, challenge["id"], otp(tracking_number), by=org_user).status_code == 403
+        assert listing.status_code == 200
+        assert {challenge["id"], second["id"]}.isdisjoint(item["id"] for item in listing.json()["items"])
+        assert org_user.http.get(f"/interventions/{challenge['id']}").status_code == 404
+        assert answer(stack, challenge["id"], otp(tracking_number), by=org_user).status_code == 404
     assert httpx.get(f"{stack.base_url}/v1/interventions").status_code == 401
     assert user.job(request_id)["status"] == OTP, "the refused attempts changed nothing"
 

@@ -1,29 +1,84 @@
-"""How an adapter says "a person is needed": a one-time code or a CAPTCHA answer.
+"""How an adapter says "a person is needed": a one-time code, a CAPTCHA answer, or named values
+such as a login (Review_1 part 2).
 
 An adapter raises ``NeedsHuman`` from ``track`` (or from ``resume``, when the answer was not
 accepted and the provider asks again). It hands over the *session* — the plain data it needs
 to continue: cookies, a transaction ID. The SDK stores it, tells the Engine, and the worker
 moves on to other jobs. When the user has answered, ``Adapter.resume`` is called with the
 session and the answer, possibly in another worker process.
+
+A one-time code or a CAPTCHA is answered with one text (``resume`` gets a ``str``). A login,
+a relogin or a session is answered with the values its ``fields`` name (``resume`` gets a
+``dict[str, str]`` with those keys; an optional value left empty is not in it).
 """
 
 from __future__ import annotations
 
 import base64
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .contracts import IMAGE_TYPES, MAX_IMAGE_BYTES, ChallengeImage, ResponseFormat
+from .contracts import IMAGE_TYPES, MAX_FIELDS, MAX_IMAGE_BYTES, ChallengeImage, ResponseFormat
+
+_FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+#: A label: no control characters (C0, DEL, C1) and no text-direction marks, as the Engine
+#: requires.
+_PLAIN_LABEL = re.compile(r"[^\x00-\x1f\x7f-\x9f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]+")
+
+
+@dataclass(frozen=True)
+class Field:
+    """One value a login, relogin or session challenge asks the person for.
+
+    ``name`` is the key in the answer; ``label`` is shown next to the input. A ``secret``
+    value (the default) is typed into a password input and never shown back."""
+
+    name: str
+    label: str
+    secret: bool = True
+    optional: bool = False
+    max_length: int = 256
+
+    def __post_init__(self) -> None:
+        # Checked here, where the adapter's author sees the mistake, not when the message is
+        # refused (the same rules as the contract).
+        if not isinstance(self.name, str) or not _FIELD_NAME.fullmatch(self.name):
+            raise ValueError("a field name is 1-32 lower-case letters, digits and underscores, from a letter")
+        if not isinstance(self.label, str) or not 1 <= len(self.label) <= 80:
+            raise ValueError(f"the label of field {self.name!r} must be 1 to 80 characters")
+        if not _PLAIN_LABEL.fullmatch(self.label):
+            # The Engine refuses these, after the job message was already acknowledged.
+            raise ValueError(f"the label of field {self.name!r} has control or direction characters")
+        if not isinstance(self.secret, bool) or not isinstance(self.optional, bool):
+            raise ValueError(f"secret and optional of field {self.name!r} are True or False")
+        if type(self.max_length) is not int or not 1 <= self.max_length <= 4096:
+            raise ValueError(f"max_length of field {self.name!r} must be 1 to 4096")
+
+
+def checked_fields(fields: Iterable[Field]) -> tuple[Field, ...]:
+    """``fields`` as a tuple, if it is 1 to 8 ``Field`` with distinct names."""
+    found = tuple(fields)
+    if not 1 <= len(found) <= MAX_FIELDS or not all(isinstance(field, Field) for field in found):
+        raise ValueError(f"a challenge asks for 1 to {MAX_FIELDS} Field values")
+    if len({field.name for field in found}) != len(found):
+        raise ValueError("the field names of a challenge must be unique")
+    return found
 
 
 @dataclass(frozen=True)
 class Challenge:
-    kind: Literal["otp", "captcha"]
+    kind: Literal["otp", "captcha", "login", "relogin", "session"]
     prompt: str
     session: dict[str, Any]
     response_format: ResponseFormat | None = None
     image: ChallengeImage | None = None
     expires_in_s: int | None = None
+    #: For login, relogin and session: the values asked for.
+    fields: tuple[Field, ...] | None = None
 
 
 class NeedsHuman(Exception):
@@ -86,3 +141,38 @@ def captcha_required(
             "captcha", prompt, session, _format(None, min_length, max_length, charset), picture, expires_in_s
         )
     )
+
+
+def _asking_for_fields(
+    kind: Literal["login", "relogin", "session"],
+    prompt: str,
+    fields: Iterable[Field],
+    session: dict[str, Any],
+    expires_in_s: int | None,
+) -> NeedsHuman:
+    return NeedsHuman(Challenge(kind, prompt, session, None, None, expires_in_s, checked_fields(fields)))
+
+
+def login_required(
+    prompt: str, fields: Iterable[Field], session: dict[str, Any], expires_in_s: int | None = None
+) -> NeedsHuman:
+    """The courier wants a sign-in that no stored login can give. A person types the values
+    ``fields`` names; ``resume`` gets them as a ``dict``. The values a person typed are never
+    kept for later lookups (``ctx.saved_login`` ignores them): they could be anybody's."""
+    return _asking_for_fields("login", prompt, fields, session, expires_in_s)
+
+
+def relogin_required(
+    prompt: str, fields: Iterable[Field], session: dict[str, Any], expires_in_s: int | None = None
+) -> NeedsHuman:
+    """The courier ended a signed-in session and wants the person to sign in again. The worker
+    raises this itself for an adapter that sets ``relogin_fields`` (see ``Adapter``)."""
+    return _asking_for_fields("relogin", prompt, fields, session, expires_in_s)
+
+
+def session_required(
+    prompt: str, fields: Iterable[Field], session: dict[str, Any], expires_in_s: int | None = None
+) -> NeedsHuman:
+    """The courier needs values from a session only a person can open (a cookie or a token
+    copied from their browser, for example)."""
+    return _asking_for_fields("session", prompt, fields, session, expires_in_s)

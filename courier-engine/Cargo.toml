@@ -13,8 +13,11 @@ dotenvy = "0.15.7"
 envy = "0.4.2"
 futures-util = "0.3.34"
 hex = "0.4.3"
+hmac = "0.13"
 lapin = { version = "4.13.0", default-features = false, features = ["tokio"] }
 rand = "0.10.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_norway = "0.9.42"
@@ -29,6 +32,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

@@ -3,18 +3,26 @@
 It calls nothing external. The prefix of the tracking number selects a behaviour, so every
 path through the Engine and the worker — success, failure, retry, timeout, crash, hang,
 duplicate — can be triggered on demand. Prefixes are matched case-insensitively.
+
+People in the loop (Review_1 part 2): ``DUMMY-LOGIN-`` asks a person to sign in (user name
+``demo``, password ``demo-pass``; anything else is asked again), and ``DUMMY-RELOGIN-`` says the
+courier ended the session, so the worker asks a person to sign in again (``relogin_fields``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 from datetime import UTC, datetime, timedelta
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from courier_adapter_sdk import (
+    RELOGIN_KEY,
     Adapter,
+    AuthExpired,
     Blocked,
+    Field,
     JobContext,
     Location,
     NetworkTimeout,
@@ -24,6 +32,7 @@ from courier_adapter_sdk import (
     TrackingEvent,
     TrackingResult,
     TrackRequest,
+    login_required,
 )
 from courier_adapter_sdk.testing import SimulateCrash, SimulateDuplicateResult, SimulateHang
 
@@ -61,9 +70,30 @@ def _history(tracking_number: str, statuses: tuple[str, ...]) -> TrackingResult:
     return TrackingResult(RawResponse(content_type="application/json", body=body), events)
 
 
+#: The made-up sign-in of DUMMY-LOGIN- and DUMMY-RELOGIN- (a test courier; no real account).
+DEMO_USER, DEMO_PASSWORD = "demo", "demo-pass"
+SIGN_IN = (Field("username", "User name", secret=False, max_length=64), Field("password", "Password"))
+
+
+def _login(again: bool) -> Exception:
+    retry = "The previous sign-in was not accepted. " if again else ""
+    return login_required(
+        retry + "Sign in to the dummy courier to continue this lookup.", SIGN_IN, {"dummy": "login"}
+    )
+
+
+def _accepted(answer: dict[str, str]) -> bool:
+    user, password = answer.get("username", ""), answer.get("password", "")
+    # Compared in constant time, as a real courier would.
+    return hmac.compare_digest(user.encode(), DEMO_USER.encode()) & hmac.compare_digest(
+        password.encode(), DEMO_PASSWORD.encode()
+    )
+
+
 class DummyAdapter(Adapter):
     key: ClassVar[str] = "dummy"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.2.0"
+    relogin_fields: ClassVar[tuple[Field, ...]] = SIGN_IN
 
     async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
         number = request.tracking_number.upper()
@@ -106,5 +136,23 @@ class DummyAdapter(Adapter):
             raise SimulateCrash
         if has("DUP"):
             raise SimulateDuplicateResult(_history(number, _DELIVERED))
+        if has("LOGIN"):
+            raise _login(again=False)
+        if has("RELOGIN"):
+            raise AuthExpired("simulated end of the signed-in session")
         # Anything else behaves like a number the courier has never heard of.
         raise ShipmentNotFound(number)
+
+    async def resume(
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
+    ) -> TrackingResult:
+        """Continues DUMMY-LOGIN- and DUMMY-RELOGIN- once a person signed in. The values are
+        compared, never logged or kept."""
+        number = request.tracking_number.upper()
+        if not isinstance(response, dict) or not (
+            session.get("dummy") == "login" or session.get(RELOGIN_KEY)
+        ):
+            raise ShipmentNotFound(number)
+        if not _accepted(response):
+            raise _login(again=True)
+        return _history(number, _DELIVERED)

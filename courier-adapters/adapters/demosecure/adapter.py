@@ -100,7 +100,7 @@ class DemoSecureAdapter(Adapter):
         return TrackingResult(RawResponse(content_type="text/html", body=html), events)
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
         # This adapter never asks a person a question, so there is nothing to continue.
         raise SavedSessionLost("this adapter has no verification step to continue")

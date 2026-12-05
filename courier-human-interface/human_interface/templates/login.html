@@ -2,7 +2,7 @@
 {% block title %}Sign in{% endblock %}
 {% block main %}
 <h1>Sign in</h1>
-<p>Enter an admin's API key to see the verification requests of every organization that are waiting for an answer.</p>
+<p>Enter your API key to see the verification requests that are waiting for your answer.</p>
 <form method="post" action="/login" class="card">
   <input type="hidden" name="csrf" value="{{ login_csrf }}">
   <label for="api_key">API key</label>

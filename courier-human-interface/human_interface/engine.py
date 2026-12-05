@@ -14,7 +14,9 @@ class NotSignedIn(Exception):
 
 
 class NotAnAdmin(NotSignedIn):
-    """The key belongs to an organization user: only admins answer verification requests."""
+    """The Engine refused this key the challenges (403). Since Review_1 part 2 organization
+    admins and users may answer their own organization's, so this should no longer happen;
+    it is still handled as a sign-out with an explanation."""
 
 
 class EngineUnavailable(Exception):
@@ -81,7 +83,7 @@ class EngineClient:
         return response
 
     async def check_key(self, api_key: str) -> None:
-        """Raises unless the key is an admin's. One request for one item: signing in does not
+        """Raises unless the Engine accepts the key. One request for one item: signing in does not
         wait for the whole list (L44)."""
         response = await self._call("GET", "/v1/interventions?limit=1", api_key)
         if response.status_code != 200:
@@ -116,10 +118,11 @@ class EngineClient:
             raise EngineUnavailable(f"HTTP {response.status_code}")
         return _object(response)
 
-    async def answer(self, api_key: str, intervention_id: str, answer: str) -> Submitted:
-        response = await self._call(
-            "POST", f"/v1/interventions/{intervention_id}/response", api_key, {"response": answer}
-        )
+    async def answer(self, api_key: str, intervention_id: str, answer: str | dict[str, str]) -> Submitted:
+        """Sends one text (a one-time code, a CAPTCHA) as ``response``, named values (a login,
+        a relogin, a session) as ``answer``."""
+        body: dict[str, Any] = {"answer": answer} if isinstance(answer, dict) else {"response": answer}
+        response = await self._call("POST", f"/v1/interventions/{intervention_id}/response", api_key, body)
         outcomes = {
             202: "accepted",
             404: "not_found",

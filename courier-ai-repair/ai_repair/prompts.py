@@ -50,7 +50,11 @@ denied, a bot or firewall block page -> Blocked; maintenance, "try again later" 
 of the courier -> ProviderServerError; a signed-in session that ended -> AuthExpired. A one-time \
 code or CAPTCHA page that says the previous answer was wrong is a new question for the human: \
 raise otp_required / captcha_required again with "The previous answer was not accepted." in the \
-prompt, as courier-adapters/adapters/demosite/adapter.py does; never an error and never a guess.
+prompt, as courier-adapters/adapters/demosite/adapter.py does; never an error and never a guess. \
+`resume` takes `response: str | dict[str, str]`: a text for a code or a CAPTCHA, the named values \
+for a sign-in a person typed (`login_required(prompt, (Field("username", "User name", \
+secret=False), Field("password", "Password")), session)` from courier_adapter_sdk, only when no \
+stored login can sign in).
 - raw_status: use adapters.india.status_code(text) unless the adapter already does otherwise.
 - Raise the adapter's `version` (0.1.0 -> 0.1.1) when you change existing code.
 - Test only behaviour you are sure of from the task and the reference code. A wrong test is \
@@ -249,6 +253,10 @@ see the "not found" answer and do not guess further numbers.
 - If the site shows a CAPTCHA or asks for a one-time code, never try to solve or bypass it. Read \
 courier-adapters/adapters/demosite/adapter.py with read_file and write the adapter the same way: \
 it hands the challenge to a person through the SDK.
+- To get past such a step yourself while you look at the site, use ask_person (when the task \
+says it is available): only for a code the courier sent, a CAPTCHA, or a sign-in the stored login \
+cannot give. Never for the stored login itself, never to get around a block. The answer comes \
+back as a placeholder ({{answer.code}}, {{answer.<name>}}); you never see it.
 - run_checks tells you what is still wrong. finish is accepted only when the checks pass.
 
 """

@@ -129,3 +129,26 @@ async def test_an_unreachable_store_is_a_retryable_failure_that_hides_the_url() 
         await store.delete(new_id())  # best effort: never raises
     finally:
         await store.aclose()
+
+
+async def test_redis_keeps_a_saved_login_encrypted_bound_to_its_name_and_expiring() -> None:
+    url, raw = await _redis_or_skip()
+    prefix = f"test-{secrets.token_hex(4)}:login:"
+    store = RedisSessionStore(url, KEY, login_prefix=prefix)
+    name, other = secrets.token_hex(32), secrets.token_hex(32)
+    try:
+        await store.save_login(name, {"cookie": "s3cr3t-cookie"}, 120)
+        stored = await raw.get(prefix + name)
+        assert stored is not None
+        assert b"s3cr3t-cookie" not in stored
+        assert 0 < await raw.ttl(prefix + name) <= 120
+        assert await store.load_login(name) == {"cookie": "s3cr3t-cookie"}
+        # Copied under another name (another organization's), it does not open.
+        await raw.set(prefix + other, stored)
+        assert await store.load_login(other) is None
+        await store.forget_login(name)
+        assert await store.load_login(name) is None
+    finally:
+        await raw.delete(prefix + name, prefix + other)
+        await raw.aclose()
+        await store.aclose()

@@ -106,7 +106,7 @@ pub const JOB_RESUME: &str = "job.resume";
 pub const JOB_INTERVENTION_REQUIRED: &str = "job.intervention_required";
 
 /// `job.intervention_required`: an execution stopped because the provider wants a one-time
-/// code or a CAPTCHA answer.
+/// code, a CAPTCHA answer, a login or a session (Review_1 part 2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterventionRequired {
     pub job_id: Uuid,
@@ -120,7 +120,7 @@ pub struct InterventionRequired {
     pub started_at: Timestamp,
     #[serde(with = "utc_timestamp")]
     pub finished_at: Timestamp,
-    /// `otp` or `captcha`.
+    /// `otp`, `captcha`, `login`, `relogin` or `session`.
     pub kind: String,
     pub prompt: String,
     pub session_ref: Uuid,
@@ -130,6 +130,9 @@ pub struct InterventionRequired {
     pub response_format: Option<ResponseFormat>,
     #[serde(default)]
     pub image: Option<ChallengeImage>,
+    /// What a login, relogin or session challenge asks for (checked by `check`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,8 +561,28 @@ mod validate {
         let path = "payload";
         execution_identity(p, path)?;
         timestamp_field(p, "finished_at", path)?;
-        if !matches!(string(p, "kind", path)?, "otp" | "captcha") {
-            return fail(path, "kind must be otp or captcha");
+        let kind = string(p, "kind", path)?;
+        if !crate::services::answers::KINDS.contains(&kind) {
+            return fail(path, "kind must be otp, captcha, login, relogin or session");
+        }
+        if crate::services::answers::takes_fields(kind) {
+            let Some(fields) = p.get("fields") else {
+                return fail(
+                    path,
+                    "a login, relogin or session challenge must list its fields",
+                );
+            };
+            if let Err(problem) = crate::services::answers::check_fields(fields) {
+                return fail("payload.fields", problem);
+            }
+            if p.get("response_format").is_some() || p.get("image").is_some() {
+                return fail(path, "fields take no response_format and no image");
+            }
+        } else if p.get("fields").is_some() {
+            return fail(
+                path,
+                "an otp or captcha answer is one text value, not fields",
+            );
         }
         if !length(string(p, "prompt", path)?, 1, 500) {
             return fail(path, "prompt must be 1 to 500 characters");

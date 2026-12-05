@@ -226,7 +226,8 @@ def main() -> int:
             )
             settings = settings.model_copy(update={"ai_repair_agent_browser": False})
     engine = EngineClient(settings.ai_repair_engine_url, settings.engine_repair_token.get_secret_value())
-    repairer = Repairer(settings, model, sandbox)
+    # The engine also lets the agent ask a person (a code, a CAPTCHA, a login) while it works.
+    repairer = Repairer(settings, model, sandbox, engine=engine)
     # Wikidata needs no key; without TAVILY_API_KEY there is just no web search after it.
     finder = Finder(
         settings.tavily_api_key.get_secret_value(),

@@ -1,7 +1,9 @@
-"""The repair service's only link to the Engine: claim a task, report its outcome."""
+"""The repair service's only link to the Engine: claim a task, ask a person while working on it
+(Review_1 part 2), report its outcome."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -10,6 +12,8 @@ import httpx
 import structlog
 
 log = structlog.get_logger()
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class EngineUnavailable(Exception):
@@ -72,6 +76,48 @@ def _time(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else None
+
+
+class QuestionRefused(Exception):
+    """The Engine did not take a question of the agent (too many, not valid, the claim is
+    gone). The text holds no secret and is shown to the model."""
+
+
+@dataclass(frozen=True)
+class Question:
+    """A question to a person the Engine took (Review_1 part 2)."""
+
+    id: str
+    #: When the Engine stops waiting for the answer (None if it did not say).
+    expires_at: datetime | None = None
+
+
+#: What the Engine says about a question.
+_QUESTION_STATES = frozenset({"pending", "answered", "expired", "closed"})
+
+
+def _error(response: httpx.Response) -> str:
+    """The Engine's error code (``{"error": {"code": ...}}``), or ""."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code[:60] if isinstance(code, str) and code.replace("_", "").isalnum() else ""
+
+
+class TaskQuestions:
+    """The questions of one task (``agent.tools.Asker``)."""
+
+    def __init__(self, engine: EngineClient, task: Task) -> None:
+        self._engine, self._task = engine, task
+
+    def ask(self, question: dict[str, Any]) -> Question:
+        return self._engine.ask_person(self._task, question)
+
+    def answer(self, question_id: str) -> dict[str, Any]:
+        return self._engine.question_answer(self._task, question_id)
 
 
 class EngineClient:
@@ -166,6 +212,63 @@ class EngineClient:
         if not isinstance(login, dict):
             return None
         return {str(k): str(v) for k, v in login.items() if isinstance(v, (str, int))}
+
+    def ask_person(self, task: Task, question: dict[str, Any]) -> Question:
+        """Asks a person on behalf of a task being built or repaired: a one-time code, a
+        CAPTCHA, or a login (``kind``, ``prompt``, and ``fields``, ``response_format`` or
+        ``image``). Raises ``QuestionRefused`` when the Engine does not take it."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/questions", question, claim_token=task.claim_token
+        )
+        if response.status_code == 201:
+            try:
+                body = response.json()
+                question_id = str(body["id"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise EngineUnavailable("the answer to a question could not be read") from None
+            # It becomes part of an address: a UUID, nothing else.
+            if not _UUID.fullmatch(question_id):
+                raise EngineUnavailable("the Engine named a question with an id that is not a UUID")
+            return Question(question_id, _time(body.get("expires_at")))
+        if response.status_code == 404:
+            raise QuestionRefused("the task is no longer being worked on under this claim")
+        code = _error(response)
+        if response.status_code == 409 and code == "too_many_questions":
+            raise QuestionRefused("at most 3 questions may be asked per task")
+        if response.status_code in (409, 422):
+            raise QuestionRefused(f"the Engine refused the question ({code or response.status_code})")
+        raise EngineUnavailable(f"unexpected answer to a question (HTTP {response.status_code})")
+
+    def question_answer(self, task: Task, question_id: str) -> dict[str, Any]:
+        """``{"status": "pending" | "expired" | "closed"}`` or ``{"status": "answered",
+        "response": <text>}`` / ``{"status": "answered", "answer": {...}}``. An answer is
+        handed out once. It is never logged: the caller keeps it in memory only."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/questions/{question_id}/answer", claim_token=task.claim_token
+        )
+        if response.status_code == 404:
+            return {"status": "closed"}
+        if response.status_code != 200:
+            raise EngineUnavailable(f"unexpected answer about a question (HTTP {response.status_code})")
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        status = body.get("status") if isinstance(body, dict) else None
+        if status not in _QUESTION_STATES or not isinstance(body, dict):
+            raise EngineUnavailable("the state of a question could not be read")
+        if status != "answered":
+            return {"status": status}
+        text, named = body.get("response"), body.get("answer")
+        if isinstance(text, str) and text and named is None:
+            return {"status": status, "response": text}
+        if (
+            isinstance(named, dict)
+            and text is None
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in named.items())
+        ):
+            return {"status": status, "answer": dict(named)}
+        raise EngineUnavailable("an answer to a question could not be read")
 
     def published(self, task: Task, commit_sha: str, summary: str) -> None:
         # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's

@@ -18,6 +18,7 @@ from .contracts import RawResponse, TrackingEvent
 from .credentials import CredentialDenied, CredentialResolver, Secret
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
+from .saved_logins import LoginStore, SavedLogin, login_digest
 
 #: How long a resumed lookup waits for its login, to hide it (see ``learn_login``).
 LEARN_LOGIN_TIMEOUT_S = 10.0
@@ -136,6 +137,23 @@ class JobContext:
     signed_in_ref: str | None = field(default=None, repr=False)
     #: The login the Engine handed out for this job, as it named it.
     resolved_id: str | None = field(default=None, repr=False)
+    #: Where saved logins are kept, and the key their names are made with (set by the worker).
+    _logins: LoginStore | None = field(default=None, repr=False)
+    _login_key: bytes | None = field(default=None, repr=False)
+    #: SHA-256 of the resolved login's values (never the values themselves).
+    _login_digest: str | None = field(default=None, repr=False)
+    #: A signed-in state kept across lookups with the same login (see saved_logins.py).
+    saved_login: SavedLogin = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.saved_login = SavedLogin(
+            self._logins, self._login_key, self.credential_ref, self._resolved_digest, self.log
+        )
+
+    async def _resolved_digest(self) -> str | None:
+        if self._login_digest is None and self.credential_ref is not None:
+            await self.credentials()
+        return self._login_digest
 
     def keep_evidence(self, response: httpx.Response) -> None:
         """Remember the provider's answer before trying to read it.
@@ -176,6 +194,7 @@ class JobContext:
             raise CredentialDenied("this worker is not configured to resolve credentials")
         secret = await self._resolver.resolve(self.credential_ref, self.job_id, self.attempt)
         self._login_hider.add(secret)
+        self._login_digest = login_digest(secret)
         self._login_known = True
         # An Engine from before bug fixes 6b does not say which login it handed out.
         self.resolved_id = secret.credential_id or self.credential_ref

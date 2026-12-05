@@ -59,6 +59,11 @@ _DESCRIBE = """() => {
 }"""
 
 
+#: The largest element a CAPTCHA picture may be taken of, in CSS pixels.
+MAX_PICTURE_WIDTH = 600
+MAX_PICTURE_HEIGHT = 300
+
+
 class BrowserUnavailable(Exception):
     """The browser cannot be started on this machine. The text says how to install it."""
 
@@ -290,6 +295,46 @@ class Browser:
         except Error as error:
             return f"The browser reports: {str(error).splitlines()[0][:300]}"
         return text if len(text) <= limit else text[:limit] + "\n[... cut ...]"
+
+    def screenshot(self, selector: str | None = None, *, limit: int = 100_000) -> tuple[str, bytes] | None:
+        """A picture of the visible page, or of one element, for a person to read a CAPTCHA
+        from: PNG, or JPEG if that is too large. None if none fits in ``limit`` bytes or the
+        browser cannot make one."""
+        page = self._require_page()
+        from playwright.sync_api import Error
+
+        if selector is None or selector.strip().lower() in {"html", "body", ":root", "*"}:
+            # Never the whole page: it could show a login typed into it.
+            return None
+        target = page.locator(selector).first
+        try:
+            box = target.bounding_box(timeout=min(self._timeout_ms, 10_000))
+        except Error:
+            return None
+        if box is None or box["width"] > MAX_PICTURE_WIDTH or box["height"] > MAX_PICTURE_HEIGHT:
+            # A CAPTCHA is small; a large element is most of the page.
+            return None
+        try:
+            # Never an element with something typed into it (a login form).
+            filled = target.evaluate(
+                "e => [e, ...e.querySelectorAll('input, textarea')].some("
+                "x => (x.tagName === 'INPUT' || x.tagName === 'TEXTAREA') && x.type !== 'hidden' && x.value)"
+            )
+        except Error:
+            return None
+        if filled:
+            return None
+        for kind, quality in (("png", None), ("jpeg", 70), ("jpeg", 40)):
+            try:
+                options: dict[str, Any] = {"type": kind, "timeout": min(self._timeout_ms, 10_000)}
+                if quality is not None:
+                    options["quality"] = quality
+                shot: bytes = target.screenshot(**options)
+            except Error:
+                return None
+            if 0 < len(shot) <= limit:
+                return f"image/{kind}", shot
+        return None
 
     def content(self) -> str:
         """The whole page, uncut (for saving as a fixture)."""
