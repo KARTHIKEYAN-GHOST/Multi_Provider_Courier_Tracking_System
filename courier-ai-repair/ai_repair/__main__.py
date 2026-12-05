@@ -50,7 +50,7 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
     model: see ``discover``. Runs in a dry run too (it publishes nothing; a person approves)."""
     try:
         if finder is None:
-            raise DiscoveryFailed("finding a courier's site needs BRAVE_SEARCH_API_KEY, which is not set")
+            raise DiscoveryFailed("finding a courier's site is not set up in this repair service")
         found = finder.find(task)
     except KeyboardInterrupt:
         log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
@@ -227,8 +227,12 @@ def main() -> int:
             settings = settings.model_copy(update={"ai_repair_agent_browser": False})
     engine = EngineClient(settings.ai_repair_engine_url, settings.engine_repair_token.get_secret_value())
     repairer = Repairer(settings, model, sandbox)
-    search_key = settings.brave_search_api_key.get_secret_value()
-    finder = Finder(search_key, settings.ai_repair_search_url) if search_key else None
+    # Wikidata needs no key; without TAVILY_API_KEY there is just no web search after it.
+    finder = Finder(
+        settings.tavily_api_key.get_secret_value(),
+        settings.ai_repair_search_url,
+        wikidata_url=settings.ai_repair_wikidata_url,
+    )
     once = "--once" in sys.argv[1:]
     log.info(
         "repair_service_started",
