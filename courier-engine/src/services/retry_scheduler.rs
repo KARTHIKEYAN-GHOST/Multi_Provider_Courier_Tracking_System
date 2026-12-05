@@ -6,8 +6,9 @@
 //! and writes the `job.track` outbox message. One logical attempt therefore has exactly one
 //! outbox row, and no two actors can schedule competing retries.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::timestamp::Timestamp;
 use sqlx::{PgConnection, PgPool};
+use time::Duration;
 use uuid::Uuid;
 
 use super::dispatch::enqueue_job_track;
@@ -159,7 +160,7 @@ async fn open_one(conn: &mut PgConnection, job: &DueJob) -> Result<bool, sqlx::E
         return Ok(false);
     }
 
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+    let now: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
     // A fresh queue-wait deadline for the new attempt; the execution deadline starts

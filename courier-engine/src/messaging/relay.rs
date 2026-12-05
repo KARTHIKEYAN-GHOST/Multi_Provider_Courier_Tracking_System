@@ -5,6 +5,7 @@
 //! with the same `message_id`; consumers deduplicate on that ID. A message is therefore
 //! never lost, and may occasionally be delivered twice.
 
+use crate::timestamp::Timestamp;
 use std::future::Future;
 
 use serde_json::Value;
@@ -24,10 +25,10 @@ pub struct OutboxMessage {
     /// Tries the broker could not route (no queue bound); these alone lead to parking.
     pub unroutable_attempts: i32,
     /// When it became publishable (the claim's order).
-    pub available_at: chrono::DateTime<chrono::Utc>,
+    pub available_at: Timestamp,
     /// Until when this relay's claim holds: it identifies the claim, so a relay whose lease
     /// ran out does not overwrite what another one did with the row since (bug fixes 3c).
-    pub lease_until: chrono::DateTime<chrono::Utc>,
+    pub lease_until: Timestamp,
 }
 
 /// Something that can deliver a message to the broker and wait for its confirmation.

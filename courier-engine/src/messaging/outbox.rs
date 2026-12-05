@@ -5,7 +5,7 @@
 //! and a message can never be sent for a job that was rolled back. The relay that publishes
 //! pending rows to RabbitMQ (at least once) is added in Phase 3.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::Serialize;
 use sqlx::PgConnection;
 
@@ -27,7 +27,7 @@ pub async fn enqueue_at<P: Serialize>(
     exchange: &str,
     routing_key: &str,
     envelope: &Envelope<P>,
-    available_at: DateTime<Utc>,
+    available_at: Timestamp,
 ) -> Result<(), sqlx::Error> {
     let payload = serde_json::to_value(envelope).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
     sqlx::query(

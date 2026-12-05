@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -317,9 +317,9 @@ pub async fn lock_in_order(conn: &mut PgConnection, providers: &[Uuid]) -> Resul
 pub async fn reserve_dispatch_slot(
     conn: &mut PgConnection,
     provider_id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<DateTime<Utc>, sqlx::Error> {
-    sqlx::query_scalar::<_, DateTime<Utc>>(
+    now: Timestamp,
+) -> Result<Timestamp, sqlx::Error> {
+    sqlx::query_scalar::<_, Timestamp>(
         "UPDATE providers
          SET next_dispatch_at = GREATEST(COALESCE(next_dispatch_at, $2), $2)
                                 + min_dispatch_interval_ms * interval '1 millisecond'

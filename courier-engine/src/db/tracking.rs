@@ -4,7 +4,7 @@
 //! and `status = 'active'`. That filter is the access-control rule: a user can only reach a
 //! shipment through their own active subscription.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -86,7 +86,7 @@ pub struct NewJob {
     pub adapter_id: Uuid,
     pub trigger: JobTrigger,
     pub max_attempts: i32,
-    pub queue_deadline_at: DateTime<Utc>,
+    pub queue_deadline_at: Timestamp,
     pub correlation_id: Uuid,
     /// The user whose request created the job; `None` for an automatic poll.
     pub initiated_by: Option<Uuid>,
@@ -128,7 +128,7 @@ pub async fn insert_attempt(
     conn: &mut PgConnection,
     job_id: Uuid,
     attempt: i32,
-    dispatched_at: DateTime<Utc>,
+    dispatched_at: Timestamp,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO job_attempts (id, job_id, attempt, dispatched_at) VALUES ($1, $2, $3, $4)",
@@ -162,7 +162,7 @@ pub struct OwnedShipment {
     pub tracking_number: String,
     pub current_status: ShipmentStatus,
     /// Set when this generation of the tracking number is closed.
-    pub archived_at: Option<DateTime<Utc>>,
+    pub archived_at: Option<Timestamp>,
 }
 
 /// Resolves the caller's request to its shipment and locks the shipment row, so a refresh
@@ -214,10 +214,10 @@ pub struct RequestRow {
     pub tracking_number: String,
     pub reference: Option<String>,
     pub shipment_status: ShipmentStatus,
-    pub last_event_at: Option<DateTime<Utc>>,
-    pub next_poll_at: Option<DateTime<Utc>>,
-    pub archived_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub last_event_at: Option<Timestamp>,
+    pub next_poll_at: Option<Timestamp>,
+    pub archived_at: Option<Timestamp>,
+    pub created_at: Timestamp,
     pub job_id: Option<Uuid>,
     pub job_status: Option<ExecutionStatus>,
     pub job_attempt: Option<i32>,
@@ -226,8 +226,8 @@ pub struct RequestRow {
     pub job_outcome: Option<JobOutcome>,
     pub job_last_error_class: Option<ErrorClass>,
     pub job_execution_count: Option<i32>,
-    pub job_created_at: Option<DateTime<Utc>>,
-    pub job_completed_at: Option<DateTime<Utc>>,
+    pub job_created_at: Option<Timestamp>,
+    pub job_completed_at: Option<Timestamp>,
 }
 
 macro_rules! request_select {
@@ -306,7 +306,7 @@ pub struct EventRow {
     pub raw_status: String,
     pub raw_description: Option<String>,
     pub normalized_status: ShipmentStatus,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub location: Option<Value>,
 }
 
@@ -369,8 +369,8 @@ pub struct JobRow {
     pub outcome: Option<JobOutcome>,
     pub last_error_class: Option<ErrorClass>,
     pub execution_count: i32,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
 }
 
 macro_rules! job_select {

@@ -581,11 +581,10 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         AdminCommand::ListCredentials => {
             for c in credentials::list_credentials(pool).await? {
                 let state = match (c.revoked_at, c.refused_at) {
-                    (Some(at), _) => format!("revoked {}", at.format("%Y-%m-%d")),
-                    (None, Some(at)) => format!(
-                        "REFUSED by the courier {} (store a new login)",
-                        at.format("%Y-%m-%d %H:%M")
-                    ),
+                    (Some(at), _) => format!("revoked {}", at.date()),
+                    (None, Some(at)) => {
+                        format!("REFUSED by the courier {} (store a new login)", at.minute())
+                    }
                     (None, None) => "in use".to_string(),
                 };
                 println!(
@@ -594,7 +593,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     c.provider_code,
                     shown(&c.label),
                     c.key_version,
-                    c.created_at.format("%Y-%m-%d"),
+                    c.created_at.date(),
                     state
                 );
             }
@@ -724,7 +723,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 let status = task.shown_status().to_string();
                 println!(
                     "{}  {}  {:<12} {:<14} {:<9} attempts={} {}",
-                    task.created_at.format("%Y-%m-%d %H:%M"),
+                    task.created_at.minute(),
                     task.id,
                     task.kind,
                     task.adapter_key,
@@ -768,7 +767,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     shown(&m.raw_status),
                     format!("{:?}", m.normalized_status),
                     m.source,
-                    m.updated_at.format("%Y-%m-%d")
+                    m.updated_at.date()
                 );
             }
         }
@@ -790,7 +789,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             for a in alerts {
                 println!(
                     "{}  {:<18} {:<12} {}",
-                    a.created_at.format("%Y-%m-%d %H:%M"),
+                    a.created_at.minute(),
                     a.kind,
                     a.provider_code.unwrap_or_default(),
                     shown(&a.details.to_string()),
@@ -814,7 +813,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     u.raw_status,
                     u.events,
                     u.shipments,
-                    u.last_seen_at.format("%Y-%m-%d"),
+                    u.last_seen_at.date(),
                     sample
                 );
             }

@@ -17,6 +17,17 @@ PIP_AUDIT_VERSION=${PIP_AUDIT_VERSION:-2.10.1}
 IGNORE_FILE=infrastructure/audit-ignore.txt
 failed=0
 
+# A missing tool is not a finding: say which, and how to get it without sudo.
+missing=()
+command -v shellcheck >/dev/null || missing+=("shellcheck (e.g. uv tool install shellcheck-py)")
+cargo audit --version >/dev/null 2>&1 || missing+=("cargo-audit (cargo install cargo-audit --locked --version 0.23.0)")
+command -v uv >/dev/null || missing+=("uv (https://docs.astral.sh/uv/)")
+if [ "${#missing[@]}" -gt 0 ]; then
+    echo "audit: not run, tools missing:" >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 2
+fi
+
 ignored=()
 if [ -f "$IGNORE_FILE" ]; then
     while read -r id _; do

@@ -6,7 +6,7 @@
 //! mapping is added, changed or removed, brings the events already stored and the affected
 //! shipments' statuses in line with it, in the same transaction. Every change is audited.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ pub struct MappingRow {
     pub raw_status: String,
     pub normalized_status: ShipmentStatus,
     pub source: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 pub async fn list_mappings(
@@ -70,7 +70,7 @@ pub struct UnmappedStatus {
     pub raw_status: String,
     pub events: i64,
     pub shipments: i64,
-    pub last_seen_at: DateTime<Utc>,
+    pub last_seen_at: Timestamp,
     /// One description the provider sent with it. Provider text: untrusted, for display only.
     pub sample_description: Option<String>,
 }

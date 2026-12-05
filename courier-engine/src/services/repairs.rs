@@ -8,6 +8,7 @@
 //! The Engine's part ends there: it runs no AI, executes no generated code and gives the
 //! repair service nothing but the task and the answers the adapter could not read.
 
+use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -643,7 +644,7 @@ async fn unrecorded(
 /// links to no pull request for days is reported as never linked (bug fixes 6c).
 pub async fn awaiting_review(
     pool: &PgPool,
-) -> Result<Vec<(Uuid, String, String, Option<chrono::DateTime<chrono::Utc>>)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, String, String, Option<Timestamp>)>, sqlx::Error> {
     sqlx::query_as(
         // Newest first: a task GitHub never links to a pull request (its branch deleted, say)
         // must not keep newer ones from being asked about. Only full commit ids can be asked.
@@ -1266,8 +1267,8 @@ pub struct TaskRow {
     pub summary: Option<String>,
     pub failure_reason: Option<String>,
     pub dry_run: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
 }
 
 impl TaskRow {

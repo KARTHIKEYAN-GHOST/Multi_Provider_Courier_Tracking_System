@@ -522,7 +522,7 @@ async fn the_repair_service_reports_a_pull_request_never_linked(pool: PgPool) {
     assert_eq!(listed.status, 200);
     let published_at = listed.body["items"][0]["published_at"].as_str().unwrap();
     assert!(
-        chrono::DateTime::parse_from_rfc3339(published_at).is_ok(),
+        courier_engine::timestamp::Timestamp::parse_rfc3339(published_at).is_ok(),
         "{published_at}"
     );
 

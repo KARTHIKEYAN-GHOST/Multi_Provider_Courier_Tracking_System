@@ -5,7 +5,7 @@
 //!
 //! An alert holds codes and ids only, never courier text or personal data.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::Timestamp;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ pub struct AlertRow {
     pub kind: String,
     pub provider_code: Option<String>,
     pub details: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// The newest alerts first, of one kind if given, after `cursor` (the last id of the previous

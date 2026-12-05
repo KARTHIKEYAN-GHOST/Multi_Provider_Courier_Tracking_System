@@ -210,7 +210,7 @@ courier-tracking-system/
 Nothing system-wide; no `sudo`, `apt` or global `pip`. Versions are the latest stable at implementation time, pinned by `Cargo.lock` / `uv.lock`.
 
 - **Host, user-level:** `uv python install 3.13` (uv-managed interpreter in uv's own directory; system Python 3.14 untouched; each Python project has its own `.python-version` and `.venv`); `cargo install sqlx-cli --no-default-features --features rustls,postgres` (into `~/.cargo/bin`).
-- **Engine crates:** tokio, axum, tower, tower-http (trace, timeout, request-id), serde, serde_json, serde_yaml, sqlx (postgres, runtime-tokio, tls-rustls, uuid, chrono, json, migrate), lapin, uuid (v7), chrono, thiserror, anyhow, tracing, tracing-subscriber (json), envy, dotenvy, validator, sha2, subtle, rand, hex, tokio-util, futures-util, clap. Dev: jsonschema, reqwest.
+- **Engine crates:** tokio, axum, tower, tower-http (trace, timeout, request-id), serde, serde_json, serde_norway (YAML), sqlx (postgres, runtime-tokio, tls-rustls, uuid, time, json, migrate), lapin, uuid (v7), time (chrono until 2026-12-05: unmaintained), thiserror, anyhow, tracing, tracing-subscriber (json), envy, dotenvy, validator, sha2, subtle, rand, hex, tokio-util, futures-util, clap. Dev: jsonschema, reqwest.
 - **courier-adapters:** aio-pika, pydantic, pydantic-settings, structlog, pyyaml. Dev: pytest, pytest-asyncio, ruff, mypy, jsonschema, types-PyYAML.
 - **courier-contracts:** jsonschema, pytest. **tests-e2e:** pytest, pytest-asyncio, httpx, aio-pika, psycopg (read-only assertions).
 - **Images:** `postgres:17`, `rabbitmq:4-management`, `rust:1-slim` → `debian:stable-slim` (multi-stage), `python:3.13-slim`.
