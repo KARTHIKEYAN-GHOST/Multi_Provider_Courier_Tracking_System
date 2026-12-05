@@ -777,6 +777,16 @@ H2("Phase 13: only what the users have")
 P("Whoever adds a courier gives its name, an address and the login or API key the courier or their organization gave them. They no longer say whether it has an API or a website, and no permission is asked or recorded. The AI finds out how the courier is tracked and says so when it finishes; the migration that comes with its adapter records the method. Details: docs/phase-13.md.")
 M("tools.py: _do_finish (method)", "Nobody has to know whether a courier has an API or a website.",
   "For a new courier, finish must name what the adapter does, api or scrape; otherwise the work is sent back before any check runs. scaffold.write_migration then writes the provider's migration with that method, and the courier becomes live with it.")
+H2("Review_1, part 1: a courier's name is enough")
+P("A courier can be added by its name alone. Its official site is searched for, a platform admin approves it, and only then is its adapter built, fenced to the approved host. An organization's admin who asks for a courier nobody has added starts it this way; a plain user's request for an unknown courier still answers 404. Details: docs/review1-phase1.md.")
+M("ai_repair/discover.py: Finder.find", "Nobody should have to look up a courier's tracking address, but what the search finds must not steer anything.",
+  "Two Brave searches; https candidates on public names without aggregators, social networks, punycode look-alikes and rejected hosts; ranked by fixed rules (the name in the domain first); the best three fetched through the agent's fence, redirects only over https within the same domain. No model reads any of it.")
+M("services/discovery.rs: found", "The service read untrusted text; only a safe address may be kept.",
+  "Ends the discover task (done, never published) for the claim that holds it, keeps only a public https address that no admin rejected and evidence of at most 16 KiB, sets the courier waiting, and raises the alert domain_waiting with the host only.")
+M("services/discovery.rs: approve, reject", "The approved host becomes the fence of the AI and the adapter, so a person decides once.",
+  "Platform admins only (API and CLI), audited. Approve sets the tracking address and the one host and opens the build; reject remembers the host, never proposes it again and searches anew; three rejections fail the courier.")
+M("api/tracking_requests.rs: add_unknown_courier", "A lookup for a courier the system does not know yet should start it, but a typo must not start a build.",
+  "Only an organization's admin or a platform admin; the courier is added by provider_name and the request waits like any for a courier being built, within the five-a-day limit. Plain users get 404.")
 H2("S1: no AI code runs on the deploy host outside the sandbox")
 P("The first review found that the automatic update ran the adapter tests, which the AI writes, directly on the deploy host, and deployed anything in an AI commit as long as those tests passed. The update now goes fetch, gate, merge, sandboxed checks, deploy. Details: docs/safety.md.")
 M("deploy_gate.py: gate, check_commit", "An AI commit must not be able to change the Makefile, Compose settings, migrations or anything else outside its adapter.",

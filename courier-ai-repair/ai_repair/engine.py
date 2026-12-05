@@ -42,7 +42,7 @@ class TrialNumber:
 @dataclass(frozen=True)
 class Task:
     id: str
-    kind: str  # "repair" or "new_provider"
+    kind: str  # "repair", "new_provider" or "discover" (find a courier's site, Phase 1)
     adapter_key: str
     adapter_version: str | None
     attempts: int
@@ -182,6 +182,28 @@ class EngineClient:
             # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
             body["dry_run"] = True
         self._finish(task, body)
+
+    def discovered(self, task: Task, url: str, evidence: dict[str, Any]) -> str | None:
+        """Reports the site a discovery task found. None: taken (the courier waits for a
+        platform admin's approval) or the claim is gone; otherwise why the Engine refused it,
+        to be reported as the task's failure."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/found",
+            {"url": url.replace("\x00", ""), "evidence": evidence},
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 204:
+            return None
+        if response.status_code == 404:
+            log.warning("result_not_accepted_claim_gone", task=task.id)
+            return None
+        if response.status_code == 422:
+            try:
+                problem = str(response.json()["error"]["message"])[:300]
+            except (ValueError, KeyError, TypeError):
+                problem = "refused"
+            return f"the Engine refused the site found: {problem}"
+        raise EngineUnavailable(f"unexpected answer to a found site (HTTP {response.status_code})")
 
     def awaiting_review(self) -> list[AwaitingReview]:
         """The published tasks whose pull request is not merged yet, with the commit each

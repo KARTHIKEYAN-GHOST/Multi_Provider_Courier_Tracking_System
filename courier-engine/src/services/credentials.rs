@@ -583,6 +583,8 @@ pub async fn login_for_repair(
         "SELECT p.id, c.id",
         repair_logins!(),
         " AND t.status = 'running' AND t.claim_token = $3
+          -- A search for a courier's site logs in nowhere (Phase 1).
+          AND t.kind <> 'discover'
           -- A task claimed before bug fixes 6a has no login_scope; it keeps the old choice.
           AND (t.login_scope IS NULL OR t.login_scope = ",
         login_scope!(),

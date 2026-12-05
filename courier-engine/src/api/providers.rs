@@ -1,6 +1,8 @@
 //! `/v1/providers`: the couriers, and adding one that has no adapter yet (Phase 12).
 //!
-//! An organization's admin or a platform admin may add a courier. Its adapter is then built by the AI repair service;
+//! An organization's admin or a platform admin may add a courier, by its name alone if its
+//! tracking address is not known: its site is then searched for, and a platform admin approves
+//! it (`/v1/providers/{code}/discovery`, Phase 1). Its adapter is then built by the AI repair service;
 //! tracking requests for it are accepted and wait until it is ready. A login given here is
 //! stored encrypted as the caller's organization's own (an admin's: the platform's) and is
 //! never returned by any endpoint.
@@ -21,6 +23,7 @@ use crate::{
     services::{
         api_keys::Caller,
         credentials::{self, CredentialError, SecretFields},
+        discovery::{self, Decider, DiscoveryError, Rejected},
         onboarding::{self, Adder, NewCourier, OnboardError},
     },
     state::AppState,
@@ -60,7 +63,9 @@ pub struct AddBody {
     /// out. `api` or `scrape` if the caller happens to know.
     #[serde(default)]
     method: Option<String>,
-    tracking_url: String,
+    /// Left out: the courier's site is searched for and approved by a platform admin first.
+    #[serde(default)]
+    tracking_url: Option<String>,
     #[serde(default)]
     hosts: Vec<String>,
     #[serde(default)]
@@ -142,7 +147,7 @@ pub async fn add(
             code: body.code,
             name: body.name,
             method: body.method,
-            tracking_url: body.tracking_url,
+            tracking_url: body.tracking_url.unwrap_or_default(),
             hosts: body.hosts,
             notes: body.notes,
             needs_login: body.needs_login,
@@ -151,7 +156,11 @@ pub async fn add(
         },
     )
     .await?;
-    let body = json!({ "code": added.code, "status": "building" });
+    let mut body = json!({ "code": added.code, "status": "building" });
+    if added.discovery {
+        // Only then: the answer for a courier added with its address is as before.
+        body["discovery"] = json!("searching");
+    }
     Ok((StatusCode::ACCEPTED, Json(body)).into_response())
 }
 
@@ -261,4 +270,127 @@ pub async fn revoke_login(
         // "No login" would tell that the courier exists (bug fixes 4c4).
         Err(ApiError::NotFound("provider"))
     }
+}
+
+fn platform_admin_only(caller: &Caller) -> Result<(), ApiError> {
+    if caller.is_admin() {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden {
+            code: "platform_admin_only",
+            message: "only a platform admin approves the site of a courier",
+        })
+    }
+}
+
+impl From<DiscoveryError> for ApiError {
+    fn from(error: DiscoveryError) -> Self {
+        match error {
+            DiscoveryError::Invalid(problem) => {
+                let field = problem.split(':').next().unwrap_or("body");
+                ApiError::validation(field, problem)
+            }
+            DiscoveryError::NotWaiting => ApiError::Conflict {
+                code: "not_waiting_for_approval",
+                message: "this courier is not waiting for its site to be approved",
+            },
+            DiscoveryError::NoTask => ApiError::NotFound("repair task"),
+            DiscoveryError::Database(error) => error.into(),
+        }
+    }
+}
+
+/// GET /v1/providers/{code}/discovery: how the search for a courier's site stands, with what
+/// the checks saw (platform admins). The evidence was read from search results and the
+/// courier's own page: it is shown as data, never as advice.
+pub async fn discovery_view(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let view = discovery::view(&state.pool, &code)
+        .await?
+        .ok_or(ApiError::NotFound("provider"))?;
+    Ok(Json(json!(view)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveBody {
+    /// The admin's own address instead of the one found.
+    #[serde(default)]
+    tracking_url: Option<String>,
+}
+
+/// POST /v1/providers/{code}/discovery/approve: the found site (or the admin's own
+/// `tracking_url`) becomes the courier's tracking address and only host; its adapter is built.
+pub async fn discovery_approve(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+    ApiJson(body): ApiJson<ApproveBody>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let own = body
+        .tracking_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let host = discovery::approve(
+        &state.pool,
+        &code,
+        Decider {
+            user_id: Some(caller.user_id),
+        },
+        own,
+    )
+    .await?;
+    Ok(Json(
+        json!({ "code": code, "status": "building", "discovery": "approved", "host": host }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// POST /v1/providers/{code}/discovery/reject: the found site is not the courier's; its host
+/// is never proposed again and the search starts over (after three, the courier fails).
+pub async fn discovery_reject(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+    ApiJson(body): ApiJson<RejectBody>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let outcome = discovery::reject(
+        &state.pool,
+        &code,
+        Decider {
+            user_id: Some(caller.user_id),
+        },
+        body.reason.as_deref(),
+    )
+    .await?;
+    Ok(Json(match outcome {
+        Rejected::SearchingAgain => {
+            json!({ "code": code, "status": "building", "discovery": "searching" })
+        }
+        Rejected::Failed => {
+            json!({ "code": code, "status": "failed", "build_failure": discovery::REJECTED_FAILURE })
+        }
+    }))
 }

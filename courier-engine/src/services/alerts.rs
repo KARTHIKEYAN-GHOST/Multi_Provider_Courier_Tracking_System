@@ -1,7 +1,8 @@
 //! Alerts (bug fixes 9b): what a person should know about, raised once and listed to platform
 //! admins. Four kinds, kept simple by the owner's choice: an adapter keeps failing (a repair
-//! was opened), its repair was merged, a courier's build failed, a challenge waits. Each is
-//! raised by a trigger (migration 0038) in the transaction of the change itself.
+//! was opened), its repair was merged, a courier's build failed, a challenge waits. A fifth
+//! came with Phase 1 (migration 0040): a courier's found site waits for a platform admin's
+//! approval. Each is raised by a trigger in the transaction of the change itself.
 //!
 //! An alert holds codes and ids only, never courier text or personal data.
 
@@ -14,11 +15,12 @@ use uuid::Uuid;
 pub const KEPT_DAYS: i32 = 90;
 const DELETE_BATCH: i64 = 1000;
 
-pub const KINDS: [&str; 4] = [
+pub const KINDS: [&str; 5] = [
     "adapter_failing",
     "adapter_repaired",
     "build_failed",
     "challenge_waiting",
+    "domain_waiting",
 ];
 
 #[derive(Debug, sqlx::FromRow)]

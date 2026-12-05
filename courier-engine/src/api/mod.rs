@@ -43,6 +43,18 @@ pub fn router(state: AppState) -> Router {
             put(providers::set_login).delete(providers::revoke_login),
         )
         .route(
+            "/providers/{code}/discovery",
+            get(providers::discovery_view),
+        )
+        .route(
+            "/providers/{code}/discovery/approve",
+            post(providers::discovery_approve),
+        )
+        .route(
+            "/providers/{code}/discovery/reject",
+            post(providers::discovery_reject),
+        )
+        .route(
             "/tracking-requests",
             post(tracking_requests::create).get(tracking_requests::list),
         )

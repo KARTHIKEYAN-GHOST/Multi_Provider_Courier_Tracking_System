@@ -318,6 +318,8 @@ services:
       AI_REPAIR_GITHUB_REPO: ${AI_REPAIR_GITHUB_REPO:-}
       AI_REPAIR_GITHUB_TOKEN: ${AI_REPAIR_GITHUB_TOKEN:-}
       AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-true}
+      # Finding the site of a courier added by its name only (Phase 1).
+      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
       # The same values the automatic update (deploy_gate, on this machine, from .env) reads,
       # with the defaults of ai_repair/config.py, so the two never disagree (bug fixes M14).
       AI_REPAIR_BRANCH_PREFIX: ${AI_REPAIR_BRANCH_PREFIX:-ai-repair/}

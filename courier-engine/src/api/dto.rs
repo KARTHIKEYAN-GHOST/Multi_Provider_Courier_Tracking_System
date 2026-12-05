@@ -18,6 +18,12 @@ pub struct CreateTrackingRequest {
     pub provider_code: String,
     pub tracking_number: String,
     pub reference: Option<String>,
+    /// For a courier the system does not know yet: its name, as shown to users (Phase 1).
+    /// When an organization's admin or a platform admin asks for an unknown courier, it is
+    /// added by this name (the code's own when left out) and its site searched for. Ignored
+    /// for a known courier.
+    #[serde(default)]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -140,9 +140,10 @@ enum AdminCommand {
         /// api or scrape if you happen to know
         #[arg(long)]
         method: Option<String>,
-        /// The courier's tracking page, website or API address, e.g. https://www.example.com
+        /// The courier's tracking page, website or API address, e.g. https://www.example.com.
+        /// Left out: its site is searched for, and you approve it (admin approve-site)
         #[arg(long)]
-        tracking_url: String,
+        tracking_url: Option<String>,
         /// Further hosts it may contact, separated by commas
         #[arg(long, value_delimiter = ',')]
         hosts: Vec<String>,
@@ -159,6 +160,25 @@ enum AdminCommand {
         /// A file with an example answer of the courier (JSON or HTML), if you have one
         #[arg(long)]
         sample_file: Option<std::path::PathBuf>,
+    },
+    /// List couriers whose site is searched for or waits for your approval (Phase 1)
+    ListDiscoveries,
+    /// Approve the site found for a courier (or give its address yourself): it becomes the
+    /// courier's tracking address and only host, and its adapter is built
+    ApproveSite {
+        #[arg(long)]
+        code: String,
+        /// Your own address for the courier instead of the one found
+        #[arg(long)]
+        tracking_url: Option<String>,
+    },
+    /// Reject the site found for a courier: its host is never proposed again and the search
+    /// starts over (after three rejections the courier is marked failed)
+    RejectSite {
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Start building the adapter of a courier marked failed again (three more tries)
     RetryProvider {
@@ -653,7 +673,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     code,
                     name,
                     method,
-                    tracking_url,
+                    tracking_url: tracking_url.unwrap_or_default(),
                     hosts,
                     notes,
                     needs_login,
@@ -663,11 +683,84 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!(
-                "courier {} added (building); the AI repair service builds its adapter now",
-                added.code
-            );
+            if added.discovery {
+                println!(
+                    "courier {} added (building); its site is searched for now. Approve it with: \
+                     admin list-discoveries, then admin approve-site --code {}",
+                    added.code, added.code
+                );
+            } else {
+                println!(
+                    "courier {} added (building); the AI repair service builds its adapter now",
+                    added.code
+                );
+            }
             println!("Follow it with: admin list-providers, admin list-repairs");
+        }
+        AdminCommand::ListDiscoveries => {
+            let pending = crate::services::discovery::pending(pool).await?;
+            if pending.is_empty() {
+                println!("no courier is searched for or waits for approval");
+            }
+            for d in pending {
+                let state = d.discovery.as_deref().unwrap_or("?");
+                println!("{:16} {:9} {}", d.code, state, shown(&d.name));
+                if let Some(url) = &d.discovered_url {
+                    println!("{:16} found:    {}", "", shown(url));
+                }
+                if let Some(evidence) = &d.evidence {
+                    // Read from search results and the courier's own page: shown as data.
+                    let text = serde_json::to_string(evidence).unwrap_or_default();
+                    println!(
+                        "{:16} checks:   {}",
+                        "",
+                        shown(&text).chars().take(600).collect::<String>()
+                    );
+                }
+                if !d.rejected_hosts.is_empty() {
+                    println!(
+                        "{:16} rejected: {}",
+                        "",
+                        shown(&d.rejected_hosts.join(", "))
+                    );
+                }
+            }
+        }
+        AdminCommand::ApproveSite { code, tracking_url } => {
+            let own = tracking_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty());
+            let host = crate::services::discovery::approve(
+                pool,
+                &code,
+                crate::services::discovery::Decider { user_id: None },
+                own,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{code}: {host} approved; its adapter is built now");
+        }
+        AdminCommand::RejectSite { code, reason } => {
+            let outcome = crate::services::discovery::reject(
+                pool,
+                &code,
+                crate::services::discovery::Decider { user_id: None },
+                reason.as_deref(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match outcome {
+                crate::services::discovery::Rejected::SearchingAgain => {
+                    println!("{code}: rejected; the search starts again");
+                }
+                crate::services::discovery::Rejected::Failed => {
+                    println!(
+                        "{code}: rejected; {}",
+                        crate::services::discovery::REJECTED_FAILURE
+                    );
+                }
+            }
         }
         AdminCommand::RetryProvider { code } => {
             if !crate::services::onboarding::retry(pool, &code).await? {
@@ -684,16 +777,26 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 status: String,
                 enabled: bool,
                 failure: Option<String>,
+                discovery: Option<String>,
             }
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT code, name, tracking_method::text AS method, status, enabled,
-                        build_failure AS failure
+                        build_failure AS failure, discovery
                    FROM providers ORDER BY code",
             )
             .fetch_all(pool)
             .await?;
             for r in rows {
-                let flags = if r.enabled { "" } else { " disabled" };
+                let mut flags = if r.enabled { "" } else { " disabled" }.to_string();
+                if r.status == "building" {
+                    match r.discovery.as_deref() {
+                        Some("searching") => flags.push_str(" (its site is searched for)"),
+                        Some("waiting") => {
+                            flags.push_str(" (its site waits for approval: admin list-discoveries)")
+                        }
+                        _ => {}
+                    }
+                }
                 // The method is unknown until the AI has built the adapter.
                 let method = r.method.as_deref().unwrap_or("?");
                 println!(
