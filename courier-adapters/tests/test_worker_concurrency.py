@@ -254,11 +254,11 @@ async def test_started_and_result_are_valid_messages_that_carry_the_jobs_identit
         assert schema_errors(message) == []
         assert message["correlation_id"] == job["correlation_id"], "the Engine's correlation ID is kept"
         assert message["causation_id"] == job["message_id"]
-        assert message["producer"] == "adapter-dummy@0.1.0"
+        assert message["producer"] == "adapter-dummy@0.2.0"
         payload = message["payload"]
         assert (payload["job_id"], payload["attempt"]) == (job["payload"]["job_id"], 2)
         assert (payload["worker_id"], payload["delivery_count"]) == ("test-worker", 3)
-        assert (payload["adapter_key"], payload["adapter_version"]) == ("dummy", "0.1.0")
+        assert (payload["adapter_key"], payload["adapter_version"]) == ("dummy", "0.2.0")
     assert started["payload"]["execution_id"] == result["payload"]["execution_id"]
     assert started["payload"]["started_at"] == result["payload"]["started_at"]
     assert started["message_id"] != result["message_id"]

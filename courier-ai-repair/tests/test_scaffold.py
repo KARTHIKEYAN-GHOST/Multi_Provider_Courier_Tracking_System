@@ -80,13 +80,18 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
         scaffold(source, ProviderSpec.from_request(REQUEST))
 
 
-def test_a_website_provider_without_a_login_gets_no_token_and_no_permission_step(source: Path) -> None:
+def test_a_website_provider_without_a_login_still_gets_a_token_but_no_permission_step(source: Path) -> None:
+    # Review_1 part 2: without a login the worker still fetches a person's answer (a one-time
+    # code, a CAPTCHA) from the Engine, so it gets the address and its token too.
     spec = ProviderSpec.from_request({**REQUEST, "method": "scrape", "needs_credential": False})
     paths = scaffold(source, spec)
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
-    assert "WORKER_TOKEN" not in worker["environment"]
-    assert worker["env_file"] == [{"path": "./worker-accounts/fastship.env", "required": False}]
-    assert "WORKER_ENGINE_INTERNAL_URL" not in worker["environment"]
+    assert "WORKER_TOKEN" not in worker["environment"], "the token is never in the Compose file"
+    assert worker["env_file"] == [
+        {"path": "./worker-accounts/fastship.env", "required": False},
+        {"path": "./worker-tokens/fastship.env", "required": False},
+    ]
+    assert worker["environment"]["WORKER_ENGINE_INTERNAL_URL"] == "http://engine:8081"
     sql = (source / paths[2]).read_text()
     assert "300000, false, 2000)" in sql
     assert "scraping_authorized" not in sql

@@ -65,6 +65,17 @@ pub struct Config {
     /// Master key for stored credentials: 64 hexadecimal characters. A secret.
     #[serde(default)]
     pub credential_master_key: Option<String>,
+    /// The platform's webhook: told when a challenge on the platform's own login waits
+    /// (Review_1 part 2). An https address with a public host name. Unset: none.
+    #[serde(default)]
+    pub engine_webhook_url: Option<String>,
+    /// Secret the platform's webhook calls are signed with (at least 32 characters). A secret.
+    #[serde(default)]
+    pub engine_webhook_secret: Option<String>,
+    /// Where people answer challenges (the human interface), for the link in webhook calls:
+    /// `{base}/interventions/{id}`. Unset: no link.
+    #[serde(default)]
+    pub engine_answer_link_base: Option<String>,
     /// Version number of the master key above; stored with every credential it encrypts.
     #[serde(default = "default_credential_key_version")]
     pub credential_key_version: i32,
@@ -190,6 +201,12 @@ impl std::fmt::Debug for Config {
                 "credential_master_key",
                 &self.credential_master_key.as_ref().map(|_| "[redacted]"),
             )
+            .field("engine_webhook_url", &self.engine_webhook_url)
+            .field(
+                "engine_webhook_secret",
+                &self.engine_webhook_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("engine_answer_link_base", &self.engine_answer_link_base)
             .field("credential_key_version", &self.credential_key_version)
             .field("enable_dummy_provider", &self.enable_dummy_provider)
             .field("api_rate_limit_per_minute", &self.api_rate_limit_per_minute)
@@ -225,6 +242,62 @@ impl Config {
             )
     }
 
+    /// The webhook settings, checked (Review_1 part 2). A URL without a secret, a short
+    /// secret, a URL that is not a public https name, or a link base that is not a plain
+    /// http(s) address is refused at start: a webhook that never works would fail silently.
+    pub fn webhook_settings(&self) -> Result<crate::services::webhooks::DeliverySettings, String> {
+        let set = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let platform = match (
+            set(&self.engine_webhook_url),
+            set(&self.engine_webhook_secret),
+        ) {
+            (None, None) => None,
+            (Some(url), Some(secret)) => {
+                let url = crate::services::webhooks::check_url(&url)
+                    .map_err(|problem| format!("ENGINE_WEBHOOK_URL: {problem}"))?;
+                if secret.len() < 32 {
+                    return Err("ENGINE_WEBHOOK_SECRET is shorter than 32 characters".into());
+                }
+                Some(crate::services::webhooks::PlatformWebhook { url, secret })
+            }
+            (Some(_), None) => {
+                return Err("ENGINE_WEBHOOK_URL is set without ENGINE_WEBHOOK_SECRET".into());
+            }
+            (None, Some(_)) => {
+                return Err("ENGINE_WEBHOOK_SECRET is set without ENGINE_WEBHOOK_URL".into());
+            }
+        };
+        let answer_link_base = match set(&self.engine_answer_link_base) {
+            None => None,
+            Some(base) => {
+                let parsed = reqwest::Url::parse(&base)
+                    .map_err(|_| "ENGINE_ANSWER_LINK_BASE is not a valid address".to_string())?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || !parsed.username().is_empty()
+                    || base.len() > 200
+                {
+                    return Err(
+                        "ENGINE_ANSWER_LINK_BASE must be a plain http(s) address, without query, user or #fragment"
+                            .into(),
+                    );
+                }
+                Some(base.trim_end_matches('/').to_owned())
+            }
+        };
+        Ok(crate::services::webhooks::DeliverySettings {
+            platform,
+            answer_link_base,
+        })
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         // Looks in the current directory and its parents; a missing file is not an error.
         let _ = dotenvy::dotenv();
@@ -255,6 +328,9 @@ impl Config {
             engine_internal_addr: None,
             engine_repair_token: None,
             credential_master_key: None,
+            engine_webhook_url: None,
+            engine_webhook_secret: None,
+            engine_answer_link_base: None,
             credential_key_version: default_credential_key_version(),
             // The tests use the test providers.
             enable_dummy_provider: true,

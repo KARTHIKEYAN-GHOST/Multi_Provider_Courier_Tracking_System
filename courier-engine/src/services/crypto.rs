@@ -53,7 +53,7 @@ pub struct Sealed {
     pub nonce: [u8; NONCE_LEN],
 }
 
-fn os_random<const N: usize>() -> [u8; N] {
+pub(crate) fn os_random<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     SysRng
         .try_fill_bytes(&mut bytes)

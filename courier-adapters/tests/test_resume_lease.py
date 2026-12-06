@@ -77,7 +77,7 @@ class Provider(Adapter):
         raise otp_required("Enter the code.", {"cookie": COOKIE}, digits=6)
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
         assert session == {"cookie": COOKIE}
         self.submissions += 1

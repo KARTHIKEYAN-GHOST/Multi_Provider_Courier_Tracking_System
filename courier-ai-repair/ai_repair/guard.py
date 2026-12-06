@@ -177,6 +177,12 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # Review_1 part 2: saved logins (their store, key and digest: another organization's
+    # signed-in state must stay out of an adapter's reach), relogin and login challenges.
+    {"_asking_for_fields", "_checked_login", "_credential_ref", "_digest_of_login",
+     "_fields_match_the_kind", "_forget_saved_login", "_login_digest", "_login_key", "_logins",
+     "_name_key", "_raise_relogin", "_relogin_if_ended", "_resolved_digest", "_saved_log",
+     "_saved_login_store", "_store_unreachable", "_stored_name", "_typed_by_person"} |
     # Audit 2026-12-04: the SDK's new evidence check, slot waiters, worker id check and call
     # spacing.
     {"_last_call_at", "_sendable", "_spaced", "_spacing", "_waiting", "_worker_id_fits"} |

@@ -9,18 +9,22 @@ decided afterwards by ``verify`` (the guard and the sandboxed checks), not by th
 from __future__ import annotations
 
 import ast
+import base64
 import html
 import html.entities
 import json
 import re
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+import structlog
 
 from .. import guard
+from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
 from ..scrub import scrub_all
 from .actions import Action, BadAction
@@ -34,7 +38,8 @@ _SENT_HEADERS = frozenset({"accept", "content-type", "x-requested-with", "refere
 #: Sent only when the value is made from the stored login's placeholders, never with a key
 #: the agent found somewhere (for example in a page's script).
 _LOGIN_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
-_PLACEHOLDER = re.compile(r"\{\{login\.([A-Za-z0-9_]{1,40})\}\}")
+#: ``{{login.<field>}}`` (the stored login) and ``{{answer.<name>}}`` (what a person answered).
+_PLACEHOLDER = re.compile(r"\{\{(login|answer)\.([A-Za-z0-9_]{1,40})\}\}")
 #: Values shorter than this are hidden only as whole words ("ops" in "password=ops&", not in
 #: "stops"): everywhere, they would blot out ordinary text (bug fixes 4b).
 _MIN_HIDDEN = 4
@@ -44,6 +49,17 @@ _MIN_HIDDEN = 4
 _PIECE = 6
 #: Where a short value may begin: not inside a word, but after a %-escape (%3Dab is "=ab").
 _WORD_START = r"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{2}))"
+
+log = structlog.get_logger()
+
+#: Asking a person (``ask_person``): at most this many questions per task, each waited for at
+#: most this long, the answer looked for this often; a CAPTCHA picture at most this large.
+MAX_QUESTIONS = 3
+QUESTION_WAIT_S = 15 * 60
+QUESTION_POLL_S = 5.0
+MAX_PICTURE_BYTES = 100_000
+_ASK_KINDS = ("otp", "captcha", "login")
+_FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 DESCRIPTION = """\
 open_page    {"url": "..."}                      open an approved address in the browser
@@ -61,6 +77,10 @@ list_files   {}                                   the adapter's files and fixtur
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
+ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": "...", "label": "...",
+              "secret": true}], "selector": "..."}
+                                                  ask a person for what only a person can give (see the
+                                                  note below); waits up to 15 minutes for the answer
 finish       {"summary": "<one sentence>", "method": "api|scrape"}
                                                   hand the work in; it is accepted only if the checks pass.
                                                   "method" (new couriers): how your adapter tracks it
@@ -82,6 +102,25 @@ or the account is locked or disabled), the adapter cannot be built or checked wi
 login_refused with the courier's words, and stop. The user is then asked for a new login, and
 the work starts again by itself. Never use it for a wrong one-time code or CAPTCHA, a slow or
 broken page, or a login you only typed wrong yourself (check the placeholders first)."""
+
+
+ASK_NOTE = """\
+ask_person is for what only a person can give while you look at the courier's site: a one-time
+code it sent ("otp"), a CAPTCHA ("captcha"; give "selector", the CAPTCHA picture's element:
+only that element is shown to the person, never the whole page), or a sign-in the stored login
+cannot give ("login",
+with "fields": 1 to 8 of {"name": "username", "label": "User name", "secret": false}; secret is
+true by default). Never use it to get around a block, for anything you could find out yourself,
+or to have the person type the stored login. At most 3 questions per task. You never see the
+answer: write {{answer.code}} (otp, captcha) or {{answer.<name>}} (login) where it belongs, as
+with the login placeholders. If nobody answers in time, go on without it or finish/fail."""
+
+
+class Asker(Protocol):
+    """The Engine, for this task's questions (``engine.TaskQuestions``)."""
+
+    def ask(self, question: dict[str, Any]) -> Question: ...
+    def answer(self, question_id: str) -> dict[str, Any]: ...
 
 
 class Files(Protocol):
@@ -191,6 +230,10 @@ class Toolbox:
         login: dict[str, str] | None = None,
         ask_method: bool = False,
         known_numbers: Sequence[str] = (),
+        asker: Asker | None = None,
+        deadline: float | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
         #: The task's own consignment numbers (trial numbers, the samples' numbers): removed
@@ -203,11 +246,15 @@ class Toolbox:
         self._browser = browser
         #: The courier's login, filled into placeholders. Never part of what the model reads.
         self._login = {str(k): str(v) for k, v in (login or {}).items() if isinstance(v, (str, int))}
-        self._hidden = self._variants()
-        self._pieces: dict[str, str] = {}
-        for value, shown in self._hidden:
-            for start in range(len(value) - _PIECE + 1):
-                self._pieces.setdefault(value[start : start + _PIECE].lower(), shown)
+        #: What people answered (``ask_person``), by name: filled into ``{{answer.<name>}}``.
+        #: Never part of what the model reads. Every answer ever given stays hidden, also one a
+        #: later answer of the same name replaced.
+        self._answers: dict[str, str] = {}
+        self._answered: list[tuple[str, str]] = []
+        #: Asking a person: the Engine, when to give up for the task, and the waiting.
+        self._asker, self._deadline, self._sleep, self._clock = asker, deadline, sleep, clock
+        self._asked = 0
+        self._rebuild()
         # Connections go only to the address the net checked when connecting (DNS rebinding).
         self._http = httpx.Client(
             timeout=30.0,
@@ -256,6 +303,19 @@ class Toolbox:
     def login_fields(self) -> list[str]:
         return sorted(self._login)
 
+    def _secret_values(self) -> list[tuple[str, str]]:
+        """Each value to hide, with the placeholder shown instead."""
+        found = [(f"{{{{login.{name}}}}}", value) for name, value in self._login.items()]
+        return found + list(self._answered)
+
+    def _rebuild(self) -> None:
+        """Makes the finders of ``hide`` for the values known now."""
+        self._hidden = self._variants()
+        self._pieces: dict[str, str] = {}
+        for value, shown in self._hidden:
+            for start in range(len(value) - _PIECE + 1):
+                self._pieces.setdefault(value[start : start + _PIECE].lower(), shown)
+
     def _variants(self) -> list[tuple[str, str]]:
         """Each login value as it may appear in an answer, longest first, with its placeholder.
 
@@ -266,10 +326,9 @@ class Toolbox:
         part of a version such as HTTP/1.1. Longer values are found in any case."""
         found: dict[str, str] = {}
         short: dict[str, str] = {}
-        for name, value in self._login.items():
+        for shown, value in self._secret_values():
             if not value:
                 continue
-            shown = f"{{{{login.{name}}}}}"
             for form in encodings(value):
                 (short if len(value) < _MIN_HIDDEN else found).setdefault(form, shown)
         self._shown = {form.lower(): shown for form, shown in short.items()}
@@ -291,10 +350,10 @@ class Toolbox:
         self._finder = re.compile("(?=(" + "|".join(parts) + "))") if parts else None
         long = sorted(found, key=len, reverse=True)
         self._long = re.compile("|".join(f"(?i:{re.escape(form)})" for form in long)) if long else None
-        names = sorted(self._login, key=len, reverse=True)
-        self._placeholders = (
-            re.compile(r"\{\{login\.(?:" + "|".join(map(re.escape, names)) + r")\}\}") if names else None
-        )
+        names = [f"{{{{login.{name}}}}}" for name in self._login]
+        names += [f"{{{{answer.{name}}}}}" for name in self._answers]
+        names.sort(key=len, reverse=True)
+        self._placeholders = re.compile("|".join(map(re.escape, names))) if names else None
         return sorted(found.items(), key=lambda item: -len(item[0]))
 
     def hide(self, text: str) -> str:
@@ -377,7 +436,12 @@ class Toolbox:
         """``text`` with each placeholder replaced by the login value."""
 
         def value(match: re.Match[str]) -> str:
-            name = match.group(1)
+            kind, name = match.group(1), match.group(2)
+            if kind == "answer":
+                if name not in self._answers:
+                    known = ", ".join(sorted(self._answers)) or "none yet: ask_person first"
+                    raise BadAction(f"there is no answer {name!r} (answers: {known})")
+                return self._answers[name]
             if name not in self._login:
                 known = ", ".join(self.login_fields) or "none: no login is stored for this courier"
                 raise BadAction(f"there is no login field {name!r} (fields: {known})")
@@ -550,6 +614,146 @@ class Toolbox:
             return f"Not written: the content is not valid Python (line {error.lineno}: {error.msg})"
         self._files.write(path, content if content.endswith("\n") else content + "\n")
         return f"written: {path} ({len(content.splitlines())} lines)"
+
+    # ------------------------------------------------------------------ asking a person
+
+    def _question(self, action: Action) -> dict[str, Any]:
+        """The question as the Engine takes it, from the agent's action."""
+        kind = action.text("kind", limit=10).strip().lower()
+        if kind not in _ASK_KINDS:
+            raise BadAction('"kind" is "otp", "captcha" or "login"')
+        raw = action.text("prompt", limit=500)
+        # Newlines are kept; no other control character reaches the person's page.
+        prompt = "".join(c for c in raw if c == "\n" or unicodedata.category(c) != "Cc").strip()
+        if not prompt:
+            raise BadAction('"prompt" says what the person is asked, in your words')
+        question: dict[str, Any] = {"kind": kind, "prompt": prompt}
+        fields = action.args.get("fields")
+        if kind != "login":
+            if fields is not None:
+                raise BadAction('"fields" are only for a login; a code or a CAPTCHA is one answer')
+            return question
+        if not isinstance(fields, list) or not 1 <= len(fields) <= 8:
+            raise BadAction('a login question has "fields": 1 to 8 of {"name": ..., "label": ...}')
+        checked = []
+        for field in fields:
+            if not isinstance(field, dict):
+                raise BadAction("each field is an object")
+            name, label = field.get("name"), field.get("label")
+            secret, optional = field.get("secret", True), field.get("optional", False)
+            longest = field.get("max_length", 256)
+            if not isinstance(name, str) or not _FIELD_NAME.fullmatch(name):
+                raise BadAction("a field name is 1-32 lower-case letters, digits and _, from a letter")
+            if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
+                raise BadAction("a field label is 1 to 80 characters")
+            if not isinstance(secret, bool) or not isinstance(optional, bool):
+                raise BadAction('"secret" and "optional" are true or false')
+            if type(longest) is not int or not 1 <= longest <= 4096:
+                raise BadAction('"max_length" is 1 to 4096')
+            entry = {"name": name, "label": label.strip(), "secret": secret, "optional": optional,
+                     "max_length": longest}  # fmt: skip
+            checked.append(entry)
+        if len({field["name"] for field in checked}) != len(checked):
+            raise BadAction("the field names must differ")
+        question["fields"] = checked
+        return question
+
+    def _picture(self, selector: str | None) -> tuple[dict[str, str] | None, str]:
+        """A picture of the CAPTCHA element for the person, and a note on it. Only of one
+        element: a picture of the whole page could show a login typed into it, which no check
+        of the picture's bytes can see."""
+        if selector is None:
+            return None, 'no picture was shown to the person: give the CAPTCHA picture\'s "selector"'
+        if self._browser is None:
+            return None, "no picture could be shown to the person (this task has no browser)"
+        try:
+            shot = self._browser.screenshot(selector, limit=MAX_PICTURE_BYTES)
+        except (NetRefused, BrowserUnavailable) as error:
+            return None, f"no picture could be shown to the person ({error})"
+        if shot is None:
+            return (
+                None,
+                f"no picture could be shown to the person (none of at most {MAX_PICTURE_BYTES} bytes)",
+            )
+        image = {"content_type": shot[0], "data": base64.b64encode(shot[1]).decode()}
+        return image, "a picture of the CAPTCHA was shown to the person"
+
+    def _do_ask_person(self, action: Action) -> str:
+        """Asks a person through the Engine and waits for the answer. The answer becomes a
+        placeholder; its value never reaches the model, the log or the work."""
+        if self._asker is None:
+            return "Not asked: no person can be asked in this task."
+        if self._asked >= MAX_QUESTIONS:
+            return f"Not asked: at most {MAX_QUESTIONS} questions per task."
+        question = self._question(action)
+        note = ""
+        if question["kind"] == "captcha":
+            selector = action.args.get("selector")
+            image, note = self._picture(selector if isinstance(selector, str) and selector.strip() else None)
+            if image is not None:
+                question["image"] = image
+            note = f" ({note})"
+        try:
+            asked = self._asker.ask(question)
+        except QuestionRefused as error:
+            return f"Not asked: {error}"
+        except EngineUnavailable as error:
+            return f"Not asked: {error}"
+        self._asked += 1
+        log.info("agent_asked_a_person", kind=question["kind"], question=asked.id)
+        answer = self._wait_for(asked)
+        if answer is None:
+            return (
+                f"Nobody answered in time{note}. Go on without the answer, or finish (or stop) if "
+                "the work cannot be done without it."
+            )
+        names = self._take(question, answer)
+        if not names:
+            return f"The answer could not be used{note}. Go on without it."
+        shown = ", ".join(f"{{{{answer.{name}}}}}" for name in names)
+        return f"A person answered{note}. Write {shown} where the answer belongs; you never see the value."
+
+    def _wait_for(self, asked: Question) -> dict[str, Any] | None:
+        """Looks for the answer every ``QUESTION_POLL_S`` until it is there, the question is
+        closed or expired, ``QUESTION_WAIT_S`` passed, or the task's own deadline comes."""
+        end = self._clock() + QUESTION_WAIT_S
+        if self._deadline is not None:
+            end = min(end, self._deadline)
+        # The Engine's expiry is not compared with this machine's clock (they may differ): the
+        # Engine says "expired" itself when it is.
+        while True:
+            try:
+                found = self._asker.answer(asked.id) if self._asker is not None else {"status": "closed"}
+            except EngineUnavailable as error:
+                log.warning("question_not_checked", question=asked.id, reason=str(error)[:200])
+                found = {"status": "pending"}
+            status = found.get("status")
+            if status == "answered":
+                return found
+            if status != "pending":
+                return None
+            left = end - self._clock()
+            if left <= 0:
+                return None
+            self._sleep(min(QUESTION_POLL_S, left))
+
+    def _take(self, question: dict[str, Any], found: dict[str, Any]) -> list[str]:
+        """Keeps the answer for the placeholders, hidden everywhere from now on. Returns the
+        names of the placeholders that can be used."""
+        values: dict[str, str] = {}
+        if question["kind"] == "login":
+            answer = found.get("answer")
+            declared = {field["name"] for field in question["fields"]}
+            if isinstance(answer, dict):
+                values = {k: v for k, v in answer.items() if k in declared and isinstance(v, str) and v}
+        elif isinstance(found.get("response"), str) and found["response"]:
+            values = {"code": found["response"]}
+        for name, value in values.items():
+            self._answers[name] = value
+            self._answered.append((f"{{{{answer.{name}}}}}", value))
+        if values:
+            self._rebuild()
+        return sorted(values)
 
     # ------------------------------------------------------------------ checks and the end
 

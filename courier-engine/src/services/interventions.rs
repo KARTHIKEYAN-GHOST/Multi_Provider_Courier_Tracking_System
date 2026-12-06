@@ -1,10 +1,15 @@
-//! Human interventions: a lookup that stops for a one-time code or a CAPTCHA answer.
+//! Human interventions: a lookup that stops for a one-time code, a CAPTCHA answer, a login or
+//! a session (Review_1 part 2), and the AI build asking a person the same (`ask`).
 //!
 //! 1. The worker reports `job.intervention_required`. The job leaves PROCESSING for
-//!    WAITING_FOR_OTP / WAITING_FOR_CAPTCHA and a challenge row is created.
-//!    Nothing is held open while waiting: the worker has saved its session and moved on.
-//! 2. An admin answers through the public API (organization users do not see challenges). The answer is stored encrypted, the job goes
-//!    back to QUEUED (same attempt) and `job.resume` is sent. The answer is not in the message.
+//!    WAITING_FOR_CAPTCHA (a CAPTCHA) or WAITING_FOR_OTP (anything else a person types) and a
+//!    challenge row is created. It belongs to the organization whose login the lookup uses
+//!    (none: the platform's). Nothing is held open while waiting: the worker has saved its
+//!    session and moved on.
+//! 2. A platform admin, an admin of that organization, or the user whose lookup it is answers
+//!    through the public API: one text value, or a JSON object of the fields asked for. The
+//!    answer is stored encrypted, the job goes back to QUEUED (same attempt) and `job.resume`
+//!    is sent. The answer is not in the message.
 //! 3. The worker fetches the answer over the internal API — allowed only for that job and
 //!    attempt while it is in flight — and continues. A result closes the attempt as usual;
 //!    another challenge (wrong code) starts at 1 again, up to the provider's `max_challenges`.
@@ -41,6 +46,11 @@ fn binding(intervention_id: Uuid, job_id: Uuid) -> Vec<u8> {
     format!("intervention:{intervention_id}:job:{job_id}").into_bytes()
 }
 
+/// What an answer to a question of the AI build is bound to: it opens for that task only.
+fn build_binding(intervention_id: Uuid, task_id: Uuid) -> Vec<u8> {
+    format!("intervention:{intervention_id}:repair:{task_id}").into_bytes()
+}
+
 /// Ends every open challenge of a job with the given status and deletes any stored answer.
 pub(crate) async fn close_open(
     conn: &mut PgConnection,
@@ -67,6 +77,9 @@ struct OpenJob {
     challenge_count: i32,
     max_challenges: i32,
     intervention_ttl_s: i32,
+    access_scope: String,
+    initiated_by: Option<Uuid>,
+    initiator_organization: Option<Uuid>,
 }
 
 /// Handles `job.intervention_required`. Idempotent and order-independent like the other
@@ -80,6 +93,21 @@ pub(crate) async fn on_intervention_required(
     if !lock_job_attempt(conn, p.job_id, p.attempt).await? {
         return Ok(Handled::Rejected("unknown job or attempt".into()));
     }
+    // What a login, relogin or session asks for; the contract check let only good ones in.
+    let fields = match &p.fields {
+        Some(fields) if super::answers::takes_fields(&p.kind) => {
+            match super::answers::check_fields(fields) {
+                Ok(fields) => Some(json!(fields)),
+                Err(problem) => return Ok(Handled::Rejected(format!("payload.fields: {problem}"))),
+            }
+        }
+        None if !super::answers::takes_fields(&p.kind) => None,
+        _ => {
+            return Ok(Handled::Rejected(
+                "payload.fields: do not fit the kind".into(),
+            ));
+        }
+    };
     let image = match &p.image {
         Some(image) => match base64::engine::general_purpose::STANDARD.decode(&image.data) {
             Ok(bytes) => Some((image.content_type.as_str(), bytes)),
@@ -137,10 +165,12 @@ pub(crate) async fn on_intervention_required(
     }
 
     let job = sqlx::query_as::<_, OpenJob>(
-        "SELECT j.challenge_count, p.max_challenges, p.intervention_ttl_s
+        "SELECT j.challenge_count, p.max_challenges, p.intervention_ttl_s, s.access_scope,
+                j.initiated_by, u.organization_id AS initiator_organization
          FROM tracking_jobs j
          JOIN shipments s ON s.id = j.shipment_id
          JOIN providers p ON p.id = s.provider_id
+         LEFT JOIN users u ON u.id = j.initiated_by
          WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')",
     )
     .bind(p.job_id)
@@ -194,11 +224,18 @@ pub(crate) async fn on_intervention_required(
     .fetch_one(&mut *conn)
     .await?;
 
+    // Whose login it is: the organization's own (its scope), or the platform's (public). The
+    // user whose lookup hit it may answer only a challenge on their own organization's login:
+    // the platform's login is answered by platform admins (its codes go to the platform).
+    let organization = db::providers::scope_organization(&job.access_scope);
+    let requester = job
+        .initiated_by
+        .filter(|_| organization.is_some() && job.initiator_organization == organization);
     sqlx::query(
         "INSERT INTO human_interventions
              (id, job_id, attempt, sequence, kind, prompt, image_content_type, image, response_format,
-              session_ref, execution_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+              session_ref, execution_id, expires_at, answer_fields, organization_id, requester_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(Uuid::now_v7())
     .bind(p.job_id)
@@ -212,6 +249,9 @@ pub(crate) async fn on_intervention_required(
     .bind(p.session_ref)
     .bind(p.execution_id)
     .bind(expires_at)
+    .bind(fields)
+    .bind(organization)
+    .bind(requester)
     .execute(&mut *conn)
     .await?;
     set_disposition(conn, p.execution_id, "suspended").await?;
@@ -236,7 +276,7 @@ async fn set_disposition(
 
 // ----------------------------------------------------------------------------- the user answers
 
-/// A challenge as an admin sees it. No job, shipment or session identifiers.
+/// A challenge as a person who may answer it sees it. No job, shipment or session identifiers.
 #[derive(Debug, sqlx::FromRow)]
 pub struct InterventionRow {
     pub id: Uuid,
@@ -244,29 +284,53 @@ pub struct InterventionRow {
     pub prompt: String,
     pub status: String,
     pub response_format: Option<Value>,
+    /// What a login, relogin or session asks for.
+    pub fields: Option<Value>,
     pub has_image: bool,
     pub expires_at: Timestamp,
     pub created_at: Timestamp,
     pub provider_code: String,
-    pub tracking_number: String,
+    /// None for a question of the AI build.
+    pub tracking_number: Option<String>,
+    /// `lookup` or `build`.
+    pub purpose: String,
+}
+
+/// Who sees and answers a challenge (`i`), for the user `$1`: a platform admin every one; an
+/// organization's admin those on the organization's own login; a user those their own lookup
+/// hit on the organization's login (Review_1 part 2). Inactive users none.
+macro_rules! visible_to_caller {
+    () => {
+        "EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.status = 'active'
+                   AND (u.role = 'admin'
+                        OR (i.organization_id IS NOT NULL AND i.organization_id = u.organization_id
+                            AND (u.role = 'org_admin' OR i.requester_id = u.id))))"
+    };
 }
 
 macro_rules! intervention_select {
     () => {
-        "SELECT i.id, i.kind, i.prompt,
+        concat!(
+            "SELECT i.id, i.kind, i.prompt,
                 CASE WHEN i.status = 'pending' AND i.expires_at <= clock_timestamp()
                      THEN 'expired' ELSE i.status END AS status,
-                i.response_format, i.image IS NOT NULL AS has_image, i.expires_at, i.created_at,
-                p.code AS provider_code, s.tracking_number
+                i.response_format, i.answer_fields AS fields, i.image IS NOT NULL AS has_image,
+                i.expires_at, i.created_at,
+                COALESCE(p.code, adapter_courier(t.adapter_key)) AS provider_code,
+                s.tracking_number,
+                CASE WHEN i.repair_task_id IS NULL THEN 'lookup' ELSE 'build' END AS purpose
          FROM human_interventions i
-         JOIN tracking_jobs j ON j.id = i.job_id
-         JOIN shipments s ON s.id = j.shipment_id
-         JOIN providers p ON p.id = s.provider_id
-         WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.role = 'admin' AND u.status = 'active')"
+         LEFT JOIN tracking_jobs j ON j.id = i.job_id
+         LEFT JOIN shipments s ON s.id = j.shipment_id
+         LEFT JOIN providers p ON p.id = s.provider_id
+         LEFT JOIN repair_tasks t ON t.id = i.repair_task_id
+         WHERE ",
+            visible_to_caller!()
+        )
     };
 }
 
-/// Every challenge that still waits for an answer, oldest first. Empty unless the caller is an admin.
+/// Every challenge the caller may answer that still waits, oldest first.
 /// At most `limit`, after the challenge `after` (the last of the previous page; bug fixes 4c4).
 pub async fn list_pending(
     pool: &PgPool,
@@ -289,7 +353,7 @@ pub async fn list_pending(
     .await
 }
 
-/// One challenge of the caller, in any state, with its picture if it has one.
+/// One challenge the caller may answer, in any state, with its picture if it has one.
 pub async fn find(
     pool: &PgPool,
     user_id: Uuid,
@@ -314,6 +378,95 @@ pub async fn find(
         _ => None,
     };
     Ok(Some((row, image)))
+}
+
+/// A person's answer: one text value (otp, captcha) or the values of the fields asked for
+/// (login, relogin, session).
+#[derive(Debug, Clone)]
+pub enum Answer {
+    Text(String),
+    Fields(serde_json::Map<String, Value>),
+}
+
+impl Answer {
+    /// The answer as stored (encrypted) and handed to the worker: the text itself, or the
+    /// object as JSON.
+    fn plaintext(&self) -> Vec<u8> {
+        match self {
+            Answer::Text(text) => text.as_bytes().to_vec(),
+            Answer::Fields(fields) => serde_json::to_vec(fields).unwrap_or_default(),
+        }
+    }
+
+    /// The stored answer of a challenge of `kind`, read back.
+    fn from_plaintext(kind: &str, plain: Vec<u8>) -> Option<Answer> {
+        if super::answers::takes_fields(kind) {
+            match serde_json::from_slice::<Value>(&plain).ok()? {
+                Value::Object(fields) => Some(Answer::Fields(fields)),
+                _ => None,
+            }
+        } else {
+            String::from_utf8(plain).ok().map(Answer::Text)
+        }
+    }
+
+    /// How the internal API hands it over: `{"response": ...}` or `{"answer": {...}}`.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Answer::Text(text) => json!({ "response": text }),
+            Answer::Fields(fields) => json!({ "answer": fields }),
+        }
+    }
+}
+
+/// Checks that the answer has the shape the challenge asks for, and fits it.
+fn check_answer(
+    kind: &str,
+    answer: &Answer,
+    response_format: Option<&Value>,
+    fields: Option<&Value>,
+) -> Result<(), &'static str> {
+    match answer {
+        Answer::Text(_) if super::answers::takes_fields(kind) => {
+            Err("this challenge asks for several values: send them as \"answer\"")
+        }
+        Answer::Fields(_) if !super::answers::takes_fields(kind) => {
+            Err("this challenge asks for one value: send it as \"response\"")
+        }
+        Answer::Text(text) => validate_response(text, response_format),
+        Answer::Fields(values) => {
+            let fields = fields
+                .map(super::answers::check_fields)
+                .transpose()?
+                .ok_or("the challenge does not say what it asks for")?;
+            super::answers::check_answer(values, &fields)
+        }
+    }
+}
+
+/// Records who answered which challenge (never the answer).
+async fn audit_answer(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    intervention_id: Uuid,
+    job: Option<(Uuid, i32)>,
+    repair_task_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    audit(
+        conn,
+        Audit {
+            actor_type: "user",
+            actor_id: Some(user_id.to_string()),
+            action: "intervention.answered",
+            job_id: job.map(|(id, _)| id),
+            attempt: job.map(|(_, attempt)| attempt),
+            details: Some(json!({
+                "intervention_id": intervention_id, "repair_task_id": repair_task_id,
+            })),
+            ..Audit::default()
+        },
+    )
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -388,35 +541,60 @@ struct WaitingJob {
 
 #[derive(sqlx::FromRow)]
 struct Challenge {
-    attempt: i32,
+    attempt: Option<i32>,
+    kind: String,
     status: String,
     overdue: bool,
     response_format: Option<Value>,
+    fields: Option<Value>,
     submit_failures: i32,
-    session_ref: Uuid,
+    session_ref: Option<Uuid>,
 }
 
-/// Stores the user's answer and sends the lookup on its way. One answer per challenge:
-/// a second submission is refused.
+/// Counts an answer that cannot be right, and refuses it.
+async fn refuse_answer(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    intervention_id: Uuid,
+    problem: &'static str,
+) -> Result<(), SubmitError> {
+    sqlx::query(
+        "UPDATE human_interventions SET submit_failures = submit_failures + 1 WHERE id = $1",
+    )
+    .bind(intervention_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Err(SubmitError::Invalid(problem))
+}
+
+/// Stores the person's answer and sends the lookup on its way (or leaves it for the AI build
+/// that asked). One answer per challenge: a second submission is refused.
 pub async fn submit(
     pool: &PgPool,
     master: &MasterKey,
     user_id: Uuid,
     intervention_id: Uuid,
-    response: &str,
+    answer: &Answer,
 ) -> Result<(), SubmitError> {
     let mut tx = pool.begin().await?;
-    // A caller who is not an admin and a challenge that does not exist look the same.
-    let job_id: Uuid = sqlx::query_scalar(
-        "SELECT job_id FROM human_interventions
-         WHERE id = $1
-           AND EXISTS (SELECT 1 FROM users u WHERE u.id = $2 AND u.role = 'admin' AND u.status = 'active')",
-    )
-    .bind(intervention_id)
+    // A caller who may not answer it and a challenge that does not exist look the same.
+    let owner: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(concat!(
+        "SELECT i.job_id, i.repair_task_id FROM human_interventions i
+         WHERE i.id = $2 AND ",
+        visible_to_caller!()
+    ))
     .bind(user_id)
+    .bind(intervention_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(SubmitError::NotFound)?;
+    let job_id = match owner {
+        (Some(job_id), _) => job_id,
+        (None, Some(task_id)) => {
+            return submit_for_build(tx, master, user_id, intervention_id, task_id, answer).await;
+        }
+        (None, None) => return Err(SubmitError::NotFound),
+    };
 
     // Job first, then the challenge: the order the event handlers use.
     let job = sqlx::query_as::<_, WaitingJob>(
@@ -429,13 +607,17 @@ pub async fn submit(
     .fetch_one(&mut *tx)
     .await?;
     let challenge = sqlx::query_as::<_, Challenge>(
-        "SELECT attempt, status, expires_at <= clock_timestamp() AS overdue, response_format,
-                submit_failures, session_ref
+        "SELECT attempt, kind, status, expires_at <= clock_timestamp() AS overdue, response_format,
+                answer_fields AS fields, submit_failures, session_ref
          FROM human_interventions WHERE id = $1 FOR UPDATE",
     )
     .bind(intervention_id)
     .fetch_one(&mut *tx)
     .await?;
+    let (Some(challenge_attempt), Some(session_ref)) = (challenge.attempt, challenge.session_ref)
+    else {
+        return Err(SubmitError::NotFound);
+    };
 
     if challenge.status == "answered" || challenge.status == "completed" {
         return Err(SubmitError::NotPending);
@@ -447,22 +629,20 @@ pub async fn submit(
     if challenge.status != "pending"
         || challenge.overdue
         || !waiting
-        || job.attempt != challenge.attempt
+        || job.attempt != challenge_attempt
     {
         return Err(SubmitError::Expired);
     }
     if challenge.submit_failures >= MAX_SUBMIT_FAILURES {
         return Err(SubmitError::TooManyAttempts);
     }
-    if let Err(problem) = validate_response(response, challenge.response_format.as_ref()) {
-        sqlx::query(
-            "UPDATE human_interventions SET submit_failures = submit_failures + 1 WHERE id = $1",
-        )
-        .bind(intervention_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return Err(SubmitError::Invalid(problem));
+    if let Err(problem) = check_answer(
+        &challenge.kind,
+        answer,
+        challenge.response_format.as_ref(),
+        challenge.fields.as_ref(),
+    ) {
+        return refuse_answer(tx, intervention_id, problem).await;
     }
 
     // A resume gets the checks a retry gets, from the same function (bug fixes 2, item 2; bug
@@ -487,7 +667,7 @@ pub async fn submit(
         }
     }
 
-    let sealed = master.seal(response.as_bytes(), &binding(intervention_id, job_id));
+    let sealed = master.seal(&answer.plaintext(), &binding(intervention_id, job_id));
     sqlx::query(
         "UPDATE human_interventions SET
              status = 'answered', answered_at = clock_timestamp(), answered_by = $7,
@@ -543,7 +723,7 @@ pub async fn submit(
             expires_at: queue_deadline_at,
             credential_ref: target.credential_ref(),
             intervention_id: Some(intervention_id),
-            session_ref: Some(challenge.session_ref),
+            session_ref: Some(session_ref),
             // At most an hour, as the contract allows (review of M18).
             min_interval_ms: (target.min_dispatch_interval_ms > 0)
                 .then_some(target.min_dispatch_interval_ms.min(3_600_000)),
@@ -557,6 +737,80 @@ pub async fn submit(
         slot,
     )
     .await?;
+    audit_answer(
+        &mut tx,
+        user_id,
+        intervention_id,
+        Some((job_id, job.attempt)),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Stores the answer to a question of the AI build. The build fetches it itself (it polls);
+/// nothing is sent. Only while the task still runs under the claim that asked.
+async fn submit_for_build(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    master: &MasterKey,
+    user_id: Uuid,
+    intervention_id: Uuid,
+    task_id: Uuid,
+    answer: &Answer,
+) -> Result<(), SubmitError> {
+    // The task first, then the question: the order the internal API uses.
+    let running: bool =
+        sqlx::query_scalar("SELECT status = 'running' FROM repair_tasks WHERE id = $1 FOR UPDATE")
+            .bind(task_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+    let challenge = sqlx::query_as::<_, Challenge>(
+        "SELECT attempt, kind, status, expires_at <= clock_timestamp() AS overdue, response_format,
+                answer_fields AS fields, submit_failures, session_ref
+         FROM human_interventions WHERE id = $1 FOR UPDATE",
+    )
+    .bind(intervention_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if challenge.status == "answered" || challenge.status == "completed" {
+        return Err(SubmitError::NotPending);
+    }
+    if challenge.status != "pending" || challenge.overdue || !running {
+        return Err(SubmitError::Expired);
+    }
+    if challenge.submit_failures >= MAX_SUBMIT_FAILURES {
+        return Err(SubmitError::TooManyAttempts);
+    }
+    if let Err(problem) = check_answer(
+        &challenge.kind,
+        answer,
+        challenge.response_format.as_ref(),
+        challenge.fields.as_ref(),
+    ) {
+        return refuse_answer(tx, intervention_id, problem).await;
+    }
+    let sealed = master.seal(
+        &answer.plaintext(),
+        &build_binding(intervention_id, task_id),
+    );
+    sqlx::query(
+        "UPDATE human_interventions SET
+             status = 'answered', answered_at = clock_timestamp(), answered_by = $7,
+             wrapped_key = $2, key_nonce = $3, ciphertext = $4, nonce = $5, key_version = $6
+         WHERE id = $1",
+    )
+    .bind(intervention_id)
+    .bind(&sealed.wrapped_key)
+    .bind(sealed.key_nonce.as_slice())
+    .bind(&sealed.ciphertext)
+    .bind(sealed.nonce.as_slice())
+    .bind(sealed.key_version)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    audit_answer(&mut tx, user_id, intervention_id, None, Some(task_id)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -612,16 +866,17 @@ pub struct ResponseRequest {
 }
 
 pub enum ResponseResolved {
-    Response(String),
+    Response(Answer),
     /// Refused; the reason goes to the audit log, not to the caller.
     Denied(&'static str),
 }
 
 #[derive(sqlx::FromRow)]
 struct StoredAnswer {
-    job_id: Uuid,
-    session_ref: Uuid,
-    attempt: i32,
+    job_id: Option<Uuid>,
+    session_ref: Option<Uuid>,
+    attempt: Option<i32>,
+    kind: String,
     status: String,
     key_version: Option<i32>,
     wrapped_key: Option<Vec<u8>>,
@@ -647,14 +902,15 @@ pub async fn resolve_response(
             .fetch_optional(&mut *conn)
             .await?;
     let stored = sqlx::query_as::<_, StoredAnswer>(
-        "SELECT job_id, session_ref, attempt, status, key_version, wrapped_key, key_nonce, ciphertext, nonce
+        "SELECT job_id, session_ref, attempt, kind, status, key_version, wrapped_key, key_nonce,
+                ciphertext, nonce
          FROM human_interventions WHERE id = $1",
     )
     .bind(request.intervention_id)
     .fetch_optional(&mut *conn)
     .await?;
 
-    let decision: Result<String, &'static str> = 'decide: {
+    let decision: Result<Answer, &'static str> = 'decide: {
         let Some((status, attempt, adapter_id)) = job else {
             break 'decide Err("unknown_job");
         };
@@ -667,12 +923,12 @@ pub async fn resolve_response(
         let Some(stored) = stored else {
             break 'decide Err("unknown_intervention");
         };
-        if stored.job_id != request.job_id || stored.attempt != request.attempt {
+        if stored.job_id != Some(request.job_id) || stored.attempt != Some(request.attempt) {
             break 'decide Err("intervention_not_for_this_attempt");
         }
         // The answer belongs to one session: the one the challenge was raised with. A worker
         // holding any other session (an older challenge's, another job's) gets nothing.
-        if stored.session_ref != request.session_ref {
+        if stored.session_ref != Some(request.session_ref) {
             break 'decide Err("session_mismatch");
         }
         let (Some(key_version), Some(wrapped_key), Some(key_nonce), Some(ciphertext), Some(nonce)) = (
@@ -698,7 +954,7 @@ pub async fn resolve_response(
             nonce,
         };
         match master.open(&sealed, &binding(request.intervention_id, request.job_id)) {
-            Ok(plain) => String::from_utf8(plain).map_err(|_| "decryption_failed"),
+            Ok(plain) => Answer::from_plaintext(&stored.kind, plain).ok_or("decryption_failed"),
             Err(error) => {
                 tracing::error!(%error, intervention_id = %request.intervention_id, "stored answer cannot be decrypted");
                 Err("decryption_failed")
@@ -784,5 +1040,328 @@ pub async fn expire_due(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Error>
            AND (j.attempt <> i.attempt OR j.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'RETRYING'))"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
+
+    // Questions of the AI build: nobody answered in time, the answer was never fetched, or the
+    // task ended or was claimed again (a new claim asks its own questions).
+    let sql = format!(
+        "UPDATE human_interventions i SET
+             status = CASE WHEN i.status = 'pending' AND i.expires_at <= clock_timestamp()
+                           THEN 'expired' ELSE 'closed' END,
+             closed_at = clock_timestamp(), {WIPE}
+         FROM repair_tasks t
+         WHERE t.id = i.repair_task_id AND i.status IN ('pending', 'answered')
+           AND (t.status <> 'running' OR t.claimed_at > i.created_at
+                OR (i.status = 'pending' AND i.expires_at <= clock_timestamp())
+                OR i.expires_at + interval '2 minutes' <= clock_timestamp())"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
     Ok(overdue.len())
+}
+
+// ----------------------------------------------------------------------------- the AI build asks
+
+/// How long the AI build waits for a person (the user's choice, Review_1 part 2).
+pub const BUILD_QUESTION_WAIT_S: i64 = 15 * 60;
+/// Questions one claim of a task may ask.
+pub const MAX_BUILD_QUESTIONS: i64 = 3;
+/// The largest picture a question of the build may show (decoded).
+pub const MAX_BUILD_IMAGE_BYTES: usize = 100 * 1024;
+
+/// A question of the AI build, checked (`check_question`).
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub kind: String,
+    pub prompt: String,
+    pub fields: Option<Value>,
+    pub response_format: Option<Value>,
+    pub image: Option<(String, Vec<u8>)>,
+}
+
+/// Checks what the build asks: otp, captcha or login; a short prompt; fields for a login only;
+/// a format and a picture for a code or CAPTCHA only.
+pub fn check_question(
+    kind: &str,
+    prompt: &str,
+    fields: Option<&Value>,
+    response_format: Option<&Value>,
+    image: Option<(&str, &str)>,
+) -> Result<Question, &'static str> {
+    if !matches!(kind, "otp" | "captcha" | "login") {
+        return Err("kind must be otp, captcha or login");
+    }
+    let length = prompt.chars().count();
+    if !(1..=500).contains(&length)
+        || prompt
+            .chars()
+            .any(|c| crate::text::unsafe_to_show(c) && c != '\n')
+    {
+        return Err("prompt must be 1 to 500 characters, without control or direction characters");
+    }
+    let fields = match (kind, fields) {
+        ("login", Some(fields)) => Some(json!(super::answers::check_fields(fields)?)),
+        ("login", None) => return Err("a login question must list its fields"),
+        (_, Some(_)) => return Err("only a login question has fields"),
+        (_, None) => None,
+    };
+    if kind == "login" && (response_format.is_some() || image.is_some()) {
+        return Err("a login question takes no response_format and no image");
+    }
+    let response_format = match response_format {
+        None => None,
+        Some(format) => {
+            let format: crate::messaging::contracts::ResponseFormat =
+                serde_json::from_value(format.clone())
+                    .map_err(|_| "response_format is malformed")?;
+            if !(1..=64).contains(&format.min_length)
+                || !(1..=64).contains(&format.max_length)
+                || format.min_length > format.max_length
+                || !matches!(format.charset.as_str(), "digits" | "alphanumeric" | "any")
+            {
+                return Err("response_format is malformed");
+            }
+            Some(json!(format))
+        }
+    };
+    let image = match image {
+        None => None,
+        Some((content_type, data)) => {
+            if !matches!(
+                content_type,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                return Err("the picture must be png, jpeg, gif or webp");
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| "the picture is not base64")?;
+            if bytes.is_empty() || bytes.len() > MAX_BUILD_IMAGE_BYTES {
+                return Err("the picture must be at most 100 KiB");
+            }
+            Some((content_type.to_owned(), bytes))
+        }
+    };
+    Ok(Question {
+        kind: kind.to_owned(),
+        prompt: prompt.to_owned(),
+        fields,
+        response_format,
+        image,
+    })
+}
+
+#[derive(Debug)]
+pub enum Asked {
+    Asked {
+        id: Uuid,
+        expires_at: Timestamp,
+    },
+    /// No running build or repair under that claim (or a search for a site, which asks nobody).
+    NotRunning,
+    TooMany,
+}
+
+#[derive(sqlx::FromRow)]
+struct AskingTask {
+    kind: String,
+    running: bool,
+    claim_token: Option<Uuid>,
+    claimed_at: Option<Timestamp>,
+    login_scope: Option<String>,
+}
+
+async fn asking_task(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    claim_token: Uuid,
+) -> Result<Option<AskingTask>, sqlx::Error> {
+    let task = sqlx::query_as::<_, AskingTask>(
+        "SELECT kind, status = 'running' AS running, claim_token, claimed_at, login_scope
+         FROM repair_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(task.filter(|t| t.running && t.claim_token == Some(claim_token) && t.kind != "discover"))
+}
+
+/// The AI build asks a person (Review_1 part 2). The question belongs to the organization whose
+/// login the task uses (none: the platform's), waits 15 minutes, and replaces the task's open
+/// one. Raises the alert and the webhook like a lookup's challenge (database triggers).
+pub async fn ask(
+    pool: &PgPool,
+    task_id: Uuid,
+    claim_token: Uuid,
+    question: &Question,
+) -> Result<Asked, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let Some(task) = asking_task(&mut tx, task_id, claim_token).await? else {
+        return Ok(Asked::NotRunning);
+    };
+    let asked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM human_interventions
+         WHERE repair_task_id = $1 AND created_at >= $2",
+    )
+    .bind(task_id)
+    .bind(task.claimed_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    if asked >= MAX_BUILD_QUESTIONS {
+        return Ok(Asked::TooMany);
+    }
+    let sql = format!(
+        "UPDATE human_interventions SET status = 'closed', closed_at = clock_timestamp(), {WIPE}
+         WHERE repair_task_id = $1 AND status IN ('pending', 'answered')"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+    let organization = task
+        .login_scope
+        .as_deref()
+        .and_then(db::providers::scope_organization);
+    let id = Uuid::now_v7();
+    let expires_at: Timestamp = sqlx::query_scalar(
+        "INSERT INTO human_interventions
+             (id, repair_task_id, kind, prompt, image_content_type, image, response_format,
+              answer_fields, organization_id, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp() + $10 * interval '1 second')
+         RETURNING expires_at",
+    )
+    .bind(id)
+    .bind(task_id)
+    .bind(&question.kind)
+    .bind(&question.prompt)
+    .bind(
+        question
+            .image
+            .as_ref()
+            .map(|(content_type, _)| content_type.as_str()),
+    )
+    .bind(question.image.as_ref().map(|(_, bytes)| bytes.as_slice()))
+    .bind(&question.response_format)
+    .bind(&question.fields)
+    .bind(organization)
+    .bind(BUILD_QUESTION_WAIT_S)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Asked::Asked { id, expires_at })
+}
+
+/// Where a question of the build stands, for the build that asked.
+#[derive(Debug)]
+pub enum BuildAnswer {
+    NotRunning,
+    Unknown,
+    Pending,
+    /// Handed out once: the question is then completed and its answer deleted.
+    Answered(Answer),
+    Expired,
+    Closed,
+}
+
+/// The answer to a question of the build, once. Only to the task that asked, while it runs
+/// under the claim that asked. Every answer handed out, and every refusal, is audited.
+pub async fn build_answer(
+    pool: &PgPool,
+    master: &MasterKey,
+    task_id: Uuid,
+    claim_token: Uuid,
+    intervention_id: Uuid,
+) -> Result<BuildAnswer, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let outcome = 'decide: {
+        let Some(task) = asking_task(&mut tx, task_id, claim_token).await? else {
+            break 'decide BuildAnswer::NotRunning;
+        };
+        let stored = sqlx::query_as::<_, StoredAnswer>(
+            "SELECT job_id, session_ref, attempt, kind,
+                    CASE WHEN status = 'pending' AND expires_at <= clock_timestamp()
+                         THEN 'expired' ELSE status END AS status,
+                    key_version, wrapped_key, key_nonce, ciphertext, nonce
+             FROM human_interventions
+             WHERE id = $1 AND repair_task_id = $2 AND created_at >= $3 FOR UPDATE",
+        )
+        .bind(intervention_id)
+        .bind(task_id)
+        .bind(task.claimed_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(stored) = stored else {
+            break 'decide BuildAnswer::Unknown;
+        };
+        match stored.status.as_str() {
+            "pending" => break 'decide BuildAnswer::Pending,
+            "answered" => {}
+            "expired" => break 'decide BuildAnswer::Expired,
+            _ => break 'decide BuildAnswer::Closed,
+        }
+        let (Some(key_version), Some(wrapped_key), Some(key_nonce), Some(ciphertext), Some(nonce)) = (
+            stored.key_version,
+            stored.wrapped_key,
+            stored.key_nonce,
+            stored.ciphertext,
+            stored.nonce,
+        ) else {
+            break 'decide BuildAnswer::Closed;
+        };
+        let (Ok(key_nonce), Ok(nonce)) = (key_nonce.try_into(), nonce.try_into()) else {
+            break 'decide BuildAnswer::Closed;
+        };
+        let sealed = Sealed {
+            key_version,
+            wrapped_key,
+            key_nonce,
+            ciphertext,
+            nonce,
+        };
+        let answer = match master.open(&sealed, &build_binding(intervention_id, task_id)) {
+            Ok(plain) => Answer::from_plaintext(&stored.kind, plain),
+            Err(error) => {
+                tracing::error!(%error, %intervention_id, "stored answer cannot be decrypted");
+                None
+            }
+        };
+        let sql = format!(
+            "UPDATE human_interventions SET status = $2, closed_at = clock_timestamp(), {WIPE}
+             WHERE id = $1"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(intervention_id)
+            .bind(if answer.is_some() {
+                "completed"
+            } else {
+                "closed"
+            })
+            .execute(&mut *tx)
+            .await?;
+        match answer {
+            Some(answer) => BuildAnswer::Answered(answer),
+            None => BuildAnswer::Closed,
+        }
+    };
+    let refused = match &outcome {
+        BuildAnswer::NotRunning => Some("task_not_running_under_this_claim"),
+        BuildAnswer::Unknown => Some("unknown_question"),
+        _ => None,
+    };
+    if refused.is_some() || matches!(outcome, BuildAnswer::Answered(_)) {
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "ai_repair",
+                action: "intervention.resolve",
+                allowed: refused.is_none(),
+                reason: refused,
+                details: Some(
+                    json!({ "repair_task_id": task_id, "intervention_id": intervention_id }),
+                ),
+                ..Audit::default()
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(outcome)
 }

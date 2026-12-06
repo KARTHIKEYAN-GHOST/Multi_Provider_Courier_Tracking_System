@@ -17,3 +17,12 @@ img.challenge { display: block; margin: 12px 0; border: 1px solid #c9ced6; image
 .notice { padding: 10px 14px; border-radius: 4px; background: #e6f0ff; }
 .notice.error { background: #fde8e8; }
 .notice.ok { background: #e4f6e8; }
+.warning { padding: 10px 14px; border-radius: 4px; background: #fff4d6; border-left: 4px solid #c98a00; }
+
+blockquote.untrusted {
+  margin: 0 0 1rem;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid #b26a00;
+  font-style: italic;
+  white-space: pre-wrap;
+}

@@ -531,8 +531,8 @@ async fn only_admins_add_couriers_every_organization_shares(pool: PgPool) {
         add(&app, &admin, courier("Platform Courier")).await.status,
         202
     );
-    // An organization's admin is an organization user in every other way: challenges are
-    // answered by platform admins only.
+    // An organization's admin sees only the challenges on the organization's own login
+    // (Review_1 part 2); there are none here.
     let reply = call(
         &app,
         Method::GET,
@@ -541,7 +541,8 @@ async fn only_admins_add_couriers_every_organization_shares(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(reply.status, 403);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["items"], json!([]));
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

@@ -10,6 +10,7 @@ pub mod providers;
 pub mod rate_limit;
 pub mod status_mappings;
 pub mod tracking_requests;
+pub mod webhooks;
 
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,12 @@ pub fn router(state: AppState) -> Router {
         .route("/interventions", get(interventions::list))
         .route("/interventions/{id}", get(interventions::get_one))
         .route("/interventions/{id}/response", post(interventions::respond))
+        .route(
+            "/webhook",
+            get(webhooks::get)
+                .put(webhooks::put)
+                .delete(webhooks::delete),
+        )
         .route(
             "/status-mappings",
             get(status_mappings::list)

@@ -422,10 +422,24 @@ async fn on_result(
     }
     // A refused login is the user's to fix, not the adapter's: it is marked, and lookups with
     // it stop until a new one is stored.
+    // But not when a person typed the login in this attempt (a login, relogin or session
+    // challenge): their typo must not stop every lookup of the stored login (audit M4,
+    // Review_1 part 2). Only this lookup fails.
     if let (true, JobOutcome::Failure, Some(error)) = (closed.is_some(), p.outcome, &p.error)
         && error.class == ErrorClass::AuthInvalid
     {
-        super::credentials::mark_refused(conn, p.job_id, p.attempt, &error.message).await?;
+        let typed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM human_interventions
+                             WHERE job_id = $1 AND attempt = $2
+                               AND kind IN ('login', 'relogin', 'session'))",
+        )
+        .bind(p.job_id)
+        .bind(p.attempt)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !typed {
+            super::credentials::mark_refused(conn, p.job_id, p.attempt, &error.message).await?;
+        }
     }
     Ok(Handled::Processed)
 }

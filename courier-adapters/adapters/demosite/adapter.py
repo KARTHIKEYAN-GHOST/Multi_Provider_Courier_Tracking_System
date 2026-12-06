@@ -40,7 +40,7 @@ VERIFICATION_LIFETIME_S = 600
 
 class DemoSiteAdapter(Adapter):
     key: ClassVar[str] = "demosite"
-    version: ClassVar[str] = "0.2.2"
+    version: ClassVar[str] = "0.2.3"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None
@@ -60,8 +60,11 @@ class DemoSiteAdapter(Adapter):
         return await self._answer(response.text, ctx, request.tracking_number)
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
+        if not isinstance(response, str):
+            # This adapter only asks for a code or a CAPTCHA: one text answer.
+            raise SavedSessionLost("the answer is not the one text this adapter asked for")
         token = session.get("token")
         if not isinstance(token, str):
             raise SavedSessionLost("the saved session has no verification token")

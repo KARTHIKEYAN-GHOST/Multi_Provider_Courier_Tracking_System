@@ -8,9 +8,12 @@ WORKDIR /src
 COPY courier-contracts/topology.yaml courier-contracts/topology.yaml
 COPY courier-engine courier-engine
 WORKDIR /src/courier-engine
+# Parallel compile jobs: each can take about a gigabyte, and an unlimited build has run a
+# 7 GB laptop out of memory. One is the safe default; ENGINE_BUILD_JOBS in .env raises it.
+ARG ENGINE_BUILD_JOBS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/courier-engine/target \
-    cargo build --release --locked \
+    cargo build --release --locked --jobs "${ENGINE_BUILD_JOBS}" \
     && cp target/release/courier-engine /usr/local/bin/courier-engine
 
 # pinned to Debian 13 (audit L52)

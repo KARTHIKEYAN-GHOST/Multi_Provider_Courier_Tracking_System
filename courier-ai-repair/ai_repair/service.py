@@ -33,9 +33,9 @@ from . import guard, prompts
 from .agent import Agent, AgentGaveUp, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import origins_in
-from .agent.tools import LOGIN_NOTE
+from .agent.tools import ASK_NOTE, LOGIN_NOTE, Asker
 from .config import Settings
-from .engine import Task
+from .engine import EngineClient, Task, TaskQuestions
 from .github import GitHub, GitHubError
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Model, ModelError
@@ -52,6 +52,9 @@ log = structlog.get_logger()
 #: rules in prompts.py say what differs for an API or a login.
 _REFERENCE = "demosite"
 _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_support.py")
+#: How long one task may take, waiting for people included: well within the two hours after
+#: which the Engine hands a silent task out again (CLAIM_TIMEOUT_HOURS).
+TASK_DEADLINE_S = 90 * 60
 
 
 class TaskFailed(Exception):
@@ -100,9 +103,18 @@ def _fixture(key: str, name: str, body: Any) -> tuple[str, str]:
 
 class Repairer:
     def __init__(
-        self, settings: Settings, model: Model, sandbox: Sandbox, github: GitHub | None = None
+        self,
+        settings: Settings,
+        model: Model,
+        sandbox: Sandbox,
+        github: GitHub | None = None,
+        engine: EngineClient | None = None,
     ) -> None:
         self._settings, self._model, self._sandbox = settings, model, sandbox
+        #: Asks people on the agent's behalf (``ask_person``); none: the agent cannot ask.
+        self._engine = engine
+        self._asker: Asker | None = None
+        self._deadline: float | None = None
         #: Opens the pull requests; made from the settings when not given (the tests give one).
         self._github = github
         self._used = model.name
@@ -248,11 +260,14 @@ class Repairer:
         tools = Toolbox(
             ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
             known_numbers=[case.number for case in cases or []],
+            asker=self._asker, deadline=self._deadline,
         )  # fmt: skip
         agent = Agent(self._model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
         if tools.login_fields:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
+        if self._asker is not None:
+            task_text += "\n\n" + ASK_NOTE
         try:
             summary = agent.run(tools.hide(task_text), tools, label=key)
         except AgentGaveUp as error:
@@ -465,6 +480,8 @@ class Repairer:
     def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
         """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
         self.pushed_task = None
+        self._asker = TaskQuestions(self._engine, task) if self._engine is not None else None
+        self._deadline = time.monotonic() + TASK_DEADLINE_S
         if not guard.valid_key(task.adapter_key):
             raise TaskFailed("the task names an adapter key that is not valid")
         if task.adapter_key in guard.PROTECTED:

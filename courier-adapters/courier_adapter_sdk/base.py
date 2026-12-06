@@ -8,6 +8,13 @@ from typing import Any, ClassVar
 
 from .context import JobContext
 from .contracts import RawResponse, TrackingEvent
+from .interventions import Field
+
+#: What a person answered: one text (a one-time code, a CAPTCHA) or named values (a login, a
+#: relogin, a session; the names its ``fields`` gave).
+Answer = str | dict[str, str]
+
+RELOGIN_PROMPT = "The courier ended the session. Sign in again to continue this lookup."
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,12 @@ class Adapter(ABC):
     key: ClassVar[str]
     #: Semantic version, reported with every execution.
     version: ClassVar[str]
+    #: What a person types to sign in again when the courier ends a session (``AuthExpired``)
+    #: and no saved login helps. Empty: the lookup fails with AUTH_EXPIRED instead. When set,
+    #: ``resume`` is called with the session ``{RELOGIN_KEY: True}`` and the typed values.
+    relogin_fields: ClassVar[tuple[Field, ...]] = ()
+    #: The words shown to that person (the adapter's own, never the courier's page).
+    relogin_prompt: ClassVar[str] = RELOGIN_PROMPT
 
     async def startup(self) -> None:  # noqa: B027 - optional hook
         """Open process-wide resources (called once before consuming)."""
@@ -63,18 +76,21 @@ class Adapter(ABC):
         it exceeds the job's execution budget.
 
         If the provider asks for a one-time code or a CAPTCHA, raise ``otp_required(...)`` or
-        ``captcha_required(...)`` with the session needed to continue, and implement ``resume``.
+        ``captcha_required(...)`` with the session needed to continue, and implement ``resume``;
+        for a login only a person can give, ``login_required(...)`` (or ``session_required``).
         """
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: Answer
     ) -> TrackingResult:
         """Continue a lookup that stopped for a human answer.
 
-        ``session`` is what ``track`` handed over; ``response`` is what the user typed. This
-        may run in another worker process than ``track`` did, so nothing may be kept on the
-        adapter between the two. Outcomes are the same as for ``track``; if the provider did
-        not accept the answer and asks again, raise a new challenge.
+        ``session`` is what ``track`` handed over; ``response`` is what the user typed: a
+        ``str`` for a one-time code or a CAPTCHA, a ``dict`` of the named values for a login,
+        a relogin or a session. This may run in another worker process than ``track`` did, so
+        nothing may be kept on the adapter between the two. Outcomes are the same as for
+        ``track``; if the provider did not accept the answer and asks again, raise a new
+        challenge.
 
         ``response`` is a secret of the user: use it, do not log or store it.
         """

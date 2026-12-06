@@ -44,7 +44,7 @@ class GatedAdapter(Adapter):
 
     def __init__(self, kind: str = "otp") -> None:
         self.kind = kind
-        self.resumed: list[tuple[dict[str, Any], str]] = []
+        self.resumed: list[tuple[dict[str, Any], str | dict[str, str]]] = []
 
     def challenge(self, step: int) -> Exception:
         session = {"cookie": "s3cr3t-cookie", "step": step}
@@ -56,7 +56,7 @@ class GatedAdapter(Adapter):
         raise self.challenge(1)
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
         self.resumed.append((session, response))
         if response != ANSWER:
@@ -301,7 +301,7 @@ async def test_an_adapter_that_challenges_but_cannot_resume_is_a_reported_bug() 
 
 async def test_an_adapter_can_report_a_lost_session_itself() -> None:
     class Expired(GatedAdapter):
-        async def resume(self, request: Any, ctx: Any, session: Any, response: str) -> TrackingResult:
+        async def resume(self, request: Any, ctx: Any, session: Any, response: Any) -> TrackingResult:
             raise SavedSessionLost("the site's verification step has expired")
 
     rig, track = Rig(Expired()), job_message()

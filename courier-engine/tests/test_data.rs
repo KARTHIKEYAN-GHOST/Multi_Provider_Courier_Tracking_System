@@ -88,17 +88,14 @@ async fn the_test_data_loads_twice_and_each_user_sees_only_their_own(pool: PgPoo
         .unwrap();
     assert_eq!(jobs, 1);
 
-    // Challenges are for the admin only.
+    // Challenges on the platform's login are the platform admin's: a user sees none.
     assert_eq!(
         get(&common::app(&pool), "/v1/interventions", &ops)
             .await
             .status,
         200
     );
-    assert_eq!(
-        get(&common::app(&pool), "/v1/interventions", &arun)
-            .await
-            .status,
-        403
-    );
+    let theirs = get(&common::app(&pool), "/v1/interventions", &arun).await;
+    assert_eq!(theirs.status, 200);
+    assert_eq!(theirs.body["items"], serde_json::json!([]));
 }

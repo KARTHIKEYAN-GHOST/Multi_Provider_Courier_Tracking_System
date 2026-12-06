@@ -625,7 +625,7 @@ class SignsInThenAsks(Adapter):
         raise otp_required("Enter the code.", {"cookie": "c"}, digits=6)
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
         event = TrackingEvent(
             raw_status="Booked", raw_description=f"Booked by {EMAIL}", occurred_at=utc_now()
@@ -753,7 +753,11 @@ async def test_a_new_lookup_whose_adapter_did_not_ask_for_the_login_does_not_fet
 async def test_a_resume_whose_own_fetch_failed_fetches_the_login_again_to_hide_it() -> None:
     class AsksAndCarriesOn(SignsInThenAsks):
         async def resume(
-            self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+            self,
+            request: TrackRequest,
+            ctx: JobContext,
+            session: dict[str, Any],
+            response: str | dict[str, str],
         ) -> TrackingResult:
             with contextlib.suppress(ConnectionError):
                 await ctx.credentials()
@@ -788,7 +792,11 @@ async def test_keys_made_the_same_by_hiding_keep_both_values() -> None:
 async def test_a_resume_whose_adapter_got_the_login_does_not_fetch_it_again() -> None:
     class Asks(SignsInThenAsks):
         async def resume(
-            self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+            self,
+            request: TrackRequest,
+            ctx: JobContext,
+            session: dict[str, Any],
+            response: str | dict[str, str],
         ) -> TrackingResult:
             assert session == {"cookie": "c"}, (
                 "the session as the adapter saved it, without the worker's entry"
@@ -808,7 +816,11 @@ async def test_a_login_added_while_the_lookup_waited_is_hidden_not_withheld() ->
             raise otp_required("Enter the code.", {"cookie": "c"}, digits=6)
 
         async def resume(
-            self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+            self,
+            request: TrackRequest,
+            ctx: JobContext,
+            session: dict[str, Any],
+            response: str | dict[str, str],
         ) -> TrackingResult:
             assert session == {"cookie": "c"}, "the session as the adapter saved it"
             await ctx.credentials()
@@ -822,7 +834,7 @@ class AsksTwice(SignsInThenAsks):
     """Signs in, asks for a code, and after the first answer asks for another one."""
 
     async def resume(
-        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str | dict[str, str]
     ) -> TrackingResult:
         if session.get("step") is None:
             raise otp_required("Enter the second code.", {"cookie": "c", "step": 2}, digits=6)
@@ -1026,7 +1038,11 @@ async def test_numeric_entities_and_cloudflares_protection_are_hidden() -> None:
 async def test_withheld_evidence_is_not_sent_as_a_sample() -> None:
     class Unreadable(SignsInThenAsks):
         async def resume(
-            self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: str
+            self,
+            request: TrackRequest,
+            ctx: JobContext,
+            session: dict[str, Any],
+            response: str | dict[str, str],
         ) -> TrackingResult:
             async with httpx.AsyncClient(
                 transport=httpx.MockTransport(lambda r: httpx.Response(200, text=f"<p>{EMAIL}</p>"))

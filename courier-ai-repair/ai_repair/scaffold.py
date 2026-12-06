@@ -233,10 +233,12 @@ def _compose(text: str, spec: ProviderSpec) -> str:
         # courier on this machine is "demo-site" inside Docker). Empty: the adapter's own.
         f"      {spec.code.upper()}_BASE_URL: ${{{spec.code.upper()}_BASE_URL:-}}",
     ]
-    if spec.needs_credential:
-        # The worker's token comes from infrastructure/worker-tokens/<code>.env, which
-        # `make worker-tokens` writes (the automatic update runs it); it is never in Git.
-        lines.append("      WORKER_ENGINE_INTERNAL_URL: http://engine:8081")
+    # Every worker gets the Engine's internal address and its token, not only one with a
+    # login: a worker fetches a person's answer (a one-time code, a CAPTCHA) the same way, so
+    # an adapter without a login can still continue after one (Review_1 part 2). The token
+    # comes from infrastructure/worker-tokens/<code>.env, which `make worker-tokens` writes
+    # (the automatic update runs it); it is never in Git.
+    lines.append("      WORKER_ENGINE_INTERNAL_URL: http://engine:8081")
     lines.append("      LOG_FORMAT: json")
     block = (
         f"""
@@ -256,13 +258,9 @@ def _compose(text: str, spec: ProviderSpec) -> str:
       - path: ./worker-accounts/{spec.code}.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
 """
-        + (
-            f"""      - path: ./worker-tokens/{spec.code}.env
+        + f"""      - path: ./worker-tokens/{spec.code}.env
         required: false
 """
-            if spec.needs_credential
-            else ""
-        )
         + """    environment:
 """
         + "\n".join(lines)

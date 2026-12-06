@@ -35,6 +35,11 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
+        .route("/internal/v1/repairs/{id}/questions", post(ask_person))
+        .route(
+            "/internal/v1/repairs/{id}/questions/{question}/answer",
+            post(question_answer),
+        )
         .route("/internal/v1/repairs/{id}/login", post(repair_login))
         .route(
             "/internal/v1/repairs/{id}/not-merged",
@@ -163,8 +168,9 @@ async fn resolve_intervention(
     };
     match interventions::resolve_response(&state.pool, store.master(), &worker, request).await? {
         ResponseResolved::Response(answer) => {
-            let mut response =
-                (StatusCode::OK, Json(json!({ "response": answer }))).into_response();
+            // {"response": "..."} for a code or CAPTCHA, {"answer": {...}} for the values of
+            // a login, relogin or session.
+            let mut response = (StatusCode::OK, Json(answer.to_json())).into_response();
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -324,6 +330,98 @@ async fn site_found(
         Err(DiscoveryError::NotWaiting) => Err(ApiError::NotFound("repair task")),
         Err(DiscoveryError::Database(error)) => Err(error.into()),
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuestionImage {
+    content_type: String,
+    data: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskBody {
+    kind: String,
+    prompt: String,
+    #[serde(default)]
+    fields: Option<serde_json::Value>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    image: Option<QuestionImage>,
+}
+
+/// POST /internal/v1/repairs/{id}/questions
+/// The AI build asks a person for a code, a CAPTCHA answer or a login (Review_1 part 2). 201
+/// with the question's id and when it expires (15 minutes); 404: no running build or repair
+/// under this claim; 409 `too_many_questions`: three asked in this claim; 422: an invalid
+/// question.
+async fn ask_person(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<AskBody>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    let question = interventions::check_question(
+        &body.kind,
+        &body.prompt,
+        body.fields.as_ref(),
+        body.response_format.as_ref(),
+        body.image
+            .as_ref()
+            .map(|i| (i.content_type.as_str(), i.data.as_str())),
+    )
+    .map_err(|problem| ApiError::validation("question", problem))?;
+    match interventions::ask(&state.pool, id, token, &question).await? {
+        interventions::Asked::Asked { id, expires_at } => Ok((
+            StatusCode::CREATED,
+            Json(json!({ "id": id, "expires_at": expires_at })),
+        )
+            .into_response()),
+        interventions::Asked::NotRunning => Err(ApiError::NotFound("repair task")),
+        interventions::Asked::TooMany => Err(ApiError::Conflict {
+            code: "too_many_questions",
+            message: "this task has asked as many questions as one claim may",
+        }),
+    }
+}
+
+/// POST /internal/v1/repairs/{id}/questions/{question}/answer
+/// Where the question stands, with the answer once it is there: `{"status": "answered",
+/// "response": ...}` or `{"status": "answered", "answer": {...}}`, handed out once. Otherwise
+/// `pending`, `expired` or `closed`. 404: the task no longer runs under this claim, or the
+/// question is not this claim's.
+async fn question_answer(
+    State(state): State<AppState>,
+    super::ApiPath((id, question)): super::ApiPath<(Uuid, Uuid)>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    let Some(store) = state.secrets.as_deref() else {
+        return Err(ApiError::Unavailable("answer store"));
+    };
+    let body = match interventions::build_answer(&state.pool, store.master(), id, token, question)
+        .await?
+    {
+        interventions::BuildAnswer::NotRunning | interventions::BuildAnswer::Unknown => {
+            return Err(ApiError::NotFound("question"));
+        }
+        interventions::BuildAnswer::Pending => json!({ "status": "pending" }),
+        interventions::BuildAnswer::Expired => json!({ "status": "expired" }),
+        interventions::BuildAnswer::Closed => json!({ "status": "closed" }),
+        interventions::BuildAnswer::Answered(answer) => {
+            let mut body = answer.to_json();
+            body["status"] = json!("answered");
+            body
+        }
+    };
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Debug, serde::Deserialize)]

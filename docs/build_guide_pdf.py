@@ -787,6 +787,18 @@ M("services/discovery.rs: approve, reject", "The approved host becomes the fence
   "Platform admins only (API and CLI), audited. Approve sets the tracking address and the one host and opens the build; reject remembers the host, never proposes it again and searches anew; three rejections fail the courier.")
 M("api/tracking_requests.rs: add_unknown_courier", "A lookup for a courier the system does not know yet should start it, but a typo must not start a build.",
   "Only an organization's admin or a platform admin; the courier is added by provider_name and the request waits like any for a courier being built, within the five-a-day limit. Plain users get 404.")
+H2("Review_1, part 2: people in the loop")
+P("A courier can ask for a login, a fresh login or a session besides a code or a CAPTCHA, and the answer is a JSON object of the values asked for. The organization whose login it is answers its own challenges (its admins and the user whose lookup it is); a webhook tells someone when one waits; a login is reused across lookups; and the AI building an adapter can stop and ask a person. Details: docs/review1-phase2.md.")
+M("services/answers.rs: check_fields, check_answer", "A person's answer must reach the courier only if it can be right, and what is asked must stay small and plain.",
+  "Fields: 1 to 8, plain unique names, short labels, lengths up to 4096. Answers: only those keys, text values, the needed ones present, none too long or with control characters, 16 KiB in all.")
+M("services/interventions.rs: visible_to_caller, submit", "An organization must answer challenges on its own login, and nobody else's.",
+  "One SQL rule decides for list, view and answer: platform admins all; an organization's admins and the requester those on the organization's login. Anything else is as unknown as a missing challenge. The answer is sealed with the master key and audited without its value.")
+M("services/interventions.rs: ask, build_answer", "The AI may need a code or a login while it explores, but must never see it.",
+  "Only a running build under its claim may ask, three times, for 15 minutes each; the answer is handed out once and deleted. The agent writes placeholders that are filled in when a request is sent.")
+M("services/webhooks.rs: deliver_due, HttpSender", "Someone must learn that a challenge waits, without the Engine becoming a way into the network.",
+  "Identifiers only, signed with HMAC-SHA256 over timestamp and body. The address is resolved and every result must be public; the connection is pinned to it, with no redirects and a 10-second limit. Six tries while the challenge waits.")
+M("courier_adapter_sdk/saved_logins.py: SavedLogin", "Signing in on every lookup is slow and can trigger codes; one organization's session must never serve another.",
+  "Encrypted in Redis under an HMAC of the login's reference and values; a typed login is never kept. An expired saved login is forgotten and the lookup tried once more; then a relogin is asked if the adapter allows it.")
 H2("S1: no AI code runs on the deploy host outside the sandbox")
 P("The first review found that the automatic update ran the adapter tests, which the AI writes, directly on the deploy host, and deployed anything in an AI commit as long as those tests passed. The update now goes fetch, gate, merge, sandboxed checks, deploy. Details: docs/safety.md.")
 M("deploy_gate.py: gate, check_commit", "An AI commit must not be able to change the Makefile, Compose settings, migrations or anything else outside its adapter.",

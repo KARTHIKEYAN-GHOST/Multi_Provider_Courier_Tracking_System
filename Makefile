@@ -192,7 +192,12 @@ worker-accounts: env ## Give every adapter worker its own RabbitMQ account (pass
 worker-tokens: env ## Give the workers of AI-written adapters their tokens (in infrastructure/worker-tokens/, never printed)
 	COMPOSE="$(COMPOSE)" infrastructure/worker-tokens.sh
 
-deploy: env ## Put everything into service: the stack, tokens for new workers, and every courier's worker (what the automatic update runs)
+deploy: env ## Put everything into service: the AI repair service when it runs, the stack, tokens for new workers, and every courier's worker (what the automatic update runs)
+	@# The AI repair service first, when it runs: a new Engine must never hand its tasks to an
+	@# old one (Review_1 part 1: an old service fails a discover task as an unknown kind).
+	@if [ -n "$$($(COMPOSE) --profile ai ps --status running -q ai-repair)" ]; then \
+		$(COMPOSE) --profile ai up -d --build --wait --no-deps ai-repair; \
+	fi
 	$(MAKE) up
 	$(MAKE) worker-tokens
 	$(COMPOSE) --profile couriers up -d --build --wait

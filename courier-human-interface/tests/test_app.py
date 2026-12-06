@@ -5,13 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from human_interface.app import COOKIE, LOGIN_COOKIE, answer_field, create_app, image_src
+from human_interface.app import COOKIE, LOGIN_COOKIE, answer_field, answer_fields, create_app, image_src
 from human_interface.config import Settings, insecure_cookie_warning
 from human_interface.signins import LoginThrottle, SignIns
 
@@ -45,7 +46,7 @@ class FakeEngine:
 
     def __init__(self) -> None:
         self.items = {OTP_ID: challenge(OTP_ID, "otp"), CAPTCHA_ID: challenge(CAPTCHA_ID, "captcha")}
-        self.answers: list[tuple[str, str]] = []
+        self.answers: list[tuple[str, Any]] = []
         self.answer_status = 202
         self.answer_code = ""
         self.down = False
@@ -87,7 +88,9 @@ class FakeEngine:
             return httpx.Response(404, json={"error": {"code": "not_found"}})
         if request.method == "GET":
             return httpx.Response(200, json=mine[intervention_id])
-        self.answers.append((intervention_id, json.loads(request.content)["response"]))
+        sent = json.loads(request.content)
+        assert len(sent) == 1, "exactly one of response and answer"
+        self.answers.append((intervention_id, sent.get("response", sent.get("answer"))))
         if self.answer_status == 202:
             mine[intervention_id]["status"] = "answered"
         if self.answer_body is not None:
@@ -273,17 +276,18 @@ def test_a_revoked_key_signs_the_user_out(site: TestClient, engine: FakeEngine) 
     assert site.get("/interventions").headers["location"] == "/login"
 
 
-def test_an_organization_user_is_told_that_only_admins_answer(site: TestClient) -> None:
+def test_a_key_the_engine_refuses_the_challenges_is_explained(site: TestClient) -> None:
+    # Since Review_1 part 2 organization users may answer their own; a 403 is still handled.
     response = log_in(site, KEY_ORG)
     assert response.status_code == 403
-    assert "Only admins answer verification requests." in response.text
+    assert "may not see or answer verification requests" in response.text
     assert COOKIE not in response.cookies
 
 
 def test_an_admin_who_loses_the_role_is_signed_out(site: TestClient, engine: FakeEngine) -> None:
     sign_in(site)
     engine.demoted = True
-    assert site.get("/interventions").headers["location"] == "/login?notice=admins_only"
+    assert site.get("/interventions").headers["location"] == "/login?notice=not_allowed"
     assert site.get("/interventions").headers["location"] == "/login"
 
 
@@ -567,3 +571,178 @@ def test_an_insecure_cookie_on_a_public_address_is_warned_about(host: str, secur
     assert (warning is not None) == warns
     if warning:
         assert "HUMAN_INTERFACE_COOKIE_SECURE" in warning
+
+
+# --- Review_1 part 2: logins a person types, questions of the AI building a courier ----------
+
+LOGIN_ID = "01a2111d-b3a8-7cc2-a6b1-c5e86fea3ebc"
+BUILD_ID = "01a2111d-b3a8-7cc2-a6b1-c5e86fea3ebd"
+SECRET = "pa55-typed-by-a-person"
+FIELDS = [
+    {"name": "username", "label": "User <b>name</b>", "secret": False},
+    {"name": "password", "label": "Password"},
+    {"name": "otp", "label": "One-time code", "optional": True, "max_length": 8},
+]
+
+
+def login_challenge(intervention_id: str = LOGIN_ID, **extra: Any) -> dict[str, Any]:
+    item = challenge(intervention_id, "relogin", **{"fields": FIELDS, "purpose": "lookup", **extra})
+    item.pop("response_format")
+    return item
+
+
+@pytest.fixture
+def with_login(engine: FakeEngine) -> FakeEngine:
+    engine.items[LOGIN_ID] = login_challenge()
+    return engine
+
+
+def test_a_login_challenge_asks_one_input_per_value(site: TestClient, with_login: FakeEngine) -> None:
+    sign_in(site)
+    page = site.get(f"/interventions/{LOGIN_ID}").text
+    assert "<h1>Sign in again</h1>" in page
+    assert 'name="f_username" type="text"' in page
+    assert 'name="f_password" type="password"' in page, "secret unless said otherwise"
+    assert 'name="f_otp" type="password"' in page
+    assert re.search(r'name="f_otp"[^>]*maxlength="8"(?![^>]*required)', page)
+    assert re.search(r'name="f_password"[^>]*maxlength="256"[^>]*required', page)
+    assert "(optional)" in page
+    assert "<b>name</b>" not in page, "labels are escaped"
+    assert 'name="answer"' not in page
+    assert "Sign in again" in site.get("/interventions").text
+
+
+def test_named_values_are_sent_as_an_answer_without_empty_optional_ones(
+    site: TestClient, with_login: FakeEngine
+) -> None:
+    sign_in(site)
+    token = csrf(site, f"/interventions/{LOGIN_ID}")
+    data = {
+        "f_username": "  someone ",
+        "f_password": f" {SECRET} ",
+        "f_otp": "",
+        "f_other": "x",
+        "csrf": token,
+    }
+    response = site.post(f"/interventions/{LOGIN_ID}", data=data)
+    assert (response.status_code, response.headers["location"]) == (303, "/interventions?notice=sent")
+    # A secret is sent as typed; an undeclared input is not sent; an empty optional one is left out.
+    assert with_login.answers == [(LOGIN_ID, {"username": "someone", "password": f" {SECRET} "})]
+
+
+def test_a_refused_login_is_never_put_back_into_the_page(site: TestClient, with_login: FakeEngine) -> None:
+    sign_in(site)
+    token = csrf(site, f"/interventions/{LOGIN_ID}")
+    with_login.answer_status = 422
+    data = {"f_username": "someone-visible", "f_password": SECRET, "csrf": token}
+    response = site.post(f"/interventions/{LOGIN_ID}", data=data)
+    assert response.status_code == 422
+    assert "does not have the expected form" in response.text
+    assert SECRET not in response.text
+    assert "someone-visible" not in response.text
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"f_username": "a", "f_password": "x\ny"},
+        {"f_username": "a", "f_password": "x\x85y"},
+        {"f_username": "a", "f_password": "p", "f_otp": "123456789"},
+        {"f_username": "a" * 257, "f_password": "p"},
+    ],
+)
+def test_a_value_the_engine_would_refuse_is_not_sent(
+    site: TestClient, with_login: FakeEngine, values: dict[str, str]
+) -> None:
+    sign_in(site)
+    token = csrf(site, f"/interventions/{LOGIN_ID}")
+    response = site.post(f"/interventions/{LOGIN_ID}", data={**values, "csrf": token})
+    assert response.status_code == 422
+    assert with_login.answers == []
+
+
+def test_a_login_answer_needs_the_pages_token_and_a_sane_size(
+    site: TestClient, with_login: FakeEngine
+) -> None:
+    sign_in(site)
+    assert site.post(f"/interventions/{LOGIN_ID}", data={"f_password": SECRET}).status_code == 403
+    token = csrf(site, f"/interventions/{LOGIN_ID}")
+    huge = {"f_password": "x" * 200_000, "csrf": token}
+    assert site.post(f"/interventions/{LOGIN_ID}", data=huge).status_code == 413
+    # Refused by its declared size, and also when it does not say (sent in pieces).
+    declared = site.post(
+        f"/interventions/{LOGIN_ID}", content=b"csrf=x", headers={"content-length": "999999999",
+        "content-type": "application/x-www-form-urlencoded"},
+    )  # fmt: skip
+    assert declared.status_code == 413
+
+    def pieces() -> Iterator[bytes]:
+        yield f"csrf={token}&f_password=".encode()
+        for _ in range(200):
+            yield b"x" * 1000
+
+    streamed = site.post(
+        f"/interventions/{LOGIN_ID}", content=pieces(),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )  # fmt: skip
+    assert streamed.status_code == 413
+    assert with_login.answers == []
+
+
+def test_a_text_answer_is_still_one_response(site: TestClient, engine: FakeEngine) -> None:
+    sign_in(site)
+    token = csrf(site)
+    assert site.post(f"/interventions/{OTP_ID}", data={"answer": "1" * 65, "csrf": token}).status_code == 422
+    assert engine.answers == []
+    site.post(f"/interventions/{OTP_ID}", data={"answer": "424242", "f_password": "x", "csrf": token})
+    assert engine.answers == [(OTP_ID, "424242")]
+
+
+def test_broken_fields_offer_no_form(site: TestClient, engine: FakeEngine) -> None:
+    engine.items[LOGIN_ID] = login_challenge(fields=[{"name": "Bad-Name", "label": "x"}])
+    sign_in(site)
+    page = site.get(f"/interventions/{LOGIN_ID}").text
+    assert "cannot be answered here" in page
+    assert '<form method="post" action="/interventions/' not in page
+    token = csrf(site)
+    assert site.post(f"/interventions/{LOGIN_ID}", data={"f_password": "x", "csrf": token}).status_code == 404
+    assert engine.answers == []
+
+
+def test_a_question_of_the_ai_building_a_courier_names_no_tracking_number(
+    site: TestClient, engine: FakeEngine
+) -> None:
+    engine.items[BUILD_ID] = challenge(BUILD_ID, "otp", purpose="build", tracking_number=None)
+    sign_in(site)
+    page = site.get(f"/interventions/{BUILD_ID}").text
+    assert "The AI building demosite asks" in page
+    assert "None" not in page
+    # The AI wrote the question after reading a site anyone could change: people are warned.
+    assert "never with any other password or code" in page
+    assert "The AI&#39;s words:" in page or "The AI's words:" in page
+    assert '<blockquote class="prompt untrusted">' in page
+    listed = site.get("/interventions").text
+    assert "the AI building this courier asks" in listed
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        None,
+        [],
+        "x",
+        [{"name": "a", "label": "A"}] * 2,
+        [{"name": "a", "label": "A", "secret": "no"}],
+        [{"name": "a", "label": "A", "max_length": 5000}],
+        [{"name": "a", "label": ""}],
+        [{"name": f"f{i}", "label": "F"} for i in range(9)],
+    ],
+)
+def test_only_well_formed_fields_become_inputs(fields: Any) -> None:
+    assert answer_fields(fields) is None
+
+
+def test_fields_get_the_contracts_defaults() -> None:
+    assert answer_fields([{"name": "pw", "label": "Password"}]) == [
+        {"name": "pw", "label": "Password", "secret": True, "optional": False, "max_length": 256}
+    ]

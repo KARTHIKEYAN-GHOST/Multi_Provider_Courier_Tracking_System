@@ -122,6 +122,9 @@ services:
     build: &engine-build
       context: ..
       dockerfile: courier-engine/Dockerfile
+      args:
+        # Parallel compile jobs (memory: about a gigabyte each; see courier-engine/Dockerfile).
+        ENGINE_BUILD_JOBS: ${ENGINE_BUILD_JOBS:-1}
     image: courier-engine:local
     command: ["migrate"]
     restart: "no"
@@ -150,6 +153,13 @@ services:
       API_REFUSED_LIMIT_PER_MINUTE: ${API_REFUSED_LIMIT_PER_MINUTE:-30}
       # Tasks handed to the AI repair service in 24 hours (each a run of the model); 0 = no limit.
       AI_TASKS_PER_DAY: ${AI_TASKS_PER_DAY:-20}
+      # The platform's webhook, told when a challenge on the platform's own login waits
+      # (Review_1 part 2): an https address with a public name, and a secret of 32+ characters
+      # the calls are signed with. Both empty = none. Organizations set their own with the API.
+      ENGINE_WEBHOOK_URL: ${ENGINE_WEBHOOK_URL:-}
+      ENGINE_WEBHOOK_SECRET: ${ENGINE_WEBHOOK_SECRET:-}
+      # Where people answer challenges (the human interface), for the link in webhook calls.
+      ENGINE_ANSWER_LINK_BASE: ${ENGINE_ANSWER_LINK_BASE:-}
       LOG_FORMAT: json
     depends_on:
       postgres:
@@ -378,9 +388,13 @@ services:
     env_file:
       - path: ./worker-accounts/demoexpress.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
+      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
+      - path: ./worker-tokens/demoexpress.env
+        required: false
     environment:
       WORKER_CONCURRENCY: ${DEMOEXPRESS_WORKER_CONCURRENCY:-2}
       DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -425,9 +439,13 @@ services:
     env_file:
       - path: ./worker-accounts/demoparcel.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
+      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
+      - path: ./worker-tokens/demoparcel.env
+        required: false
     environment:
       WORKER_CONCURRENCY: ${DEMOPARCEL_WORKER_CONCURRENCY:-2}
       DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -497,9 +515,13 @@ services:
     env_file:
       - path: ./worker-accounts/democargo.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
+      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
+      - path: ./worker-tokens/democargo.env
+        required: false
     environment:
       WORKER_CONCURRENCY: ${DEMOCARGO_WORKER_CONCURRENCY:-2}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
       engine:
@@ -544,9 +566,13 @@ services:
     env_file:
       - path: ./worker-accounts/demopost.env   # its own accounts (make worker-accounts)
         required: false   # without it the worker does not start
+      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
+      - path: ./worker-tokens/demopost.env
+        required: false
     environment:
       WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
       DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
       engine:

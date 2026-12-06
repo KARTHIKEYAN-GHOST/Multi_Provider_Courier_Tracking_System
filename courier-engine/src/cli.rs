@@ -307,6 +307,7 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     if let Some(problem) = config.repair_token_problem() {
         bail!(problem);
     }
+    let webhooks = config.webhook_settings().map_err(anyhow::Error::msg)?;
     let amqp_url = config
         .engine_amqp_url
         .clone()
@@ -376,6 +377,13 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     if let Some(store) = secret_store(&config)? {
         state = state.with_secrets(store);
     }
+    // "A challenge waits", to the organizations' webhooks and the platform's (Review_1 part 2).
+    background.spawn(crate::services::webhooks::run_deliveries(
+        state.pool.clone(),
+        state.secrets.clone(),
+        webhooks,
+        shutdown.clone(),
+    ));
 
     // The internal API (credential resolve for workers) has its own listener, so it can be
     // kept off any network that users can reach.

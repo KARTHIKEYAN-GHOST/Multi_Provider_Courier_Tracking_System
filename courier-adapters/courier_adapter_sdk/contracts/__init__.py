@@ -2,10 +2,14 @@
 
 from .envelope import SCHEMA_VERSION, Envelope, new_id, utc_now
 from .intervention import (
+    FIELD_KINDS,
     IMAGE_TYPES,
     JOB_INTERVENTION_REQUIRED,
     JOB_RESUME,
+    MAX_FIELDS,
     MAX_IMAGE_BYTES,
+    TEXT_KINDS,
+    ChallengeField,
     ChallengeImage,
     InterventionRequired,
     InterventionRequiredEnvelope,
@@ -31,15 +35,19 @@ from .result import (
 MAX_MESSAGE_BYTES = 262_144
 
 __all__ = [
+    "FIELD_KINDS",
     "IMAGE_TYPES",
     "JOB_INTERVENTION_REQUIRED",
     "JOB_RESULT",
     "JOB_RESUME",
     "JOB_STARTED",
     "JOB_TRACK",
+    "MAX_FIELDS",
     "MAX_IMAGE_BYTES",
     "MAX_MESSAGE_BYTES",
     "SCHEMA_VERSION",
+    "TEXT_KINDS",
+    "ChallengeField",
     "ChallengeImage",
     "Envelope",
     "ErrorClass",

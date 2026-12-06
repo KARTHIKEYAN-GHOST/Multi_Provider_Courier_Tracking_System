@@ -195,7 +195,7 @@
       "payload",
       "kind"
     ],
-    "reason": "only otp and captcha exist"
+    "reason": "only otp, captcha, login, relogin and session exist"
   },
   "job.intervention_required.svg_image.json": {
     "keyword": "enum",
@@ -220,5 +220,39 @@
       "min_interval_ms"
     ],
     "reason": "a courier without a limit sends no min_interval_ms; zero is not a limit"
+  },
+  "job.intervention_required.login_without_fields.json": {
+    "keyword": "required",
+    "path": [
+      "payload"
+    ],
+    "reason": "a login, relogin or session challenge must say which values it asks for"
+  },
+  "job.intervention_required.fields_on_otp.json": {
+    "keyword": "not",
+    "path": [
+      "payload"
+    ],
+    "reason": "an otp or captcha answer is one text value, not fields"
+  },
+  "job.intervention_required.bad_field_name.json": {
+    "keyword": "pattern",
+    "path": [
+      "payload",
+      "fields",
+      0,
+      "name"
+    ],
+    "reason": "field names are the answer's keys: lower-case letters, digits and underscores"
+  },
+  "job.intervention_required.direction_mark_in_label.json": {
+    "keyword": "pattern",
+    "path": [
+      "payload",
+      "fields",
+      1,
+      "label"
+    ],
+    "reason": "a label shown to a person must not carry control characters or text-direction marks"
   }
 }
