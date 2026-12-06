@@ -15,6 +15,11 @@ dependencies = [
     "structlog>=24.4",
 ]
 
+[project.optional-dependencies]
+# Only the browser worker image and the AI repair service's trials install it (Review_1 part
+# 3d): an adapter that needs a real browser (a courier page built by scripts).
+browser = ["playwright==1.65.2"]
+
 [dependency-groups]
 dev = [
     "jsonschema>=4.23",

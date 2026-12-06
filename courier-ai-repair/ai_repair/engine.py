@@ -56,6 +56,26 @@ class Task:
     #: This claim's token: the Engine takes the result and hands out the login only with it
     #: (bug fixes 2, item 9). Never logged.
     claim_token: str = field(default="", repr=False)
+    #: The most tokens the task may use: what is left of the day's caps (Review_1 part 3b).
+    #: None: no cap.
+    token_budget: int | None = None
+
+
+@dataclass(frozen=True)
+class Wording:
+    """A courier's status wording no mapping covers (Review_1 part 3c). Courier text."""
+
+    provider_code: str
+    provider_name: str
+    raw_status: str
+    events: int
+
+
+@dataclass(frozen=True)
+class MappingBatch:
+    wordings: list[Wording]
+    #: The most tokens the batch may use.
+    token_budget: int
 
 
 @dataclass(frozen=True)
@@ -65,6 +85,13 @@ class AwaitingReview:
     commit_sha: str
     #: When the task was published (None from an Engine that does not say).
     published_at: datetime | None = None
+
+
+def _budget(value: Any) -> int | None:
+    """A task's token budget: a whole number at least 0, or None (no cap, or not said)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(value, 0)
+    return None
 
 
 def _time(value: Any) -> datetime | None:
@@ -190,6 +217,7 @@ class EngineClient:
             attempts=int(data.get("attempts", 1)),
             request=dict(data.get("request") or {}),
             samples=samples,
+            token_budget=_budget(data.get("token_budget")),
             trial_numbers=[
                 TrialNumber(
                     tracking_number=str(n["tracking_number"]),
@@ -269,6 +297,64 @@ class EngineClient:
         ):
             return {"status": status, "answer": dict(named)}
         raise EngineUnavailable("an answer to a question could not be read")
+
+    def mappings_wanted(self) -> MappingBatch | None:
+        """Unmapped wordings to propose statuses for, or None (none, or no tokens left)."""
+        response = self._post("/internal/v1/status-mappings/wanted")
+        if response.status_code == 204:
+            return None
+        if response.status_code != 200:
+            raise EngineUnavailable(f"the Engine did not hand out wordings: {_error(response)}")
+        try:
+            data = response.json()
+            wordings = [
+                Wording(
+                    provider_code=str(w["provider_code"]),
+                    provider_name=str(w.get("provider_name") or w["provider_code"]),
+                    raw_status=str(w["raw_status"]),
+                    events=int(w.get("events") or 0),
+                )
+                for w in data["wordings"]
+            ]
+            budget = _budget(data.get("token_budget"))
+        except (ValueError, KeyError, TypeError) as error:
+            raise EngineUnavailable(
+                f"the Engine's wordings could not be read ({type(error).__name__})"
+            ) from None
+        if not wordings or not budget:
+            return None
+        return MappingBatch(wordings, budget)
+
+    def mappings_proposed(
+        self, model: str, input_tokens: int, output_tokens: int, proposals: list[dict[str, Any]]
+    ) -> None:
+        """Sends what the model proposes, with the tokens it used (counted for the platform)."""
+        cap = 100_000_000
+        response = self._post(
+            "/internal/v1/status-mappings/proposals",
+            {
+                "model": model.replace("\x00", "")[:200],
+                "input_tokens": min(max(input_tokens, 0), cap),
+                "output_tokens": min(max(output_tokens, 0), cap),
+                "proposals": proposals,
+            },
+        )
+        if response.status_code != 200:
+            raise EngineUnavailable(f"the Engine did not take the proposals: {_error(response)}")
+
+    def usage(self, task: Task, input_tokens: int, output_tokens: int) -> None:
+        """Reports the tokens a task used (Review_1 part 3b), before its result: the Engine
+        counts them against the day's caps. Nothing to report: nothing is sent."""
+        if input_tokens <= 0 and output_tokens <= 0:
+            return
+        cap = 100_000_000
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/usage",
+            {"input_tokens": min(input_tokens, cap), "output_tokens": min(output_tokens, cap)},
+            claim_token=task.claim_token,
+        )
+        if response.status_code != 204:
+            raise EngineUnavailable(f"the Engine did not take the task's usage: {_error(response)}")
 
     def published(self, task: Task, commit_sha: str, summary: str) -> None:
         # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's

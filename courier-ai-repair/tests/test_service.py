@@ -322,6 +322,7 @@ class NoSandbox:
         timeout_s: float,
         answer: object,
         env: dict[str, str] | None = None,
+        address_space: int | None = None,
     ) -> tuple[Run, object]:
         raise AssertionError("nothing may be run for this task")
 

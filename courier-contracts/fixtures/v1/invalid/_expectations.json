@@ -254,5 +254,23 @@
       "label"
     ],
     "reason": "a label shown to a person must not carry control characters or text-direction marks"
+  },
+  "job.result.shipment_bad_weight_unit.json": {
+    "keyword": "enum",
+    "path": [
+      "payload",
+      "shipment",
+      "weight",
+      "unit"
+    ],
+    "reason": "a weight is in kg, g, lb or oz"
+  },
+  "job.result.failure_with_shipment.json": {
+    "keyword": "const",
+    "path": [
+      "payload",
+      "outcome"
+    ],
+    "reason": "only SUCCESS describes the shipment"
   }
 }

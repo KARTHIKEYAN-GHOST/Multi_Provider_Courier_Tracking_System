@@ -16,7 +16,8 @@ from .discover import DiscoveryFailed, Finder
 from .engine import EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError, Reviewed
 from .llm import build_model
-from .sandbox import Bubblewrap, SandboxUnavailable, keep_to_itself, python_roots
+from .mapper import propose_mappings
+from .sandbox import Bubblewrap, SandboxUnavailable, browser_roots, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
 
 log = structlog.get_logger()
@@ -71,6 +72,19 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
         engine.failed(task, refused)
 
 
+def _report_usage(engine: EngineClient, repairer: Repairer, task: Task) -> None:
+    """The tokens the task used, before its result (Review_1 part 3b): once the result is in,
+    the task is no longer running and the Engine takes no usage for it. A usage that cannot be
+    reported is logged and the result is reported anyway."""
+    metered = getattr(repairer, "metered", None)
+    if metered is None:
+        return
+    try:
+        engine.usage(task, metered.usage.input_tokens, metered.usage.output_tokens)
+    except EngineUnavailable as error:
+        log.warning("usage_not_reported", task=task.id, reason=str(error)[:200])
+
+
 def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = None) -> bool:
     """Claims and does one task. Returns False when there was none."""
     task = engine.claim()
@@ -82,6 +96,9 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
     # Only a push for this claim leaves the task claimed when stopped.
     if hasattr(repairer, "pushed_task"):
         repairer.pushed_task = None
+    # Another task's tokens are never reported for this one.
+    if hasattr(repairer, "metered"):
+        repairer.metered = None
     try:
         # The courier's login, if one is stored: the agent may log in with it, through
         # placeholders; it is never shown to the model, written to Git or logged.
@@ -94,19 +111,24 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
             # Its work may be in a pull request already: left claimed, the next claim of the
             # task finds the pull request and reports it (Repairer.earlier_proposal).
             log.warning("task_interrupted_after_push", task=task.id, adapter=task.adapter_key)
+            _report_usage(engine, repairer, task)
             raise
         log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
+        _report_usage(engine, repairer, task)
         with contextlib.suppress(EngineUnavailable):
             engine.failed(task, "the repair service was stopped while working on this task")
         raise
     except TaskFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
+        _report_usage(engine, repairer, task)
         engine.failed(task, str(error), login_refused=error.login_refused)
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
         log.error("task_crashed", task=task.id, error=type(error).__name__)
+        _report_usage(engine, repairer, task)
         engine.failed(task, f"unexpected error in the repair service ({type(error).__name__})")
     else:
+        _report_usage(engine, repairer, task)
         if done.pushed:
             _report_published(engine, task, done.commit_sha, done.summary)
         else:
@@ -202,7 +224,8 @@ def main() -> int:
         return 2
     try:
         # The environment and the Python installation it links to are readable in the sandbox.
-        sandbox = Bubblewrap(readonly=python_roots(venv))
+        # Playwright's browsers too, read-only: the trial of an adapter that uses one (3d).
+        sandbox = Bubblewrap(readonly=[*python_roots(venv), *browser_roots()])
     except SandboxUnavailable as error:
         print(f"refusing to start: {error}. Generated code is never run without a sandbox.", file=sys.stderr)
         return 3
@@ -249,6 +272,7 @@ def main() -> int:
     )
     idle_reported = False
     reviews_checked = 0.0
+    mappings_checked = 0.0
     # "docker stop" sends SIGTERM: treated like Ctrl+C, so a task in work is handed back.
     signal.signal(signal.SIGTERM, _stop)
     try:
@@ -284,6 +308,17 @@ def main() -> int:
                     log.warning(
                         "pull_requests_not_checked", reason=f"unexpected answer ({type(error).__name__})"
                     )
+            if (
+                not worked
+                and settings.ai_repair_mapping_check_s > 0
+                and time.monotonic() - mappings_checked >= settings.ai_repair_mapping_check_s
+            ):
+                # Only between tasks: a task's lookups wait for it, a proposal waits for a person.
+                mappings_checked = time.monotonic()
+                try:
+                    propose_mappings(engine, model)
+                except EngineUnavailable as error:
+                    log.warning("mappings_not_checked", reason=str(error)[:300])
             if once:
                 return 0
             if not worked:

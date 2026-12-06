@@ -275,6 +275,37 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     return _insert_before(text, "\nvolumes:\n", block, COMPOSE)
 
 
+#: The lines of a worker's service that name its image, and those of a browser worker.
+_PLAIN_WORKER = (
+    "    build: *worker-build\n",
+    "    image: courier-adapter-worker:local\n",
+    "    <<: *worker-hardening\n",
+)
+_BROWSER_WORKER = (
+    "    build: *browser-worker-build\n",
+    "    image: courier-adapter-browser-worker:local\n",
+    "    <<: *browser-worker-hardening\n",
+)
+
+
+def use_browser_worker(text: str, code: str) -> str | None:
+    """The Compose file with the worker of ``code`` on the browser image (Review_1 part 3d):
+    its adapter says ``uses_browser = True``. None: it is on it already."""
+    start = text.find(f"\n  adapter-{code}:\n")
+    if start < 0:
+        raise ScaffoldError(f"the Compose file has no worker for '{code}'")
+    following = re.search(r"\n  [a-z]|\n\S", text[start + 1 :])
+    end = start + 1 + following.start() if following else len(text)
+    block = text[start:end]
+    if all(line in block for line in _BROWSER_WORKER):
+        return None
+    if not all(line in block for line in _PLAIN_WORKER):
+        raise ScaffoldError(f"the worker of '{code}' is set up by hand: move it to the browser image there")
+    for plain, browser in zip(_PLAIN_WORKER, _BROWSER_WORKER, strict=True):
+        block = block.replace(plain, browser, 1)
+    return text[:start] + block + text[end:]
+
+
 def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
     """Adds the provider's queues, database rows and worker service. Returns the changed paths.
 

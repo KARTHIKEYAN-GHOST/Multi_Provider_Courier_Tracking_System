@@ -84,7 +84,13 @@ _BANNED_ATTRIBUTES = frozenset(
      "create_datagram_endpoint", "connect_read_pipe", "connect_write_pipe", "sock_connect",
      "run_in_executor", "to_thread", "set_default_executor",
      # threading: a trace or profile function is handed every frame.
-     "settrace", "setprofile", "settrace_all_threads", "setprofile_all_threads"}
+     "settrace", "setprofile", "settrace_all_threads", "setprofile_all_threads",
+     # Playwright: a browser of one's own, outside the worker's fence and bubblewrap, or a page
+     # script of one's own (Review_1 3d; adapters get a narrow Page, these are a second wall).
+     "browser_type", "launch", "launch_persistent_context", "connect_over_cdp", "new_context",
+     "new_cdp_session", "add_init_script", "expose_function", "expose_binding", "route_from_har",
+     "eval_on_selector", "eval_on_selector_all", "wait_for_function", "set_extra_http_headers",
+     "contexts", "pages", "unroute"}
 )  # fmt: skip
 #: Modules the guard imports itself to see what they hold (all of them harmless to import).
 _LOOK_INSIDE = frozenset(
@@ -177,6 +183,11 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # Review_1 part 3: the browser (its Playwright page, browser and driver lead out of the
+    # fence: Playwright's own requests are sent by its driver, outside bubblewrap) and the
+    # hiding of shipment details.
+    {"_browser", "_lock", "_op", "_page", "_playwright", "_quoted", "_refuse", "_refused",
+     "_started", "_stop", "_work", "_hidden", "_hide_location", "_at_once", "_send"} |
     # Review_1 part 2: saved logins (their store, key and digest: another organization's
     # signed-in state must stay out of an adapter's reach), relogin and login challenges.
     {"_asking_for_fields", "_checked_login", "_credential_ref", "_digest_of_login",
@@ -710,6 +721,7 @@ def check_python(
 
     _check_module_use(tree, file.path, imports, kind)
     _check_private_use(tree, file.path, kind)
+    _check_browser_flag(tree, file.path)
     for node in ast.walk(tree):
         where = f"{file.path}:{getattr(node, 'lineno', '?')}"
         if kind == "adapter" and isinstance(node, ast.Attribute) and node.attr in ("format", "format_map"):
@@ -916,6 +928,58 @@ def _class_constant(source: str, name: str) -> str | None:
 
 def adapter_version(source: str) -> str | None:
     return _class_constant(source, "version")
+
+
+def _check_browser_flag(tree: ast.AST, path: str) -> None:
+    """``uses_browser`` only as a class's literal ``True`` or ``False``: the service reads it
+    from the text (worker image, trial) and the worker at run time; the two must agree."""
+    literal: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                target: ast.expr | None = item.target if isinstance(item, ast.AnnAssign) else None
+                if isinstance(item, ast.Assign) and len(item.targets) == 1:
+                    target = item.targets[0]
+                value = getattr(item, "value", None)
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "uses_browser"
+                    and isinstance(value, ast.Constant)
+                    and isinstance(value.value, bool)
+                ):
+                    literal.add(id(target))
+    for node in ast.walk(tree):
+        named = (isinstance(node, ast.Name) and node.id == "uses_browser") or (
+            isinstance(node, ast.Attribute) and node.attr == "uses_browser"
+        )
+        if named and isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) and id(node) not in literal:
+            raise Rejected(f"{path}: 'uses_browser' only as a class line '= True' or '= False'")
+        if isinstance(node, ast.Constant) and node.value == "uses_browser":
+            raise Rejected(f"{path}: 'uses_browser' only as a class line '= True' or '= False'")
+
+
+def uses_browser(source: str) -> bool:
+    """Whether an adapter class of the module says ``uses_browser = True`` (Review_1 part 3d):
+    its worker then runs the browser image, and its trial gets a browser."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                target: ast.expr | None = item.target if isinstance(item, ast.AnnAssign) else None
+                if isinstance(item, ast.Assign) and len(item.targets) == 1:
+                    target = item.targets[0]
+                value = getattr(item, "value", None)
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "uses_browser"
+                    and isinstance(value, ast.Constant)
+                    and value.value is True
+                ):
+                    return True
+    return False
 
 
 def test_names(source: str) -> set[str]:

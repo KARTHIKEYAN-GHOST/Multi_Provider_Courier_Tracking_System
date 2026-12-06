@@ -198,6 +198,11 @@ def install(fence: Fence) -> None:
     _installed.append(fence)
 
 
+def installed() -> Fence | None:
+    """The fence in force for this process, if one is."""
+    return _installed[0] if _installed else None
+
+
 def apply(options: dict[str, Any]) -> dict[str, Any]:
     """Client options with the fence in force, if one is installed."""
     if not _installed:

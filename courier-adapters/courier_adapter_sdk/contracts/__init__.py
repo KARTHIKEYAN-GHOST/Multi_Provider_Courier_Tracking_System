@@ -28,7 +28,9 @@ from .result import (
     Metrics,
     Outcome,
     RawResponse,
+    ShipmentDetails,
     TrackingEvent,
+    Weight,
 )
 
 # Contract limit on the size of one message (limits.max_message_bytes in topology.yaml).
@@ -67,7 +69,9 @@ __all__ = [
     "Outcome",
     "RawResponse",
     "ResponseFormat",
+    "ShipmentDetails",
     "TrackingEvent",
+    "Weight",
     "new_id",
     "utc_now",
 ]

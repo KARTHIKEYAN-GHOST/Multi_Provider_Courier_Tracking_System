@@ -191,6 +191,10 @@ pub struct JobResult {
     pub raw_response: Option<RawResponse>,
     #[serde(default)]
     pub events: Vec<ProviderEvent>,
+    /// The ETA, origin, destination and weight the courier shows (Review_1 part 3c), checked
+    /// by `checks::job_result`; on a SUCCESS only. Nothing about the recipient.
+    #[serde(default)]
+    pub shipment: Option<serde_json::Value>,
     #[serde(default)]
     pub error: Option<WorkerError>,
     #[serde(default)]
@@ -425,7 +429,11 @@ mod validate {
             || (fraction[0] == b'.'
                 && (2..=10).contains(&fraction.len())
                 && fraction[1..].iter().all(u8::is_ascii_digit));
-        shape && fraction_ok && crate::timestamp::Timestamp::parse_rfc3339(text).is_ok()
+        // Year 0 is no year PostgreSQL stores: one such value would fail the whole result.
+        shape
+            && fraction_ok
+            && &b[..4] != b"0000"
+            && crate::timestamp::Timestamp::parse_rfc3339(text).is_ok()
     }
 
     /// `^[a-z][a-z0-9_]{0,49}$`
@@ -488,6 +496,21 @@ mod validate {
         } else {
             fail(path, &format!("{key} must be a UTC timestamp ending in Z"))
         }
+    }
+
+    /// A place: city, state, country, postal code and the courier's own text, each optional.
+    fn location(place: &Value, path: &str) -> Check {
+        object(place, path)?;
+        for (key, max) in [
+            ("city", 200),
+            ("state", 200),
+            ("country", 200),
+            ("postal_code", 50),
+            ("raw", 500),
+        ] {
+            optional_text(place, key, path, max)?;
+        }
+        Ok(())
     }
 
     fn optional_text(parent: &Value, key: &str, path: &str, max: usize) -> Check {
@@ -689,16 +712,43 @@ mod validate {
                 optional_text(event, "raw_description", &path, 2000)?;
                 timestamp_field(event, "occurred_at", &path)?;
                 if let Some(location) = event.get("location") {
-                    let path = format!("{path}.location");
-                    object(location, &path)?;
-                    for (key, max) in [
-                        ("city", 200),
-                        ("state", 200),
-                        ("country", 200),
-                        ("postal_code", 50),
-                        ("raw", 500),
-                    ] {
-                        optional_text(location, key, &path, max)?;
+                    self::location(location, &format!("{path}.location"))?;
+                }
+            }
+        }
+
+        match p.get("shipment") {
+            None | Some(Value::Null) => {}
+            Some(_) if outcome != JobOutcome::Success => {
+                return fail(path, "only SUCCESS describes the shipment");
+            }
+            Some(shipment) => {
+                let path = "payload.shipment";
+                object(shipment, path)?;
+                if !matches!(shipment.get("eta"), None | Some(Value::Null)) {
+                    timestamp_field(shipment, "eta", path)?;
+                }
+                for key in ["origin", "destination"] {
+                    match shipment.get(key) {
+                        None | Some(Value::Null) => {}
+                        Some(place) => self::location(place, &format!("{path}.{key}"))?,
+                    }
+                }
+                match shipment.get("weight") {
+                    None | Some(Value::Null) => {}
+                    Some(weight) => {
+                        let path = "payload.shipment.weight";
+                        object(weight, path)?;
+                        if !weight
+                            .get("value")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|v| v > 0.0 && v <= 1_000_000.0)
+                        {
+                            return fail(path, "value must be a number above 0, at most 1000000");
+                        }
+                        if !matches!(string(weight, "unit", path)?, "kg" | "g" | "lb" | "oz") {
+                            return fail(path, "unit must be kg, g, lb or oz");
+                        }
                     }
                 }
             }
@@ -799,5 +849,11 @@ mod tests {
             "correlation_id":"019355a0-0000-7000-8000-00000000c0de","causation_id":null,
             "producer":"engine@0.1.0","payload":{}}"#;
         assert!(serde_json::from_str::<Envelope<serde_json::Value>>(text).is_err());
+    }
+
+    #[test]
+    fn year_zero_is_no_timestamp() {
+        assert!(validate::is_timestamp("0001-01-01T00:00:00Z"));
+        assert!(!validate::is_timestamp("0000-01-01T00:00:00Z"));
     }
 }

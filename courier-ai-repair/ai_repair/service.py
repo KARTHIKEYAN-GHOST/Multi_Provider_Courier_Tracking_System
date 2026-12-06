@@ -38,9 +38,17 @@ from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
 from .github import GitHub, GitHubError
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
-from .llm import Model, ModelError
+from .llm import Metered, Model, ModelError
 from .sandbox import Sandbox
-from .scaffold import ProviderSpec, ScaffoldError, scaffold, tracking_origin, write_migration
+from .scaffold import (
+    COMPOSE,
+    ProviderSpec,
+    ScaffoldError,
+    scaffold,
+    tracking_origin,
+    use_browser_worker,
+    write_migration,
+)
 from .scrub import scrub, scrub_all
 from .trial import Case, Trial
 from .workspace import GitError, Workspace
@@ -101,6 +109,21 @@ def _fixture(key: str, name: str, body: Any) -> tuple[str, str]:
     return f"{TESTS}/fixtures/{key}/{name}.json", json.dumps(body, indent=2, ensure_ascii=False) + "\n"
 
 
+def _browser_worker(ws: Workspace, key: str) -> list[str]:
+    """Moves the courier's worker to the browser image when its adapter uses a browser
+    (Review_1 part 3d). Returns the changed path, if any."""
+    if not guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or ""):
+        return []
+    try:
+        changed = use_browser_worker(ws.read(COMPOSE) or "", key)
+    except ScaffoldError as error:
+        raise TaskFailed(f"the adapter uses a browser, but its worker could not be moved: {error}") from None
+    if changed is None:
+        return []
+    ws.write(COMPOSE, changed)
+    return [COMPOSE]
+
+
 class Repairer:
     def __init__(
         self,
@@ -126,6 +149,9 @@ class Repairer:
         self._built_method: str | None = None
         #: The task whose work has been pushed: a pull request may exist for it (bug fixes 4b).
         self.pushed_task: str | None = None
+        #: The model of the task being worked on, metered against its token budget (Review_1
+        #: part 3b); its ``usage`` is reported to the Engine when the task ends.
+        self.metered: Metered | None = None
 
     # ------------------------------------------------------------------ the checks
 
@@ -235,12 +261,16 @@ class Repairer:
                 hosts | {host for host, _ in extra},
                 origins_in(code) | (origins or set()) | extra,
             )
+            # A browser adapter's page asks for its scripts and data too (Review_1 part 3d).
+            in_browser = guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "")
+            allowance = settings.ai_repair_trial_max_requests * (4 if in_browser else 1)
             trial = Trial(
                 self._sandbox, python,
-                lambda: Net(reach, reach_origins, max_requests=settings.ai_repair_trial_max_requests),
+                lambda: Net(reach, reach_origins, max_requests=min(allowance, 200)),
                 fill=tools.fill, hide=tools.hide, holds=tools.holds_login,
                 timeout_s=settings.ai_repair_sandbox_timeout_s,
                 transport=self.trial_transport, env={variable: base} if base else None,
+                browser=in_browser,
             )  # fmt: skip
             report = trial.run(ws.repo, key, tried[:4], tools.login_fields, new=not before)
             self._trial_note = report.note() + (
@@ -262,7 +292,8 @@ class Repairer:
             known_numbers=[case.number for case in cases or []],
             asker=self._asker, deadline=self._deadline,
         )  # fmt: skip
-        agent = Agent(self._model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
+        model = self.metered if self.metered is not None else self._model
+        agent = Agent(model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
         if tools.login_fields:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
@@ -326,7 +357,8 @@ class Repairer:
             ws, key, message, hosts, before, fixture_names, login, cases=cases
         )
         version = guard.adapter_version(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "") or "?"
-        return summary, [*paths, *fixture_paths], f"AI repair: {key} adapter {version}"
+        moved = _browser_worker(ws, key)
+        return summary, [*paths, *fixture_paths, *moved], f"AI repair: {key} adapter {version}"
 
     def _new_provider(
         self, ws: Workspace, task: Task, login: dict[str, str] | None = None
@@ -379,6 +411,7 @@ class Repairer:
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
         self._built_method = method
+        _browser_worker(ws, key)
         return summary, [*paths, *fixture_paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
     # ------------------------------------------------------------------ entry
@@ -482,6 +515,7 @@ class Repairer:
         self.pushed_task = None
         self._asker = TaskQuestions(self._engine, task) if self._engine is not None else None
         self._deadline = time.monotonic() + TASK_DEADLINE_S
+        self.metered = Metered(self._model, task.token_budget)
         if not guard.valid_key(task.adapter_key):
             raise TaskFailed("the task names an adapter key that is not valid")
         if task.adapter_key in guard.PROTECTED:

@@ -2,7 +2,7 @@
 
 from .base import Adapter, Answer, TrackingResult, TrackRequest
 from .context import JobContext
-from .contracts import Location, RawResponse, TrackingEvent
+from .contracts import Location, RawResponse, ShipmentDetails, TrackingEvent, Weight
 from .credentials import CredentialDenied, Secret
 from .errors import (
     AdapterError,
@@ -55,10 +55,12 @@ __all__ = [
     "SavedSessionLost",
     "SchemaDrift",
     "Secret",
+    "ShipmentDetails",
     "ShipmentNotFound",
     "TrackRequest",
     "TrackingEvent",
     "TrackingResult",
+    "Weight",
     "WrongShipment",
     "captcha_required",
     "login_required",

@@ -21,7 +21,19 @@ courier-adapters/tests/test_<key>_adapter.py and test_<key>_repairs.py. write_fi
 the whole file. Fixture files are written for you (by the task, or by save_fixture): read them in \
 your tests.
 - The adapter class has exactly these two lines: `key: ClassVar[str] = "<key>"` (the key given in \
-the task, in lowercase) and `version: ClassVar[str] = "<x.y.z>"`.
+the task, in lowercase) and `version: ClassVar[str] = "<x.y.z>"`, and a third only for a browser \
+adapter (below): `uses_browser: ClassVar[bool] = True` (literally True; never set elsewhere).
+- A browser adapter: only when the tracking answer is built by the page's scripts and no request \
+you can repeat with ctx.http() brings it. `page = await ctx.browser()` has only these: `await \
+page.goto(url)`, `await page.fill(selector, text)`, `await page.click(selector)`, `await \
+page.press(selector, key)`, `await page.select_option(selector, value)`, `await \
+page.wait_for_selector(selector)` (False if it never came), `await \
+page.wait_for_load_state("networkidle")`, `await page.text(selector)` (None if no element), \
+`html = await page.content()`, `page.url`. Keep the page with `ctx.keep_page(html)` and read \
+`html` with bs4 in the parser module as for any page (a missing element -> SchemaDrift). No \
+scripts of your own. Every host the page needs (its scripts and data, not pictures) must be an \
+approved host written in the adapter. Tests read saved pages with the parser; they never start a \
+browser.
 - Imports allowed in adapter code: __future__, os, re, typing, datetime, json, dataclasses, httpx, \
 bs4, courier_adapter_sdk, courier_adapter_sdk.http, courier_adapter_sdk.contracts, \
 courier_adapter_sdk.credentials, the adapter's own modules (from .parser import ...), and \
@@ -56,6 +68,11 @@ for a sign-in a person typed (`login_required(prompt, (Field("username", "User n
 secret=False), Field("password", "Password")), session)` from courier_adapter_sdk, only when no \
 stored login can sign in).
 - raw_status: use adapters.india.status_code(text) unless the adapter already does otherwise.
+- When the page shows them, return the parcel's details as the third argument of TrackingResult: \
+`ShipmentDetails(eta=..., origin=Location(...), destination=Location(...), weight=Weight(value=..., \
+unit="kg"))` from courier_adapter_sdk (every field optional; eta a UTC datetime, a date alone at \
+00:00 UTC; unit kg, g, lb or oz). Only what the page states; never guess one. Never report \
+anything about the recipient (name, phone, address, signature).
 - Raise the adapter's `version` (0.1.0 -> 0.1.1) when you change existing code.
 - Test only behaviour you are sure of from the task and the reference code. A wrong test is \
 worse than a missing one: every test must pass. Every test function checks something \

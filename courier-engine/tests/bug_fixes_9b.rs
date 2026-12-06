@@ -122,6 +122,17 @@ async fn an_adapter_that_keeps_failing_and_its_repair_raise_one_alert_each(pool:
     assert!(alerts_of(&pool, "adapter_repaired").await.is_empty());
     repairs::merged(&pool, task, "abc123").await.unwrap();
     repairs::merged(&pool, task, "abc123").await.unwrap();
+    // Since Review_1 part 3a: when the fix is seen working, not at the merge.
+    assert!(alerts_of(&pool, "adapter_repaired").await.is_empty());
+    for _ in 0..2 {
+        sqlx::query(
+            "UPDATE repair_tasks SET verification = 'passed', verified_at = now() WHERE id = $1",
+        )
+        .bind(task)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     let repaired = alerts_of(&pool, "adapter_repaired").await;
     assert_eq!(repaired.len(), 1, "once: {repaired:?}");
     assert_eq!(repaired[0].1["task_id"], json!(task));

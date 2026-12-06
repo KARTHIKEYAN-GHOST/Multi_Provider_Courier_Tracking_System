@@ -93,6 +93,34 @@ pub struct Config {
     /// fixes 8c); 0: no limit. Each is a run of the AI model, paid for or rate limited.
     #[serde(default = "default_ai_tasks_per_day")]
     pub ai_tasks_per_day: u32,
+    /// Tokens all AI tasks may use in 24 hours (Review_1 part 3b); 0: no cap. Beyond it, tasks
+    /// wait and a person is told.
+    #[serde(default = "default_ai_tokens_per_day")]
+    pub ai_tokens_per_day: u32,
+    /// Tokens the AI may use in 24 hours for one organization's tasks (building a courier it
+    /// added); 0: no cap.
+    #[serde(default = "default_ai_tokens_per_organization_per_day")]
+    pub ai_tokens_per_organization_per_day: u32,
+}
+
+impl Config {
+    /// The day's limits on the AI's work.
+    pub fn ai_limits(&self) -> crate::services::spend::Limits {
+        crate::services::spend::Limits {
+            tasks_per_day: self.ai_tasks_per_day,
+            tokens_per_day: i64::from(self.ai_tokens_per_day),
+            tokens_per_organization_per_day: i64::from(self.ai_tokens_per_organization_per_day),
+        }
+    }
+}
+
+/// One AI build or repair takes up to about two million tokens (40 steps whose conversation
+/// grows); these allow about ten a day, and two for one organization.
+fn default_ai_tokens_per_day() -> u32 {
+    20_000_000
+}
+fn default_ai_tokens_per_organization_per_day() -> u32 {
+    5_000_000
 }
 
 fn default_ai_tasks_per_day() -> u32 {
@@ -215,6 +243,11 @@ impl std::fmt::Debug for Config {
                 &self.api_refused_limit_per_minute,
             )
             .field("ai_tasks_per_day", &self.ai_tasks_per_day)
+            .field("ai_tokens_per_day", &self.ai_tokens_per_day)
+            .field(
+                "ai_tokens_per_organization_per_day",
+                &self.ai_tokens_per_organization_per_day,
+            )
             .finish()
     }
 }
@@ -339,6 +372,8 @@ impl Config {
             api_refused_limit_per_minute: 0,
             // The cap has tests of its own.
             ai_tasks_per_day: 0,
+            ai_tokens_per_day: 0,
+            ai_tokens_per_organization_per_day: 0,
         }
     }
 }
@@ -387,6 +422,8 @@ mod tests {
         assert_eq!(config.api_rate_limit_per_minute, 120);
         assert_eq!(config.api_refused_limit_per_minute, 30);
         assert_eq!(config.ai_tasks_per_day, 20);
+        assert_eq!(config.ai_tokens_per_day, 20_000_000);
+        assert_eq!(config.ai_tokens_per_organization_per_day, 5_000_000);
     }
 
     #[test]

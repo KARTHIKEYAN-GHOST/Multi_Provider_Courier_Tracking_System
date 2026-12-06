@@ -45,9 +45,11 @@ import structlog
 from aio_pika.abc import AbstractIncomingMessage
 from pydantic import ValidationError
 
+from . import fence
 from .base import Adapter, TrackingResult, TrackRequest
+from .browser import ContainedBrowser
 from .config import WorkerSettings
-from .context import LEARN_LOGIN_TIMEOUT_S, JobContext
+from .context import LEARN_LOGIN_TIMEOUT_S, MAX_EVIDENCE_BYTES, JobContext, cut_to_encoded_bytes
 from .contracts import (
     JOB_INTERVENTION_REQUIRED,
     JOB_RESULT,
@@ -105,6 +107,11 @@ def _parse_job(body: bytes) -> JobTrackEnvelope | JobResumeEnvelope:
     if isinstance(head, dict) and head.get("type") == JOB_RESUME:
         return JobResumeEnvelope.model_validate_json(body)
     return JobTrackEnvelope.model_validate_json(body)
+
+
+#: A failure's page is cut no shorter than about this to fit a result; shorter, it says too
+#: little to repair an adapter from, and the result goes without it.
+_SMALLEST_PAGE_BYTES = 2_000
 
 
 class Delivery(Protocol):
@@ -214,10 +221,13 @@ class Worker:
         sessions: SessionStore | None = None,
         logins: LoginStore | None = None,
         exit_process: Callable[[int], NoReturn] = _hard_exit,
+        browser: Any = None,
     ) -> None:
         self.adapter = adapter
         self.settings = settings
         self.publisher = publisher
+        #: The process's browser (``ContainedBrowser``), for an adapter that uses one.
+        self.browser = browser
         self.resolver = resolver
         self.sessions = sessions
         #: Saved logins (``ctx.saved_login``): only with a store and the session key.
@@ -335,6 +345,7 @@ class Worker:
             _resolver=self.resolver,
             _logins=self._logins,
             _login_key=self._login_key,
+            _browser=self.browser,
         )
         lease: _Lease | None = None
         try:
@@ -593,7 +604,9 @@ class Worker:
             await ctx.learn_login()
             if isinstance(answer, TrackingResult):  # anything else fails the contract, as before
                 answer = TrackingResult(
-                    ctx.without_login(answer.raw_response), ctx.without_login_in_events(answer.events)
+                    ctx.without_login(answer.raw_response),
+                    ctx.without_login_in_events(answer.events),
+                    ctx.without_login_in_shipment(getattr(answer, "shipment", None)),
                 )
             return duplicate, _Outcome(Outcome.SUCCESS, answer=answer)
         except NeedsHuman as pause:
@@ -874,6 +887,7 @@ class Worker:
             # fails the contract and is reported so (it raised here, and went to the dead
             # letters to be tried again; bug fixes 6b).
             events=outcome.answer.events if outcome.answer else None,
+            shipment=outcome.answer.shipment if outcome.answer else None,
             error=outcome.error,
             metrics=Metrics(duration_ms=duration_ms),
         )
@@ -881,6 +895,31 @@ class Worker:
             {**self._envelope(execution, JOB_RESULT), "payload": payload}
         )
         body = message.to_bytes()
+        if (
+            len(body) > MAX_MESSAGE_BYTES
+            and payload.raw_response is not None
+            and payload.outcome is not Outcome.SUCCESS
+        ):
+            # A failure's page is what a repair is made from (Review_1 part 3a: dropped, the
+            # failure was never counted and the adapter never repaired). It is cut, by halves,
+            # until the result fits; only a page that cannot fit at all is dropped below.
+            raw = payload.raw_response
+            text = (
+                raw.body
+                if isinstance(raw.body, str)
+                else json.dumps(raw.body, ensure_ascii=False, default=str)
+            )
+            limit = MAX_EVIDENCE_BYTES
+            while len(body) > MAX_MESSAGE_BYTES and limit > _SMALLEST_PAGE_BYTES:
+                limit = max(limit // 2, _SMALLEST_PAGE_BYTES)
+                cut = raw.model_copy(update={"body": cut_to_encoded_bytes(text, limit)})
+                payload = payload.model_copy(update={"raw_response": cut})
+                message = JobResultEnvelope.model_validate(
+                    {**self._envelope(execution, JOB_RESULT), "payload": payload}
+                )
+                body = message.to_bytes()
+            if len(body) <= MAX_MESSAGE_BYTES:
+                execution.log.warning("raw_response_cut", limit=limit)
         if len(body) > MAX_MESSAGE_BYTES and payload.raw_response is not None:
             # Too large with the provider's page: the events (or the outcome) matter more than
             # the page (bug fixes 2, item 6). SUCCESS must carry a raw_response, so it gets a
@@ -906,6 +945,7 @@ class Worker:
                     "outcome": Outcome.FAILURE,
                     "raw_response": None,
                     "events": None,
+                    "shipment": None,
                     "error": ErrorInfo(
                         error_class=ErrorClass.INTERNAL,
                         message=f"result of {len(body)} bytes exceeds the message size limit",
@@ -1142,6 +1182,15 @@ class WorkerProcess:
                 "session_store_disabled",
                 reason="WORKER_SESSION_STORE_URL and WORKER_SESSION_KEY must both be set",
             )
+        #: One browser for the whole process, for an adapter that reads its courier in one
+        #: (Review_1 part 3d); fenced like the adapter's HTTP clients.
+        self.browser: ContainedBrowser | None = None
+        # Only a literal True, as the AI repair service reads it (guard.uses_browser).
+        if adapter.uses_browser is True:
+            installed = fence.installed()
+            if installed is None:
+                raise RuntimeError("a browser adapter runs only with the fence installed (run())")
+            self.browser = ContainedBrowser(installed)
         self._stopping = asyncio.Event()
         self._exit_process = exit_process
         #: Set while a session is consuming. Tests wait on it.
@@ -1170,6 +1219,8 @@ class WorkerProcess:
                 delay = min(delay * 2, 15.0)
         finally:
             await self.adapter.shutdown()
+            if self.browser is not None:
+                await self.browser.close()
             if self.resolver is not None:
                 await self.resolver.aclose()
             if self.sessions is not None:
@@ -1202,6 +1253,7 @@ class WorkerProcess:
                 sessions=self.sessions,
                 logins=self.sessions if isinstance(self.sessions, RedisSessionStore) else None,
                 exit_process=self._exit_process,
+                browser=self.browser,
             )
 
             consume_channel = await connection.channel()

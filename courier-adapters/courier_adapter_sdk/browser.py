@@ -1,0 +1,368 @@
+"""A real browser for adapters whose courier needs one (Review_1 part 3d).
+
+Some couriers build their tracking page with scripts: the answer is not in any one request an
+adapter could repeat. Such an adapter says ``uses_browser = True`` and gets a page with
+``page = await ctx.browser()``. Only workers of the browser image have one; it is started once
+per worker process and every job gets a fresh browser context (no cookies or storage shared
+between lookups), closed when the job ends.
+
+**No network of its own.** Chromium runs in a network namespace of its own (bubblewrap
+``--unshare-net``): it cannot open a connection to anything, whatever runs in it. Every request
+a page makes is handed to the worker (Playwright's ``route``), which sends it with the
+adapter's fenced HTTP transport, exactly as ``ctx.http()`` would: the host must be one the
+adapter's code names (or its operator-set address), the name is resolved and checked when
+connecting; the relay follows redirects (at most 5), every hop checked the same way. A
+refused request fails in the page. Pictures, media and fonts are not fetched. WebSockets
+and anything else not routed find no network.
+
+**Contained.** Chromium's own sandbox cannot work inside a container, so the browser runs
+inside bubblewrap (``contained_chromium``): with an empty environment, the file system
+read-only but for a small ``/tmp`` of its own, a PID namespace and ``/proc`` of its own (the
+worker's process and its environment, with the broker account, are out of reach), and the
+seccomp filter of ``seccomp.py``. Without bubblewrap there is no browser: never an unconfined
+one.
+
+**A narrow page.** An adapter gets ``Page``: actions by selector that take and return text,
+never Playwright's own objects (from which a browser outside the fence could be started).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import glob
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import seccomp
+from .contracts import ErrorClass
+from .errors import AdapterError
+from .fence import AddressRefused, Fence, fenced_transport
+from .http import DEFAULT_TIMEOUT, _SizeLimited
+
+#: Nothing in the background, no QUIC; shared memory in /tmp (the container's /dev/shm is small).
+CHROMIUM_ARGS = (
+    "--disable-dev-shm-usage",
+    "--disable-quic",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-sync",
+    "--no-pings",
+)
+#: Redirects the relay follows for one request of a page.
+_MAX_REDIRECTS = 5
+#: What one page (one job's browser context) may have fetched: a page that asks for more is
+#: refused the rest. Each answer is held in memory while it is handed to the page.
+_MAX_REQUESTS = 200
+_AT_ONCE = 6
+#: The size of the browser's own /tmp.
+_TMP_BYTES = 256 * 1024**2
+#: What a page asks for that is not fetched: it changes no text.
+_NOT_FETCHED = frozenset({"image", "media", "font"})
+#: Request headers the worker's client sets itself.
+_REQUEST_DROPPED = frozenset(
+    {"host", "content-length", "connection", "keep-alive", "proxy-connection", "proxy-authorization",
+     "transfer-encoding", "te", "upgrade", "accept-encoding"}
+)  # fmt: skip
+#: Answer headers that no longer hold once the worker has read the answer (unpacked).
+_ANSWER_DROPPED = frozenset({"content-encoding", "content-length", "transfer-encoding", "connection"})
+
+
+class BrowserUnavailable(AdapterError):
+    """This worker has no browser, or it cannot be started here. Not the courier's fault."""
+
+    error_class = ErrorClass.INTERNAL
+    retryable = False
+
+
+# ---------------------------------------------------------------------------- the relay
+
+
+class Relay:
+    """Sends the requests of one browser context with the fenced transport; see the module."""
+
+    def __init__(self, fence: Fence) -> None:
+        # Chromium does not follow a redirect it is handed this way, so the relay follows it,
+        # every hop through the fence. The browser keeps the context's cookies and sends them;
+        # the client's own jar is emptied after each request.
+        self._client = httpx.AsyncClient(
+            transport=_SizeLimited(fenced_transport(fence, None)),
+            follow_redirects=True,
+            max_redirects=_MAX_REDIRECTS,
+            timeout=DEFAULT_TIMEOUT,
+        )
+        #: What was refused, for the logs (the newest 50).
+        self.refused: list[str] = []
+        self._requests = 0
+        self._at_once = asyncio.Semaphore(_AT_ONCE)
+
+    def _refuse(self, url: str, reason: object) -> None:
+        self.refused = [*self.refused[-49:], f"{url[:160]} ({reason})"[:300]]
+
+    async def handle(self, route: Any) -> None:
+        request = route.request
+        if request.resource_type in _NOT_FETCHED:
+            await route.abort("blockedbyclient")
+            return
+        self._requests += 1
+        if self._requests > _MAX_REQUESTS:
+            self._refuse(request.url, f"more than {_MAX_REQUESTS} requests")
+            await route.abort("blockedbyclient")
+            return
+        async with self._at_once:
+            await self._send(route, request)
+
+    async def _send(self, route: Any, request: Any) -> None:
+        headers = [
+            (name, value)
+            for name, value in (await request.all_headers()).items()
+            if name.lower() not in _REQUEST_DROPPED and not name.startswith(":")
+        ]
+        try:
+            outgoing = httpx.Request(
+                request.method, request.url, headers=headers, content=request.post_data_buffer or b""
+            )
+            try:
+                answer = await self._client.send(outgoing)
+            finally:
+                self._client.cookies.clear()
+        except AddressRefused as error:
+            self._refuse(request.url, error)
+            await route.abort("blockedbyclient")
+            return
+        except (httpx.HTTPError, AdapterError, ValueError) as error:
+            # Unreachable, too slow, too large: the page sees a failed request.
+            self._refuse(request.url, type(error).__name__)
+            await route.abort("failed")
+            return
+        joined: dict[str, list[str]] = {}
+        for name, value in answer.headers.multi_items():
+            if name.lower() not in _ANSWER_DROPPED:
+                joined.setdefault(name.lower(), []).append(value)
+        await route.fulfill(
+            status=answer.status_code,
+            # Playwright splits Set-Cookie at new lines.
+            headers={
+                name: ("\n" if name == "set-cookie" else ", ").join(values) for name, values in joined.items()
+            },
+            body=answer.content,
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+
+# ---------------------------------------------------------------------------- the page
+
+
+class Page:
+    """The page an adapter gets from ``ctx.browser()``: actions by CSS selector, text in and
+    text out. Every action waits at most the context's timeout."""
+
+    def __init__(self, page: Any) -> None:
+        self._page = page
+
+    @property
+    def url(self) -> str:
+        """The address the page is at now (after redirects)."""
+        return str(self._page.url)
+
+    async def goto(self, url: str) -> int | None:
+        """Opens ``url`` (http or https only); the HTTP status of the page, if there was an
+        answer."""
+        if urlsplit(url).scheme.lower() not in ("http", "https"):
+            # file://, data:, javascript: … never reach the relay, so never the fence.
+            raise AddressRefused(f"the browser opens only http and https addresses, not {url[:60]!r}")
+        response = await self._page.goto(url)
+        return None if response is None else int(response.status)
+
+    async def fill(self, selector: str, value: str) -> None:
+        await self._page.fill(selector, value)
+
+    async def click(self, selector: str) -> None:
+        await self._page.click(selector)
+
+    async def press(self, selector: str, key: str) -> None:
+        await self._page.press(selector, key)
+
+    async def select_option(self, selector: str, value: str) -> None:
+        await self._page.select_option(selector, value)
+
+    async def wait_for_selector(self, selector: str) -> bool:
+        """Waits until an element matches; False if none did within the timeout."""
+        try:
+            await self._page.wait_for_selector(selector)
+        except Exception as error:
+            if type(error).__name__ == "TimeoutError":
+                return False
+            raise
+        return True
+
+    async def wait_for_load_state(self, state: str = "load") -> None:
+        if state not in ("load", "domcontentloaded", "networkidle"):
+            raise ValueError("state is load, domcontentloaded or networkidle")
+        await self._page.wait_for_load_state(state)
+
+    async def text(self, selector: str) -> str | None:
+        """The text of the first element that matches, or None if none does (now)."""
+        element = await self._page.query_selector(selector)
+        return None if element is None else str(await element.inner_text())
+
+    async def content(self) -> str:
+        """The page's HTML as it is now: read it with the parser, keep it with ``keep_page``."""
+        return str(await self._page.content())
+
+
+# ---------------------------------------------------------------------------- the browser
+
+
+def _quoted(part: str) -> str:
+    return "'" + part.replace("'", "'\\''") + "'"
+
+
+def headless_shell() -> Path:
+    """Playwright's headless Chromium (what ``launch(headless=True)`` would start)."""
+    root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright")
+    found = sorted(
+        glob.glob(f"{root}/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell")
+    )
+    if not found:
+        raise BrowserUnavailable(
+            "the headless browser is not installed (playwright install chromium-headless-shell)"
+        )
+    return Path(found[-1])
+
+
+def contained_chromium(work: Path) -> Path:
+    """A program that starts the headless Chromium inside bubblewrap; see the module text.
+
+    Playwright speaks with the browser over descriptors 3 and 4, so the seccomp filter goes to
+    bubblewrap on descriptor 9. No network: the worker relays every request (``Relay``).
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise BrowserUnavailable("bubblewrap (bwrap) is not installed; the browser runs only inside it")
+    try:
+        program = seccomp.write_program(work)
+    except seccomp.SeccompUnavailable as error:
+        raise BrowserUnavailable(str(error)) from None
+    shell = headless_shell()
+    browsers = shell.parents[2]
+    home = Path(os.path.expanduser("~"))
+    hide_home = ["--tmpfs", str(home)] if home.is_dir() and home != Path("/") else []
+    before = [
+        bwrap, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev",
+        "--size", str(_TMP_BYTES), "--tmpfs", "/tmp", *hide_home,
+    ]  # fmt: skip
+    after = [
+        "--ro-bind", str(browsers), str(browsers),
+        "--unshare-pid", "--unshare-net", "--proc", "/proc", "--die-with-parent", "--seccomp", "9",
+        "--", str(shell),
+    ]  # fmt: skip
+    wrapper = work / "chromium"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec 9< {_quoted(str(program))}\n"
+        "profile=\n"
+        'for argument in "$@"; do\n'
+        '    case "$argument" in --user-data-dir=*) profile=${argument#--user-data-dir=} ;; esac\n'
+        "done\n"
+        '[ -n "$profile" ] && [ -d "$profile" ] || { echo "no browser profile folder" >&2; exit 1; }\n'
+        f'exec {" ".join(map(_quoted, before))} --bind "$profile" "$profile" '
+        f'{" ".join(map(_quoted, after))} "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    return wrapper
+
+
+class ContainedBrowser:
+    """The worker process's browser: started at the first lookup that asks for it, started
+    again if it went away. Each ``new_page`` is a fresh context of its own."""
+
+    def __init__(self, fence: Fence) -> None:
+        self._fence = fence
+        self._lock = asyncio.Lock()
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._work: Path | None = None
+        #: What the pages asked for and were refused, for the logs (the newest 50).
+        self._refused: list[str] = []
+
+    async def _started(self) -> Any:
+        async with self._lock:
+            if self._browser is not None and self._browser.is_connected():
+                return self._browser
+            await self._stop()
+            try:
+                from playwright.async_api import Error, async_playwright
+            except ImportError:
+                raise BrowserUnavailable(
+                    "this worker has no browser (use the browser worker image)"
+                ) from None
+            try:
+                self._work = Path(tempfile.mkdtemp(prefix="worker-browser-"))
+                chromium = contained_chromium(self._work)
+                self._playwright = await async_playwright().start()
+                self._browser = await self._playwright.chromium.launch(
+                    headless=True,
+                    env={},
+                    executable_path=str(chromium),
+                    args=list(CHROMIUM_ARGS),
+                )
+            except BrowserUnavailable:
+                await self._stop()
+                raise
+            except Error as error:
+                await self._stop()
+                raise BrowserUnavailable(
+                    "the browser could not be started: " + str(error).splitlines()[0][:200]
+                ) from None
+            return self._browser
+
+    async def new_page(self, timeout_s: float) -> tuple[Any, Any]:
+        """A fresh context and its page, every request of which the worker relays. The caller
+        closes the context (which closes its relay too)."""
+        browser = await self._started()
+        context = await browser.new_context(accept_downloads=False, service_workers="block")
+        relay = Relay(self._fence)
+        try:
+            context.set_default_timeout(timeout_s * 1000)
+            await context.route("**/*", relay.handle)
+            page = await context.new_page()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await context.close()
+            await relay.close()
+            raise
+
+        async def closed(_: Any) -> None:
+            self._refused = [*self._refused, *relay.refused][-50:]
+            await relay.close()
+
+        context.on("close", closed)
+        return context, page
+
+    @property
+    def refused(self) -> list[str]:
+        """What pages asked for and were refused (closed contexts; the newest 50)."""
+        return list(self._refused)
+
+    async def _stop(self) -> None:
+        for thing, method in ((self._browser, "close"), (self._playwright, "stop")):
+            if thing is not None:
+                with contextlib.suppress(Exception):
+                    await getattr(thing, method)()
+        if self._work is not None:
+            shutil.rmtree(self._work, ignore_errors=True)
+        self._playwright = self._browser = self._work = None
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._stop()

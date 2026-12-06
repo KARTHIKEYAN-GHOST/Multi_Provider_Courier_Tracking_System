@@ -20,6 +20,7 @@ use crate::{
     error::ApiError,
     services::{
         api_keys::Caller,
+        mapping_proposals::{self, DecideError},
         mappings::{self, Applied, MappingError},
     },
     state::AppState,
@@ -195,6 +196,93 @@ pub async fn set(
     )
     .await?;
     Ok(applied(done))
+}
+
+impl From<DecideError> for ApiError {
+    fn from(error: DecideError) -> Self {
+        match error {
+            DecideError::NotWaiting => ApiError::NotFound("waiting proposal"),
+            DecideError::AlreadyMapped => ApiError::Conflict {
+                code: "already_mapped",
+                message: "the wording has been mapped since: reject the proposal or change the mapping",
+            },
+            DecideError::Mapping(error) => error.into(),
+            DecideError::Database(error) => error.into(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalsQuery {
+    /// `proposed` (the default), `accepted`, `rejected` or `unsure`.
+    status: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+/// GET /v1/status-mappings/proposals[?status=&limit=&cursor=]: what the AI proposes the
+/// wordings no mapping covers mean (Review_1 part 3c), newest first. The reason is the AI's
+/// words: shown as such, without control characters.
+pub async fn proposals(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    found: Result<Query<ProposalsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&caller)?;
+    let params = query(found)?;
+    let status = params.status.as_deref().unwrap_or("proposed");
+    if !matches!(status, "proposed" | "accepted" | "rejected" | "unsure") {
+        return Err(ApiError::validation(
+            "status",
+            "proposed, accepted, rejected or unsure",
+        ));
+    }
+    let (_, offset, limit) = ListQuery {
+        provider_code: None,
+        limit: params.limit,
+        cursor: params.cursor,
+    }
+    .parts()?;
+    let rows = mapping_proposals::list(&state.pool, status, offset, limit + 1).await?;
+    Ok(paged(rows, offset, limit, |p| {
+        json!({
+            "id": p.id,
+            "provider_code": p.provider_code,
+            "raw_status": p.raw_status,
+            "normalized_status": p.normalized_status,
+            "ai_reason": p.reason.as_deref().map(shown),
+            "model": p.model.as_deref().map(shown),
+            "status": p.status,
+            "created_at": p.created_at,
+            "decided_at": p.decided_at,
+            "decided_by": p.decided_by,
+        })
+    }))
+}
+
+/// POST /v1/status-mappings/proposals/{id}/accept: maps the wording as the AI proposed (source
+/// `ai`) and applies it to the stored events. 404: no such waiting proposal; 409: the wording
+/// was mapped since.
+pub async fn accept(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(id): super::ApiPath<uuid::Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&caller)?;
+    let done = mapping_proposals::accept(&state.pool, id, actor(&caller)).await?;
+    Ok(applied(done))
+}
+
+/// POST /v1/status-mappings/proposals/{id}/reject: the AI does not propose that wording again.
+pub async fn reject(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(id): super::ApiPath<uuid::Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&caller)?;
+    mapping_proposals::reject(&state.pool, id, actor(&caller)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]

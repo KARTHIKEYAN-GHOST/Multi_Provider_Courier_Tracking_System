@@ -20,10 +20,12 @@ RUN apt-get update \
 
 # (libatomic1: Playwright's driver needs it and the slim image lacks it.)
 
-# The environment the checks run with (development tools included).
+# The environment the checks run with (development tools included), and Playwright for the
+# trial of an adapter that uses a browser (Review_1 part 3d; its browser is the one installed
+# below, the same Playwright version).
 WORKDIR /app/courier-adapters
 COPY courier-adapters/pyproject.toml courier-adapters/uv.lock courier-adapters/.python-version ./
-RUN uv sync --frozen
+RUN uv sync --frozen --extra browser
 
 WORKDIR /app/courier-ai-repair
 COPY courier-ai-repair/pyproject.toml courier-ai-repair/uv.lock courier-ai-repair/.python-version ./

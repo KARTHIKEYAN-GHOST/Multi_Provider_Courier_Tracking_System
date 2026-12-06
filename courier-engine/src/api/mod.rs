@@ -88,6 +88,18 @@ pub fn router(state: AppState) -> Router {
                 .delete(status_mappings::remove),
         )
         .route("/status-mappings/unmapped", get(status_mappings::unmapped))
+        .route(
+            "/status-mappings/proposals",
+            get(status_mappings::proposals),
+        )
+        .route(
+            "/status-mappings/proposals/{id}/accept",
+            post(status_mappings::accept),
+        )
+        .route(
+            "/status-mappings/proposals/{id}/reject",
+            post(status_mappings::reject),
+        )
         .route("/alerts", get(alerts::list))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

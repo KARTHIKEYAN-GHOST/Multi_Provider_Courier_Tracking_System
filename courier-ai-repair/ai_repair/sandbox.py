@@ -67,6 +67,7 @@ class Sandbox(Protocol):
         timeout_s: float,
         answer: Answer,
         env: dict[str, str] | None = None,
+        address_space: int | None = None,
     ) -> tuple[Run, Any]: ...
 
 
@@ -111,13 +112,26 @@ def _tasks_of_this_user() -> int:
     return count
 
 
-def limits() -> list[str]:
+#: The address space of a trial that runs a browser (Review_1 part 3d). Chromium reserves very
+#: large regions of address space up front (not memory): under MEMORY_BYTES it cannot start.
+#: Only such a trial gets it; the container's own memory limit still holds.
+BROWSER_ADDRESS_SPACE_BYTES = 256 * 1024**3
+
+
+def browser_roots() -> list[Path]:
+    """Where Playwright's browsers are installed, if they are: read-only in the sandbox, for
+    the trial of an adapter that uses a browser."""
+    root = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright"))
+    return [root] if root.is_dir() else []
+
+
+def limits(memory_bytes: int = MEMORY_BYTES) -> list[str]:
     """The ``prlimit`` command that sets the limits for what runs after it."""
     program = shutil.which("prlimit")
     if program is None:
         raise SandboxUnavailable("prlimit (util-linux) is not installed")
     return [
-        program, f"--as={MEMORY_BYTES}", f"--fsize={FILE_BYTES}", f"--nofile={OPEN_FILES}",
+        program, f"--as={memory_bytes}", f"--fsize={FILE_BYTES}", f"--nofile={OPEN_FILES}",
         "--core=0", f"--nproc={_tasks_of_this_user() + MORE_TASKS}", "--",
     ]  # fmt: skip
 
@@ -258,6 +272,7 @@ class Bubblewrap:
         timeout_s: float,
         answer: Answer,
         env: dict[str, str] | None = None,
+        address_space: int | None = None,
     ) -> tuple[Run, Any]:
         """Runs ``command`` in the sandbox (clone read-only) and talks with it line by line.
 
@@ -265,12 +280,18 @@ class Bubblewrap:
         ``answer(request)`` on its stdin; ``{"result": ...}`` is what it found. It still has no
         network: whatever it may reach goes through ``answer``. Returns the run (with what it
         wrote to stderr) and the result, or ``None`` if it gave none. ``env``: variables set
-        inside (never a secret: the environment stays empty otherwise).
+        inside (never a secret: the environment stays empty otherwise). ``address_space``: the
+        limit instead of MEMORY_BYTES (a browser's trial, BROWSER_ADDRESS_SPACE_BYTES).
         """
         settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
         with _filter() as filter_fd:
             process = subprocess.Popen(
-                [*limits(), *self._arguments(repo, cwd, False, filter_fd), *settings, *command],
+                [
+                    *limits(address_space or MEMORY_BYTES),
+                    *self._arguments(repo, cwd, False, filter_fd),
+                    *settings,
+                    *command,
+                ],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env={"PATH": "/usr/bin:/bin"}, start_new_session=True, pass_fds=(filter_fd,),
             )  # fmt: skip

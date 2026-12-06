@@ -71,6 +71,7 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | 13 — A new courier needs only its name, address and login; the AI finds out how to track it | done |
 | Review_1, part 1 — a courier added by its name only: its site is searched for and approved by a platform admin; an organization's admin asking for an unknown courier starts it ([docs/review1-phase1.md](docs/review1-phase1.md)) | done |
 | Review_1, part 2 — people in the loop: logins and sessions answered in JSON, organizations answer their own challenges, webhooks, logins reused across lookups, the AI build asks a person ([docs/review1-phase2.md](docs/review1-phase2.md)) | done |
+| Review_1, part 3 — repairs proven by canary lookups, every failure counted, AI token caps per day, ETA/origin/destination/weight, AI-proposed status mappings, browser adapters ([docs/review1-phase3.md](docs/review1-phase3.md)) | done |
 | Only the test couriers ship; the hand-written courier adapters removed (migration 0021) | done |
 
 ## Layout

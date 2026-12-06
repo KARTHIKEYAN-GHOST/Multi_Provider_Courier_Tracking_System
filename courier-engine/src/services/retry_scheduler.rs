@@ -128,7 +128,12 @@ async fn open_one(conn: &mut PgConnection, job: &DueJob) -> Result<bool, sqlx::E
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let target = providers::scoped(conn, target, job.shipment_id).await?;
-    let decision = may_continue(&target);
+    let mut decision = may_continue(&target);
+    // A canary of a merged fix goes through the pause it is there to end (Review_1 part 3a).
+    if matches!(decision, MayContinue::Held) && super::verification::is_canary(conn, job.id).await?
+    {
+        decision = MayContinue::Yes;
+    }
     if let MayContinue::No(class, reason) = decision {
         sqlx::query(
             "UPDATE tracking_jobs SET status = 'FAILED', outcome = 'FAILURE',

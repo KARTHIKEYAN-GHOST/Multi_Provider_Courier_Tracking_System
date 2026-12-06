@@ -145,8 +145,59 @@ pub struct TrackingRequestView {
     /// changes, and a new request for the same number starts a new shipment.
     pub archived_at: Option<Timestamp>,
     pub created_at: Timestamp,
+    /// When the courier expects to deliver, where the parcel comes from and goes to, and its
+    /// weight, as the courier shows them (Review_1 part 3c); null when it does not.
+    pub eta: Option<Timestamp>,
+    pub origin: Option<LocationView>,
+    pub destination: Option<LocationView>,
+    pub weight: Option<WeightView>,
     /// The shipment's most recent lookup job — how the lookup is going.
     pub latest_job: Option<JobView>,
+}
+
+/// A place, as the courier names it (Review_1 part 3c: typed, not any JSON).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LocationView {
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub country: Option<String>,
+    pub postal_code: Option<String>,
+    /// The courier's own words for the place.
+    pub raw: Option<String>,
+}
+
+impl LocationView {
+    /// The place in stored JSON: only its known text fields; None when none is set.
+    pub fn from_stored(value: Option<&Value>) -> Option<Self> {
+        let place = value?.as_object()?;
+        let text = |key: &str| {
+            place
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let view = LocationView {
+            city: text("city"),
+            state: text("state"),
+            country: text("country"),
+            postal_code: text("postal_code"),
+            raw: text("raw"),
+        };
+        (view.city.is_some()
+            || view.state.is_some()
+            || view.country.is_some()
+            || view.postal_code.is_some()
+            || view.raw.is_some())
+        .then_some(view)
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WeightView {
+    pub value: f64,
+    /// `kg`, `g`, `lb` or `oz`.
+    pub unit: String,
 }
 
 impl From<RequestRow> for TrackingRequestView {
@@ -192,6 +243,13 @@ impl From<RequestRow> for TrackingRequestView {
             next_check_at: r.next_poll_at,
             archived_at: r.archived_at,
             created_at: r.created_at,
+            eta: r.eta,
+            origin: LocationView::from_stored(r.origin.as_ref()),
+            destination: LocationView::from_stored(r.destination.as_ref()),
+            weight: match (r.weight_value, r.weight_unit) {
+                (Some(value), Some(unit)) => Some(WeightView { value, unit }),
+                _ => None,
+            },
             latest_job,
         }
     }
@@ -205,7 +263,7 @@ pub struct EventView {
     pub raw_description: Option<String>,
     pub normalized_status: ShipmentStatus,
     pub occurred_at: Timestamp,
-    pub location: Option<Value>,
+    pub location: Option<LocationView>,
 }
 
 impl From<EventRow> for EventView {
@@ -216,7 +274,7 @@ impl From<EventRow> for EventView {
             raw_description: e.raw_description,
             normalized_status: e.normalized_status,
             occurred_at: e.occurred_at,
-            location: e.location,
+            location: LocationView::from_stored(e.location.as_ref()),
         }
     }
 }
