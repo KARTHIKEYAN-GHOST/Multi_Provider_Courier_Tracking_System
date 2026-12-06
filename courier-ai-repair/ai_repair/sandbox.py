@@ -125,13 +125,14 @@ def browser_roots() -> list[Path]:
     return [root] if root.is_dir() else []
 
 
-def limits(memory_bytes: int = MEMORY_BYTES) -> list[str]:
-    """The ``prlimit`` command that sets the limits for what runs after it."""
+def limits(memory_bytes: int | None = None) -> list[str]:
+    """The ``prlimit`` command that sets the limits for what runs after it. The memory limit is
+    ``MEMORY_BYTES`` unless one is given (a browser trial's address space), read when called."""
     program = shutil.which("prlimit")
     if program is None:
         raise SandboxUnavailable("prlimit (util-linux) is not installed")
     return [
-        program, f"--as={memory_bytes}", f"--fsize={FILE_BYTES}", f"--nofile={OPEN_FILES}",
+        program, f"--as={memory_bytes or MEMORY_BYTES}", f"--fsize={FILE_BYTES}", f"--nofile={OPEN_FILES}",
         "--core=0", f"--nproc={_tasks_of_this_user() + MORE_TASKS}", "--",
     ]  # fmt: skip
 
@@ -287,7 +288,7 @@ class Bubblewrap:
         with _filter() as filter_fd:
             process = subprocess.Popen(
                 [
-                    *limits(address_space or MEMORY_BYTES),
+                    *limits(address_space),
                     *self._arguments(repo, cwd, False, filter_fd),
                     *settings,
                     *command,

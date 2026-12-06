@@ -33,7 +33,7 @@ setup: env ## Install project-local Python environments (uv-managed Python 3.13;
 	cd courier-human-interface && uv sync
 	cd courier-ai-repair && uv sync
 
-setup-browser: setup ## Additionally install the AI repair agent's browser (only the AI repair service needs it; L60)
+setup-browser: setup ## Additionally install the headless browser: the AI repair agent's, and the one the browser adapters' test uses (make check-update runs it on this machine)
 	cd courier-ai-repair && uv run playwright install chromium-headless-shell
 
 compose-config: env ## Validate the Compose file (does not need a running Docker daemon)
@@ -204,7 +204,7 @@ deploy: env ## Put everything into service: the AI repair service when it runs, 
 	@# --wait calls a worker without a healthcheck ready once it started: look twice (bug fixes 4a).
 	DOCKER="$(DOCKER)" infrastructure/deployed-ok.sh courier $$($(COMPOSE) --profile couriers config --services)
 
-check-update: env ## What the automatic update checks before deploying: contracts, the SDK's broker tests on the host, and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
+check-update: env ## What the automatic update checks before deploying: contracts, the SDK's host tests (broker, Redis, the contained browser: make setup-browser), and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
 	$(MAKE) test-contracts
 	cd courier-adapters && uv sync --frozen --quiet
 	@# The sandbox first: it needs no service. Then the services only as they already run

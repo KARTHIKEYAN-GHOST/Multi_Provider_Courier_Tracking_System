@@ -28,6 +28,10 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
     "types-jsonschema>=4.23", "types-pyyaml>=6",
+    # The same as the browser extra: the SDK's browser is type-checked and tested, and the AI
+    # repair service's trials run browser adapters with this environment. Worker images
+    # install no dev group; the browser worker image takes the extra.
+    "playwright==1.65.2",
 ]
 
 [tool.uv]

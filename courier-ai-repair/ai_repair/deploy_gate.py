@@ -30,8 +30,9 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
            environment, no ``.env``, no worker tokens, no ``.git``: a test written by the AI
            can read nothing secret and reach nothing.
 
-``host-tests`` The SDK's tests that need the running RabbitMQ and Redis, on the host. They are
-           written by people and import nothing the AI may change (see ``HOST_TESTS``).
+``host-tests`` The SDK's tests that need the running RabbitMQ and Redis, or start the
+           browser in bubblewrap of its own, on the host. They are written by people and
+           import nothing the AI may change (see ``HOST_TESTS``).
            A skipped test counts as a failure.
 
     python -m ai_repair.deploy_gate gate  <repo> <from> <to>
@@ -83,13 +84,16 @@ _PLAIN = "100644"
 #: The one file ``make check-ai-push`` writes to show that pushing works. Text, never run.
 SELF_CHECK = "courier-adapters/adapters/demosite/push_check.txt"
 #: The SDK's tests that need the running RabbitMQ (with the Engine's account from .env) or
-#: Redis. They cannot run in the sandbox, so they run on the host (``host_tests``). The AI may
+#: Redis, or start the browser inside bubblewrap of its own (Review_1 part 3d: needs Playwright's
+#: Chromium, make setup-browser). They cannot run in the sandbox, so they run on the host
+#: (``host_tests``). The AI may
 #: change none of them, nor anything they import: the SDK, ``tests/conftest.py`` and the
 #: ``dummy`` adapter (``guard.PROTECTED``) are all outside what the gate lets it change.
 HOST_TESTS = (
     "tests/test_worker_integration.py",
     "tests/test_sessions.py",
     "tests/test_resume_lease.py",
+    "tests/test_browser_contained.py",
 )
 
 
@@ -536,9 +540,10 @@ def _dotenv(repo: Path) -> dict[str, str]:
 
 
 def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
-    """The SDK's broker and Redis tests, on the host. What failed, or ``None``.
+    """The SDK's host tests (broker, Redis, the contained browser). What failed, or ``None``.
 
-    Every one of them must run: a test that is skipped (no RabbitMQ, no Redis, no topology)
+    Every one of them must run: a test that is skipped (no RabbitMQ, no Redis, no topology, no
+    browser)
     counts as a failure, so a deployment is never checked by less than the whole suite.
     """
     venv = repo / "courier-adapters" / ".venv"
@@ -557,7 +562,7 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
         timeout=timeout_s, check=False,
     )  # fmt: skip
     if listed.returncode != 0:
-        return f"the broker tests could not be collected:\n{(listed.stdout + listed.stderr)[-8000:]}"
+        return f"the host tests could not be collected:\n{(listed.stdout + listed.stderr)[-8000:]}"
     collected = _collected(listed.stdout)
     done = subprocess.run(
         [str(venv / "bin" / "python"), "-m", "pytest", "-p", "no:cacheprovider", "--no-header",
@@ -567,11 +572,14 @@ def host_tests(repo: Path, timeout_s: float = 600.0) -> str | None:
     )  # fmt: skip
     output = (done.stdout + done.stderr)[-8000:]
     if done.returncode != 0:
-        return f"the broker tests failed:\n{output}"
+        return f"the host tests failed:\n{output}"
     if re.search(r"\d+ (skipped|xfailed|xpassed)", output):
-        return f"some broker tests were skipped (is RabbitMQ / Redis running? make up-deps):\n{output}"
+        return (
+            "some host tests were skipped (is RabbitMQ / Redis running? make up-deps; "
+            f"is the browser installed? make setup-browser):\n{output}"
+        )
     if not _ran(output, collected):
-        return f"the broker tests did not all run ({collected} collected):\n{output}"
+        return f"the host tests did not all run ({collected} collected):\n{output}"
     return None
 
 
@@ -727,9 +735,9 @@ def _main(arguments: list[str]) -> int:
         try:
             failed = host_tests(Path(arguments[1]).resolve())
         except (subprocess.SubprocessError, OSError) as error:
-            print(f"the broker tests could not be run: {error}")
+            print(f"the host tests could not be run: {error}")
             return 2
-        print(failed or "the broker tests passed, none skipped")
+        print(failed or "the host tests passed, none skipped")
         return 1 if failed else 0
     print(__doc__)
     return 2
