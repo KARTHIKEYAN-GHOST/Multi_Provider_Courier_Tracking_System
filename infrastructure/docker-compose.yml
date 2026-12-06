@@ -653,6 +653,31 @@ services:
       redis:
         condition: service_healthy
 
+  # Demo Guard Logistics (adapter written by the AI repair service). Started only on request.
+  adapter-demoguard:
+    profiles: ["couriers", "demoguard"]
+    build: *worker-build
+    image: courier-adapter-worker:local
+    <<: *worker-hardening
+    command: ["-m", "adapters.demoguard"]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demoguard.env   # its own accounts (make worker-accounts)
+        required: false   # without it the worker does not start
+      - path: ./worker-tokens/demoguard.env
+        required: false
+    environment:
+      WORKER_CONCURRENCY: ${DEMOGUARD_WORKER_CONCURRENCY:-2}
+      DEMOGUARD_BASE_URL: ${DEMOGUARD_BASE_URL:-}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   rabbitmq-data:
