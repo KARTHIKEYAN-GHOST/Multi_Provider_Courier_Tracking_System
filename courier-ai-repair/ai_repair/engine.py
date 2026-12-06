@@ -363,10 +363,20 @@ class EngineClient:
             task, {"status": "published", "commit_sha": commit_sha, "summary": summary.replace("\x00", "")}
         )
 
-    def failed(self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False) -> None:
+    def failed(
+        self,
+        task: Task,
+        reason: str,
+        *,
+        login_refused: bool = False,
+        login_missing: bool = False,
+        dry_run: bool = False,
+    ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
         if login_refused:
             body["login_refused"] = True
+        if login_missing:
+            body["login_missing"] = True
         if dry_run:
             # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
             body["dry_run"] = True

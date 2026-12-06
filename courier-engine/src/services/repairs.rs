@@ -204,7 +204,11 @@ pub async fn record_failure(
                     OR (t.status = 'published' AND t.adapter_version = $3
                         AND (t.merged_at IS NULL
                              OR t.merged_at > now() - make_interval(hours => $5)))
-                    OR (t.status = 'failed' AND t.finished_at > now() - make_interval(hours => $6))))
+                    -- A failed repair, not a failed build try or site search: one of those
+                    -- held back the repair of the adapter a later try built (bug fixes
+                    -- 2026-12-06).
+                    OR (t.status = 'failed' AND t.kind = 'repair'
+                        AND t.finished_at > now() - make_interval(hours => $6))))
             AND (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $2 AND t.kind = 'repair'
                     AND t.created_at > now() - interval '24 hours') < $7
@@ -636,6 +640,12 @@ pub enum Finish {
         /// tries, and storing one starts the build again.
         #[serde(default)]
         login_refused: bool,
+        /// A new courier needs a login and none the build may use is stored (bug fixes
+        /// 2026-12-06): it waits for one, as after a refused login, instead of spending its
+        /// tries on a build whose trial run cannot pass. Storing a login it may use starts the
+        /// build again (`onboarding::resume_after_login`).
+        #[serde(default)]
+        login_missing: bool,
         /// The service ran in dry run: it checked and committed the work locally and pushed
         /// nothing (audit M16: shown as a dry run, not as a failed repair).
         #[serde(default)]
@@ -647,6 +657,11 @@ pub enum Finish {
 pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; an \
      organization's admin must store a new login for it (store a new login), and the adapter is \
      built again by itself";
+
+/// What a courier whose build waits for a login it may use shows to its users.
+pub const LOGIN_MISSING_BUILD_FAILURE: &str = "the courier needs a login and none the build may \
+     use is stored; a platform admin, or an admin of the organization that added the courier, \
+     must store its login, and the adapter is built by itself";
 
 /// Closes a running task. Returns false when there is no such running task, or when it is
 /// held by another claim than `claim_token` (bug fixes 2, item 9).
@@ -698,6 +713,36 @@ pub async fn finish(
     } = outcome
     {
         login_refused_by_courier(&mut tx, id, &adapter_key, &kind).await?;
+    }
+    if let Finish::Failed {
+        login_missing: true,
+        ..
+    } = outcome
+        && kind == "new_provider"
+    {
+        // Only a courier that needs a login: the report cannot hold back any other.
+        let waiting = sqlx::query(
+            "UPDATE providers SET status = 'failed', waiting_for_login = true, build_failure = $2,
+                                  updated_at = now()
+              WHERE code = $1 AND status = 'building' AND requires_credential
+                -- Not when one is stored after all: stored while the task ran, or one the
+                -- service could not be given (a fault of the secret store). Then it counts as
+                -- an ordinary failed try instead of waiting for a login nobody will store.
+                AND NOT EXISTS (SELECT 1 FROM provider_credentials c
+                                 WHERE c.provider_id = providers.id AND c.revoked_at IS NULL
+                                   AND c.refused_at IS NULL
+                                   AND (c.organization_id IS NULL
+                                        OR c.organization_id = providers.added_by_organization))",
+        )
+        .bind(&adapter_key)
+        .bind(LOGIN_MISSING_BUILD_FAILURE)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if waiting > 0 {
+            tracing::warn!(task_id = %id, adapter = %adapter_key,
+                "the courier needs a login the build may use; waiting for one");
+        }
     }
     audit(
         &mut tx,

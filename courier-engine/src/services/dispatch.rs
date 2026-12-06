@@ -113,7 +113,16 @@ async fn try_create(
                 Ok(subscribed)
             }
             Some(p) if p.enabled && p.status == "failed" && p.waiting_for_login => {
-                Err(DispatchError::LoginRefused)
+                // Waiting for a first login is no refused one (bug fixes 2026-12-06).
+                Err(
+                    if p.build_failure.as_deref()
+                        == Some(super::repairs::LOGIN_MISSING_BUILD_FAILURE)
+                    {
+                        DispatchError::ProviderUnavailable
+                    } else {
+                        DispatchError::LoginRefused
+                    },
+                )
             }
             Some(p) if p.enabled && p.status == "failed" => Err(DispatchError::AdapterBuildFailed),
             // A disabled courier is not shown to users: as unknown as one that never existed.

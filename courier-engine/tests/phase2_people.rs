@@ -756,6 +756,14 @@ async fn an_organizations_admin_sets_its_webhook_and_sees_the_secret_once(pool: 
         get(&app(&pool), "/v1/webhook", &own_admin).await.status,
         404
     );
+    // Removing it is audited with the host too (bug fixes 2026-12-06: it was none).
+    let removed: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT details->>'host' FROM audit_log WHERE action = 'webhook.delete'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(removed, [Some("hooks.example.com".to_string())]);
 }
 
 /// One recorded call: address, body, timestamp, signature.

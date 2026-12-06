@@ -243,6 +243,7 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
     let failed = Finish::Failed {
         reason: "tests did not pass".into(),
         login_refused: false,
+        login_missing: false,
         dry_run: false,
     };
     assert!(
@@ -268,6 +269,30 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         .unwrap();
     let again = repairs::claim(&pool).await.unwrap().unwrap();
     assert_eq!((again.id, again.attempts), (second.id, 2));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_failed_build_try_or_site_search_does_not_hold_back_a_repair(pool: PgPool) {
+    // Bug fixes 2026-12-06: the courier's failed first build try (a later try built the
+    // adapter) kept its broken adapter from being repaired for six hours.
+    for kind in ["new_provider", "discover"] {
+        sqlx::query(
+            "INSERT INTO repair_tasks (id, kind, adapter_key, status, finished_at)
+             VALUES ($1, $2, 'dummy', 'failed', now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    drift(&pool, "DUMMY-A", "0.1.0", 3).await;
+    let repairs: Vec<_> = tasks(&pool)
+        .await
+        .into_iter()
+        .filter(|(kind, ..)| kind == "repair")
+        .collect();
+    assert_eq!(repairs.len(), 1, "the repair opens");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -479,6 +504,7 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
     let failed = Finish::Failed {
         reason: "no".into(),
         login_refused: false,
+        login_missing: false,
         dry_run: false,
     };
     assert!(

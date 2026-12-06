@@ -255,15 +255,13 @@ pub async fn get(pool: &PgPool, organization: Uuid) -> Result<Option<Webhook>, s
     Ok(row.map(|(url, created_at)| Webhook { url, created_at }))
 }
 
-pub async fn delete(pool: &PgPool, organization: Uuid) -> Result<bool, sqlx::Error> {
-    Ok(
-        sqlx::query("DELETE FROM organization_webhooks WHERE organization_id = $1")
-            .bind(organization)
-            .execute(pool)
-            .await?
-            .rows_affected()
-            > 0,
-    )
+/// Removes the organization's webhook. Its address, when there was one (for the audit: the
+/// host is recorded like at `webhook.set`).
+pub async fn delete(pool: &PgPool, organization: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("DELETE FROM organization_webhooks WHERE organization_id = $1 RETURNING url")
+        .bind(organization)
+        .fetch_optional(pool)
+        .await
 }
 
 // ----------------------------------------------------------------------------- sending

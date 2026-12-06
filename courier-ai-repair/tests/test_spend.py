@@ -125,7 +125,15 @@ class Engine:
     def usage(self, task: Task, input_tokens: int, output_tokens: int) -> None:
         self.calls.append(("usage", (input_tokens, output_tokens)))
 
-    def failed(self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False) -> None:
+    def failed(
+        self,
+        task: Task,
+        reason: str,
+        *,
+        login_refused: bool = False,
+        login_missing: bool = False,
+        dry_run: bool = False,
+    ) -> None:
         self.calls.append(("failed", reason))
 
 

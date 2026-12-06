@@ -110,6 +110,11 @@ class GitHub:
             )
         return response.json()
 
+    def is_private(self) -> bool:
+        """Whether the repository is private (only ``"private": true`` counts)."""
+        data = self._call("GET", "")
+        return isinstance(data, dict) and data.get("private") is True
+
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         data = self._call(
             "POST", "/pulls",

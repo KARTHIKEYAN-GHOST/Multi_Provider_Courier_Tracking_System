@@ -1417,3 +1417,135 @@ async fn a_courier_failed_for_an_undeployed_adapter_can_be_built_again(pool: PgP
         "still building a minute later"
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_build_without_a_login_it_may_use_waits_for_one_without_spending_tries(pool: PgPool) {
+    // Bug fixes 2026-12-06: such a build spent 40 steps, then the next try proposed an adapter
+    // it had never tried. The AI service now stops at once and says so (`login_missing`).
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let app = app_with_store(&pool);
+    for name in ["Portal Courier", "Open Courier"] {
+        assert_eq!(add(&app, &key, courier(name)).await.status, 202);
+    }
+    sqlx::query("UPDATE providers SET requires_credential = true WHERE code = 'portalcourier'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
+    for _ in 0..2 {
+        let claimed = call(
+            &internal,
+            Method::POST,
+            "/internal/v1/repairs/claim",
+            Some(REPAIR_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(claimed.status, 200);
+        let task = claimed.body["id"].as_str().unwrap().to_string();
+        let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
+        let reply = call_with_claim(
+            &internal,
+            Method::POST,
+            &format!("/internal/v1/repairs/{task}/result"),
+            Some(REPAIR_TOKEN),
+            Some(&claim),
+            Some(json!({ "status": "failed", "reason": "no login", "login_missing": true })),
+        )
+        .await;
+        assert_eq!(reply.status, 204, "{:?}", reply.body);
+    }
+    // The courier that needs a login waits for one; users are told it needs a login, not that
+    // a login was refused.
+    let (state, waiting, failure): (String, bool, String) = sqlx::query_as(
+        "SELECT status, waiting_for_login, build_failure FROM providers WHERE code = 'portalcourier'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), waiting), ("failed", true));
+    assert!(failure.contains("none the build may use"), "{failure}");
+    let reply = track(&app, &key, "portalcourier", "PC123456").await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.body["error"]["code"], "provider_unavailable");
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(
+        tasks(&pool, "portalcourier").await.len(),
+        1,
+        "no tries spent"
+    );
+    // The report holds back no courier that needs no login: that one is built on.
+    assert_eq!(status(&pool, "opencourier").await, "building");
+
+    // The adding organization stores its login: the courier is built again.
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&key),
+        Some(json!({ "login": { "email": "ops@acme.example.com", "password": PASSWORD } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert_eq!(status(&pool, "portalcourier").await, "building");
+    assert_eq!(tasks(&pool, "portalcourier").await.len(), 2);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_login_stored_while_the_build_ran_is_not_waited_for_again(pool: PgPool) {
+    // Review of bug fixes 2026-12-06: the service asked for the login before it was stored and
+    // then reported none; the courier waited for a login it already had.
+    let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
+    let app = app_with_store(&pool);
+    assert_eq!(add(&app, &key, courier("Portal Courier")).await.status, 202);
+    sqlx::query("UPDATE providers SET requires_credential = true WHERE code = 'portalcourier'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut config = Config::for_tests();
+    config.engine_repair_token = Some(REPAIR_TOKEN.into());
+    let internal = api::internal::router(AppState::new(pool.clone(), config).with_secrets(store()));
+    let claimed = call(
+        &internal,
+        Method::POST,
+        "/internal/v1/repairs/claim",
+        Some(REPAIR_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(claimed.status, 200);
+    let task = claimed.body["id"].as_str().unwrap().to_string();
+    let claim = claimed.body["claim_token"].as_str().unwrap().to_string();
+    let reply = call(
+        &app,
+        Method::PUT,
+        "/v1/providers/portalcourier/login",
+        Some(&key),
+        Some(json!({ "login": { "email": "ops@acme.example.com", "password": PASSWORD } })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let reply = call_with_claim(
+        &internal,
+        Method::POST,
+        &format!("/internal/v1/repairs/{task}/result"),
+        Some(REPAIR_TOKEN),
+        Some(&claim),
+        Some(json!({ "status": "failed", "reason": "no login", "login_missing": true })),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let (state, waiting): (String, bool) = sqlx::query_as(
+        "SELECT status, waiting_for_login FROM providers WHERE code = 'portalcourier'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (state.as_str(), waiting),
+        ("building", false),
+        "an ordinary failed try"
+    );
+}

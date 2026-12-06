@@ -522,6 +522,89 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     assert "adapters/demosite/adapter.py" in asked, "an existing adapter is shown as the pattern to follow"
 
 
+# ------------------------------------------------- bug fixes 2026-12-06: proven before proposed
+
+FASTSHIP_SAMPLE = {"scans": [{"status": "Delivered", "time": "20-11-2026 10:30", "city": "Chennai"},
+                            {"status": "Booked", "time": "18-11-2026 09:00", "city": "Tirupur"}]}  # fmt: skip
+
+
+def fastship(*, needs_credential: bool) -> Task:
+    request = {
+        "code": "fastship", "name": "FastShip Express", "method": None, "hosts": ["api.fastship.example"],
+        "needs_credential": needs_credential, "notes": "GET /track?awb=<number>, header X-Api-Key",
+        "sample": json.dumps(FASTSHIP_SAMPLE),
+    }  # fmt: skip
+    return Task("task-3", "new_provider", "fastship", None, 1, request)
+
+
+def fastship_model(finishes: int = 1) -> ScriptedModel:
+    base = f"{ADAPTERS}/fastship"
+    return ScriptedModel(
+        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+                 f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
+         *[act("finish", summary="a new adapter", method="api")] * finishes]
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("host", "local"),
+    [("127.0.0.1", True), ("localhost", True), ("[::1]", True), ("demo-site", True), ("10.0.0.5", True),
+     ("courier.internal", True), ("api.fastship.example", False), ("www.bluedart.com", False),
+     ("8.8.8.8", False)],
+)  # fmt: skip
+def test_which_couriers_are_real(host: str, local: bool) -> None:
+    # Review: the demo couriers reached as the Compose service "demo-site" counted as real.
+    from ai_repair.service import _on_this_machine
+
+    assert _on_this_machine(host) is local
+
+
+def test_a_courier_needing_a_login_without_one_it_may_use_stops_before_the_model_is_asked(
+    remote: Path, settings: Settings, sandbox: Bubblewrap
+) -> None:
+    # It spent 40 steps in vain: its trial run cannot sign in without a stored login.
+    model = ScriptedModel([])
+    trying = settings.model_copy(update={"ai_repair_trial": True})
+    before = head(remote)
+    with pytest.raises(TaskFailed) as failed:
+        Repairer(trying, model, sandbox).process(fastship(needs_credential=True))
+    assert failed.value.login_missing
+    assert not failed.value.login_refused
+    assert "none this build may use is stored" in str(failed.value)
+    assert model.asked == []
+    assert head(remote) == before
+
+
+def test_an_adapter_never_tried_against_its_courier_is_not_proposed(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # One went into a pull request as "not tried (no tracking number to try)" and failed on
+    # its first lookup.
+    model = fastship_model(finishes=3)
+    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 6})
+    with pytest.raises(TaskFailed):
+        Repairer(trying, model, sandbox).process(fastship(needs_credential=False))
+    assert pull_requests.opened == []
+    told = [m[-1]["content"] for m in model.asked[5:]]
+    assert any("never tried against the courier" in text for text in told), told
+
+
+@pytest.mark.parametrize("private", [False, None])
+def test_a_real_couriers_fixtures_are_not_pushed_to_a_public_repository(
+    private: bool | None, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # A customer's name the scrubbing missed would be published. Unknown counts as public.
+    pull_requests.private = private
+    before = head(remote)
+    with pytest.raises(TaskFailed) as failed:
+        Repairer(settings, fastship_model(), sandbox).process(fastship(needs_credential=False))
+    assert "make the repository private" in str(failed.value)
+    assert pull_requests.opened == []
+    assert head(remote) == before
+    branches = git(remote, "branch", "--list", "ai-repair/*")
+    assert branches == "", "nothing pushed"
+
+
 # ----------------------------------------------------------------- the pull request (S4)
 
 

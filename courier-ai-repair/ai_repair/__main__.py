@@ -121,7 +121,7 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
     except TaskFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
         _report_usage(engine, repairer, task)
-        engine.failed(task, str(error), login_refused=error.login_refused)
+        engine.failed(task, str(error), login_refused=error.login_refused, login_missing=error.login_missing)
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
         log.error("task_crashed", task=task.id, error=type(error).__name__)
