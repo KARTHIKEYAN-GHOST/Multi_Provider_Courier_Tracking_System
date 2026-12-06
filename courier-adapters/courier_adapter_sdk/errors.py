@@ -122,6 +122,14 @@ def describe(error: BaseException) -> ErrorInfo:
         return NetworkTimeout(f"the provider did not answer in time ({type(error).__name__})").to_info()
     if isinstance(error, httpx.TransportError):
         return NetworkConnectError(f"the provider could not be reached ({type(error).__name__})").to_info()
+    # The browser's (Review_1 part 3d), told by module: playwright is only in the browser image.
+    if type(error).__module__.startswith("playwright"):
+        text = str(error)
+        loading = text.startswith(("Page.goto", "Page.reload", "Page.wait_for_load_state", "Frame.goto"))
+        if type(error).__name__ == "TimeoutError" and loading:
+            return NetworkTimeout("the provider's page did not load in time (browser)").to_info()
+        if "net::ERR_" in text:
+            return NetworkConnectError("the provider's page could not be reached (browser)").to_info()
     if isinstance(error, pydantic.ValidationError):
         # What the adapter read did not fit a tracking result (a place of 300 characters, a
         # broken character): the same answer fails the same way on every try, so it is not

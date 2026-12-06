@@ -26,7 +26,8 @@
 #      exactly as the templates write them. If one does more, nothing is pulled; a person
 #      looks at it and runs --approve, or removes it on GitHub.
 #   2. The checks (make check-update) run the adapters' tests in the bubblewrap sandbox, on
-#      the tracked files only: no network, no .env, no worker tokens.
+#      the tracked files only: no network, no .env, no worker tokens; then the SDK's host
+#      tests (broker, Redis, the contained browser: run make setup-browser once as this user).
 #
 # Settings (environment):
 #   AUTO_UPDATE_BRANCH      branch to follow                    (default: main)

@@ -23,6 +23,7 @@ use crate::{
         credentials::{self, ResolveRequest, Resolved},
         discovery::{self, DiscoveryError, Found},
         interventions::{self, ResponseRequest, ResponseResolved},
+        mapping_proposals,
         repairs::{self, Finish},
         worker_tokens::{self, WorkerIdentity},
     },
@@ -35,6 +36,12 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
+        .route("/internal/v1/repairs/{id}/usage", post(repair_usage))
+        .route("/internal/v1/status-mappings/wanted", post(mappings_wanted))
+        .route(
+            "/internal/v1/status-mappings/proposals",
+            post(mappings_proposed),
+        )
         .route("/internal/v1/repairs/{id}/questions", post(ask_person))
         .route(
             "/internal/v1/repairs/{id}/questions/{question}/answer",
@@ -222,7 +229,7 @@ async fn require_repair_token(
 /// the day's tasks are used up (`AI_TASKS_PER_DAY`, bug fixes 8c).
 async fn claim_repair(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(
-        match repairs::claim_limited(&state.pool, state.config.ai_tasks_per_day).await? {
+        match repairs::claim_within(&state.pool, state.config.ai_limits()).await? {
             Some(task) => {
                 let mut response = Json(task).into_response();
                 response
@@ -299,6 +306,137 @@ async fn finish_repair(
     } else {
         Err(ApiError::NotFound("repair task"))
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage {
+    input_tokens: i64,
+    output_tokens: i64,
+}
+
+/// POST /internal/v1/repairs/{id}/usage
+/// The tokens a running task used (Review_1 part 3b), for the day's caps. 204: recorded; 404:
+/// no running task under this claim; 422: a count below zero or over 100 million.
+async fn repair_usage(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(usage): ApiJson<Usage>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    for (field, value) in [
+        ("input_tokens", usage.input_tokens),
+        ("output_tokens", usage.output_tokens),
+    ] {
+        if !(0..=crate::services::spend::MAX_REPORTED_TOKENS).contains(&value) {
+            return Err(ApiError::validation(field, "0 to 100000000"));
+        }
+    }
+    if crate::services::spend::record_usage(
+        &state.pool,
+        id,
+        token,
+        usage.input_tokens,
+        usage.output_tokens,
+    )
+    .await?
+    {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::NotFound("repair task"))
+    }
+}
+
+/// POST /internal/v1/status-mappings/wanted
+/// Unmapped wordings for the AI to propose statuses for (Review_1 part 3c), with the most
+/// tokens it may use. 204: none, or the platform's tokens for the day are used up.
+async fn mappings_wanted(State(state): State<AppState>) -> Result<Response, ApiError> {
+    match mapping_proposals::wanted(&state.pool, state.config.ai_limits()).await? {
+        Some(batch) => Ok(Json(batch).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalBody {
+    provider_code: String,
+    raw_status: String,
+    /// None: the AI could not tell.
+    normalized_status: Option<crate::domain::ShipmentStatus>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalsBody {
+    #[serde(default)]
+    model: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    proposals: Vec<ProposalBody>,
+}
+
+/// POST /internal/v1/status-mappings/proposals
+/// What the AI thinks the wordings of a batch mean, and the tokens that used. Only unmapped
+/// wordings nobody has decided on are taken; nothing is mapped until an admin accepts.
+async fn mappings_proposed(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<ProposalsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    for (field, value) in [
+        ("input_tokens", body.input_tokens),
+        ("output_tokens", body.output_tokens),
+    ] {
+        if !(0..=crate::services::spend::MAX_REPORTED_TOKENS).contains(&value) {
+            return Err(ApiError::validation(field, "0 to 100000000"));
+        }
+    }
+    if body.proposals.len() as i64 > mapping_proposals::BATCH {
+        return Err(ApiError::validation(
+            "proposals",
+            "at most one batch (20 wordings)",
+        ));
+    }
+    let too_long = |text: &str, max: usize| text.contains('\0') || text.chars().count() > max;
+    if body.model.as_deref().is_some_and(|m| too_long(m, 200)) {
+        return Err(ApiError::validation(
+            "model",
+            "at most 200 characters, without NUL",
+        ));
+    }
+    let mut proposals = Vec::with_capacity(body.proposals.len());
+    for p in body.proposals {
+        if too_long(&p.provider_code, 100)
+            || p.raw_status.is_empty()
+            || too_long(&p.raw_status, 200)
+            || p.reason.as_deref().is_some_and(|r| too_long(r, 2000))
+        {
+            return Err(ApiError::validation(
+                "proposals",
+                "a courier code, a wording of 1 to 200 characters and a reason of at most 2000, without NUL",
+            ));
+        }
+        proposals.push(mapping_proposals::Proposal {
+            provider_code: p.provider_code,
+            raw_status: p.raw_status,
+            normalized_status: p.normalized_status,
+            reason: p.reason,
+        });
+    }
+    let done = mapping_proposals::propose(
+        &state.pool,
+        body.model.as_deref(),
+        body.input_tokens,
+        body.output_tokens,
+        &proposals,
+    )
+    .await?;
+    Ok(Json(json!({
+        "proposed": done.proposed, "unsure": done.unsure, "ignored": done.ignored,
+    })))
 }
 
 #[derive(Debug, serde::Deserialize)]

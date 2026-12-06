@@ -74,10 +74,13 @@ async fn drift(pool: &PgPool, prefix: &str, version: &str, count: usize) {
     }
 }
 
-/// Every merged fix was merged long enough ago to be deployed.
+/// Every merged fix was merged an hour ago and seen working 15 minutes later (Review_1 part
+/// 3a: the pause ends then, not at a time after the merge).
 async fn deployed(pool: &PgPool) {
     sqlx::query(
-        "UPDATE repair_tasks SET merged_at = now() - interval '1 hour' WHERE merged_at IS NOT NULL",
+        "UPDATE repair_tasks SET merged_at = now() - interval '1 hour',
+                verification = 'passed', verified_at = now() - interval '45 minutes'
+          WHERE merged_at IS NOT NULL",
     )
     .execute(pool)
     .await
@@ -1837,8 +1840,10 @@ async fn an_adapter_gets_at_most_three_repairs_a_day(pool: PgPool) {
     // Three repairs today already (each published a new version that broke again).
     for version in ["0.0.7", "0.0.8", "0.0.9"] {
         sqlx::query(
-            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status, finished_at, merged_at)
-             VALUES ($1, 'repair', 'dummy', $2, 'published', now(), now() - interval '1 hour')",
+            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status, finished_at, merged_at,
+                                       verification, verified_at)
+             VALUES ($1, 'repair', 'dummy', $2, 'published', now(), now() - interval '1 hour',
+                     'failed', now() - interval '30 minutes')",
         )
         .bind(Uuid::now_v7())
         .bind(version)

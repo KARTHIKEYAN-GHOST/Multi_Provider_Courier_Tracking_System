@@ -239,6 +239,7 @@ async fn on_started(
 
     if inserted {
         count_execution(conn, p.job_id, p.attempt).await?;
+        super::verification::seen(conn, p.job_id, &p.adapter_version, false).await?;
         // QUEUED → PROCESSING, and start the execution recovery deadline: the Engine now
         // knows an execution exists and how long it may take (timeout + grace). A redelivery
         // of the same open attempt is a new execution and moves the deadline forward.
@@ -425,6 +426,21 @@ async fn on_result(
     // But not when a person typed the login in this attempt (a login, relogin or session
     // challenge): their typo must not stop every lookup of the stored login (audit M4,
     // Review_1 part 2). Only this lookup fails.
+    // The version is recorded, and its success; a merged fix waiting for this version is
+    // decided by it (Review_1 part 3a).
+    let accepted_success = closed.is_some() && p.outcome == JobOutcome::Success;
+    super::verification::seen(conn, p.job_id, &p.adapter_version, accepted_success).await?;
+    if closed.is_some() {
+        super::verification::verify(
+            conn,
+            &p.adapter_key,
+            p.job_id,
+            &p.adapter_version,
+            p.outcome,
+            p.error.as_ref().map(|e| e.class),
+        )
+        .await?;
+    }
     if let (true, JobOutcome::Failure, Some(error)) = (closed.is_some(), p.outcome, &p.error)
         && error.class == ErrorClass::AuthInvalid
     {
@@ -501,6 +517,10 @@ async fn store_answer(
         .rows_affected();
     }
 
+    if let Some(details) = p.shipment.as_ref().filter(|d| d.is_object()) {
+        store_details(conn, shipment_id, details).await?;
+    }
+
     // The shipment status is recomputed from the event history, here and (when a mapping
     // changes) in `services::mappings` — nowhere else. A refresh of a DELIVERED shipment
     // leaves it DELIVERED until a new result is processed here.
@@ -523,6 +543,65 @@ async fn store_answer(
     if new_events > 0 {
         super::polling::schedule_next_poll(conn, shipment_id).await?;
     }
+    Ok(())
+}
+
+/// The place fields kept of a location (`$1`, jsonb): the contract's, without nulls or
+/// anything else the adapter added. NULL when none is left.
+macro_rules! kept_place {
+    ($place:literal) => {
+        concat!(
+            "NULLIF(jsonb_strip_nulls(jsonb_build_object(
+                 'city', ",
+            $place,
+            "->>'city', 'state', ",
+            $place,
+            "->>'state',
+                 'country', ",
+            $place,
+            "->>'country', 'postal_code', ",
+            $place,
+            "->>'postal_code',
+                 'raw', ",
+            $place,
+            "->>'raw')), '{}'::jsonb)"
+        )
+    };
+}
+
+/// Stores what the courier says about the parcel (Review_1 part 3c; the contract checked its
+/// form). A field left out keeps what an earlier lookup read. An ETA more than a year away
+/// either way is a misread date and is not kept.
+async fn store_details(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    details: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "UPDATE shipments SET
+             eta = COALESCE(
+                 (SELECT e FROM (SELECT ($2->>'eta')::timestamptz AS e) x
+                   WHERE e BETWEEN now() - interval '366 days' AND now() + interval '366 days'),
+                 eta),
+             origin = COALESCE(",
+        kept_place!("($2->'origin')"),
+        ", origin),
+             destination = COALESCE(",
+        kept_place!("($2->'destination')"),
+        ", destination),
+             -- A weight that rounds to nothing at four decimals is not kept (the CHECK).
+             weight_value = CASE WHEN jsonb_typeof($2->'weight') = 'object'
+                                      AND round(($2->'weight'->>'value')::numeric, 4) > 0
+                                 THEN ($2->'weight'->>'value')::numeric(14, 4) ELSE weight_value END,
+             weight_unit = CASE WHEN jsonb_typeof($2->'weight') = 'object'
+                                     AND round(($2->'weight'->>'value')::numeric, 4) > 0
+                                THEN $2->'weight'->>'unit' ELSE weight_unit END
+         WHERE id = $1"
+    ))
+    .bind(shipment_id)
+    .bind(details)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

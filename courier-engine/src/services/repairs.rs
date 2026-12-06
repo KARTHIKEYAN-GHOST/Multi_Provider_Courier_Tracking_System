@@ -24,6 +24,12 @@ use crate::{
 /// `WINDOW_HOURS`, open a repair task. One odd shipment is not a broken adapter.
 pub const FAILURE_THRESHOLD: i64 = 3;
 pub const WINDOW_HOURS: i32 = 24;
+/// A courier with few lookups may never fail for 3 shipments in a day (Review_1 part 3a):
+/// failures of this many different shipments within `LOW_VOLUME_DAYS`, with no successful
+/// lookup by the same version since the first of them, open a repair too. As many as in a
+/// day: one or two odd shipments are still no broken adapter.
+pub const LOW_VOLUME_THRESHOLD: i64 = 3;
+pub const LOW_VOLUME_DAYS: i32 = 7;
 /// After a repair attempt failed, the same adapter is not tried again for this long.
 pub const RETRY_AFTER_HOURS: i32 = 6;
 /// At most this many repair tasks per adapter in 24 hours. A courier that changes its pages
@@ -44,6 +50,25 @@ const SAMPLES_KEPT: i64 = 10;
 const SAMPLES_PER_TASK: i64 = 3;
 
 const MAX_NOTES: usize = 4000;
+
+/// Until when the failures of a version a merged fix replaces do not count: until the fix was
+/// seen working or not (`verified_at`), or, still unverified, until `VERIFY_WAIT_HOURS` after
+/// the merge (`$hours` names the query's placeholder of those hours). Those failures say only
+/// that the fix was not running yet. Before (Review_1), a fixed 15 minutes after the merge.
+macro_rules! fix_pending_at {
+    ($hours:literal) => {
+        concat!(
+            "fix_pending_at AS (
+                 SELECT m.adapter_key, m.adapter_version,
+                        COALESCE(m.verified_at, m.merged_at + make_interval(hours => ",
+            $hours,
+            ")) AS until
+                   FROM repair_tasks m
+                  WHERE m.kind = 'repair' AND m.status = 'published'
+                    AND m.merged_at IS NOT NULL) "
+        )
+    };
+}
 const MAX_SAMPLE: usize = 100_000;
 
 /// Records the answer of an execution that points at a broken adapter, and opens a repair
@@ -144,19 +169,29 @@ pub async fn record_failure(
     .execute(&mut *conn)
     .await?;
 
-    let opened: Option<Uuid> = sqlx::query_scalar(
+    let opened: Option<Uuid> = sqlx::query_scalar(concat!(
+        "WITH ",
+        fix_pending_at!("$8"),
         "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version)
          SELECT $1, 'repair', $2, $3
-          WHERE (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
-                  WHERE f.adapter_key = $2 AND f.adapter_version = $3
-                    AND f.created_at > now() - make_interval(hours => $5)
-                    -- A fix of this version was merged: only failures after it had time to
-                    -- be deployed say that it did not arrive (or did not help).
-                    AND NOT EXISTS (
-                        SELECT 1 FROM repair_tasks m
-                         WHERE m.adapter_key = $2 AND m.adapter_version = $3
-                           AND m.status = 'published' AND m.merged_at IS NOT NULL
-                           AND f.created_at <= m.merged_at + make_interval(mins => $8))) >= $4
+          WHERE ((SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
+                   WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                     AND f.created_at > now() - make_interval(hours => $5)
+                     AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
+                                      WHERE m.adapter_key = $2 AND m.adapter_version = $3
+                                        AND f.created_at <= m.until)) >= $4
+                 -- Few lookups (Review_1 part 3a): fewer shipments over more days, as long as
+                 -- this version has not succeeded since.
+                 OR (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
+                      WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                        AND f.created_at > now() - make_interval(days => $10)
+                        AND f.created_at > COALESCE(
+                            (SELECT v.last_success_at FROM adapter_versions v
+                               JOIN adapters a ON a.id = v.adapter_id
+                              WHERE a.key = $2 AND v.version = $3), '-infinity')
+                        AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
+                                         WHERE m.adapter_key = $2 AND m.adapter_version = $3
+                                           AND f.created_at <= m.until)) >= $9)
             AND NOT EXISTS (
                 SELECT 1 FROM repair_tasks t WHERE t.adapter_key = $2 AND (
                        t.status IN ('pending', 'running')
@@ -175,7 +210,7 @@ pub async fn record_failure(
                     AND t.created_at > now() - interval '24 hours') < $7
          ON CONFLICT DO NOTHING
          RETURNING id",
-    )
+    ))
     .bind(Uuid::now_v7())
     .bind(&p.adapter_key)
     .bind(&p.adapter_version)
@@ -183,7 +218,9 @@ pub async fn record_failure(
     .bind(WINDOW_HOURS)
     .bind(RETRY_AFTER_HOURS)
     .bind(MAX_REPAIRS_PER_DAY)
-    .bind(crate::db::providers::DEPLOY_GRACE_MINUTES as i32)
+    .bind(crate::db::providers::VERIFY_WAIT_HOURS as i32)
+    .bind(LOW_VOLUME_THRESHOLD)
+    .bind(LOW_VOLUME_DAYS)
     .fetch_optional(&mut *conn)
     .await?;
     if opened.is_none() {
@@ -218,31 +255,31 @@ async fn needs_person(
     adapter_key: &str,
     adapter_version: &str,
 ) -> Result<(), sqlx::Error> {
-    let (repairs_today, failing): (i64, i64) = sqlx::query_as(
+    let (repairs_today, failing): (i64, i64) = sqlx::query_as(concat!(
+        "WITH ",
+        fix_pending_at!("$4"),
         "SELECT (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $1 AND t.kind = 'repair'
                     AND t.created_at > now() - interval '24 hours'),
-                -- Failures counted as the repair's opening counts them: those from before a
-                -- merged fix of this version had time to be deployed are not.
+                -- Failures counted as the repair's opening counts them: those from while a
+                -- merged fix of this version was not yet seen working are not.
                 (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
                   WHERE f.adapter_key = $1 AND f.adapter_version = $2
                     AND f.created_at > now() - make_interval(hours => $3)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM repair_tasks m
-                         WHERE m.adapter_key = $1 AND m.adapter_version = $2
-                           AND m.status = 'published' AND m.merged_at IS NOT NULL
-                           AND f.created_at <= m.merged_at + make_interval(mins => $4)))
+                    AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
+                                     WHERE m.adapter_key = $1 AND m.adapter_version = $2
+                                       AND f.created_at <= m.until))
                 -- A repair still under way (waiting, worked on, or in review) is not a
                 -- reason for a person yet.
                 * (NOT EXISTS (SELECT 1 FROM repair_tasks t
                                 WHERE t.adapter_key = $1
                                   AND (t.status IN ('pending', 'running')
                                        OR (t.status = 'published' AND t.merged_at IS NULL))))::int",
-    )
+    ))
     .bind(adapter_key)
     .bind(adapter_version)
     .bind(WINDOW_HOURS)
-    .bind(crate::db::providers::DEPLOY_GRACE_MINUTES as i32)
+    .bind(crate::db::providers::VERIFY_WAIT_HOURS as i32)
     .fetch_one(&mut *conn)
     .await?;
     if repairs_today < MAX_REPAIRS_PER_DAY
@@ -268,7 +305,41 @@ async fn needs_person(
             ..Audit::default()
         },
     )
+    .await?;
+    alert_needs_person(
+        conn,
+        adapter_key,
+        "repairs_used_up",
+        &today_key(adapter_key),
+    )
     .await
+}
+
+/// Raises a `needs_person` alert about `adapter_key`'s courier (Review_1 part 3a: before, a
+/// person was needed but only an audit row said so). `key` makes it once per event: an
+/// alert with the same key and reason is not raised again.
+pub(crate) async fn alert_needs_person(
+    conn: &mut PgConnection,
+    adapter_key: &str,
+    reason: &'static str,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT raise_alert('needs_person', adapter_courier($1),
+                            jsonb_build_object('reason', $2::text, 'adapter_key', $1::text),
+                            $2 || ':' || $3)",
+    )
+    .bind(adapter_key)
+    .bind(reason)
+    .bind(key)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `adapter_key` and today's date: an alert once a day.
+fn today_key(adapter_key: &str) -> String {
+    format!("{adapter_key}:{}", time::OffsetDateTime::now_utc().date())
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -312,14 +383,41 @@ pub struct ClaimedTask {
     pub request: Value,
     pub samples: Vec<Sample>,
     pub trial_numbers: Vec<TrialNumber>,
+    /// The most tokens this task may use (Review_1 part 3b): what is left of the day's caps
+    /// that apply to it. None: no cap.
+    pub token_budget: Option<i64>,
 }
 
-/// id, claim_token, kind, adapter_key, adapter_version, attempts, request
-type ClaimRow = (Uuid, Uuid, String, String, Option<String>, i32, Value);
+/// id, claim_token, kind, adapter_key, adapter_version, attempts, request, token_budget
+type ClaimRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    i32,
+    Value,
+    Option<i64>,
+);
 
 /// Hands out the oldest waiting task (or one whose service went silent) and marks it running.
 pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
-    claim_limited(pool, 0).await
+    claim_within(pool, super::spend::Limits::default()).await
+}
+
+/// `claim`, handing out at most `per_day` tasks in 24 hours; no token caps.
+pub async fn claim_limited(
+    pool: &PgPool,
+    per_day: u32,
+) -> Result<Option<ClaimedTask>, sqlx::Error> {
+    claim_within(
+        pool,
+        super::spend::Limits {
+            tasks_per_day: per_day,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// `claim`, handing out at most `per_day` tasks in 24 hours (bug fixes 8c; 0: no limit). Each
@@ -327,10 +425,15 @@ pub async fn claim(pool: &PgPool) -> Result<Option<ClaimedTask>, sqlx::Error> {
 /// a flood of paid or rate-limited runs. When the day's tasks are used up, the tasks wait;
 /// that a person is needed is audited once a day (`repair.cap_reached`). A search for a
 /// courier's site (kind `discover`) runs no model: it is not counted and does not wait.
-pub async fn claim_limited(
+///
+/// And only while the day's tokens allow it (Review_1 part 3b, `spend`): a task whose caps are
+/// used up waits, marked so, and a person is told. The task is given what is left as its
+/// budget.
+pub async fn claim_within(
     pool: &PgPool,
-    per_day: u32,
+    limits: super::spend::Limits,
 ) -> Result<Option<ClaimedTask>, sqlx::Error> {
+    let per_day = limits.tasks_per_day;
     let mut tx = pool.begin().await?;
     // Handed out MAX_CLAIMS times and silent again: it fails instead.
     let given_up: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -364,21 +467,44 @@ pub async fn claim_limited(
     // A search for a courier's site uses no model: it neither counts toward the day's tasks
     // nor waits for them (Phase 1).
     let only_discovery = per_day > 0 && day_used_up(&mut tx, per_day).await?;
-    let row: Option<ClaimRow> = sqlx::query_as(
-        "UPDATE repair_tasks SET status = 'running', claimed_at = now(), updated_at = now(),
-                                 attempts = attempts + 1, claim_token = gen_random_uuid()
-          WHERE id = (SELECT id FROM repair_tasks
-                       WHERE (status = 'pending'
-                              OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1)))
-                         AND (NOT $2 OR kind = 'discover')
-                       ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
-         RETURNING id, claim_token, kind, adapter_key, adapter_version, attempts, request",
-    )
+    super::spend::mark_held(&mut tx, limits).await?;
+    let row: Option<ClaimRow> = sqlx::query_as(concat!(
+        "UPDATE repair_tasks t SET status = 'running', claimed_at = now(), updated_at = now(),
+                                   attempts = attempts + 1, claim_token = gen_random_uuid(),
+                                   held_reason = NULL
+          WHERE id = (SELECT t.id FROM repair_tasks t
+                       WHERE (t.status = 'pending'
+                              OR (t.status = 'running'
+                                  AND t.claimed_at < now() - make_interval(hours => $1)))
+                         AND (NOT $2 OR t.kind = 'discover')
+                         -- Tokens left for it (a site search uses none).
+                         AND (t.kind = 'discover' OR coalesce(",
+        super::spend::tokens_left!("$3", "$4"),
+        ", 1) > 0)
+                       ORDER BY t.created_at, t.id FOR UPDATE SKIP LOCKED LIMIT 1)
+         RETURNING t.id, t.claim_token, t.kind, t.adapter_key, t.adapter_version, t.attempts,
+                   t.request,
+                   CASE WHEN t.kind = 'discover' THEN NULL ELSE ",
+        super::spend::tokens_left!("$3", "$4"),
+        " END"
+    ))
     .bind(CLAIM_TIMEOUT_HOURS)
     .bind(only_discovery)
+    .bind(limits.tokens_per_day)
+    .bind(limits.tokens_per_organization_per_day)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, claim_token, kind, adapter_key, adapter_version, attempts, request)) = row else {
+    let Some((
+        id,
+        claim_token,
+        kind,
+        adapter_key,
+        adapter_version,
+        attempts,
+        request,
+        token_budget,
+    )) = row
+    else {
         tx.commit().await?;
         return Ok(None);
     };
@@ -445,6 +571,7 @@ pub async fn claim_limited(
         request,
         samples,
         trial_numbers,
+        token_budget,
     }))
 }
 
@@ -731,30 +858,26 @@ async fn audited_today(
 }
 
 /// A pull request of a published task was merged (bug fixes 2, items 3 and 4): the fix is on
-/// its way into service. Lookups held for a repair start again
-/// `providers::DEPLOY_GRACE_MINUTES` later; a courier still being built fails if its adapter
-/// is not deployed within `onboarding::DEPLOY_WAIT_HOURS`. The report names the commit the
+/// its way into service. Lookups held for a repair stay held until the fix is seen working
+/// ([`verify`], Review_1 part 3a), at most `providers::VERIFY_WAIT_HOURS`; a courier still
+/// being built fails if its adapter is not deployed within `onboarding::DEPLOY_WAIT_HOURS`. The report names the commit the
 /// pull request proposed; only the task's own published commit counts (bug fixes 3b). Telling
 /// it again is harmless (`Reported::Unknown`).
 pub async fn merged(pool: &PgPool, id: Uuid, commit_sha: &str) -> Result<Reported, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let task: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+    let task: Option<(String, Option<String>)> = sqlx::query_as(
         "UPDATE repair_tasks SET merged_at = now(), updated_at = now()
           WHERE id = $1 AND status = 'published' AND merged_at IS NULL AND commit_sha = $2
-         RETURNING adapter_key, commit_sha, kind, adapter_version",
+         RETURNING adapter_key, commit_sha",
     )
     .bind(id)
     .bind(commit_sha)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((adapter_key, commit_sha, kind, adapter_version)) = task else {
+    let Some((adapter_key, commit_sha)) = task else {
         let why = unrecorded(&mut tx, id, commit_sha, "repair.merged").await?;
         tx.commit().await?;
         return Ok(why);
-    };
-    let looked_up_again = match (kind.as_str(), adapter_version) {
-        ("repair", Some(version)) => look_up_again(&mut tx, &adapter_key, &version).await?,
-        _ => 0,
     };
     audit(
         &mut tx,
@@ -764,32 +887,31 @@ pub async fn merged(pool: &PgPool, id: Uuid, commit_sha: &str) -> Result<Reporte
             action: "repair.merged",
             allowed: true,
             details: Some(json!({ "task_id": id, "adapter_key": adapter_key,
-                                  "commit_sha": commit_sha, "looked_up_again": looked_up_again })),
+                                  "commit_sha": commit_sha })),
             ..Audit::default()
         },
     )
     .await?;
     tx.commit().await?;
-    tracing::info!(repair_task_id = %id, adapter = %adapter_key, looked_up_again,
+    tracing::info!(repair_task_id = %id, adapter = %adapter_key,
         "the AI's pull request was merged");
     Ok(Reported::Recorded)
 }
 
 /// The shipments whose failures went into the repair of `adapter_key` `version` and whose
-/// last lookup failed (or said "not found": a repair opens on that too) are looked up again once the fix has had time to be deployed (bug fixes
-/// 8b; before, they waited for their next poll, hours away, or for never on a courier that
-/// is not polled). Done by moving their next poll forward: polling then decides as always
+/// last lookup failed (or said "not found": a repair opens on that too) are looked up again
+/// as soon as the fix is seen working, or given up on (bug fixes 8b, Review_1 part 3a; before,
+/// they waited for their next poll, hours away, or for never on a courier that is not polled). Done by moving their next poll forward: polling then decides as always
 /// (nobody subscribed any more, finished, given up: no lookup; the repair still holding: it
 /// waits). A shipment busy at this moment is left alone: its own result schedules it.
-async fn look_up_again(
+pub(crate) async fn look_up_again(
     conn: &mut PgConnection,
     adapter_key: &str,
     version: &str,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE shipments s
-            SET next_poll_at = LEAST(COALESCE(s.next_poll_at, 'infinity'),
-                                     now() + make_interval(mins => $3))
+            SET next_poll_at = LEAST(COALESCE(s.next_poll_at, 'infinity'), now())
           WHERE s.id IN (
                 SELECT f.id FROM shipments f
                  WHERE f.archived_at IS NULL AND f.terminal_at IS NULL
@@ -803,7 +925,6 @@ async fn look_up_again(
     )
     .bind(adapter_key)
     .bind(version)
-    .bind(crate::db::providers::DEPLOY_GRACE_MINUTES as i32)
     .execute(conn)
     .await?
     .rows_affected())
@@ -1279,16 +1400,36 @@ pub struct TaskRow {
     pub dry_run: bool,
     pub created_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+    /// Why a waiting task is not handed out: a day's tokens are used up (Review_1 part 3b).
+    pub held_reason: Option<String>,
+    /// A merged repair: whether its fix was seen working (Review_1 part 3a).
+    pub merged: bool,
+    pub verification: Option<String>,
 }
 
 impl TaskRow {
-    /// The status shown to a person: a dry run is not a failed repair (audit M16).
-    pub fn shown_status(&self) -> &str {
+    /// The status shown to a person: a dry run is not a failed repair (audit M16); a task
+    /// held by a token cap, or a merged fix and whether it was seen working, says so.
+    pub fn shown_status(&self) -> String {
         if self.dry_run {
-            "dry run"
-        } else {
-            &self.status
+            return "dry run".into();
         }
+        match (self.status.as_str(), self.held_reason.as_deref()) {
+            ("pending", Some("platform_tokens")) => {
+                return "waiting: platform tokens used up".into();
+            }
+            ("pending", Some(_)) => return "waiting: organization tokens used up".into(),
+            _ => {}
+        }
+        if self.kind == "repair" && self.merged {
+            return match self.verification.as_deref() {
+                Some("passed") => "merged, works".into(),
+                Some("failed") => "merged, did not help".into(),
+                Some(_) => "merged, never seen working".into(),
+                None => "merged, being checked".into(),
+            };
+        }
+        self.status.clone()
     }
 }
 
@@ -1296,7 +1437,8 @@ impl TaskRow {
 pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<TaskRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, kind, adapter_key, adapter_version, status, attempts, commit_sha, summary,
-                failure_reason, dry_run, created_at, finished_at
+                failure_reason, dry_run, created_at, finished_at, held_reason,
+                merged_at IS NOT NULL AS merged, verification
            FROM repair_tasks ORDER BY created_at DESC, id DESC LIMIT $1",
     )
     .bind(limit)

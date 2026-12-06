@@ -1,0 +1,167 @@
+"""Review_1 part 3b: the tokens a task uses are counted, capped by its budget and reported."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from ai_repair.__main__ import run_once
+from ai_repair.engine import EngineClient, Task
+from ai_repair.llm import BudgetUsedUp, Metered, OpenRouterModel, Usage, _claude_input
+from ai_repair.service import TaskFailed
+
+TOKEN = "repair-token-0123456789-0123456789-abcdef"
+API_KEY = "sk-or-v1-not-a-real-key"
+
+
+def answering(usage: dict[str, Any] | None) -> OpenRouterModel:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: dict[str, Any] = {"choices": [{"message": {"content": "{}"}}]}
+        if usage is not None:
+            body["usage"] = usage
+        return httpx.Response(200, json=body)
+
+    return OpenRouterModel(API_KEY, "vendor/model-x", transport=httpx.MockTransport(handler))
+
+
+def test_openrouters_counts_are_added_up_and_odd_ones_ignored() -> None:
+    model = answering({"prompt_tokens": 1200, "completion_tokens": 300})
+    model.complete("rules", [{"role": "user", "content": "task"}])
+    model.complete("rules", [{"role": "user", "content": "task"}])
+    assert (model.usage.input_tokens, model.usage.output_tokens) == (2400, 600)
+    for odd in (None, {"prompt_tokens": -5, "completion_tokens": "many"}, {"prompt_tokens": True}):
+        quiet = answering(odd)
+        quiet.complete("rules", [{"role": "user", "content": "task"}])
+        assert quiet.usage.total == 0
+
+
+def test_claudes_input_counts_its_cache_too() -> None:
+    assert (
+        _claude_input({"input_tokens": 10, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 100})
+        == 115
+    )
+    assert _claude_input({"input_tokens": None, "cache_read_input_tokens": -3}) == 0
+
+
+def test_a_metered_model_stops_at_its_budget_and_counts_only_its_own_task() -> None:
+    model = answering({"prompt_tokens": 600, "completion_tokens": 100})
+    model.complete("rules", [{"role": "user", "content": "an earlier task"}])
+    metered = Metered(model, 1000)
+    metered.complete("rules", [{"role": "user", "content": "task"}])
+    assert metered.usage.total == 700, "not the earlier task's"
+    metered.complete("rules", [{"role": "user", "content": "task"}])  # 700 < 1000: allowed
+    with pytest.raises(BudgetUsedUp, match="token cap") as raised:
+        metered.complete("rules", [{"role": "user", "content": "task"}])
+    assert not raised.value.retryable
+    assert metered.usage.total == 1400
+    assert metered.name == "vendor/model-x"
+    unlimited = Metered(model, None)
+    for _ in range(3):
+        unlimited.complete("rules", [{"role": "user", "content": "task"}])
+    assert unlimited.usage.total == 2100
+
+
+def test_a_zero_budget_asks_nothing() -> None:
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    metered = Metered(OpenRouterModel(API_KEY, "m", transport=httpx.MockTransport(handler)), 0)
+    with pytest.raises(BudgetUsedUp):
+        metered.complete("rules", [])
+    assert asked == []
+
+
+def engine_seeing(seen: list[httpx.Request], status: int = 204) -> EngineClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status)
+
+    return EngineClient("http://engine:8081", TOKEN, transport=httpx.MockTransport(handler))
+
+
+def test_the_usage_is_reported_with_the_claim_and_nothing_is_sent_for_none() -> None:
+    seen: list[httpx.Request] = []
+    engine = engine_seeing(seen)
+    task = Task(id="t1", kind="repair", adapter_key="acme", adapter_version=None, attempts=1, request={},
+                claim_token="claim-1")  # fmt: skip
+    engine.usage(task, 0, 0)
+    assert seen == []
+    engine.usage(task, 1200, 300)
+    (request,) = seen
+    assert request.url.path == "/internal/v1/repairs/t1/usage"
+    assert request.headers["x-claim-token"] == "claim-1"
+    assert json.loads(request.content) == {"input_tokens": 1200, "output_tokens": 300}
+
+
+def test_the_claims_budget_is_read_and_anything_odd_is_no_cap() -> None:
+    def task_with(budget: Any) -> Task:
+        return EngineClient._task(
+            {"id": "t1", "kind": "repair", "adapter_key": "acme", "attempts": 1, "token_budget": budget}
+        )
+
+    assert task_with(600).token_budget == 600
+    assert task_with(-3).token_budget == 0
+    for odd in (None, "600", True, 1.5):
+        assert task_with(odd).token_budget is None
+
+
+class Engine:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    def claim(self) -> Task:
+        return Task(id="t1", kind="repair", adapter_key="acme", adapter_version=None, attempts=1, request={},
+                    token_budget=1000)  # fmt: skip
+
+    def login(self, task: Task) -> None:
+        return None
+
+    def usage(self, task: Task, input_tokens: int, output_tokens: int) -> None:
+        self.calls.append(("usage", (input_tokens, output_tokens)))
+
+    def failed(self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False) -> None:
+        self.calls.append(("failed", reason))
+
+
+class SpendsItAll:
+    """A repairer whose model ran out of the task's budget."""
+
+    def __init__(self) -> None:
+        self.metered: Metered | None = None
+        self.pushed_task: str | None = None
+
+    def process(self, task: Task, *, login: object = None) -> None:
+        self.metered = Metered(answering({"prompt_tokens": 900, "completion_tokens": 200}), task.token_budget)
+        self.metered.complete("rules", [])
+        try:
+            self.metered.complete("rules", [])
+        except BudgetUsedUp as error:
+            raise TaskFailed(f"the AI model could not be used: {error}") from None
+
+
+def test_a_task_that_spent_its_budget_fails_and_its_usage_is_reported_first() -> None:
+    engine = Engine()
+    run_once(engine, SpendsItAll())  # type: ignore[arg-type]
+    assert [call[0] for call in engine.calls] == ["usage", "failed"]
+    assert engine.calls[0][1] == (900, 200)
+    assert "token cap" in engine.calls[1][1]
+
+
+def test_an_earlier_tasks_usage_is_never_reported_for_the_next_one() -> None:
+    class NoLogin(Engine):
+        def login(self, task: Task) -> None:
+            raise RuntimeError("the Engine broke")
+
+    repairer = SpendsItAll()
+    repairer.metered = Metered(answering(None), None)
+    repairer.metered.usage = Usage()
+    repairer.metered.usage.add(5000, 5000)
+    engine = NoLogin()
+    run_once(engine, repairer)  # type: ignore[arg-type]
+    assert [call[0] for call in engine.calls] == ["failed"]

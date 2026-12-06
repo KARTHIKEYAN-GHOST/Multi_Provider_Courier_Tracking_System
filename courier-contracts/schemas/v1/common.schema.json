@@ -76,6 +76,28 @@
         "raw": { "type": ["string", "null"], "maxLength": 500 }
       }
     },
+    "weight": {
+      "description": "The parcel's weight as the courier states it (null: not stated).",
+      "type": ["object", "null"],
+      "required": ["value", "unit"],
+      "properties": {
+        "value": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000000 },
+        "unit": { "enum": ["kg", "g", "lb", "oz"] }
+      }
+    },
+    "shipmentDetails": {
+      "description": "What the courier says about the parcel itself (Review_1 part 3c). Every field is optional; a field left out keeps what the Engine knew. Nothing about the recipient.",
+      "type": "object",
+      "properties": {
+        "eta": {
+          "description": "When the courier expects to deliver. A date without a time is given as 00:00 UTC of that date.",
+          "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }]
+        },
+        "origin": { "anyOf": [{ "$ref": "#/$defs/location" }, { "type": "null" }] },
+        "destination": { "anyOf": [{ "$ref": "#/$defs/location" }, { "type": "null" }] },
+        "weight": { "$ref": "#/$defs/weight" }
+      }
+    },
     "trackingEvent": {
       "description": "One provider event. raw_status is the provider's own wording; normalization happens in the Engine.",
       "type": "object",

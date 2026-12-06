@@ -15,6 +15,11 @@ dependencies = [
     "structlog>=24.4",
 ]
 
+[project.optional-dependencies]
+# Only the browser worker image and the AI repair service's trials install it (Review_1 part
+# 3d): an adapter that needs a real browser (a courier page built by scripts).
+browser = ["playwright==1.65.2"]
+
 [dependency-groups]
 dev = [
     "jsonschema>=4.23",
@@ -23,6 +28,10 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
     "types-jsonschema>=4.23", "types-pyyaml>=6",
+    # The same as the browser extra: the SDK's browser is type-checked and tested, and the AI
+    # repair service's trials run browser adapters with this environment. Worker images
+    # install no dev group; the browser worker image takes the extra.
+    "playwright==1.65.2",
 ]
 
 [tool.uv]

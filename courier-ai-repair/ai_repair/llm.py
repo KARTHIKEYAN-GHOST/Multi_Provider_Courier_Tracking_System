@@ -40,10 +40,60 @@ class ModelError(Exception):
         self.retryable = retryable
 
 
+class Usage:
+    """Tokens a model's answers used, as the supplier counts them (Review_1 part 3b)."""
+
+    def __init__(self) -> None:
+        self.input_tokens = 0
+        self.output_tokens = 0
+
+    @property
+    def total(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    def add(self, input_tokens: Any, output_tokens: Any) -> None:
+        """Adds a reply's counts; anything that is not a whole number at least 0 counts as 0."""
+        for name, value in (("input_tokens", input_tokens), ("output_tokens", output_tokens)):
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                setattr(self, name, getattr(self, name) + value)
+
+
 class Model(Protocol):
     name: str
 
     def complete(self, system: str, messages: list[dict[str, str]]) -> str: ...
+
+
+class BudgetUsedUp(ModelError):
+    """The task's tokens for the day are used up (the Engine's caps, Review_1 part 3b)."""
+
+
+class Metered:
+    """A model for one task, stopped once the task's ``budget`` of tokens is used. The
+    tokens it used are ``usage`` (only this task's). ``budget`` None: no cap."""
+
+    def __init__(self, model: Model, budget: int | None) -> None:
+        self._model = model
+        self._budget = budget
+        self.usage = Usage()
+        self.name = model.name
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    def complete(self, system: str, messages: list[dict[str, str]]) -> str:
+        if self._budget is not None and self.usage.total >= self._budget:
+            raise BudgetUsedUp(
+                f"the task used its {self._budget} tokens: the day's AI token cap is reached "
+                "(AI_TOKENS_PER_DAY, AI_TOKENS_PER_ORGANIZATION_PER_DAY); a person was told"
+            )
+        inner: Usage | None = getattr(self._model, "usage", None)
+        before = (inner.input_tokens, inner.output_tokens) if inner is not None else (0, 0)
+        try:
+            return self._model.complete(system, messages)
+        finally:
+            if inner is not None:
+                self.usage.add(inner.input_tokens - before[0], inner.output_tokens - before[1])
 
 
 class OpenRouterModel:
@@ -63,6 +113,7 @@ class OpenRouterModel:
         self.name = self._models[0]
         #: The model that really answered last: a fallback, or a router's pick, can differ.
         self.last_model = self.name
+        self.usage = Usage()
         self._max_tokens = max_tokens
         self._retries, self._retry_wait_s = retries, retry_wait_s
         # No referer or title header: nothing about this installation is sent along.
@@ -127,6 +178,9 @@ class OpenRouterModel:
             raise ModelError(f"OpenRouter answered HTTP {response.status_code}", retryable=True)
         try:
             data: Any = response.json()
+            counted = data.get("usage") if isinstance(data, dict) else None
+            if isinstance(counted, dict):
+                self.usage.add(counted.get("prompt_tokens"), counted.get("completion_tokens"))
             used = data.get("model")
             self.last_model = used if isinstance(used, str) and used else self.name
             choice = data["choices"][0]
@@ -200,6 +254,7 @@ class ClaudeCodeModel:
     ) -> None:
         self.name = model
         self.last_model = model
+        self.usage = Usage()
         self._token, self._effort, self._command = oauth_token, effort, command
         self._timeout_s, self._retries, self._retry_wait_s = timeout_s, retries, retry_wait_s
 
@@ -257,6 +312,9 @@ class ClaudeCodeModel:
             data: Any = json.loads(done.stdout)
         except ValueError:
             data = None
+        counted = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(counted, dict):
+            self.usage.add(_claude_input(counted), counted.get("output_tokens"))
         if not isinstance(data, dict):
             # The program's own error text can name the account; only its first line is kept.
             first = (done.stderr.strip().splitlines() or ["no output"])[0][:200]
@@ -309,6 +367,7 @@ class AnthropicModel:
 
         self.name = model
         self.last_model = model
+        self.usage = Usage()
         self._effort, self._max_tokens = effort, max_tokens
         # The SDK waits and repeats by itself on 429, 5xx and broken connections.
         self._client = client or anthropic.Anthropic(api_key=api_key, timeout=timeout_s, max_retries=retries)
@@ -339,6 +398,18 @@ class AnthropicModel:
         except (anthropic.APIConnectionError, anthropic.APIStatusError) as error:
             raise ModelError(f"Anthropic could not answer ({type(error).__name__})", retryable=True) from None
         self.last_model = str(getattr(message, "model", "") or self.name)
+        counted = getattr(message, "usage", None)
+        if counted is not None:
+            self.usage.add(
+                _claude_input(
+                    {
+                        "input_tokens": getattr(counted, "input_tokens", 0),
+                        "cache_creation_input_tokens": getattr(counted, "cache_creation_input_tokens", 0),
+                        "cache_read_input_tokens": getattr(counted, "cache_read_input_tokens", 0),
+                    }
+                ),
+                getattr(counted, "output_tokens", 0),
+            )
         if message.stop_reason == "refusal":
             raise ModelError("Claude declined this request")
         if message.stop_reason == "max_tokens":
@@ -353,6 +424,16 @@ class AnthropicModel:
 
     def close(self) -> None:
         self._client.close()
+
+
+def _claude_input(counted: dict[str, Any]) -> int:
+    """Claude's input tokens: read fresh, written to its cache and read from it."""
+    total = 0
+    for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = counted.get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+    return total
 
 
 def _alternating(messages: list[dict[str, str]]) -> list[dict[str, str]]:

@@ -144,3 +144,36 @@ def test_a_json_answer_nested_deeper_than_can_be_sent_is_kept_as_text() -> None:
     ctx.evidence.model_dump(mode="json")
     ctx.keep_evidence(httpx.Response(200, json={"a": [{"b": [1, 2]}]}))
     assert ctx.evidence.body == {"a": [{"b": [1, 2]}]}
+
+
+class BigPage(Adapter):
+    """Keeps a page that fits the evidence limit, but not the result's message size when its
+    characters are escaped, then cannot read it."""
+
+    key: ClassVar[str] = "dummy"
+    version: ClassVar[str] = "0.1.0"
+
+    def __init__(self, page: str) -> None:
+        self.page = page
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        page = self.page
+        client = ctx.http(transport=httpx.MockTransport(lambda r: httpx.Response(200, html=page)))
+        ctx.keep_evidence(await client.get("http://courier.example/track"))
+        raise ParseError("no table on the page")
+
+
+async def test_a_failures_page_too_large_for_the_message_is_cut_not_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Review_1 part 3a: dropped, the failure was never counted and the adapter never repaired.
+    import courier_adapter_sdk.worker as worker_module
+
+    monkeypatch.setattr(worker_module, "MAX_MESSAGE_BYTES", 30_000)
+    page = "<p>" + "जहाज़ " * 12_000 + "</p>"  # escaped as \\uXXXX it is several times larger
+    payload = await result_of(BigPage(page))
+    assert (payload["outcome"], payload["error"]["class"]) == ("FAILURE", "PARSE_ERROR")
+    body = payload["raw_response"]["body"]
+    assert isinstance(body, str)
+    assert len(body) > 1000
+    assert page.startswith(body), "the start of the page, cut"

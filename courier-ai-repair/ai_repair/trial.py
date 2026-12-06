@@ -38,7 +38,7 @@ from typing import Any
 import httpx
 
 from .agent.net import Net, NetRefused, checked_transport
-from .sandbox import Sandbox
+from .sandbox import BROWSER_ADDRESS_SPACE_BYTES, Sandbox, browser_roots
 
 HARNESS = Path(__file__).with_name("trial_harness.py")
 
@@ -58,6 +58,8 @@ _TROUBLED_STATUS = frozenset({403, 408, 425, 429}) | frozenset(range(300, 400)) 
 #: An HTTP method or header name (RFC 9110 "token"): anything else is the adapter's mistake.
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _UNREACHABLE = "the courier could not be reached"
+#: A page follows redirects by itself: one is no sign of trouble there.
+_REDIRECTS = frozenset(range(300, 400))
 #: Request headers the sandbox may not set (cookies are kept on this side).
 _NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
 _TEXT = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
@@ -104,6 +106,7 @@ class Trial:
         timeout_s: float = 300.0,
         transport: httpx.BaseTransport | None = None,
         env: dict[str, str] | None = None,
+        browser: bool = False,
     ) -> None:
         self._sandbox, self._python, self._new_net = sandbox, python, net
         self._fill, self._hide, self._timeout_s, self._transport = fill, hide, timeout_s, transport
@@ -112,6 +115,13 @@ class Trial:
         self._holds = holds
         #: Set inside the sandbox: the courier's address where the workers use another one.
         self._env = env or {}
+        #: The adapter reads its courier in a browser (Review_1 part 3d): the harness starts
+        #: one in the sandbox, whose every request comes here like the adapter's own.
+        self._browser = browser
+        if browser:
+            roots = browser_roots()
+            if roots:
+                self._env = {**self._env, "PLAYWRIGHT_BROWSERS_PATH": str(roots[0])}
 
     def run(self, repo: Path, key: str, cases: list[Case], fields: list[str], *, new: bool) -> Report:
         """Looks each case up once with the adapter in ``repo``. ``new``: a new adapter."""
@@ -130,13 +140,17 @@ class Trial:
 
             def answer(request: dict[str, Any]) -> dict[str, Any]:
                 began = time.monotonic()
-                answered = self._forward(client, net, request, refused)
+                # What a page asks for by itself (a counter, an advert on another host) is
+                # refused as in the worker, but is no mistake of the adapter's.
+                from_page = request.get("browser") is True
+                answered = self._forward(client, net, request, [] if from_page else refused)
                 status = answered.get("status")
                 # Refused here (an address not approved, the allowance spent) is no trouble of
                 # the courier's: only its own answers, a failed connection or slowness count.
                 unreachable = str(answered.get("refused", "")).startswith(_UNREACHABLE)
                 slow = time.monotonic() - began > _SLOW_S  # several slow answers time a lookup out
-                if unreachable or (status is not None and int(status) in _TROUBLED_STATUS) or slow:
+                troubling = _TROUBLED_STATUS - (_REDIRECTS if from_page else frozenset())
+                if unreachable or (status is not None and int(status) in troubling) or slow:
                     case = request.get("case")
                     troubled.add(case if isinstance(case, int) else 0)
                 return answered
@@ -146,6 +160,7 @@ class Trial:
                 [self._python, "-c", HARNESS.read_text(), key, config],
                 repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
                 timeout_s=min(self._timeout_s, 60.0 * len(cases) + 60.0),
+                address_space=BROWSER_ADDRESS_SPACE_BYTES if self._browser else None,
             )  # fmt: skip
         names = {case.number: f"trial number {i}" for i, case in enumerate(cases, 1)}
 

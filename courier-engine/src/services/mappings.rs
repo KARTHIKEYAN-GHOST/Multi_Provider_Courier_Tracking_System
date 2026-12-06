@@ -143,12 +143,54 @@ pub async fn set_mapping_as(
     source: &str,
     actor: Option<String>,
 ) -> Result<Applied, MappingError> {
+    let mut tx = pool.begin().await?;
+    let applied = set_mapping_on(
+        &mut tx,
+        provider_code,
+        raw_status,
+        normalized,
+        source,
+        actor,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(applied)
+}
+
+/// `set_mapping_as` in the caller's transaction (an accepted AI proposal, Review_1 part 3c).
+/// Holds one courier's wording until the transaction ends (Review_1 3c): a mapping set by hand
+/// and an AI proposal accepted at the same moment are made one after the other, so accepting
+/// sees the hand-made one and refuses instead of replacing it. Taken again by the same
+/// transaction, it is held already.
+pub(crate) async fn lock_wording(
+    tx: &mut PgConnection,
+    provider_code: &str,
+    raw_status: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('status_mapping:' || $1 || ':' || $2, 0))",
+    )
+    .bind(provider_code)
+    .bind(raw_status)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_mapping_on(
+    tx: &mut PgConnection,
+    provider_code: &str,
+    raw_status: &str,
+    normalized: ShipmentStatus,
+    source: &str,
+    actor: Option<String>,
+) -> Result<Applied, MappingError> {
     // PostgreSQL stores no NUL character; the API refuses it earlier, the command line here.
     if raw_status.is_empty() || raw_status.chars().count() > 200 || raw_status.contains('\0') {
         return Err(MappingError::InvalidRawStatus);
     }
-    let mut tx = pool.begin().await?;
-    let provider_id = provider_id(&mut tx, provider_code).await?;
+    lock_wording(&mut *tx, provider_code, raw_status).await?;
+    let provider_id = provider_id(&mut *tx, provider_code).await?;
     let previous: Option<ShipmentStatus> = sqlx::query_scalar(
         "SELECT normalized_status FROM provider_status_mappings
          WHERE provider_id = $1 AND raw_status = $2 FOR UPDATE",
@@ -172,9 +214,9 @@ pub async fn set_mapping_as(
     .execute(&mut *tx)
     .await?;
 
-    let applied = apply(&mut tx, provider_id, raw_status, normalized).await?;
+    let applied = apply(&mut *tx, provider_id, raw_status, normalized).await?;
     audit(
-        &mut tx,
+        &mut *tx,
         Audit {
             actor_type: "admin",
             actor_id: actor,
@@ -189,7 +231,6 @@ pub async fn set_mapping_as(
         },
     )
     .await?;
-    tx.commit().await?;
     Ok(applied)
 }
 

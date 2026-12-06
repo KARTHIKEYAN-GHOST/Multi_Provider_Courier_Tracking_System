@@ -51,8 +51,28 @@ pub async fn run_reaper(
     }
 }
 
+/// How often merged fixes are checked for canaries to send and for having waited too long.
+const VERIFICATION_EVERY: Duration = Duration::from_secs(60);
+
 pub async fn run_poll_scheduler(pool: PgPool, interval: Duration, shutdown: CancellationToken) {
+    let mut verified_at: Option<tokio::time::Instant> = None;
     loop {
+        // Merged fixes waiting to be seen working (Review_1 part 3a): a canary lookup each,
+        // and those that waited too long are given up on. Before the due lookups, so that a
+        // fix given up on releases its held lookups in this pass.
+        if verified_at.is_none_or(|at| at.elapsed() >= VERIFICATION_EVERY) {
+            verified_at = Some(tokio::time::Instant::now());
+            match super::verification::expire_verifications(&pool).await {
+                Ok(0) => {}
+                Ok(expired) => tracing::warn!(expired, "merged fixes never seen working"),
+                Err(error) => tracing::error!(%error, "checking merged fixes failed"),
+            }
+            match super::verification::send_canaries(&pool).await {
+                Ok(0) => {}
+                Ok(sent) => tracing::info!(sent, "canary lookups sent for merged fixes"),
+                Err(error) => tracing::error!(%error, "sending canary lookups failed"),
+            }
+        }
         // Couriers without an adapter: ask the AI repair service for one (Phase 12).
         match super::onboarding::open_build_tasks(&pool).await {
             Ok(0) => {}
@@ -92,6 +112,13 @@ pub async fn run_maintenance_loop(
             }
             Ok(_) => {}
             Err(error) => tracing::error!(%error, "maintenance failed"),
+        }
+        // An adapter whose lookups mostly fail, and AI tasks nobody picks up (Review_1 part 3a).
+        if let Err(error) = super::health::check_health(&pool).await {
+            tracing::error!(%error, "checking the adapters' success rates failed");
+        }
+        if let Err(error) = super::health::flag_unclaimed_tasks(&pool).await {
+            tracing::error!(%error, "checking for unclaimed AI tasks failed");
         }
         // Old alerts deleted (bug fixes 9b).
         match super::alerts::delete_old(&pool).await {

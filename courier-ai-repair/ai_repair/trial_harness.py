@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import importlib
 import inspect
 import json
 import os
 import sys
+import threading
 import traceback
 from typing import Any
 
@@ -52,7 +54,15 @@ def main() -> int:
     #: the answers to that number's own requests (bug fixes 4b).
     current = [0]
 
+    #: One question at a time: a page's requests are asked from a thread while the adapter's
+    #: own are asked from the event loop; each answer must go to its own question.
+    asking = threading.Lock()
+
     def ask(request: dict[str, Any]) -> dict[str, Any]:
+        with asking:
+            return _ask(request)
+
+    def _ask(request: dict[str, Any]) -> dict[str, Any]:
         channel.write(json.dumps({"request": {**request, "case": current[0]}}) + "\n")
         line = sys.stdin.readline()
         if not line:
@@ -79,6 +89,61 @@ def main() -> int:
                 content=base64.b64decode(answer["body"]),
                 request=request,
             )
+
+    class TrialBrowser:
+        """A browser for an adapter that uses one (Review_1 part 3d). The sandbox has no
+        network: every request a page makes is handed to the service like ``Forward``'s (marked
+        as the page's own), and the service answers it. Pictures, media and fonts are not
+        fetched: they change no text and would use up the trial's requests."""
+
+        def __init__(self) -> None:
+            self._playwright: Any = None
+            self._browser: Any = None
+
+        async def new_page(self, timeout_s: float) -> tuple[Any, Any]:
+            if self._browser is None:
+                from playwright.async_api import async_playwright
+
+                self._playwright = await async_playwright().start()
+                self._browser = await self._playwright.chromium.launch(
+                    headless=True,
+                    env={},
+                    args=["--disable-dev-shm-usage", "--disable-gpu", "--disable-quic"],
+                )
+            context = await self._browser.new_context(accept_downloads=False, service_workers="block")
+            context.set_default_timeout(timeout_s * 1000)
+            await context.route("**/*", self._forward)
+            return context, await context.new_page()
+
+        async def _forward(self, route: Any) -> None:
+            request = route.request
+            if request.resource_type in ("image", "media", "font"):
+                await route.abort("blockedbyclient")
+                return
+            message = {
+                "method": request.method,
+                "url": request.url,
+                "headers": [[k, v] for k, v in (await request.all_headers()).items()],
+                "body": base64.b64encode(request.post_data_buffer or b"").decode(),
+                "browser": True,
+            }
+            answer = await asyncio.to_thread(ask, message)
+            if "refused" in answer:
+                await route.abort("blockedbyclient")
+                return
+            await route.fulfill(
+                status=int(answer["status"]),
+                headers={str(k): str(v) for k, v in answer["headers"]},
+                body=base64.b64decode(answer["body"]),
+            )
+
+        async def close(self) -> None:
+            for thing, method in ((self._browser, "close"), (self._playwright, "stop")):
+                if thing is not None:
+                    with contextlib.suppress(Exception):
+                        await getattr(thing, method)()
+
+    trial_browser = TrialBrowser()
 
     class TrialContext(JobContext):
         def http(self, **options: Any) -> httpx.AsyncClient:
@@ -111,6 +176,7 @@ def main() -> int:
         ctx = TrialContext(
             job_id="trial", attempt=1, execution_id="trial", delivery_count=0,
             correlation_id="trial", log=structlog.get_logger().bind(),
+            _browser=trial_browser if getattr(adapter, "uses_browser", False) is True else None,
         )  # fmt: skip
         try:
             result = await asyncio.wait_for(
@@ -151,6 +217,7 @@ def main() -> int:
             return outcomes
         finally:
             await adapter.shutdown()
+            await trial_browser.close()
 
     try:
         outcomes: Any = asyncio.run(run_all())

@@ -232,6 +232,19 @@ enum AdminCommand {
         #[arg(long)]
         status: String,
     },
+    /// List the statuses the AI proposes for unmapped wordings, waiting for an admin
+    ListMappingProposals {
+        /// proposed (default), accepted, rejected or unsure
+        #[arg(long, default_value = "proposed")]
+        status: String,
+    },
+    /// Accept an AI proposal: the wording is mapped and the stored events follow
+    AcceptMappingProposal {
+        /// The proposal's id, as list-mapping-proposals shows it
+        id: uuid::Uuid,
+    },
+    /// Reject an AI proposal: the AI does not propose that wording again
+    RejectMappingProposal { id: uuid::Uuid },
     /// Remove a mapping; stored events with that wording become UNKNOWN again
     RemoveStatusMapping {
         #[arg(long)]
@@ -831,7 +844,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
         }
         AdminCommand::ListRepairs => {
             for task in crate::services::repairs::list(pool, 50).await? {
-                let status = task.shown_status().to_string();
+                let status = task.shown_status();
                 println!(
                     "{}  {}  {:<12} {:<14} {:<9} attempts={} {}",
                     task.created_at.minute(),
@@ -943,6 +956,48 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 "mapping stored; events updated: {}, shipments whose status changed: {}",
                 applied.events_updated, applied.shipments_changed
             );
+        }
+        AdminCommand::ListMappingProposals { status } => {
+            use crate::services::mapping_proposals;
+            if !matches!(
+                status.as_str(),
+                "proposed" | "accepted" | "rejected" | "unsure"
+            ) {
+                bail!("--status is proposed, accepted, rejected or unsure");
+            }
+            let rows = mapping_proposals::list(pool, &status, 0, 200).await?;
+            if rows.is_empty() {
+                println!("no {status} proposals");
+            }
+            for p in rows {
+                // The wording is courier text and the reason the AI's: shown as data.
+                let reason: String = shown(&p.reason.unwrap_or_default())
+                    .chars()
+                    .take(120)
+                    .collect();
+                println!(
+                    "{}  {:<12} {:?} -> {}  AI's reason: {:?}",
+                    p.id,
+                    p.provider_code,
+                    shown(&p.raw_status),
+                    p.normalized_status
+                        .and_then(|s| serde_json::to_value(s).ok())
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "(unsure)".into()),
+                    reason
+                );
+            }
+        }
+        AdminCommand::AcceptMappingProposal { id } => {
+            let applied = crate::services::mapping_proposals::accept(pool, id, None).await?;
+            println!(
+                "proposal accepted and mapped; events updated: {}, shipments whose status changed: {}",
+                applied.events_updated, applied.shipments_changed
+            );
+        }
+        AdminCommand::RejectMappingProposal { id } => {
+            crate::services::mapping_proposals::reject(pool, id, None).await?;
+            println!("proposal rejected; the AI does not propose that wording again");
         }
         AdminCommand::RemoveStatusMapping {
             provider,

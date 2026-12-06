@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from .context import JobContext
-from .contracts import RawResponse, TrackingEvent
+from .contracts import RawResponse, ShipmentDetails, TrackingEvent
 from .interventions import Field
 
 #: What a person answered: one text (a one-time code, a CAPTCHA) or named values (a login, a
@@ -37,6 +37,9 @@ class TrackingResult:
 
     raw_response: RawResponse
     events: list[TrackingEvent]
+    #: The ETA, origin, destination and weight, when the courier shows them (Review_1 part
+    #: 3c). Never the recipient.
+    shipment: ShipmentDetails | None = None
 
 
 class Adapter(ABC):
@@ -49,6 +52,10 @@ class Adapter(ABC):
     so a blocking call would stall all of them. CPU-heavy or blocking work belongs in
     ``asyncio.to_thread``.
     """
+
+    #: True: the adapter reads its courier in a real browser (``ctx.browser()``, Review_1 part
+    #: 3d) and runs in a worker of the browser image.
+    uses_browser: ClassVar[bool] = False
 
     #: Matches ``adapters.key`` in the Engine and the routing key ``job.track.v1.<key>``.
     key: ClassVar[str]

@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     ai_repair_github_api_url: str = "https://api.github.com"
     #: How often the service looks for its pull requests that were closed without merging.
     ai_repair_review_check_s: float = Field(default=300.0, ge=30, le=86400)
+    #: How often unmapped status wordings are looked for, to propose what they mean (Review_1
+    #: part 3c). 0: never.
+    ai_repair_mapping_check_s: float = Field(default=1800.0, ge=0, le=86400)
     ai_repair_git_name: str = "courier-ai-repair"
     ai_repair_git_email: str = "courier-ai-repair@users.noreply.github.com"
     #: true = do everything except the push and the pull request (to look at what it would

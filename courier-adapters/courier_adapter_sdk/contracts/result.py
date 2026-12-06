@@ -61,6 +61,24 @@ class TrackingEvent(Contract):
     location: Location | None = None
 
 
+class Weight(Contract):
+    """The parcel's weight as the courier states it."""
+
+    value: Annotated[float, Field(gt=0, le=1_000_000)]
+    unit: Literal["kg", "g", "lb", "oz"]
+
+
+class ShipmentDetails(Contract):
+    """What the courier says about the parcel itself (Review_1 part 3c), on a SUCCESS only.
+    Every field is optional: one left out keeps what the Engine knew. Nothing about the
+    recipient is ever reported. A date without a time is given as 00:00 UTC of that date."""
+
+    eta: UtcTimestamp | None = None
+    origin: Location | None = None
+    destination: Location | None = None
+    weight: Weight | None = None
+
+
 class RawResponse(Contract):
     """The provider response exactly as received, kept by the Engine for debugging."""
 
@@ -87,6 +105,7 @@ class JobResult(ExecutionIdentity):
     outcome: Outcome
     raw_response: RawResponse | None = None
     events: list[TrackingEvent] | None = Field(default=None, max_length=1000)
+    shipment: ShipmentDetails | None = None
     error: ErrorInfo | None = None
     metrics: Metrics | None = None
 
@@ -98,6 +117,8 @@ class JobResult(ExecutionIdentity):
             raise ValueError("only FAILURE may carry an error")
         if self.outcome is Outcome.FAILURE and self.error is None:
             raise ValueError("FAILURE requires an error")
+        if self.outcome is not Outcome.SUCCESS and self.shipment is not None:
+            raise ValueError("only SUCCESS describes the shipment")
         return self
 
 

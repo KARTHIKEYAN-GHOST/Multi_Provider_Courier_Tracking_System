@@ -211,3 +211,10 @@ def test_the_containers_profile_is_dockers_plus_what_bubblewrap_needs(tmp_path: 
     written = tmp_path / "profile.json"
     subprocess.run([sys.executable, str(folder / "make_ai_profile.py"), str(written)], check=True)
     assert json.loads(written.read_text()) == profile
+
+
+def test_the_browser_workers_copy_of_the_filter_is_the_same() -> None:
+    """The adapter SDK keeps a copy for its browser (Review_1 part 3d): the two must not part."""
+    ours = Path(__file__).parents[1] / "ai_repair" / "seccomp.py"
+    theirs = Path(__file__).parents[2] / "courier-adapters" / "courier_adapter_sdk" / "seccomp.py"
+    assert ours.read_text() == theirs.read_text(), "keep the two copies the same"

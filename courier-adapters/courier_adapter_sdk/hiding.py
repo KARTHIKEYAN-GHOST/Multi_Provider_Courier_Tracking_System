@@ -28,7 +28,7 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
-from .contracts import RawResponse, TrackingEvent
+from .contracts import Location, RawResponse, ShipmentDetails, TrackingEvent
 
 MIN_HIDDEN_LOGIN = 6
 #: What the job reports in place of the page when the login is not known.
@@ -238,26 +238,40 @@ class LoginHider:
             return events
         return [self._hide_event(event) for event in events]
 
-    def _hide_event(self, event: TrackingEvent) -> TrackingEvent:
-        def hidden(text: str | None, limit: int) -> str | None:
-            # An adapter cuts its text to the contract's limit, maybe inside a value.
-            if text is None:
-                return None
-            return _fit_after_hiding(self.text(text, cut=len(text) >= limit), text, limit)
+    def _hidden(self, text: str | None, limit: int) -> str | None:
+        # An adapter cuts its text to the contract's limit, maybe inside a value.
+        if text is None:
+            return None
+        return _fit_after_hiding(self.text(text, cut=len(text) >= limit), text, limit)
 
+    def _hide_location(self, where: Location) -> Location:
+        hidden = self._hidden
+        return where.model_copy(
+            update={
+                "city": hidden(where.city, 200),
+                "state": hidden(where.state, 200),
+                "country": hidden(where.country, 200),
+                "postal_code": hidden(where.postal_code, 50),
+                "raw": hidden(where.raw, 500),
+            }
+        )
+
+    def _hide_event(self, event: TrackingEvent) -> TrackingEvent:
         update: dict[str, Any] = {
-            "raw_status": hidden(event.raw_status, 200),
-            "raw_description": hidden(event.raw_description, 2000),
+            "raw_status": self._hidden(event.raw_status, 200),
+            "raw_description": self._hidden(event.raw_description, 2000),
         }
         if event.location is not None:
-            where = event.location
-            update["location"] = where.model_copy(
-                update={
-                    "city": hidden(where.city, 200),
-                    "state": hidden(where.state, 200),
-                    "country": hidden(where.country, 200),
-                    "postal_code": hidden(where.postal_code, 50),
-                    "raw": hidden(where.raw, 500),
-                }
-            )
+            update["location"] = self._hide_location(event.location)
         return event.model_copy(update=update)
+
+    def shipment(self, details: ShipmentDetails | None) -> ShipmentDetails | None:
+        """The shipment's details with the login replaced in their places' text."""
+        if details is None or self._login_regex is None:
+            return details
+        return details.model_copy(
+            update={
+                "origin": details.origin and self._hide_location(details.origin),
+                "destination": details.destination and self._hide_location(details.destination),
+            }
+        )

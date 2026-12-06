@@ -92,7 +92,7 @@ pub struct DispatchTarget {
     /// new login (migration 0024).
     pub credential_refused: bool,
     /// A repair of the adapter is waiting, under way, or proposed in a pull request that is
-    /// not merged yet (or was merged less than `DEPLOY_GRACE_MINUTES` ago). Its lookups would
+    /// not merged yet (or was merged and its fix is not seen working yet). Its lookups would
     /// fail one by one on the broken adapter, so no lookup is started until the fix can be in
     /// service (see `REPAIR_PAUSE_HOURS`).
     pub under_repair: bool,
@@ -228,10 +228,13 @@ pub async fn state_by_code(
 /// is merged or closed, however long the review takes (the owner's choice, bug fixes 2). The
 /// same numbers are written in `dispatch_target_select`.
 pub const REPAIR_PAUSE_HOURS: i64 = 6;
-/// After its pull request is merged, the fix is given this long to be deployed (the automatic
-/// update looks every 2 minutes) before lookups start again. The Engine does not see the new
-/// version until a lookup runs with it.
-pub const DEPLOY_GRACE_MINUTES: i64 = 15;
+/// After its pull request is merged, lookups stay held until the fix is seen working: a lookup
+/// made with a version first seen after the merge succeeds (`repairs::verify`; canary lookups
+/// go through meanwhile, `repairs::send_canaries`). Before (Review_1), they started again 15
+/// minutes after the merge, deployed or not. A fix not verified this long after its merge is
+/// given up on (`repairs::expire_verifications`): lookups start again and a person is told.
+/// The same number is written in `dispatch_target_select`.
+pub const VERIFY_WAIT_HOURS: i64 = 6;
 
 // Every SQL string in the Engine is a compile-time constant; shared fragments use macros.
 macro_rules! dispatch_target_select {
@@ -246,7 +249,8 @@ macro_rules! dispatch_target_select {
                                 AND t.created_at > clock_timestamp() - interval '6 hours')
                             OR (t.status = 'published'
                                 AND (t.merged_at IS NULL
-                                     OR t.merged_at > clock_timestamp() - interval '15 minutes'))))
+                                     OR (t.verification IS NULL
+                                         AND t.merged_at > clock_timestamp() - interval '6 hours')))))
                     AS under_repair,
                 p.enabled AND a.enabled AS enabled
          FROM providers p
@@ -346,4 +350,27 @@ pub async fn set_test_providers_enabled(pool: &PgPool, enabled: bool) -> Result<
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    /// The pause's hours are written in the SQL (a compile-time constant); they must be the
+    /// constants' (Review_1 part 3a: they had drifted apart unnoticed before).
+    #[test]
+    fn the_sql_pauses_as_long_as_the_constants_say() {
+        let sql = dispatch_target_select!();
+        assert_eq!(
+            REPAIR_PAUSE_HOURS, VERIFY_WAIT_HOURS,
+            "update the test and the SQL"
+        );
+        assert_eq!(
+            sql.matches(&format!("interval '{REPAIR_PAUSE_HOURS} hours'"))
+                .count(),
+            2,
+            "both the waiting repair and the unverified fix"
+        );
+        assert!(!sql.contains("minutes'"));
+    }
 }

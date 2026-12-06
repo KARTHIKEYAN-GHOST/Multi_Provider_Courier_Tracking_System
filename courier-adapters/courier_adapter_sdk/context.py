@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import traceback
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pydantic
 import structlog
 
-from .contracts import RawResponse, TrackingEvent
+from .contracts import RawResponse, ShipmentDetails, TrackingEvent
 from .credentials import CredentialDenied, CredentialResolver, Secret
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
 from .saved_logins import LoginStore, SavedLogin, login_digest
+
+if TYPE_CHECKING:
+    from .browser import Page
 
 #: How long a resumed lookup waits for its login, to hide it (see ``learn_login``).
 LEARN_LOGIN_TIMEOUT_S = 10.0
@@ -103,6 +107,10 @@ def _sendable(raw: RawResponse) -> RawResponse:
     return raw.model_copy(update={"body": cut_to_encoded_bytes(text)})
 
 
+#: The longest one browser action (a page load, a click) may take before it fails.
+BROWSER_ACTION_TIMEOUT_S = 30.0
+
+
 @dataclass
 class JobContext:
     """Everything an adapter may know about the execution it is running.
@@ -142,6 +150,8 @@ class JobContext:
     _login_key: bytes | None = field(default=None, repr=False)
     #: SHA-256 of the resolved login's values (never the values themselves).
     _login_digest: str | None = field(default=None, repr=False)
+    #: The worker's browser, for an adapter that uses one (set by the worker; Review_1 3d).
+    _browser: Any = field(default=None, repr=False)
     #: A signed-in state kept across lookups with the same login (see saved_logins.py).
     saved_login: SavedLogin = field(init=False, repr=False)
 
@@ -268,6 +278,40 @@ class JobContext:
         except (pydantic.ValidationError, TypeError):
             return events
         return self._login_hider.events(events)
+
+    def without_login_in_shipment(self, details: Any) -> Any:
+        """The shipment's details (Review_1 part 3c) with the login replaced in their text.
+        Ones that are not details are left to fail the contract."""
+        if details is None:
+            return None
+        try:
+            details = ShipmentDetails.model_validate(details)
+        except (pydantic.ValidationError, TypeError):
+            return details
+        return self._login_hider.shipment(details)
+
+    async def browser(self) -> Page:
+        """A page of a real browser, for a courier whose page is built by scripts (Review_1
+        part 3d). Only for an adapter with ``uses_browser = True``, in a worker of the browser
+        image. Its requests are fenced like ``http()``'s; its context is fresh and closed when
+        the job ends. Read the tracking page with ``await page.content()`` and keep it with
+        ``keep_page`` before reading it."""
+        from .browser import BrowserUnavailable, Page
+
+        if self._browser is None:
+            raise BrowserUnavailable("this worker has no browser (uses_browser, the browser worker image)")
+        context, page = await self._browser.new_page(BROWSER_ACTION_TIMEOUT_S)
+
+        async def close() -> None:
+            with contextlib.suppress(Exception):
+                await context.close()
+
+        self._stack.push_async_callback(close)
+        return Page(page)
+
+    def keep_page(self, html: str, content_type: str = "text/html") -> None:
+        """``keep_evidence`` for a page read in the browser."""
+        self.keep_evidence(httpx.Response(200, headers={"content-type": content_type}, text=html))
 
     def http(self, **options: Any) -> httpx.AsyncClient:
         """An HTTP client for this job. It is closed when the job ends, however it ends."""

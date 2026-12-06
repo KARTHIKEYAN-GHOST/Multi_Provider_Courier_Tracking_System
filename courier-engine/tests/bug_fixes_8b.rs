@@ -1,4 +1,5 @@
-//! Bug fixes 8b: the lookups whose failures opened a repair run again once the fix is in.
+//! Bug fixes 8b: the lookups whose failures opened a repair run again once the fix is in
+//! (since Review_1 part 3a: once it is seen working, not 15 minutes after the merge).
 
 mod common;
 
@@ -10,6 +11,7 @@ use courier_engine::{
         events::{Sender, handle_event},
         polling::poll_due,
         repairs::{self, Finish, Reported},
+        verification,
     },
 };
 use serde_json::json;
@@ -29,12 +31,22 @@ async fn new_job(pool: &PgPool, key: &str, tracking_number: &str) -> Uuid {
 }
 
 async fn finish(pool: &PgPool, job_id: Uuid, outcome: &str) {
+    finish_as(pool, job_id, outcome, "0.1.0").await;
+}
+
+async fn finish_as(pool: &PgPool, job_id: Uuid, outcome: &str, version: &str) {
     let mut payload = json!({
         "job_id": job_id, "attempt": 1, "execution_id": Uuid::now_v7(), "delivery_count": 0,
-        "worker_id": "dummy-test", "adapter_key": "dummy", "adapter_version": "0.1.0",
+        "worker_id": "dummy-test", "adapter_key": "dummy", "adapter_version": version,
         "started_at": "2026-12-04T10:00:00.100Z", "finished_at": "2026-12-04T10:00:00.300Z",
         "outcome": outcome,
     });
+    if outcome == "SUCCESS" {
+        payload["raw_response"] = json!({ "content_type": "text/html", "body": PAGE });
+        payload["events"] =
+            json!([{ "raw_status": "In transit", "occurred_at": "2026-12-04T09:00:00Z" }]);
+        payload["metrics"] = json!({ "duration_ms": 200 });
+    }
     if outcome == "NOT_FOUND" {
         payload["raw_response"] = json!({ "content_type": "text/html", "body": PAGE });
     }
@@ -76,6 +88,32 @@ async fn jobs(pool: &PgPool, number: &str) -> i64 {
     .unwrap()
 }
 
+/// The merged fix is seen working: its canary lookup, made with a new version, succeeds.
+/// Returns the canary's shipment.
+async fn seen_working(pool: &PgPool) -> Uuid {
+    sqlx::query("UPDATE repair_tasks SET merged_at = now() - interval '5 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(verification::send_canaries(pool).await.unwrap(), 1);
+    let (job, shipment): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT j.id, j.shipment_id FROM repair_tasks t JOIN tracking_jobs j ON j.id = t.canary_job_id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    finish_as(pool, job, "SUCCESS", "0.2.0").await;
+    shipment
+}
+
+async fn number_of(pool: &PgPool, shipment: Uuid) -> String {
+    sqlx::query_scalar("SELECT tracking_number FROM shipments WHERE id = $1")
+        .bind(shipment)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Three failed shipments open a repair; the AI publishes it and the pull request is merged.
 async fn repaired(pool: &PgPool, key: &str) {
     for number in ["DUMMY-F1", "DUMMY-F2", "DUMMY-F3"] {
@@ -95,11 +133,13 @@ async fn repaired(pool: &PgPool, key: &str) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn the_failed_lookups_run_again_once_the_fix_has_had_time_to_be_deployed(pool: PgPool) {
+async fn the_failed_lookups_run_again_once_the_fix_is_seen_working(pool: PgPool) {
     let (_, key) = user(&pool, "a@example.com").await;
+    // A fourth shipment's lookup, under way before the repair held the courier, fails too;
+    // F3's last lookup worked (finishing late, too); F2 is finished.
+    let f4 = new_job(&pool, &key, "DUMMY-F4").await;
     repaired(&pool, &key).await;
-    // F3's last lookup worked (one that ran before the repair held the courier, finishing
-    // late); F2 is finished.
+    finish(&pool, f4, "FAILURE").await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         "UPDATE tracking_jobs SET outcome = 'SUCCESS', last_error_class = NULL
           WHERE shipment_id = (SELECT id FROM shipments WHERE tracking_number = 'DUMMY-F3');
@@ -125,11 +165,24 @@ async fn the_failed_lookups_run_again_once_the_fix_has_had_time_to_be_deployed(p
         Reported::Recorded
     );
 
-    let due = next_poll_in_minutes(&pool, "DUMMY-F1").await.unwrap();
-    assert!(
-        (14.0..=15.0).contains(&due),
-        "after the deploy grace: {due}"
+    assert_eq!(
+        next_poll_in_minutes(&pool, "DUMMY-F4").await,
+        None,
+        "merged is not deployed: nothing moves yet"
     );
+    // The canary is one of the shipments whose lookups failed (F1 or F4); the other runs again.
+    let canary = number_of(&pool, seen_working(&pool).await).await;
+    assert!(
+        ["DUMMY-F1", "DUMMY-F4"].contains(&canary.as_str()),
+        "{canary}"
+    );
+    let other = if canary == "DUMMY-F1" {
+        "DUMMY-F4"
+    } else {
+        "DUMMY-F1"
+    };
+    let due = next_poll_in_minutes(&pool, other).await.unwrap();
+    assert!(due <= 0.1, "at once once the fix works: {due}");
     assert_eq!(
         next_poll_in_minutes(&pool, "DUMMY-F2").await,
         None,
@@ -141,21 +194,19 @@ async fn the_failed_lookups_run_again_once_the_fix_has_had_time_to_be_deployed(p
         "its last lookup worked"
     );
 
-    // The grace has passed: polling starts the lookup, though the dummy is never polled.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        "UPDATE repair_tasks SET merged_at = now() - interval '1 hour';
-         UPDATE shipments SET next_poll_at = now() - interval '1 second' WHERE next_poll_at IS NOT NULL;",
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(jobs(&pool, "DUMMY-F1").await, 1);
+    // Polling starts the lookup, though the dummy is never polled.
+    sqlx::query("UPDATE shipments SET next_poll_at = now() - interval '1 second' WHERE next_poll_at IS NOT NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs(&pool, other).await, 1);
     poll_due(&pool, 10).await.unwrap();
-    assert_eq!(jobs(&pool, "DUMMY-F1").await, 2);
+    assert_eq!(jobs(&pool, other).await, 2);
     let trigger: String = sqlx::query_scalar(
         "SELECT j.trigger::text FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
-          WHERE s.tracking_number = 'DUMMY-F1' ORDER BY j.id DESC LIMIT 1",
+          WHERE s.tracking_number = $1 ORDER BY j.id DESC LIMIT 1",
     )
+    .bind(other)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -228,11 +279,12 @@ async fn shipments_suddenly_not_found_run_again_too(pool: PgPool) {
         repairs::merged(&pool, task.id, SHA).await.unwrap(),
         Reported::Recorded
     );
+    let canary = number_of(&pool, seen_working(&pool).await).await;
     for number in ["DUMMY-N1", "DUMMY-N2", "DUMMY-N3"] {
+        if number == canary {
+            continue; // looked up just now, by the canary
+        }
         let due = next_poll_in_minutes(&pool, number).await;
-        assert!(
-            due.is_some_and(|m| (14.0..=15.0).contains(&m)),
-            "{number}: {due:?}"
-        );
+        assert!(due.is_some_and(|m| m <= 0.1), "{number}: {due:?}");
     }
 }

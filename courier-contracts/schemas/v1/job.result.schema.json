@@ -37,6 +37,7 @@
           "maxItems": 1000,
           "items": { "$ref": "common.schema.json#/$defs/trackingEvent" }
         },
+        "shipment": { "$ref": "common.schema.json#/$defs/shipmentDetails" },
         "error": { "$ref": "common.schema.json#/$defs/error" },
         "metrics": { "$ref": "common.schema.json#/$defs/metrics" }
       },
@@ -53,6 +54,11 @@
           "description": "NOT_FOUND is a valid answer from the provider, not an error.",
           "if": { "required": ["outcome"], "properties": { "outcome": { "const": "NOT_FOUND" } } },
           "then": { "not": { "required": ["error"] } }
+        },
+        {
+          "description": "Only SUCCESS describes the shipment.",
+          "if": { "required": ["shipment"] },
+          "then": { "required": ["outcome"], "properties": { "outcome": { "const": "SUCCESS" } } }
         },
         {
           "description": "FAILURE must say what went wrong.",
