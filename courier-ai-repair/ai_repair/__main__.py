@@ -206,7 +206,21 @@ def report_reviewed_pull_requests(
         if new:
             log.info("pull_request_" + reviewed.state, task=task.id, pull_request=reviewed.pull.url)
             told += 1
+            _delete_branch(github, reviewed.pull.head, f"{branch_prefix}{task.id}-")
     return told
+
+
+def _delete_branch(github: GitHub, branch: str, own_prefix: str) -> None:
+    """Deletes the task's branch once the Engine recorded what became of its pull request (the
+    owner's choice, 2026-12-06: they piled up on GitHub, one per pull request). Only a branch
+    the service named for this task; a failure only leaves the branch behind."""
+    if not branch.startswith(own_prefix):
+        return
+    try:
+        github.delete_branch(branch)
+        log.info("branch_deleted", branch=branch)
+    except GitHubError as error:
+        log.warning("branch_not_deleted", branch=branch, reason=str(error)[:200])
 
 
 def main() -> int:

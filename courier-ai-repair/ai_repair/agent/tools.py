@@ -12,9 +12,11 @@ import ast
 import base64
 import html
 import html.entities
+import io
 import json
 import re
 import time
+import tokenize
 import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -26,7 +28,7 @@ import structlog
 from .. import guard
 from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
-from ..scrub import scrub_all
+from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
 from .browser import Browser, BrowserUnavailable
 from .net import Net, NetRefused, checked_transport
@@ -84,6 +86,9 @@ ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": 
 finish       {"summary": "<one sentence>", "method": "api|scrape"}
                                                   hand the work in; it is accepted only if the checks pass.
                                                   "method" (new couriers): how your adapter tracks it
+hide_personal {"values": ["<a name>", "<an address>", "<a phone>"]}
+                                                  real couriers only (see the note): replace each person's
+                                                  details you saw with invented ones in every fixture
 login_refused {"evidence": "<what the courier said>"}
                                                   stop: the courier refuses the stored login itself (only
                                                   after signing in with it; see the login note)"""
@@ -102,6 +107,17 @@ or the account is locked or disabled), the adapter cannot be built or checked wi
 login_refused with the courier's words, and stop. The user is then asked for a new login, and
 the work starts again by itself. Never use it for a wrong one-time code or CAPTCHA, a slow or
 broken page, or a login you only typed wrong yourself (check the placeholders first)."""
+
+
+REAL_COURIER_NOTE = """\
+This is a real courier, and the repository your work goes into is public: whatever its answers
+show of a real person (the receiver's or sender's name, their address, a phone number, a
+signature name) must not be in it. Fixtures are scrubbed of what is labelled, but not of a name
+standing alone. Before finishing, use hide_personal with every such detail you saw in the
+fixtures (an empty list if there was none): each is replaced by an invented value (a name by
+"Person Name", an address by "1 Example Street", a phone by "9000000000") in the fixtures, and in
+everything you write after. Write your tests against the invented values. finish is refused
+until hide_personal was used, and while a detail you named is still in one of your files."""
 
 
 ASK_NOTE = """\
@@ -217,6 +233,92 @@ def untrusted(title: str, text: str) -> str:
     return f"<<<UNTRUSTED DATA: {_inert(title)}>>>\n{_inert(text)}\n<<<END OF UNTRUSTED DATA>>>"
 
 
+_MAX_PERSONAL = 50
+_FAKES = (PERSON_PLACEHOLDER, ADDRESS_PLACEHOLDER, PHONE_PLACEHOLDER)
+#: Between the words of a detail: spaces as a page writes them too (review: "&nbsp;").
+# Possessive, and no alternative matching a character another one does (\s takes U+00A0): a
+# page padding a name with spaces made the old pattern backtrack for hours (second review).
+_ENTITIES = "&nbsp;|&#160;|&#xa0;"
+_GAP = rf"(?:\s|{_ENTITIES})++"
+#: Between the digits of a phone: any separator ("98765 43210" is "+91-98765-43210" too).
+_DIGIT_GAP = rf"(?:[\s().+-]|{_ENTITIES})*+"
+
+
+def _pattern_of(value: str) -> re.Pattern[str]:
+    """Where ``value`` stands in a text, in any case and spacing; a phone by its digits."""
+    digits = re.sub(r"[\s()+.-]", "", value)
+    if digits.isdigit():
+        # "+91 98765 43210" is also written "098765 43210": its last ten digits (second review).
+        digits = digits[-10:]
+        prefix = rf"(?:(?:\+?91|0){_DIGIT_GAP})?+"  # India's code or a trunk 0, replaced too
+        return re.compile(r"(?<![\d+])" + prefix + _DIGIT_GAP.join(digits) + r"(?!\d)")
+    words = [re.escape(word) for word in value.split()]
+    return re.compile(r"(?<!\w)" + _GAP.join(words) + r"(?!\w)", re.IGNORECASE)
+
+
+class NotRewritten(Exception):
+    """A Python file whose strings could not be rewritten safely."""
+
+
+def _in_strings(source: str, change: Callable[[str], str]) -> str:
+    """``source`` (Python) with ``change`` applied to its string literals and comments only: a
+    detail named "SELF" must not turn ``self`` into "Person Name" (review). Raises
+    ``NotRewritten`` when the file cannot be read as Python or would not be Python after."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        raise NotRewritten("it is not valid Python") from None
+    kinds = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+    # The lines as tokenize read them: split at "\n" only, not at a form feed or U+2028 as
+    # str.splitlines does (second review: the offsets went wrong and text was doubled).
+    lines = io.StringIO(source).readlines()
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+    pieces, at = [], 0
+    for token in tokens:
+        if token.type not in kinds:
+            continue
+        begin = starts[token.start[0] - 1] + token.start[1]
+        end = starts[token.end[0] - 1] + token.end[1]
+        if begin < at or end < begin:
+            raise NotRewritten("its strings could not be found")
+        pieces += [source[at:begin], change(source[begin:end])]
+        at = end
+    result = "".join(pieces) + source[at:]
+    if result != source:
+        try:
+            ast.parse(result)
+        except SyntaxError:
+            raise NotRewritten("it would not be valid Python after") from None
+    return result
+
+
+def _invented_for(value: str) -> str:
+    """The fixed fake value that replaces ``value``: a phone, an address or a name."""
+    digits = re.sub(r"[\s()+.-]", "", value)
+    if digits.isdigit():
+        return PHONE_PLACEHOLDER
+    if any(c.isdigit() for c in value) or "," in value or len(value.split()) >= 4:
+        return ADDRESS_PLACEHOLDER
+    return PERSON_PLACEHOLDER
+
+
+def _personal_value(raw: object) -> str | None:
+    """A detail the model named, if it can be replaced safely: at least three characters, and a
+    phone at least seven digits (a short word would be replaced all over the fixtures)."""
+    if not isinstance(raw, str):
+        return None
+    value = " ".join(raw.split())[:200]
+    # One found inside an invented value would be found again after it was replaced (review:
+    # "Name" -> "Person Name"), and finishing refused for good.
+    if len(value) < 3 or any(value.casefold() in fake.casefold() for fake in _FAKES):
+        return None
+    if not any(c.isalpha() for c in value) and sum(c.isdigit() for c in value) < 7:
+        return None
+    return value
+
+
 class Toolbox:
     def __init__(
         self,
@@ -234,8 +336,15 @@ class Toolbox:
         deadline: float | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        real: bool = False,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: A real courier (the owner's choice, 2026-12-06: the repository stays public until
+        #: the project is approved): the details of people its answers show are invented
+        #: (``hide_personal``) before the work may be finished.
+        self._real = real
+        self._personal: dict[str, str] = {}
+        self._declared = False
         #: The task's own consignment numbers (trial numbers, the samples' numbers): removed
         #: from every fixture even when the model does not name the one it used (bug fixes 9).
         self._known_numbers = [str(n).strip()[:60] for n in known_numbers if str(n).strip()]
@@ -567,6 +676,7 @@ class Toolbox:
         else:
             suffix = "html" if "<" in body[:2000] else "txt"
             file, text = f"{name}.{suffix}", str(scrub_all(body, known)).rstrip("\n") + "\n"
+        text = self._invent(text)
         if file not in self.fixtures and len(self.fixtures) >= _MAX_FIXTURES:
             raise BadAction(f"at most {_MAX_FIXTURES} fixtures per task")
         path = f"{TESTS}/fixtures/{self._key}/{file}"
@@ -612,6 +722,10 @@ class Toolbox:
             ast.parse(content)
         except SyntaxError as error:
             return f"Not written: the content is not valid Python (line {error.lineno}: {error.msg})"
+        try:
+            content = self._invent_in(path, content)
+        except NotRewritten as error:
+            return f"Not written: the details named in hide_personal could not be replaced, {error}"
         self._files.write(path, content if content.endswith("\n") else content + "\n")
         return f"written: {path} ({len(content.splitlines())} lines)"
 
@@ -757,6 +871,88 @@ class Toolbox:
 
     # ------------------------------------------------------------------ checks and the end
 
+    # ------------------------------------------------------------------ real people's details
+
+    def _invent(self, text: str) -> str:
+        """``text`` with every detail named in ``hide_personal`` replaced by its invented value,
+        longest first (a full name before a part of it), in any case and spacing."""
+        # Again until nothing changes: a replacement can make another detail whole (second
+        # review: "12 MG Road Kumar" with "Street Kumar" named).
+        for _ in range(5):
+            before = text
+            for value in sorted(self._personal, key=len, reverse=True):
+                text = _pattern_of(value).sub(self._personal[value], text)
+            if text == before:
+                break
+        return text
+
+    def _invent_in(self, path: str, text: str) -> str:
+        """As ``_invent``; in Python only inside its strings and comments (``NotRewritten``)."""
+        if not self._personal:
+            return text
+        return _in_strings(text, self._invent) if path.endswith(".py") else self._invent(text)
+
+    def invent(self, text: str) -> str:
+        """The model's own words (its summary, in the commit and the pull request) with the
+        named details invented too (review)."""
+        return self._invent(text)
+
+    def _do_hide_personal(self, action: Action) -> str:
+        if not self._real:
+            return "Not needed: this courier is not a real one (its answers come from this machine)."
+        values = action.args.get("values")
+        if not isinstance(values, list) or len(values) > _MAX_PERSONAL:
+            raise BadAction(f'"values" is a list of at most {_MAX_PERSONAL} names, addresses and phones')
+        named, refused = [], []
+        for raw in values:
+            value = _personal_value(raw)
+            if value is None:
+                refused.append(str(raw)[:40])
+                continue
+            self._personal[value] = _invented_for(value)
+            named.append(f"{value!r} -> {self._personal[value]!r}")
+        changed, failed = [], []
+        for path in self._own():
+            text = self._files.read(path)
+            try:
+                new = self._invent_in(path, text) if text is not None else None
+            except NotRewritten as error:
+                failed.append(f"{path} ({error}: write it again with the invented values)")
+                continue
+            if new is not None and new != text:
+                self._files.write(path, new)
+                changed.append(path)
+        self._declared = True
+        return (
+            ("Replaced: " + "; ".join(named) if named else "Nothing to replace.")
+            + (f"\nChanged: {', '.join(changed)}" if changed else "")
+            + (f"\nNot changed: {'; '.join(failed)}" if failed else "")
+            + (f"\nNot taken (too short or not a detail): {refused}" if refused else "")
+        )
+
+    def _personal_problem(self) -> str | None:
+        """Why a real courier's work may not be finished yet, or ``None``."""
+        if not self._real:
+            return None
+        if not self._declared:
+            return (
+                "Not finished: this is a real courier and the repository is public. Use hide_personal "
+                "with every person's name, address and phone you saw in the fixtures (an empty list "
+                "if there was none), then finish again."
+            )
+        for path in self._own():
+            text = self._files.read(path) or ""
+            try:
+                left = self._invent_in(path, text) != text
+            except NotRewritten:
+                left = True  # not known to be clean
+            if left:
+                return (
+                    f"Not finished: {path} still holds a detail named in hide_personal (or cannot be "
+                    "read to check): write it again with the invented values, or use hide_personal again."
+                )
+        return None
+
     def _do_run_checks(self, action: Action) -> str:
         problem = self._verify(sorted(self.fixtures))
         return "All checks passed. Use finish to hand the work in." if problem is None else problem
@@ -784,6 +980,8 @@ class Toolbox:
                 "uses an interface the courier offers for programs, usually with an API key) or "
                 '"scrape" (it reads what the courier\'s website shows or loads)'
             )
+        if (personal := self._personal_problem()) is not None:
+            return personal
         problem = self._verify(sorted(self.fixtures))
         if problem is not None:
             return "Not finished, the checks do not pass yet:\n" + problem

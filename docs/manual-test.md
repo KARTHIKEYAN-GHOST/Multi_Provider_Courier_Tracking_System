@@ -280,7 +280,15 @@ When something goes wrong: `tasks` says why a task failed, the automatic update'
 
 ## Real couriers
 
-The AI pushes no work for a real courier (a public site, not 127.0.0.1 or `demo-site`) while
-the repository is public: a customer's name or address the scrubbing missed would be published.
-Make the repository private first. Build a real courier before showing it to anyone, with your
-own tracking numbers and the permission to read its site recorded.
+For a real courier (a public site, not 127.0.0.1 or `demo-site`) the repository is public, so
+the agent must name every person's name, address and phone it saw in the courier's answers
+(`hide_personal`); each is replaced by an invented value (`Person Name`, `1 Example Street`,
+`9000000000`) in every fixture, in the strings of its code and tests, and in its summary, before
+it may finish. A detail the agent does not name stays, and it is public as soon as the branch is
+pushed, before anyone merges (deleting the branch does not remove it: GitHub keeps the pull
+request's commits). So build a real courier only with your own shipments, whose details you may
+publish, and with the permission to read its site recorded.
+
+After a pull request is merged and recorded, the service deletes its branch on GitHub. When only
+one adapter changed since the last deploy, the automatic update checks only that adapter
+(`.git/courier-auto-update-check.log` says "its checks only").

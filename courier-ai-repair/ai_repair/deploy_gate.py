@@ -423,14 +423,97 @@ def ai_branch_prefix(repo: Path) -> str:
 # --------------------------------------------------------------------------------- the check
 
 
+#: What a new courier's commit changes besides its adapter, and still leaves the other adapters'
+#: checks as they were: the test files that read it run too.
+_TOPOLOGY = "courier-contracts/topology.yaml"
+#: What runs the checks: when it changed, every adapter is checked again.
+#: The Compose file is not read by the checks; every new courier adds its worker to it.
+_CHECKERS = (
+    "courier-ai-repair/ai_repair",
+    "courier-ai-repair/pyproject.toml",
+    "courier-ai-repair/uv.lock",
+    "infrastructure",
+    ":(exclude)infrastructure/docker-compose.yml",
+    "Makefile",
+)
+
+
+def only_adapter(repo: Path, since: str | None) -> tuple[str, bool] | None:
+    """The one adapter that changed since commit ``since`` (the commit deployed last), and
+    whether the topology changed too; ``None`` when anything else in the adapters' or the
+    contracts' folders changed, or ``since`` is not known: then everything is checked.
+
+    The owner's choice (2026-12-06): a merged pull request of one adapter waited ~4 minutes for
+    every adapter's checks. The other adapters, the SDK and the lock file are unchanged since a
+    deploy whose checks passed, so their results are too."""
+    if not since or not re.fullmatch(r"[0-9a-f]{7,64}", since):
+        return None
+    if subprocess.run(
+        ["git", "merge-base", "--is-ancestor", since, "HEAD"], cwd=repo, capture_output=True
+    ).returncode:
+        return None
+    try:
+        # The checks themselves changed (their rules, the sandbox, the update): everything is
+        # judged by them again (second review).
+        if _git(repo, "diff", "--name-only", "--no-renames", since, "HEAD", "--", *_CHECKERS).strip():
+            return None
+        changed = _git(
+            repo,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            since,
+            "HEAD",
+            "--",
+            "courier-adapters",
+            "courier-contracts",
+        )
+    except subprocess.CalledProcessError:
+        return None
+    keys, topology = set(), False
+    for path in filter(None, changed.split("\0")):
+        if path == _TOPOLOGY:
+            topology = True
+            continue
+        key = _key_of(path)
+        if key is None or not re.fullmatch(r"[a-z][a-z0-9_]{0,49}", key):
+            return None
+        keys.add(key)
+    return (keys.pop(), topology) if len(keys) == 1 else None
+
+
+def _files_of(adapters: Path, key: str, topology: bool) -> list[str]:
+    """The test files of adapter ``key`` (and those reading the topology when it changed)."""
+    chosen = []
+    for path in sorted((adapters / "tests").rglob("test_*.py")):
+        relative = path.relative_to(adapters).as_posix()
+        text = path.read_text(errors="replace")
+        if (
+            _key_of(f"{TESTS}/{relative.removeprefix('tests/')}") == key
+            or f"adapters.{key}" in text
+            or f"adapters/{key}" in text
+            or (topology and "topology" in text)
+        ):
+            chosen.append(relative)
+    return chosen
+
+
 def check(
-    repo: Path, venv: Path | None = None, timeout_s: float = 900.0, total_s: float = 3600.0
+    repo: Path,
+    venv: Path | None = None,
+    timeout_s: float = 900.0,
+    total_s: float = 3600.0,
+    *,
+    since: str | None = None,
 ) -> str | None:
-    """The adapters' checks in the sandbox. What failed, or ``None``.
+    """The adapters' checks in the sandbox. What failed, or ``None``. Only one adapter's when
+    nothing else changed since commit ``since`` (``only_adapter``).
 
     ``venv`` holds ruff, mypy and pytest (default: ``courier-adapters/.venv``). It is mounted
     read-only; the AI cannot change it, since it is built from the lock file it may not touch.
     """
+    narrow = only_adapter(repo, since)
     venv = (venv or repo / "courier-adapters" / ".venv").resolve()
     if not (venv / "bin" / "python").exists():
         return f"{venv} is missing (run: cd courier-adapters && uv sync)"
@@ -458,10 +541,19 @@ def check(
         def limit() -> float:
             return min(timeout_s, deadline - time.monotonic())
 
+        targets, files = ["."], None
+        if narrow is not None:
+            key, topology = narrow
+            files = [f for f in _files_of(adapters, key, topology) if f not in HOST_TESTS]
+            if files and (adapters / "adapters" / key).is_dir():
+                targets = [f"adapters/{key}", *files]
+                print(f"only the {key} adapter changed since {since[:12] if since else ''}: its checks only")
+            else:
+                files = None
         steps = [
-            ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", "."]),
-            ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", "."]),
-            ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy"]),
+            ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", *targets]),
+            ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", *targets]),
+            ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy", *(targets if files else [])]),
         ]  # fmt: skip
         for name, arguments in steps:
             if (left := limit()) <= 0:
@@ -474,9 +566,10 @@ def check(
         # pytest's objects marked the failures of other files passed. Now a file can at most
         # misreport its own tests; every other file is judged by a pytest it never ran in. The
         # files are found here, not by a pytest a test file could have changed.
-        files = sorted(
-            path.relative_to(adapters).as_posix() for path in (adapters / "tests").rglob("test_*.py")
-        )
+        if files is None:
+            files = sorted(
+                path.relative_to(adapters).as_posix() for path in (adapters / "tests").rglob("test_*.py")
+            )
         for number, path in enumerate(file for file in files if file not in HOST_TESTS):
             if limit() <= 0:
                 return f"the checks took longer than {total_s:.0f} s"
@@ -722,7 +815,8 @@ def _main(arguments: list[str]) -> int:
         return 1 if refusals else 0
     if len(arguments) == 2 and arguments[0] == "check":
         try:
-            failed = check(Path(arguments[1]).resolve())
+            # The commit deployed last, from the automatic update (unset: everything is checked).
+            failed = check(Path(arguments[1]).resolve(), since=os.environ.get("DEPLOY_CHECK_SINCE"))
         except SandboxUnavailable as error:
             print(f"the checks need the bubblewrap sandbox, which is not available here: {error}")
             return 2

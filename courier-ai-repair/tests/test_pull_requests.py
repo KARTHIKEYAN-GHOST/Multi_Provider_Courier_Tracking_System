@@ -142,9 +142,11 @@ def github_answering(
     def answer(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if asked is not None:
-            asked.append(path)
+            asked.append(path if request.method == "GET" else f"{request.method} {path}")
         if down:
             return httpx.Response(502, json={"message": "Bad Gateway"})
+        if request.method == "DELETE" and "/git/refs/heads/" in path:
+            return httpx.Response(204)
         if "/commits/" in path:
             listed = by_commit.get(path.split("/commits/")[1].split("/")[0], [])
             return httpx.Response(200, json=[p for p in listed if p["state"] == "open" or p["merged_at"]])
@@ -196,6 +198,39 @@ def test_the_engine_is_told_what_a_person_did_with_each_tasks_pull_request() -> 
     commits = [p.split("/commits/")[1].split("/")[0] for p in asked if "/commits/" in p]
     assert commits == [SHA, OTHER_SHA, "c" * 40], "each task's own commit, not a list of closed pull requests"
     assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0, "told twice: nothing new"  # type: ignore[arg-type]
+
+
+def test_the_tasks_own_branch_is_deleted_once_the_engine_recorded_the_review() -> None:
+    # The owner's choice (2026-12-06): one branch per pull request piled up on GitHub.
+    closed_task = TASK[:-4] + "0001"
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA), AwaitingReview(closed_task, "demopost", OTHER_SHA))
+    own = f"ai-repair/{TASK}-1764660000"
+    branch = f"ai-repair/{closed_task}-1764660000"
+    rejected = pull(branch, 8)
+    rejected["head"] = {"ref": branch, "sha": OTHER_SHA, "repo": {"full_name": "owner/courier"}}
+    asked: list[str] = []
+    github = github_answering({SHA: [pull(own, 7, merged=True)]}, asked, branches={branch: [rejected]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 2  # type: ignore[arg-type]
+    deleted = [a.split("/git/refs/heads/")[1] for a in asked if a.startswith("DELETE ")]
+    assert deleted == [own, branch]
+    asked.clear()
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+    assert not any(a.startswith("DELETE ") for a in asked), "only once, when the Engine first records it"
+
+
+def test_a_branch_not_named_for_the_task_is_never_deleted() -> None:
+    # A person's branch the pull request came from (or another task's) stays.
+    engine = Engine(AwaitingReview(TASK, "demosite", SHA))
+    asked: list[str] = []
+    github = github_answering({SHA: [pull("fix-by-hand", 7, merged=True)]}, asked)
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 1  # type: ignore[arg-type]
+    assert not any(a.startswith("DELETE ") for a in asked)
+
+
+@pytest.mark.parametrize("name", ["../main", "ai-repair/x y", "a/../b", ""])
+def test_a_strange_branch_name_is_not_sent_to_github(name: str) -> None:
+    with pytest.raises(GitHubError):
+        github_answering({}).delete_branch(name)
 
 
 def test_a_stranger_closing_a_pull_request_with_the_ais_branch_name_changes_nothing() -> None:

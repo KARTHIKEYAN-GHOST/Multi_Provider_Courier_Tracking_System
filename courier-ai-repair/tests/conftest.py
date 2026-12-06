@@ -108,8 +108,6 @@ class PullRequests:
         self.listed: list[dict[str, object]] = []
         #: Open the pull request, then answer as if it timed out (the answer was lost).
         self.lose_answer = False
-        #: What GitHub says of the repository's visibility (None: it does not answer).
-        self.private: bool | None = True
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/repos/owner/courier/pulls":
@@ -131,10 +129,6 @@ class PullRequests:
             return httpx.Response(
                 201, json={"number": number, "html_url": url, "head": {"ref": body["head"]}}
             )
-        if request.method == "GET" and request.url.path == "/repos/owner/courier":
-            if self.private is None:
-                return httpx.Response(503, json={"message": "Service Unavailable"})
-            return httpx.Response(200, json={"full_name": "owner/courier", "private": self.private})
         if request.method == "GET" and request.url.path == "/repos/owner/courier/pulls":
             state = request.url.params.get("state")
             return httpx.Response(200, json=[p for p in self.listed if p["state"] == state])
