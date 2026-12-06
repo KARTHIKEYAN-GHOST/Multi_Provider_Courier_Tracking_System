@@ -18,6 +18,7 @@ The order matters and is the safety design:
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -65,15 +66,47 @@ _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_su
 TASK_DEADLINE_S = 90 * 60
 
 
+#: Why the work for a real courier is not proposed while the repository is public.
+PUBLIC_REPOSITORY = (
+    "the work for a real courier holds what its answers showed (fixtures, tests), which can "
+    "include a customer's name or address that the scrubbing did not recognize, and the "
+    "repository is public (or GitHub could not say that it is private): make the repository "
+    "private, then retry the task"
+)
+
+
+def _on_this_machine(host: str) -> bool:
+    """Whether ``host`` is this machine or its private network (the demo couriers: 127.0.0.1,
+    or the Compose service ``demo-site``), not a real courier's site. A real courier is a public
+    name with a dot, or a public address."""
+    name = host.strip("[]").rstrip(".").lower()
+    try:
+        return not ipaddress.ip_address(name).is_global
+    except ValueError:
+        pass
+    return "." not in name or name.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))
+
+
+#: Why a new courier that needs a login is not built yet (shown to its users by the Engine).
+LOGIN_MISSING = (
+    "the courier needs a login, and none this build may use is stored: the platform's, or that of "
+    "the organization that added the courier"
+)
+
+
 class TaskFailed(Exception):
     """The task cannot be completed. The text is reported to the Engine and holds no secret.
 
     ``login_refused``: the courier refuses the stored login. The Engine then marks the login
-    refused and, for a new courier, waits for a new login instead of trying again."""
+    refused and, for a new courier, waits for a new login instead of trying again.
+    ``login_missing``: a new courier needs a login and none this build may use is stored. The
+    Engine lets the courier wait for one (storing it starts the build again) instead of spending
+    its tries: without a stored login the trial run can never pass (bug fixes 2026-12-06)."""
 
-    def __init__(self, reason: str, *, login_refused: bool = False) -> None:
+    def __init__(self, reason: str, *, login_refused: bool = False, login_missing: bool = False) -> None:
         super().__init__(reason)
         self.login_refused = login_refused
+        self.login_missing = login_missing
 
 
 @dataclass(frozen=True)
@@ -143,6 +176,8 @@ class Repairer:
         self._used = model.name
         #: What the last trial run found, for the commit message.
         self._trial_note = "not tried"
+        #: The task's courier is a real one, not on this machine (its answers reach fixtures).
+        self._real_courier = False
         #: Where the trial run's requests go; set by the tests (None: the courier itself).
         self.trial_transport: httpx.BaseTransport | None = None
         #: For a new courier: "api" or "scrape", as the agent said when its work was accepted.
@@ -214,6 +249,11 @@ class Repairer:
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths."""
         settings = self._settings
+        # The address the trial and the workers use may be set by the operator (below).
+        operator = os.environ.get(f"{key.upper()}_BASE_URL") or settings.ai_repair_trial_base_url
+        reached = set(hosts) | {host for host, _ in origins_in(operator)}
+        # No address known counts as real too: the check then blocks rather than lets through.
+        self._real_courier = not reached or any(not _on_this_machine(host) for host in reached)
         code = "\n".join(text for path, text in before.items() if path.startswith(ADAPTERS))
         net = Net(
             hosts, origins_in(code) | (origins or set()), max_requests=settings.ai_repair_agent_max_requests
@@ -251,6 +291,15 @@ class Repairer:
             for number in tools.numbers:
                 if all(case.number != number for case in tried):
                     tried.append(Case(number, "agent"))
+            if not tried:
+                # An adapter that never read the courier is not proposed (bug fixes 2026-12-06:
+                # one went into a pull request as "not tried" and failed its first lookup).
+                self._trial_note = "not tried (no tracking number to try)"
+                return (
+                    "The checks pass, but the adapter was never tried against the courier: no "
+                    "tracking number is known. Look one up yourself first (a test number from the "
+                    "notes, or one shown on the courier's site), then finish again."
+                )
             python, _ = self._python(ws)
             # The address the workers use, if the operator points them elsewhere: the trial
             # goes there too. Set by the operator, so it counts as approved.
@@ -370,6 +419,10 @@ class Repairer:
             scaffolded = scaffold(ws.repo, spec)
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
+        if spec.needs_credential and not spec.login_optional and not login and self._settings.ai_repair_trial:
+            # Its adapter signs in with the stored login, and its trial run with it too: without
+            # one, every step would be spent in vain (bug fixes 2026-12-06: 40 steps).
+            raise TaskFailed(LOGIN_MISSING, login_missing=True)
         key = spec.code
         sample, fixture_paths, fixture_names = None, [], []
         if spec.sample:
@@ -425,6 +478,13 @@ class Repairer:
                 api_url=settings.ai_repair_github_api_url,
             )
         return self._github
+
+    def _repository_private(self) -> bool:
+        """Whether GitHub says the repository is private. Not known counts as public."""
+        try:
+            return self.github().is_private()
+        except GitHubError:
+            return False
 
     def _propose(self, ws: Workspace, task: Task, title: str, summary: str, sha: str) -> str:
         """Pushes the commit to a branch of its own and opens a pull request for it. Returns
@@ -534,7 +594,7 @@ class Repairer:
         )
         try:
             base = ws.clone()
-            self._trial_note, self._built_method = "not tried", None
+            self._trial_note, self._built_method, self._real_courier = "not tried", None, False
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
                 summary, paths, title = self._repair(ws, task, login)
@@ -559,6 +619,12 @@ class Repairer:
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
                 return Published(sha, summary, sorted(set(paths)), pushed=False)
+            if self._real_courier and not self._repository_private():
+                # A real customer's details the scrubbing missed would be published (bug fixes
+                # 2026-12-06): in a fixture, or copied into a test or the adapter by the model.
+                # Nothing is pushed.
+                log.warning("not_pushed_public_repository", task=task.id, adapter=task.adapter_key)
+                raise TaskFailed(PUBLIC_REPOSITORY)
             url = self._propose(ws, task, title, summary, sha)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
             summary = f"{summary}\n\nPull request: {url}"

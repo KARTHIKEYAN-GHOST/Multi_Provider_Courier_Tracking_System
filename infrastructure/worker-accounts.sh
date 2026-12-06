@@ -6,7 +6,9 @@
 #   worker-accounts.sh --files      only the files (make up-deps runs it before Redis starts)
 #   worker-accounts.sh --keep       (make check-update) also keeps the accounts of workers that
 #                                   have files but are not in the Compose file, and removes
-#                                   nothing: a pulled Compose file is not checked yet (5a)
+#                                   nothing: a pulled Compose file is not checked yet (5a); nor
+#                                   does it change a broker password that differs from its file
+#                                   (another checkout on the same broker may use it)
 #
 # For adapter <key>, both accounts are named "adapter-<key>".
 #   RabbitMQ: it may read only that adapter's queues (adapter.<key>.jobs, .resume, .control),
@@ -120,7 +122,24 @@ users=$(rmq list_users --no-table-headers | awk '{print $1}')
 for key in $keys; do
     user="adapter-$key"
     if printf '%s\n' "$users" | grep -qx -- "$user"; then
-        printf '%s\n' "${broker_password[$key]}" | rmq change_password "$user" >/dev/null
+        if [ "$keep" = 1 ]; then
+            # The checks (--keep) change no password: an account whose password is not the one
+            # in this folder may belong to another checkout using the same broker, whose workers
+            # would be locked out (bug fixes 2026-12-06: a second checkout's checks did that).
+            # make worker-accounts takes it over on purpose. Asked on standard input, too.
+            if ! said=$(printf '%s\n' "${broker_password[$key]}" | rmq authenticate_user "$user" 2>&1); then
+                case $said in
+                    *"invalid credentials"*)
+                        echo "$key: broker account $user has another password than $DIR/$key.env; left as it is" >&2
+                        continue ;;
+                    *)  # the broker could not answer: no guess either way
+                        echo "$key: RabbitMQ could not check the account $user; stopping" >&2
+                        exit 1 ;;
+                esac
+            fi
+        else
+            printf '%s\n' "${broker_password[$key]}" | rmq change_password "$user" >/dev/null
+        fi
     else
         printf '%s\n' "${broker_password[$key]}" | rmq add_user "$user" >/dev/null
     fi

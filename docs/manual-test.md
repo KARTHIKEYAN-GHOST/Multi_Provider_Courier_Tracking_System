@@ -2,161 +2,285 @@
 
 This runs the real Engine, the workers, the demo courier website, the human interface, the
 AI repair service (with Claude) and the automatic update from GitHub on this machine, on a
-separate database (`courier_manual`), queue prefix (`manual.`) and ports, so the development
+separate database (`courier_<name>`), queue prefix (`<name>.`) and ports, so the development
 stack and its database are not touched. `infrastructure/test-stack/stack.sh` starts and stops
-the processes; `infrastructure/test-stack/api.sh` has short commands for the checks.
+the processes; `infrastructure/test-stack/api.sh` has short commands for the checks. Every
+step below was run on 2026-12-06 (live test of Review_1 part 3) unless it says otherwise.
 
 | Address | What |
 |---|---|
 | http://127.0.0.1:18080 | the Engine's API (internal API on 18081) |
 | http://127.0.0.1:18090 | the demo courier website (`/track`, `/inbox`, `/secure/login`) |
-| http://127.0.0.1:18088 | the human interface (one-time codes, CAPTCHAs) |
+| http://127.0.0.1:18088 | the human interface (one-time codes, CAPTCHAs, sign-ins) |
 
-Only the test couriers ship with the system: `dummy` and `demosite`. Every other courier is
-added before it has an adapter and the agent writes it.
+The couriers on `main` are demo couriers on this machine: `dummy` and `demosite` (written by
+people) and the ones the AI built in earlier tests (`democargo`, `demoexpress`, `demosecure`,
+…). The tests below add new couriers under new codes, so nothing has to be reverted first.
 
-## 0. Once
+## Part A: before every test run
 
-1. In `.env`: `AI_REPAIR_MODEL_SUPPLIER=claude-code`, `CLAUDE_CODE_OAUTH_TOKEN`,
-   `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN`. No value may start with a space (the
-   scripts skip such a line).
-2. `make up-deps` (PostgreSQL, RabbitMQ, Redis) and `make setup`.
-3. Do not run `make auto-update` or the Docker AI service at the same time.
-4. Another stack (another `TEST_STACK_NAME`) can run at the same time with
-   `export TEST_STACK_PORT_OFFSET=100` in every terminal: its ports become 18180, 18181,
-   18188 and 18190 (use 18190 in the courier addresses below).
-5. A database of an earlier manual run that applied migrations which no longer exist
-   (for example 0022/0023 of an AI-built Demo Express and Demo Secure that were removed
-   again) cannot be migrated any more. Use a new name in
-   every terminal, for example `export TEST_STACK_NAME=manual2` (database `courier_manual2`).
+1. Nothing else may use the ports 18080, 18081, 18088 and 18090 (`ss -ltn | grep -E
+   ':180(80|81|88|90)'` prints nothing). An earlier test stack: `TEST_STACK_NAME=<its name>
+   infrastructure/test-stack/stack.sh stop`.
+2. The checkout is on `main` and up to date (`git switch main && git pull`): the automatic
+   update follows `main`.
+3. Once, in `.env`: `AI_REPAIR_MODEL_SUPPLIER=claude-code`, `CLAUDE_CODE_OAUTH_TOKEN`,
+   `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN`, `AUTO_UPDATE_AI_LOGIN` (`same-as-owner`
+   when the token is your own account) and `TAVILY_API_KEY` (the site search). No value may
+   start with a space (the scripts skip such a line). A daily cap on the AI's tokens:
+   `AI_TOKENS_PER_DAY`.
+4. `make up-deps` (PostgreSQL, RabbitMQ, Redis); `make setup-browser` once.
+5. Do not run `make auto-update`, `make up` or the Docker AI service at the same time.
+6. Use a new `TEST_STACK_NAME` for every run: a database of an earlier run may hold
+   migrations that no longer exist. Another stack can run beside this one with
+   `export TEST_STACK_PORT_OFFSET=100` (ports 18180, 18181, 18188, 18190; use 18190 in the
+   courier addresses below).
 
-All commands run in the repository folder.
+## Part B: four terminals
 
-## 1. Four terminals
-
-| Terminal | Command | What you watch |
-|---|---|---|
-| T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | demo site, Engine, workers and human interface start; a user (organization "Manual Traders") and an admin are created, their keys in `infrastructure/test-stack/run/<name>/` |
-| T2 | `infrastructure/test-stack/stack.sh ai` | the agent working (Ctrl+C stops it) |
-| T3 | `infrastructure/test-stack/stack.sh follow` | pull, check and deploy from GitHub; silent until something new arrives |
-| T4 | `. infrastructure/test-stack/api.sh` | the test commands below |
-
-`stack.sh status` shows what runs and the couriers; logs are in `infrastructure/test-stack/logs/<name>/`.
-
-## 2. An adapter exists and returns data
+In every terminal, first:
 
 ```bash
-track dummy DUMMY-OK-1            # note the "id" in the answer
-track demosite DEMO-TRANSIT-1
-track demosite DEMO-NOPE-1        # a number the courier does not know
-show <id>                         # COMPLETED / SUCCESS (NOT_FOUND for DEMO-NOPE-1)
-stored DEMO-TRANSIT-1             # raw answers 1, events 3, then the events and the raw HTML
-events <id>                       # the formatted events through the API
+cd ~/courier-tracking-system
+export TEST_STACK_NAME=manual3
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with little memory
 ```
 
-Replace `<id>` by the id itself (without the angle brackets).
+| Terminal | Command | What you see |
+|---|---|---|
+| T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine, every courier's worker and the human interface "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
+| T2 | `AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` | `repair_service_started … supplier=claude-code`, then the agent's steps |
+| T3 | `infrastructure/test-stack/stack.sh follow` | "following 'main' on GitHub", then pull, check and deploy |
+| T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
 
-## 3. A person answers a one-time code and a CAPTCHA
+`stack.sh status` lists the processes and the couriers (all `live`). Then paste into T4 once:
 
 ```bash
-track demosite DEMO-OTP-1
-track demosite DEMO-CAPTCHA-1
-show <id>                                         # WAITING_FOR_OTP / WAITING_FOR_CAPTCHA
-cat infrastructure/test-stack/run/manual/admin.key
+id_of() { grep -m1 '"id"' | cut -d'"' -f4; }
+admin() { infrastructure/test-stack/stack.sh admin "$@"; }
+store_login() {  # store_login CODE right|wrong: the organization's login, encrypted, never shown
+  python3 -I -c '
+import json, sys
+pw = [l.split("=", 1)[1].strip() for l in open(sys.argv[1]) if l.startswith("SECURE_PW=")][0]
+if sys.argv[2] == "wrong": pw += "-old"
+sys.stdout.write(json.dumps({"login": {"email": "ops@demo-secure.example", "password": pw}}))' "$_TS_RUN/secrets" "$2" \
+  | _ts_curl -s -o /dev/null -w "store the $2 login for $1: HTTP %{http_code}\n" -X PUT "$E/providers/$1/login" \
+      -H 'Content-Type: application/json' --data-binary @-
+}
+```
+
+Paste an SQL block whole, with its last line `SQL`.
+
+## Part C: the tests (in T4)
+
+### 1. Lookups; the Engine keeps the raw answer and the formatted events
+
+```bash
+A=$(track dummy DUMMY-OK-1 | id_of)
+B=$(track demosite DEMO-TRANSIT-1 | id_of)
+C=$(track demosite DEMO-NOPE-1 | id_of)
+sleep 10; show $A; show $B; show $C
+stored DEMO-TRANSIT-1
+events $B | head -20
+```
+
+Expected: A and B `COMPLETED | SUCCESS` (DELIVERED, IN_TRANSIT), C `NOT_FOUND`; `stored` shows
+raw answers 1 and events 3, the events (Booked → CREATED, …) and the raw HTML; `events` shows
+each place split into city and country.
+
+### 2. A person answers a one-time code and a CAPTCHA
+
+```bash
+O=$(track demosite DEMO-OTP-1 | id_of)
+K=$(track demosite DEMO-CAPTCHA-1 | id_of)
+sleep 8; show $O; show $K                          # WAITING_FOR_OTP / WAITING_FOR_CAPTCHA
+cat infrastructure/test-stack/run/$TEST_STACK_NAME/admin.key
 ```
 
 Sign in at http://127.0.0.1:18088 with the admin key. The code is at
-http://127.0.0.1:18090/inbox?number=DEMO-OTP-1 (the courier's pretend phone); the CAPTCHA's
-digits are in its picture. Answer each once; `show <id>` turns COMPLETED.
+http://127.0.0.1:18090/inbox?number=DEMO-OTP-1 (the courier's pretend phone); the CAPTCHA's 5
+digits are in its picture. Answer each once: `show $O; show $K` are `COMPLETED`.
 
-## 4. A courier without an adapter: the agent builds it
+### 3. A person signs in for a lookup
+
+```bash
+G=$(track dummy DUMMY-LOGIN-1 | id_of); sleep 6; show $G   # waiting: a login challenge in the UI
+```
+
+In the human interface, answer with `demo` and a wrong password: a new challenge asks again.
+Then `demo` / `demo-pass`: `show $G` is `COMPLETED`. The courier ending a session:
+
+```bash
+R=$(track dummy DUMMY-RELOGIN-1 | id_of); sleep 6; show $R  # a "relogin" challenge in the UI
+```
+
+Answer `demo` / `demo-pass`: `COMPLETED`.
+
+### 4. An unknown status: the AI proposes a meaning, an admin decides
+
+```bash
+Q=$(track dummy DUMMY-ODD-1 | id_of); sleep 6; show $Q   # CREATED
+stored DUMMY-ODD-1                                       # PKG_HELD_AT_CUSTOMS → UNKNOWN
+```
+
+Within about two minutes T2 shows `mappings_proposed`. Then:
+
+```bash
+admin list-mapping-proposals                    # "PKG_HELD_AT_CUSTOMS" -> EXCEPTION, with the AI's reason
+admin accept-mapping-proposal <proposal id>     # or reject-mapping-proposal
+show $Q; stored DUMMY-ODD-1                     # EXCEPTION; the stored event changed too
+sql "SELECT input_tokens, output_tokens, recorded_at FROM ai_usage"
+```
+
+### 5. A courier added by its name: its site is searched for
+
+```bash
+admin add-provider --name "Blue Dart"
+sleep 30; admin list-discoveries      # waiting, found https://www.bluedart.com/ (Wikidata)
+admin reject-site --code bluedart --reason "demo only"
+sleep 30; admin list-discoveries      # another site; www.bluedart.com under "rejected"
+admin reject-site --code bluedart --reason "demo only"
+```
+
+A rejected site is never proposed again. Do not approve here: that builds an adapter for the
+real courier's site.
+
+### 6. A courier without an adapter: the agent builds it
 
 ```bash
 psql "$DB" <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized, permission_recorded_at)
-VALUES (gen_random_uuid(), 'demoexpress', 'Demo Express', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+VALUES (gen_random_uuid(), 'demonova', 'Demo Nova', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
   'building', 'http://127.0.0.1:18090/track?number=DEMO-OK-1', '{127.0.0.1}',
   'Website on this machine (port 18090). GET /track?number=<number> returns an HTML page with the scans in a table. Test numbers: DEMO-OK-1 (delivered), DEMO-TRANSIT-1 (in transit), DEMO-NOPE-1 (not found).',
   true, now());
 SQL
-track demoexpress DEMO-TRANSIT-1  # accepted; provider_status "building": it waits
-tasks                             # a new_provider task opens by itself
+X=$(track demonova DEMO-TRANSIT-2 | id_of)
+show $X      # courier status: building (the request waits)
+tasks        # new_provider | demonova | running
 ```
 
 The address of a courier on this machine can only be set in the database: the API and
 `admin add-provider` refuse local addresses on purpose.
 
-In T2 the agent opens the site, writes the adapter, its tests and fixtures, runs them in the
-sandbox, pushes a branch and opens a pull request (about 5 minutes); `tasks` shows
-`published`, the commit and the pull request. Review and merge it on GitHub. In T3 the
-automatic update pulls it (only merged pull requests), runs the checks, migrates and starts
-the new worker. `show <id>` then turns COMPLETED by itself, and `stored DEMO-TRANSIT-1` shows
-the raw answer and the events.
+1. In T2 the agent explores the site, writes the adapter, its tests and a fixture, runs them
+   in the sandbox, tries the adapter on real numbers (`trial_run … ok=True`) and opens a pull
+   request (about 2 minutes). `tasks` shows `published` and the commit.
+2. Review and merge the pull request on GitHub.
+3. T3: "new on GitHub", "checking: make check-update" (about 4 minutes), "deploying", "done:
+   this device runs …".
+4. `show $X` turns `COMPLETED` by itself; `stored DEMO-TRANSIT-2` shows the raw page and the
+   events.
 
-## 5. A courier that needs a login
+### 7. A courier that needs a login
+
+The build may use only the platform's login or that of the organization that added the
+courier (bug fixes 6a), so the row names the organization. (Not yet run live in this form.)
 
 ```bash
 psql "$DB" <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
-  permission_recorded_at, requires_credential, build_failure)
-VALUES (gen_random_uuid(), 'demosecure', 'Demo Secure Logistics', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+  permission_recorded_at, requires_credential, build_failure, added_by_organization)
+VALUES (gen_random_uuid(), 'demoshield', 'Demo Shield Logistics', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
   'failed', 'http://127.0.0.1:18090/secure/track?number=DEMO-OK-1', '{127.0.0.1}',
   'Courier website on this machine (port 18090). GET /secure/track?number=<number> redirects to /secure/login when not signed in; the form posts email, password and a hidden one-time form_token and answers with a session cookie. Scans newest first, India Standard Time. Test numbers: DEMO-OK-1, DEMO-TRANSIT-1, DEMO-NOPE-1. Use the stored login.',
-  true, now(), true, 'waiting for its login');
+  true, now(), true, 'waiting for its login',
+  (SELECT id FROM organizations WHERE name = 'Manual Traders'));
 SQL
-secure_login right                # the organization's login, stored encrypted through the API: HTTP 204
-infrastructure/test-stack/stack.sh admin retry-provider --code demosecure
-track demosecure DEMO-TRANSIT-1   # waits
+store_login demoshield right                 # HTTP 204
+admin retry-provider --code demoshield
+Y=$(track demoshield DEMO-TRANSIT-3 | id_of)
+show $Y                                      # building
 ```
 
-The courier is inserted as `failed` so that its login can be stored before the build starts:
-the agent gets the login only when its task knows about it. The agent signs in through
-placeholders and never sees the password. The same happens as in step 4; the request
-completes with the organization's login. Then:
+The courier goes in as `failed` so that its login is stored before the agent starts. The agent
+signs in through placeholders and never sees the password. Merge its pull request as in test
+6: `show $Y` turns `COMPLETED`. Without a login the build may use, the task fails at once
+("needs a login, and none this build may use is stored") and the courier waits for one:
+storing it starts the build again.
+
+Right and wrong passwords, with `demosecure` (already on `main`):
 
 ```bash
-secure_login wrong; track demosecure DEMO-OK-2    # show <id>: FAILED, AUTH_INVALID (no retry, no repair)
-track demosecure DEMO-OK-3                        # 409 login_refused: the refused login is not tried again
-infrastructure/test-stack/stack.sh admin list-credentials   # the wrong one: REFUSED by the courier
-tasks                                             # no repair task: a wrong password is not a broken adapter
-secure_login right; track demosecure DEMO-OK-3    # COMPLETED
-sql "SELECT action, actor_type, count(*) FROM audit_log WHERE action LIKE 'credential%' GROUP BY 1, 2"
+secure_login right; S1=$(track demosecure DEMO-OK-1 | id_of); sleep 10; show $S1   # COMPLETED
+secure_login wrong; W=$(track demosecure DEMO-OK-4 | id_of); sleep 10; show $W     # FAILED | AUTH_INVALID
+track demosecure DEMO-OK-6                     # 409 login_refused: a refused login is not tried again
+tasks | grep demosecure                        # no repair: a wrong password is no broken adapter
+secure_login right; R2=$(track demosecure DEMO-OK-5 | id_of); sleep 10; show $R2   # COMPLETED
 ```
-
-If the login is already wrong while the agent builds the adapter, the agent reports it, and
-the courier waits as `failed` ("the courier refused the stored login; store a new login ...")
-without spending its tries; `secure_login right` starts the build again by itself.
 
 The demo account's password is `SECURE_PW` in `infrastructure/test-stack/run/<name>/secrets`;
 `git show <commit> | grep -c '<password>'` gives 0.
 
-## 6. An adapter breaks: the agent repairs it
+### 8. An adapter breaks; the agent repairs it
+
+`democargo` reads only the original table; `DEMO-NEWLAYOUT-*` pages are redesigned.
 
 ```bash
-track demosite DEMO-NEWLAYOUT-1; track demosite DEMO-NEWLAYOUT-2; track demosite DEMO-NEWLAYOUT-3
-show <id>                         # FAILED, SCHEMA_DRIFT
-tasks                             # after the third shipment, a repair task opens by itself
+N1=$(track democargo DEMO-NEWLAYOUT-1 | id_of)
+N2=$(track democargo DEMO-NEWLAYOUT-2 | id_of)
+N3=$(track democargo DEMO-NEWLAYOUT-3 | id_of)
+sleep 15; show $N1        # FAILED | SCHEMA_DRIFT
+tasks                     # repair | democargo: opens by itself after the third shipment
+N4=$(track democargo DEMO-OK-5 | id_of); sleep 5; show $N4   # waits: the courier is paused
 ```
 
-The demo site is paused while it is repaired (its new lookups wait). The agent fixes the
-adapter and pushes; T3 pulls and deploys it. Then:
+The agent fixes the parser and opens a pull request; merge it, and T3 deploys it. Then,
+without doing anything more:
 
 ```bash
-refresh <id of DEMO-NEWLAYOUT-1>; track demosite DEMO-NEWLAYOUT-4
-show <id>; stored DEMO-NEWLAYOUT-4   # COMPLETED, raw answer and events
+show $N1; show $N2; show $N3; show $N4    # COMPLETED: the failed lookups ran again by themselves
+sql "SELECT adapter_key, status, verification FROM repair_tasks WHERE kind = 'repair'"   # passed
+sql "SELECT kind, details FROM alerts WHERE kind LIKE 'adapter%'"   # adapter_failing, adapter_repaired
 ```
 
-Once the demo-site adapter has been repaired it reads that page; `DEMO-SCRAMBLED-*` pages
-are unreadable to every version.
+`passed` means the new version read a failed shipment after the merge, not merely that the
+pull request was merged. `adapter_repaired` names the version that was broken.
+`DEMO-SCRAMBLED-*` pages stay unreadable to every version.
 
-## 7. Finish
+### 9. Who may do what; webhooks
 
-1. On GitHub the agent's commits start with `AI:`; their checks should pass.
-2. Ctrl+C in T2 and T3, then `infrastructure/test-stack/stack.sh stop` (the database is kept).
-3. To test the agent again, remove what it built (`git log --oneline --grep '^AI:'`, then
-   `git revert` those commits, newest first, and push) and use a new `TEST_STACK_NAME`.
+```bash
+admin create-user --email plain@manual.example --organization "Manual Traders"   # prints a key
+P=ctk_...   # the printed key (fine for a test; never put a real key on a command line)
+for t in "PUT webhook" "PUT providers/demosecure/login"; do m=${t% *}; p=${t#* }
+  printf '%s -> ' "$t"; curl -s -o /dev/null -w '%{http_code}\n' -X $m -H "Authorization: Bearer $P" \
+    -H 'Content-Type: application/json' -d '{"url":"https://example.com/x","login":{"email":"a","password":"b"}}' "$E/$p"; done
+```
 
-When something goes wrong: `tasks` says why a task failed, the automatic update's check log
-is `.git/courier-auto-update-check.log`, and every process logs to `infrastructure/test-stack/logs/<name>/`.
+Both 403: only an organization's admin may. The webhook's address is fenced:
+
+```bash
+for u in http://example.com/h https://127.0.0.1/h https://localhost/h https://example.com:22/h; do
+  printf '%s -> ' $u; _ts_curl -s -o /dev/null -w '%{http_code}\n' -X PUT "$E/webhook" \
+    -H 'Content-Type: application/json' -d "{\"url\":\"$u\"}"; done
+```
+
+All 422 (not https, an IP address, not a public name, another port). Nothing is sent.
+
+### Final check
+
+- On GitHub the agent's pull requests hold only commits starting with `AI:`; their checks pass.
+- `tasks` lists demonova, demoshield and the democargo repair as `published`; the repair's
+  verification is `passed`.
+
+## Part D: stop
+
+1. Ctrl+C in T2 and T3.
+2. `infrastructure/test-stack/stack.sh stop` (the database `courier_<name>` is kept).
+3. The development stack again: `make up` (and `make up-ai`).
+4. To remove what the agent added: `git log --oneline --grep '^AI:'`, then `git revert` those
+   commits, newest first, in a pull request (`main` is protected).
+
+When something goes wrong: `tasks` says why a task failed, the automatic update's check log is
+`.git/courier-auto-update-check.log`, and every process logs to
+`infrastructure/test-stack/logs/<name>/`.
+
+## Real couriers
+
+The AI pushes no work for a real courier (a public site, not 127.0.0.1 or `demo-site`) while
+the repository is public: a customer's name or address the scrubbing missed would be published.
+Make the repository private first. Build a real courier before showing it to anyone, with your
+own tracking numbers and the permission to read its site recorded.

@@ -116,8 +116,12 @@ pub async fn delete(
     Extension(caller): Extension<Caller>,
 ) -> Result<Response, ApiError> {
     let organization = organization_admin(&caller)?;
-    if webhooks::delete(&state.pool, organization).await? {
-        audit_change(&state, &caller, "webhook.delete", None).await?;
+    if let Some(url) = webhooks::delete(&state.pool, organization).await? {
+        // The host only, as at `webhook.set` (it was recorded as none, bug fixes 2026-12-06).
+        let host = reqwest::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        audit_change(&state, &caller, "webhook.delete", host.as_deref()).await?;
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("webhook"))

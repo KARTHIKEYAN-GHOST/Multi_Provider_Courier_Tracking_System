@@ -8,6 +8,7 @@ test counts as a failure like everywhere it runs."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 from pathlib import Path
@@ -86,18 +87,71 @@ needs_browser = pytest.mark.skipif(
 )
 
 
+def _parent(pid: int) -> int:
+    """The parent of process ``pid`` (0 when it is gone)."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return 0
+    return next((int(line.split()[1]) for line in status.splitlines() if line.startswith("PPid:")), 0)
+
+
+def _started_by_this_test(pid: int) -> bool:
+    """Whether process ``pid`` descends from this test's process."""
+    ours, seen = os.getpid(), 0
+    while pid > 1 and seen < 64:
+        if pid == ours:
+            return True
+        pid, seen = _parent(pid), seen + 1
+    return False
+
+
 def browser_namespaces() -> set[str]:
-    """The network namespaces of the running Chromium processes (not of bubblewrap, which
-    names Chromium among its arguments)."""
+    """The network namespaces of the Chromium processes this test started (not of bubblewrap,
+    which names Chromium among its arguments). Only its own: another browser on the machine,
+    such as the AI repair service's agent exploring a site, is no part of the test and made it
+    fail while an automatic update checked (bug fixes 2026-12-06)."""
     found = set()
     for entry in Path("/proc").iterdir():
         try:
+            if not entry.name.isdigit():
+                continue
             program = (entry / "cmdline").read_bytes().split(b"\0", 1)[0]
-            if entry.name.isdigit() and program.endswith(b"/chrome-headless-shell"):
+            if program.endswith(b"/chrome-headless-shell") and _started_by_this_test(int(entry.name)):
                 found.add(os.readlink(entry / "ns" / "net"))
         except OSError:
             continue
     return found
+
+
+def test_a_browser_this_test_did_not_start_is_not_counted(tmp_path: Path) -> None:
+    """Bug fixes 2026-12-06: another program's headless Chromium (here a stand-in running under
+    its name, left behind by a shell that ended) sat in this machine's network and failed the
+    test."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    name = str(tmp_path / "chrome-headless-shell")
+    pid_file = tmp_path / "pid"
+    script = '(exec -a "$0" "$1" -c "import time; time.sleep(30)") >/dev/null 2>&1 & echo $! > "$2"'
+    subprocess.run(["bash", "-c", script, name, sys.executable, str(pid_file)], check=True)
+    pid = int(pid_file.read_text())
+    try:
+        running = False
+        for _ in range(100):  # until it runs under that name
+            with contextlib.suppress(OSError):
+                running = Path(f"/proc/{pid}/cmdline").read_bytes().startswith(name.encode() + b"\0")
+            if running:
+                break
+            time.sleep(0.02)
+        assert running, "the stand-in runs"
+        assert not _started_by_this_test(pid), "its shell ended: it is no descendant of the test"
+        assert browser_namespaces() == set()
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
 
 
 PAGE = (

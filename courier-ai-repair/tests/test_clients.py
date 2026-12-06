@@ -50,6 +50,13 @@ def test_a_task_is_claimed_with_the_repair_token_and_its_outcome_reported() -> N
     assert json.loads(seen[3].content) == {
         "status": "failed", "reason": "the courier refused the stored login", "login_refused": True,
     }  # fmt: skip
+    # Bug fixes 2026-12-06: a new courier waits for a login it may use.
+    engine.failed(claimed, "the courier needs a login", login_missing=True)
+    assert json.loads(seen[-1].content) == {
+        "status": "failed", "reason": "the courier needs a login", "login_missing": True,
+    }  # fmt: skip
+    assert "login_missing" not in json.loads(seen[3].content)
+    seen.pop()
     # Audit 2026-12-04 M16: a dry run is told apart from a failed repair.
     engine.failed(claimed, "dry run: checked and committed locally, not pushed", dry_run=True)
     assert json.loads(seen[-1].content)["dry_run"] is True
@@ -262,7 +269,13 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             )
 
         def failed(
-            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+            self,
+            task: Task,
+            reason: str,
+            *,
+            login_refused: bool = False,
+            login_missing: bool = False,
+            dry_run: bool = False,
         ) -> None:
             self.reported.append((task.id, reason))
 
@@ -299,7 +312,7 @@ def test_a_refused_login_is_reported_as_such() -> None:
 
     class Engine:
         def __init__(self) -> None:
-            self.reported: list[tuple[str, bool]] = []
+            self.reported: list[tuple[str, bool, bool]] = []
 
         def claim(self) -> Task:
             return Task(
@@ -307,9 +320,15 @@ def test_a_refused_login_is_reported_as_such() -> None:
             )
 
         def failed(
-            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+            self,
+            task: Task,
+            reason: str,
+            *,
+            login_refused: bool = False,
+            login_missing: bool = False,
+            dry_run: bool = False,
         ) -> None:
-            self.reported.append((reason, login_refused))
+            self.reported.append((reason, login_refused, login_missing))
 
         def login(self, task: Task) -> dict[str, str]:
             return {"password": "pw"}
@@ -318,9 +337,17 @@ def test_a_refused_login_is_reported_as_such() -> None:
         def process(self, task: Task, *, login: object = None) -> None:
             raise TaskFailed("the courier refused the stored login: wrong password", login_refused=True)
 
+    class NoLogin:
+        def process(self, task: Task, *, login: object = None) -> None:
+            raise TaskFailed("the courier needs a login", login_missing=True)
+
     engine = Engine()
     run_once(engine, Refused())  # type: ignore[arg-type]
-    assert engine.reported == [("the courier refused the stored login: wrong password", True)]
+    run_once(engine, NoLogin())  # type: ignore[arg-type]
+    assert engine.reported == [
+        ("the courier refused the stored login: wrong password", True, False),
+        ("the courier needs a login", False, True),
+    ]
 
 
 def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
@@ -387,7 +414,13 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
             )
 
         def failed(
-            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+            self,
+            task: Task,
+            reason: str,
+            *,
+            login_refused: bool = False,
+            login_missing: bool = False,
+            dry_run: bool = False,
         ) -> None:
             self.reported.append(reason)
 
@@ -422,7 +455,13 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
             )
 
         def failed(
-            self, task: Task, reason: str, *, login_refused: bool = False, dry_run: bool = False
+            self,
+            task: Task,
+            reason: str,
+            *,
+            login_refused: bool = False,
+            login_missing: bool = False,
+            dry_run: bool = False,
         ) -> None:
             self.reported.append(reason)
 
