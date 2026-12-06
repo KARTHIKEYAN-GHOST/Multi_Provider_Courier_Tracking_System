@@ -64,6 +64,9 @@ PENDING="$(git rev-parse --git-dir)/courier-auto-update-pending"
 LOG="$(git rev-parse --git-dir)/courier-auto-update-check.log"
 GATED="$(git rev-parse --git-dir)/courier-auto-update-gate-refused"
 LOCK="$(git rev-parse --git-dir)/courier-auto-update.lock"
+#: The commit deployed last: the checks of a pull request that changed one adapter only since
+#: then run that adapter's checks only (deploy_gate.only_adapter; the owner's choice, 2026-12-06).
+DEPLOYED="$(git rev-parse --git-dir)/courier-auto-update-deployed"
 #: What goes into the images or decides how they are built and run.
 BUILT=(courier-engine courier-adapters courier-contracts courier-ai-repair courier-human-interface
        infrastructure Makefile .dockerignore)
@@ -178,7 +181,7 @@ update_once() {
     # find it busy (bug fixes 4a).
     if [ -n "$CHECK" ]; then
         say "checking: $CHECK"
-        if ! bash -c "$CHECK" >"$LOG" 2>&1 9>&-; then
+        if ! DEPLOY_CHECK_SINCE=$(cat "$DEPLOYED" 2>/dev/null || true) bash -c "$CHECK" >"$LOG" 2>&1 9>&-; then
             say "CHECKS FAILED. The new code is in this folder but was NOT deployed; what is running"
             say "stays as it was. Details: $LOG"
             say "To run them again on this commit: infrastructure/auto-update.sh --approve $(git rev-parse --short=12 HEAD)"
@@ -195,6 +198,8 @@ update_once() {
         fi
     fi
     rm -f "$PENDING"
+    # Only a commit whose checks ran is a base to narrow them against (review).
+    if [ -n "$CHECK" ]; then git rev-parse HEAD >"$DEPLOYED"; else rm -f "$DEPLOYED"; fi
     say "done: this device runs $(git rev-parse --short HEAD)"
 }
 

@@ -108,12 +108,9 @@ class GitHub:
                 f"GitHub answered {response.status_code} to {method} {path}: {message[:300]}",
                 response.status_code,
             )
+        if response.status_code == 204 or not response.content:
+            return None  # a deleted branch: nothing to read
         return response.json()
-
-    def is_private(self) -> bool:
-        """Whether the repository is private (only ``"private": true`` counts)."""
-        data = self._call("GET", "")
-        return isinstance(data, dict) and data.get("private") is True
 
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         data = self._call(
@@ -122,6 +119,13 @@ class GitHub:
                   "maintainer_can_modify": True},
         )  # fmt: skip
         return PullRequest(int(data["number"]), str(data["html_url"]), str(data["head"]["ref"]))
+
+    def delete_branch(self, branch: str) -> None:
+        """Deletes one of this repository's branches. The name is checked here as well: only
+        letters, digits and ``._/-`` (a branch the service named itself)."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", branch) or ".." in branch:
+            raise GitHubError(f"not a branch name the service makes: {branch[:80]!r}")
+        self._call("DELETE", f"/git/refs/heads/{branch}")
 
     def close_pull_request(self, number: int) -> None:
         self._call("PATCH", f"/pulls/{int(number)}", json={"state": "closed"})

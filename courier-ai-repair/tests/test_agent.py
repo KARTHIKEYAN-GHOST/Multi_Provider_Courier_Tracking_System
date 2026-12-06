@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -331,6 +332,105 @@ def test_finish_is_accepted_only_when_the_checks_pass(tmp_path: Path) -> None:
     assert passing.run(parse_action(act("finish", summary="reads the new page"))) == ("", True)
     assert passing.summary == "reads the new page"
     assert run(passing, act("run_checks")).startswith("All checks passed")
+
+
+def real_toolbox(tmp_path: Path, answer: dict[str, object]) -> Toolbox:
+    net = Net({"api.acme.example"}, pause_s=0)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=answer))
+    return Toolbox(Folder(tmp_path), "acme", net, lambda saved: None, transport=transport, real=True)
+
+
+def test_a_real_couriers_people_are_invented_in_every_fixture(tmp_path: Path) -> None:
+    # The repository is public until the project is approved (the owner, 2026-12-06): a name
+    # with no label passes the scrubbing, so the model names it.
+    answer = {"status": "Delivered", "remarks": "Handed to Ramesh Kumar at 12, Gandhi Road",
+              "note": "call 98765 43210", "who": "RAMESH  KUMAR", "first": "Ramesh"}  # fmt: skip
+    tools = real_toolbox(tmp_path, answer)
+    run(tools, act("http", url="https://api.acme.example/track"))
+    run(tools, act("save_fixture", name="before", source="http"))
+    told = run(tools, act("finish", summary="done"))
+    assert "Use hide_personal" in told, "not finished before the details are named"
+    said = run(tools, act("hide_personal", values=["Ramesh", "Ramesh Kumar", "12, Gandhi Road", "98765 43210",
+                                                   "ab", "12345", 7]))  # fmt: skip
+    assert said.endswith("Not taken (too short or not a detail): ['ab', '12345', '7']")
+    run(tools, act("save_fixture", name="after", source="http"))
+    for name in ("before", "after"):
+        stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / f"{name}.json").read_text())
+        invented = {"status": "Delivered", "remarks": "Handed to Person Name at 1 Example Street",
+                    "note": "call 9000000000", "who": "Person Name", "first": "Person Name"}  # fmt: skip
+        assert stored == invented, name
+    test = f"{TESTS}/test_acme_adapter.py"
+    run(tools, act("write_file", path=test, content="WHO = 'Ramesh Kumar'\n"))
+    assert (tmp_path / test).read_text() == "WHO = 'Person Name'\n", "what is written after, too"
+    # A file changed some other way (a sample the service wrote) still holding one: refused.
+    (tmp_path / TESTS / "fixtures" / "acme" / "late.json").write_text('{"by": "ramesh kumar"}\n')
+    assert "still holds a detail" in run(tools, act("finish", summary="done"))
+    (tmp_path / TESTS / "fixtures" / "acme" / "late.json").unlink()
+    assert tools.run(parse_action(act("finish", summary="done"))) == ("", True)
+
+
+def test_a_detail_is_found_however_a_page_spaces_it_and_never_in_code(tmp_path: Path) -> None:
+    # Review: "&nbsp;" between words, a phone with other separators, and the receiver "SELF"
+    # (a common one) turning every self of the adapter into "Person Name".
+    answer = {"html": "<td>Ramesh&nbsp;Kumar</td><td>+91-98765-43210</td><td>SELF</td>"}
+    tools = real_toolbox(tmp_path, answer)
+    run(tools, act("http", url="https://api.acme.example/track"))
+    run(tools, act("save_fixture", name="page", source="http"))
+    code = f"{ADAPTERS}/acme/adapter.py"
+    source = "class A:\n    def who(self) -> str:\n        return 'Self, Ramesh Kumar'\n"
+    run(tools, act("write_file", path=code, content=source))
+    said = run(tools, act("hide_personal", values=["Ramesh Kumar", "98765 43210", "SELF", "Name", "street"]))
+    assert said.endswith("Not taken (too short or not a detail): ['Name', 'street']"), said
+    stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / "page.json").read_text())
+    assert stored == {"html": "<td>Person Name</td><td>9000000000</td><td>Person Name</td>"}
+    assert tools.invent("call +91 98765-432.10 or 9876543210") == "call 9000000000 or 9000000000"
+    assert tools.invent("ref 198765432105") == "ref 198765432105", "not inside a longer number"
+    assert (tmp_path / code).read_text() == (
+        "class A:\n    def who(self) -> str:\n        return 'Person Name, Person Name'\n"
+    )
+    assert tools.run(parse_action(act("finish", summary="reads what Ramesh Kumar signed"))) == ("", True)
+    assert tools.invent(tools.summary) == "reads what Person Name signed"
+
+
+def test_code_with_unusual_line_breaks_or_comments_is_rewritten_exactly(tmp_path: Path) -> None:
+    # Second review: a form feed or U+2028 moved the offsets and doubled text; comments were
+    # left out; a detail made whole by a replacement stayed.
+    tools = real_toolbox(tmp_path, {"status": "Delivered"})
+    run(tools, act("hide_personal", values=["Ramesh Kumar", "Street Kumar", "12 MG Road", "+91 98765 43210"]))
+    code = f"{ADAPTERS}/acme/adapter.py"
+    source = (
+        '\x0cA = "Handed over\u2028at gate"; B = "Ramesh Kumar"\n'
+        "C = 'x'  # delivered to RAMESH KUMAR at 12 MG Road Kumar\nD = '098765 43210'\n"
+    )
+    assert run(tools, act("write_file", path=code, content=source)).startswith("written")
+    assert (tmp_path / code).read_text() == (
+        '\x0cA = "Handed over\u2028at gate"; B = "Person Name"\n'
+        "C = 'x'  # delivered to Person Name at 1 Example Person Name\nD = '9000000000'\n"
+    )
+    assert tools.run(parse_action(act("finish", summary="done"))) == ("", True)
+
+
+def test_a_page_padding_a_name_with_spaces_does_not_hang_the_service(tmp_path: Path) -> None:
+    tools = real_toolbox(tmp_path, {"status": "Delivered"})
+    run(tools, act("hide_personal", values=["John Smith", "98765 43210"]))
+    started = time.monotonic()
+    text = "John" + "\u00a0" * 5000 + "X 98765" + "\u00a0" * 5000 + "X"
+    assert tools.invent(text) == text
+    assert time.monotonic() - started < 2
+
+
+def test_a_real_courier_with_no_people_in_its_answers_names_none(tmp_path: Path) -> None:
+    tools = real_toolbox(tmp_path, {"status": "Delivered"})
+    assert run(tools, act("hide_personal", values=[])) == "Nothing to replace."
+    assert tools.run(parse_action(act("finish", summary="done"))) == ("", True)
+    with pytest.raises(BadAction):
+        run(tools, act("hide_personal", values="Ramesh"))
+
+
+def test_a_courier_on_this_machine_needs_no_invented_details(tmp_path: Path) -> None:
+    tools = toolbox(tmp_path)
+    assert run(tools, act("hide_personal", values=["Ramesh"])).startswith("Not needed")
+    assert tools.run(parse_action(act("finish", summary="done"))) == ("", True)
 
 
 # ----------------------------------------------------------------------------- the loop

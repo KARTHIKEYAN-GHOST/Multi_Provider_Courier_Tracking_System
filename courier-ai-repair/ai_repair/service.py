@@ -34,7 +34,7 @@ from . import guard, prompts
 from .agent import Agent, AgentGaveUp, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import origins_in
-from .agent.tools import ASK_NOTE, LOGIN_NOTE, Asker
+from .agent.tools import ASK_NOTE, LOGIN_NOTE, REAL_COURIER_NOTE, Asker
 from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
 from .github import GitHub, GitHubError
@@ -64,15 +64,6 @@ _SHARED = (f"{ADAPTERS}/india.py", f"{ADAPTERS}/tables.py", f"{TESTS}/adapter_su
 #: How long one task may take, waiting for people included: well within the two hours after
 #: which the Engine hands a silent task out again (CLAIM_TIMEOUT_HOURS).
 TASK_DEADLINE_S = 90 * 60
-
-
-#: Why the work for a real courier is not proposed while the repository is public.
-PUBLIC_REPOSITORY = (
-    "the work for a real courier holds what its answers showed (fixtures, tests), which can "
-    "include a customer's name or address that the scrubbing did not recognize, and the "
-    "repository is public (or GitHub could not say that it is private): make the repository "
-    "private, then retry the task"
-)
 
 
 def _on_this_machine(host: str) -> bool:
@@ -339,7 +330,7 @@ class Repairer:
         tools = Toolbox(
             ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
             known_numbers=[case.number for case in cases or []],
-            asker=self._asker, deadline=self._deadline,
+            asker=self._asker, deadline=self._deadline, real=self._real_courier,
         )  # fmt: skip
         model = self.metered if self.metered is not None else self._model
         agent = Agent(model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
@@ -348,6 +339,8 @@ class Repairer:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
         if self._asker is not None:
             task_text += "\n\n" + ASK_NOTE
+        if self._real_courier:
+            task_text += "\n\n" + REAL_COURIER_NOTE
         try:
             summary = agent.run(tools.hide(task_text), tools, label=key)
         except AgentGaveUp as error:
@@ -364,7 +357,7 @@ class Repairer:
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
         # The model's words go into the commit message and the pull request: a login it read
         # (or was steered into writing) is hidden there too (bug fixes 6a).
-        return tools.hide(summary), [*accepted, *tools.fixtures.values()]
+        return tools.hide(tools.invent(summary)), [*accepted, *tools.fixtures.values()]
 
     # ------------------------------------------------------------------ the two kinds of task
 
@@ -478,13 +471,6 @@ class Repairer:
                 api_url=settings.ai_repair_github_api_url,
             )
         return self._github
-
-    def _repository_private(self) -> bool:
-        """Whether GitHub says the repository is private. Not known counts as public."""
-        try:
-            return self.github().is_private()
-        except GitHubError:
-            return False
 
     def _propose(self, ws: Workspace, task: Task, title: str, summary: str, sha: str) -> str:
         """Pushes the commit to a branch of its own and opens a pull request for it. Returns
@@ -619,12 +605,6 @@ class Repairer:
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
                 return Published(sha, summary, sorted(set(paths)), pushed=False)
-            if self._real_courier and not self._repository_private():
-                # A real customer's details the scrubbing missed would be published (bug fixes
-                # 2026-12-06): in a fixture, or copied into a test or the adapter by the model.
-                # Nothing is pushed.
-                log.warning("not_pushed_public_repository", task=task.id, adapter=task.adapter_key)
-                raise TaskFailed(PUBLIC_REPOSITORY)
             url = self._propose(ws, task, title, summary, sha)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
             summary = f"{summary}\n\nPull request: {url}"

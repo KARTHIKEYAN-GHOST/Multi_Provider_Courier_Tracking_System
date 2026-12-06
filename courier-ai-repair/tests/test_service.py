@@ -489,6 +489,7 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
         [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          finish("a new adapter from the example answer"),
+         act("hide_personal", values=[]),  # a real courier: none in its sample
          act("finish", summary="a new adapter from the example answer", method="api")]
     )  # fmt: skip
     done = Repairer(settings, model, sandbox).process(
@@ -496,7 +497,7 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     )
 
     assert done.pushed
-    assert len(model.asked) == 6
+    assert len(model.asked) == 7
     # Finishing without saying what was built is sent back, before any check runs.
     assert '"method": "api"' in model.asked[5][-1]["content"]
     branch = proposed(remote, pull_requests)
@@ -542,6 +543,7 @@ def fastship_model(finishes: int = 1) -> ScriptedModel:
     return ScriptedModel(
         [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
+         act("hide_personal", values=[]),
          *[act("finish", summary="a new adapter", method="api")] * finishes]
     )  # fmt: skip
 
@@ -581,28 +583,62 @@ def test_an_adapter_never_tried_against_its_courier_is_not_proposed(
     # One went into a pull request as "not tried (no tracking number to try)" and failed on
     # its first lookup.
     model = fastship_model(finishes=3)
-    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 6})
+    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 7})
     with pytest.raises(TaskFailed):
         Repairer(trying, model, sandbox).process(fastship(needs_credential=False))
     assert pull_requests.opened == []
-    told = [m[-1]["content"] for m in model.asked[5:]]
+    told = [m[-1]["content"] for m in model.asked[6:]]
     assert any("never tried against the courier" in text for text in told), told
 
 
-@pytest.mark.parametrize("private", [False, None])
-def test_a_real_couriers_fixtures_are_not_pushed_to_a_public_repository(
-    private: bool | None, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+def test_a_real_couriers_people_are_invented_before_its_work_is_pushed(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
-    # A customer's name the scrubbing missed would be published. Unknown counts as public.
-    pull_requests.private = private
-    before = head(remote)
-    with pytest.raises(TaskFailed) as failed:
-        Repairer(settings, fastship_model(), sandbox).process(fastship(needs_credential=False))
-    assert "make the repository private" in str(failed.value)
-    assert pull_requests.opened == []
-    assert head(remote) == before
-    branches = git(remote, "branch", "--list", "ai-repair/*")
-    assert branches == "", "nothing pushed"
+    # The repository stays public until the project is approved (the owner, 2026-12-06): a name
+    # with no label is not seen by the scrubbing, so the model names it, and it is invented.
+    sample = {"scans": [{**FASTSHIP_SAMPLE["scans"][0], "remarks": "Ramesh  kumar"},
+                        FASTSHIP_SAMPLE["scans"][1]]}  # fmt: skip
+    task = fastship(needs_credential=False)
+    task.request["sample"] = json.dumps(sample)
+    base = f"{ADAPTERS}/fastship"
+    model = ScriptedModel(
+        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+                 f"{base}/adapter.py": NEW_ADAPTER,
+                 f"{TESTS}/test_fastship_adapter.py": NEW_TEST + "\nWHO = 'Ramesh Kumar'\n"}),
+         act("finish", summary="a new adapter", method="api"),
+         act("hide_personal", values=["Ramesh Kumar", "x"]),
+         act("finish", summary="a new adapter; Ramesh Kumar's remark is ignored", method="api")]
+    )  # fmt: skip
+    Repairer(settings, model, sandbox).process(task)
+    told = [m[-1]["content"] for m in model.asked[1:]]
+    assert any("Use hide_personal" in text for text in told), "finishing waited for the details"
+    branch = proposed(remote, pull_requests)
+    pushed = git(remote, "show", f"{branch}:{TESTS}/fixtures/fastship/sample.json")
+    test = git(remote, "show", f"{branch}:{TESTS}/test_fastship_adapter.py")
+    assert "ramesh" not in (pushed + test).lower()
+    assert '"remarks": "Person Name"' in pushed
+    assert 'WHO = "Person Name"' in test
+    message = git(remote, "log", "-1", "--format=%B", branch)
+    assert "Ramesh" not in message + str(pull_requests.opened[0]["body"]), "nor in the model's summary"
+
+
+def test_a_courier_on_this_machine_needs_no_invented_details(
+    remote: Path,
+    settings: Settings,
+    sandbox: Bubblewrap,
+    pull_requests: PullRequests,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As the demo couriers: finishing needs no hide_personal (_on_this_machine is tested above).
+    monkeypatch.setattr("ai_repair.service._on_this_machine", lambda host: True)
+    base = f"{ADAPTERS}/fastship"
+    model = ScriptedModel(
+        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+                 f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
+         act("finish", summary="a new adapter", method="api")]
+    )  # fmt: skip
+    Repairer(settings, model, sandbox).process(fastship(needs_credential=False))
+    assert len(pull_requests.opened) == 1
 
 
 # ----------------------------------------------------------------- the pull request (S4)

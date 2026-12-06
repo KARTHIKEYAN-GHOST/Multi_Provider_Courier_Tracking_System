@@ -300,6 +300,72 @@ def test_the_check_passes_on_the_real_adapters(repo: Path, sandbox: Bubblewrap) 
     assert deploy_gate.check(repo, VENV) is None
 
 
+def test_only_the_adapter_that_changed_since_the_last_deploy_is_named(repo: Path) -> None:
+    # The owner's choice (2026-12-06): one adapter's pull request waited for every adapter's checks.
+    deployed = git(repo, "rev-parse", "HEAD")
+    assert deploy_gate.only_adapter(repo, None) is None, "not known: everything"
+    assert deploy_gate.only_adapter(repo, "not a commit") is None
+    new_courier(repo)
+    built = ai_commit(repo, "AI: new adapter")
+    # The topology changes with a new courier; the Compose file and the migration are not
+    # in the adapters' checks at all.
+    assert deploy_gate.only_adapter(repo, deployed) == ("gatetest", True)
+    (repo / "courier-adapters" / "adapters" / "gatetest" / "parse.py").write_text(ADAPTER)
+    git(repo, "add", "-A")
+    repaired = ai_commit(repo, "AI: repair gatetest")
+    assert deploy_gate.only_adapter(repo, built) == ("gatetest", False)
+    # Anything else that the checks read, or a second adapter: everything is checked.
+    (repo / "courier-adapters" / "courier_adapter_sdk" / "extra.py").write_text(ADAPTER)
+    git(repo, "add", "-A")
+    human_commit(repo, "sdk")
+    assert deploy_gate.only_adapter(repo, repaired) is None
+    git(repo, "reset", "--quiet", "--hard", repaired)
+    new_courier(repo, "othertest", name="Other Test")
+    ai_commit(repo, "AI: another adapter")
+    assert deploy_gate.only_adapter(repo, built) is None
+    # The checks themselves changed: everything is judged by them again.
+    git(repo, "reset", "--quiet", "--hard", repaired)
+    (repo / "infrastructure").mkdir(exist_ok=True)
+    (repo / "infrastructure" / "docker-compose.yml").write_text("services: {}\n")
+    git(repo, "add", "-A")
+    human_commit(repo, "a worker added to Compose: not read by the checks")
+    assert deploy_gate.only_adapter(repo, built) == ("gatetest", False)
+    (repo / "infrastructure" / "auto-update.sh").write_text("#!/bin/sh\n")
+    git(repo, "add", "-A")
+    human_commit(repo, "the update changed")
+    assert deploy_gate.only_adapter(repo, built) is None
+    # A shared file moved into the adapter (git would list only its new place): everything.
+    git(repo, "reset", "--quiet", "--hard", repaired)
+    sdk = sorted((repo / "courier-adapters" / "courier_adapter_sdk").glob("*.py"))[-1]
+    git(repo, "mv", str(sdk), str(repo / "courier-adapters" / "adapters" / "gatetest" / sdk.name))
+    human_commit(repo, "moved")
+    assert deploy_gate.only_adapter(repo, repaired) is None
+    # A deployed commit that is not behind this one (the folder was set back): everything.
+    git(repo, "reset", "--quiet", "--hard", built)
+    assert deploy_gate.only_adapter(repo, repaired) is None
+
+
+def test_a_narrowed_check_runs_that_adapters_tests_and_not_the_others(
+    repo: Path, sandbox: Bubblewrap
+) -> None:
+    tests = repo / "courier-adapters" / "tests"
+    (tests / "test_zz_elsewhere.py").write_text("def test_fails() -> None:\n    assert sum([1, 1]) == 3\n")
+    git(repo, "add", "-A")
+    deployed = human_commit(repo, "a failing test of something else, deployed before")
+    new_courier(repo)
+    (tests / "test_gatetest_adapter.py").write_text("def test_it() -> None:\n    assert sum([1, 1]) == 2\n")
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter")
+    assert deploy_gate.check(repo, VENV, since=deployed) is None
+    assert deploy_gate.check(repo, VENV) is not None, "everything: the other test runs"
+    (tests / "test_gatetest_adapter.py").write_text("def test_it() -> None:\n    assert sum([1, 1]) == 3\n")
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    failed = deploy_gate.check(repo, VENV, since=deployed)
+    assert failed is not None
+    assert failed.startswith("pytest tests/test_gatetest_adapter.py failed")
+
+
 def test_the_check_sees_no_untracked_file_and_no_environment(
     repo: Path, sandbox: Bubblewrap, monkeypatch: pytest.MonkeyPatch
 ) -> None:
