@@ -1,11 +1,12 @@
 """Scraping adapter for the Demo Express courier website.
 
 It fetches one page, ``GET /track?number=<number>``, and reads the scans from its history
-table. It contacts only the configured site.
+table, or from the timeline the site shows since its redesign. It contacts only the
+configured site.
 
-PROVISIONAL: no example answer was supplied with the task, so how the answer is read is
-unconfirmed. It is based on a single page seen while writing the adapter. Anything
-unexpected is reported as schema drift and never guessed at.
+PROVISIONAL: how the answer is read is based on the pages seen so far (the first result
+page and the redesigned timeline pages recorded during repair). Anything unexpected is
+reported as schema drift and never guessed at.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:18090"
 
 class DemoExpressAdapter(Adapter):
     key: ClassVar[str] = "demoexpress"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.1.1"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None
