@@ -12,7 +12,7 @@ import os
 import socket
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -334,7 +334,7 @@ def test_finish_is_accepted_only_when_the_checks_pass(tmp_path: Path) -> None:
     assert run(passing, act("run_checks")).startswith("All checks passed")
 
 
-def real_toolbox(tmp_path: Path, answer: dict[str, object]) -> Toolbox:
+def real_toolbox(tmp_path: Path, answer: Mapping[str, object]) -> Toolbox:
     net = Net({"api.acme.example"}, pause_s=0)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=answer))
     return Toolbox(Folder(tmp_path), "acme", net, lambda saved: None, transport=transport, real=True)

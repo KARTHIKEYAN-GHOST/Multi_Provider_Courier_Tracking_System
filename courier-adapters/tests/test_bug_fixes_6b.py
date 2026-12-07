@@ -17,11 +17,8 @@ import pydantic
 import pytest
 
 import courier_adapter_sdk.context as context_module
-from adapters.demofreight.parser import parse_tracking_answer as freight
 from adapters.demosecure.parser import parse_tracking_page as secure
 from adapters.demosite.parser import _location
-from adapters.demotrans.parser import parse_tracking_answer as trans
-from adapters.demovault.parser import parse_tracking_page as vault
 from adapters.tables import history_events
 from courier_adapter_sdk import (
     Adapter,
@@ -318,12 +315,6 @@ def test_rows_of_a_table_inside_a_cell_are_not_the_outer_tables() -> None:
 # ------------------------------------------------------------- events of the same moment (8)
 
 
-def same_moment_json(path: Path) -> str:
-    answer = json.loads(path.read_text())
-    answer["events"][1]["at"] = answer["events"][0]["at"]  # "with delivery agent" as delivered
-    return json.dumps(answer)
-
-
 def same_moment_html(path: Path) -> str:
     return path.read_text().replace("13-04-2026 18:41", "14-04-2026 05:41")
 
@@ -331,10 +322,7 @@ def same_moment_html(path: Path) -> str:
 @pytest.mark.parametrize(
     ("parse", "page"),
     [
-        (trans, lambda: same_moment_json(FIXTURES / "demotrans" / "result_page.json")),
-        (freight, lambda: same_moment_json(FIXTURES / "demofreight" / "result_ok.json")),
         (secure, lambda: same_moment_html(FIXTURES / "demosecure" / "result_page.html")),
-        (vault, lambda: same_moment_html(FIXTURES / "demovault" / "result_page.html")),
     ],
 )
 def test_events_of_the_same_moment_keep_their_real_order(parse: Any, page: Any) -> None:

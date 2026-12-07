@@ -17,22 +17,10 @@ from pydantic import ValidationError
 
 from adapters.democargo import parser as democargo_parser
 from adapters.democargo.adapter import DemoCargoAdapter
-from adapters.demoexpress import parser as demoexpress_parser
-from adapters.demofreight.adapter import DemoFreightAdapter
-from adapters.demofreight.parser import parse_tracking_answer as demofreight_answer
-from adapters.demolocker.adapter import DemoLockerAdapter
-from adapters.demolocker.parser import parse_tracking_page as demolocker_page
-from adapters.demoparcel.adapter import DemoParcelAdapter
-from adapters.demoparcel.parser import parse_tracking_page as demoparcel_page
-from adapters.demopost import parser as demopost_parser
-from adapters.demopost.adapter import DemoPostAdapter
 from adapters.demosecure.adapter import DemoSecureAdapter
 from adapters.demosecure.parser import parse_tracking_page as demosecure_page
 from adapters.demosite import parser as demosite_parser
 from adapters.demosite.adapter import DemoSiteAdapter
-from adapters.demotrans.adapter import DemoTransAdapter
-from adapters.demotrans.parser import parse_tracking_answer as demotrans_answer
-from adapters.demovault.parser import parse_tracking_page as demovault_page
 from adapters.india import local_time, place
 from adapters.tables import history_events
 from courier_adapter_sdk import (
@@ -40,8 +28,6 @@ from courier_adapter_sdk import (
     AdapterError,
     AuthExpired,
     JobContext,
-    NetworkConnectError,
-    NetworkTimeout,
     ParseError,
     RawResponse,
     ShipmentNotFound,
@@ -111,11 +97,7 @@ async def one_result(adapter: Adapter, **workers: Any) -> tuple[dict[str, Any], 
 @pytest.mark.parametrize(
     ("adapter", "variable"),
     [
-        (DemoTransAdapter, "DEMOTRANS_BASE_URL"),
         (DemoCargoAdapter, "DEMOCARGO_BASE_URL"),
-        (DemoPostAdapter, "DEMOPOST_BASE_URL"),
-        (DemoFreightAdapter, "DEMOFREIGHT_BASE_URL"),
-        (DemoLockerAdapter, "DEMOLOCKER_BASE_URL"),
     ],
 )
 def test_demo_couriers_default_to_the_demo_site_service_and_the_operator_still_decides(
@@ -182,15 +164,8 @@ def _other(page: str, number: str) -> str:
     ("parse", "page", "number"),
     [
         (demosite_parser.parse_tracking_page, fixture("demosite", "ok.html"), "DEMO-OK-1"),
-        (demoexpress_parser.parse_tracking_page, fixture("demoexpress", "result_page.html"), "TRACKING0001"),
         (democargo_parser.parse_tracking_page, fixture("democargo", "result_page.html"), "TRACKING0001"),
-        (demopost_parser.parse_tracking_page, fixture("demopost", "result_page.html"), "TRACKING0001"),
-        (demoparcel_page, fixture("demoparcel", "result_page.html"), "TRACKING0001"),
         (demosecure_page, fixture("demosecure", "result_page.html"), "TRACKING0001"),
-        (demovault_page, fixture("demovault", "result_page.html"), "TRACKING0001"),
-        (demolocker_page, fixture("demolocker", "result_page.html"), "TRACKING0001"),
-        (demotrans_answer, fixture("demotrans", "result_page.json"), "TRACKING0001"),
-        (demofreight_answer, fixture("demofreight", "result_ok.json"), "TRACKING0001"),
     ],
 )
 def test_a_page_about_another_shipment_is_refused_and_the_right_one_is_read(
@@ -229,10 +204,7 @@ _STRAY_NOT_FOUND = '<template><p class="not-found">No shipment found.</p></templ
 @pytest.mark.parametrize(
     ("parse", "page"),
     [
-        (demoexpress_parser.parse_tracking_page, fixture("demoexpress", "result_page.html")),
         (democargo_parser.parse_tracking_page, fixture("democargo", "result_page.html")),
-        (demopost_parser.parse_tracking_page, fixture("demopost", "result_page.html")),
-        (demoparcel_page, fixture("demoparcel", "result_page.html")),
     ],
 )
 def test_a_not_found_outside_the_shipment_section_does_not_hide_the_history(parse: Any, page: str) -> None:
@@ -243,14 +215,7 @@ def test_a_not_found_outside_the_shipment_section_does_not_hide_the_history(pars
 @pytest.mark.parametrize(
     ("parse", "page"),
     [
-        (demoexpress_parser.parse_tracking_page, fixture("demoexpress", "not_found.html")),
         (democargo_parser.parse_tracking_page, fixture("democargo", "not_found.html")),
-        (demopost_parser.parse_tracking_page, fixture("demopost", "not_found_page.html")),
-        (
-            demoparcel_page,
-            '<main><section id="shipment"><p class="not-found">No shipment found.</p></section></main>',
-        ),
-        (demoparcel_page, '<p class="not-found">No shipment found.</p>'),
     ],
 )
 def test_the_sites_own_not_found_page_is_still_not_found(parse: Any, page: str) -> None:
@@ -265,9 +230,7 @@ def test_the_sites_own_not_found_page_is_still_not_found(parse: Any, page: str) 
     "location",
     [
         demosite_parser._location,
-        demoexpress_parser._location,
         democargo_parser._location,
-        demopost_parser._location,
     ],
 )
 def test_a_place_without_a_comma_is_a_city_and_long_parts_are_cut(location: Any) -> None:
@@ -412,27 +375,6 @@ async def test_demosecure_reads_a_sign_in_form_after_signing_in_as_a_lost_sessio
 # ----------------------------------------------------------------------------- L21
 
 
-def _api(status: int, body: str) -> httpx.MockTransport:
-    return httpx.MockTransport(
-        lambda r: httpx.Response(status, text=body, headers={"content-type": "application/json"})
-    )
-
-
-@pytest.mark.parametrize(("status", "body"), [(400, '{"error": "awb_required"}'), (404, '{"error": "gone"}')])
-async def test_demotrans_a_refused_request_is_left_to_a_repair(status: int, body: str) -> None:
-    # A courier that moved or changed its API answers 400/404: that is what a repair is for
-    # (the L21 change that made it a retried server error was undone after review).
-    adapter = DemoTransAdapter(base_url="http://127.0.0.1:8090", transport=_api(status, body))
-    with pytest.raises(AdapterError) as raised:
-        await run_track(adapter, "TRACKING0001", SECRET)
-    assert raised.value.error_class in (ErrorClass.SCHEMA_DRIFT, ErrorClass.PARSE_ERROR)
-    adapter = DemoTransAdapter(
-        base_url="http://127.0.0.1:8090", transport=_api(404, '{"error": "not_found"}')
-    )
-    with pytest.raises(ShipmentNotFound):
-        await run_track(adapter, "TRACKING0001", SECRET)
-
-
 async def test_a_page_answered_404_goes_to_the_parser_and_a_repair() -> None:
     adapter = DemoSiteAdapter(
         base_url="http://127.0.0.1:8090",
@@ -441,64 +383,6 @@ async def test_a_page_answered_404_goes_to_the_parser_and_a_repair() -> None:
     with pytest.raises(AdapterError) as raised:
         await run_track(adapter, "DEMO-OK-1")
     assert raised.value.error_class in (ErrorClass.SCHEMA_DRIFT, ErrorClass.PARSE_ERROR)
-
-
-# ----------------------------------------------------------------------------- L22
-
-
-async def test_demofreight_keeps_the_not_found_answer_as_evidence() -> None:
-    body = '{"error": "not_found"}'
-    adapter = DemoFreightAdapter(base_url="http://127.0.0.1:8090", transport=_api(404, body))
-    ctx = job_ctx(SECRET)
-    with pytest.raises(ShipmentNotFound):
-        await adapter.track(TrackRequest("demofreight", "TRACKING0001"), ctx)
-    await ctx._close(1.0)
-    assert ctx.evidence is not None
-    assert ctx.evidence.body == {"error": "not_found"}
-    page = fixture("demofreight", "result_ok.json")
-    adapter = DemoFreightAdapter(base_url="http://127.0.0.1:8090", transport=_api(200, page))
-    assert (await run_track(adapter, "TRACKING0001", SECRET)).events
-
-
-# ----------------------------------------------------------------------------- L23
-
-
-@pytest.mark.parametrize(
-    ("failure", "expected"),
-    [
-        (httpx.ConnectError("refused"), NetworkConnectError),
-        (httpx.ReadTimeout("slow"), NetworkTimeout),
-        (httpx.ConnectTimeout("slow"), NetworkTimeout),
-    ],
-)
-async def test_demoparcel_reports_an_unreachable_courier_as_a_network_failure(
-    failure: Exception, expected: type[Exception]
-) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise failure
-
-    adapter = DemoParcelAdapter(base_url="http://127.0.0.1:18290", transport=httpx.MockTransport(handler))
-    with pytest.raises(expected):
-        await run_track(adapter, "TRACKING0001")
-
-
-# ----------------------------------------------------------------------------- L24
-
-
-def _locker_page(*scans: tuple[str, str]) -> str:
-    items = "".join(
-        f'<li class="scan"><span class="ts">{when}</span><span class="desc">{desc}</span>'
-        f'<span class="loc">Salem</span></li>'
-        for when, desc in scans
-    )
-    return f'<div class="consignment" data-ref="T1"><ol class="scans">{items}</ol></div>'
-
-
-def test_demolocker_same_minute_scans_keep_their_real_order() -> None:
-    page = _locker_page(("01-12-2026 10:00", "Arrived at Salem hub"), ("01-12-2026 10:00", "Booked"))
-    assert [e.raw_status for e in demolocker_page(page)] == ["booked", "in-transit"]
-    page = _locker_page(("02-12-2026 10:00", "Delivered"), ("01-12-2026 10:00", "Booked"))
-    assert [e.raw_status for e in demolocker_page(page)] == ["booked", "delivered"]
 
 
 # ----------------------------------------------------------------------------- L25

@@ -362,15 +362,8 @@ services:
       # Where a trial run reaches a courier: the address its worker uses (below), else this.
       AI_REPAIR_TRIAL_BASE_URL: ${AI_REPAIR_TRIAL_BASE_URL:-}
       DEMOSITE_BASE_URL: http://demo-site:8090
-      DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
       DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
-      DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
-      DEMOVAULT_BASE_URL: ${DEMOVAULT_BASE_URL:-http://demo-site:8090}
-      DEMOLOCKER_BASE_URL: ${DEMOLOCKER_BASE_URL:-http://demo-site:8090}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
-      DEMOFREIGHT_BASE_URL: ${DEMOFREIGHT_BASE_URL:-http://demo-site:8090}
-      DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
-      DEMOTRANS_BASE_URL: ${DEMOTRANS_BASE_URL:-}
     networks: [ai]
     # The container runs as an unprivileged user without any capability. Generated code and
     # the browser run inside bubblewrap, which creates user, PID and mount namespaces:
@@ -399,32 +392,6 @@ services:
       engine:
         condition: service_healthy
 
-  # Demo Express (adapter written by the AI repair service). Started only on request.
-  adapter-demoexpress:
-    profiles: ["couriers", "demoexpress"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demoexpress"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demoexpress.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
-      - path: ./worker-tokens/demoexpress.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOEXPRESS_WORKER_CONCURRENCY:-2}
-      DEMOEXPRESS_BASE_URL: ${DEMOEXPRESS_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
   # Demo Secure Logistics (adapter written by the AI repair service). Started only on request.
   adapter-demosecure:
     profiles: ["couriers", "demosecure"]
@@ -442,82 +409,6 @@ services:
     environment:
       WORKER_CONCURRENCY: ${DEMOSECURE_WORKER_CONCURRENCY:-2}
       DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Parcel (adapter written by the AI repair service). Started only on request.
-  adapter-demoparcel:
-    profiles: ["couriers", "demoparcel"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demoparcel"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demoparcel.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
-      - path: ./worker-tokens/demoparcel.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOPARCEL_WORKER_CONCURRENCY:-2}
-      DEMOPARCEL_BASE_URL: ${DEMOPARCEL_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Vault Logistics (adapter written by the AI repair service). Started only on request.
-  adapter-demovault:
-    profiles: ["couriers", "demovault"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demovault"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demovault.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demovault.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOVAULT_WORKER_CONCURRENCY:-2}
-      DEMOVAULT_BASE_URL: ${DEMOVAULT_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Locker Logistics (adapter written by the AI repair service). Started only on request.
-  adapter-demolocker:
-    profiles: ["couriers", "demolocker"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demolocker"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demolocker.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demolocker.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOLOCKER_WORKER_CONCURRENCY:-2}
-      DEMOLOCKER_BASE_URL: ${DEMOLOCKER_BASE_URL:-http://demo-site:8090}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
@@ -544,132 +435,6 @@ services:
     environment:
       WORKER_CONCURRENCY: ${DEMOCARGO_WORKER_CONCURRENCY:-2}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Freight (adapter written by the AI repair service). Started only on request.
-  adapter-demofreight:
-    profiles: ["couriers", "demofreight"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demofreight"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demofreight.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demofreight.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOFREIGHT_WORKER_CONCURRENCY:-2}
-      DEMOFREIGHT_BASE_URL: ${DEMOFREIGHT_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Post (adapter written by the AI repair service). Started only on request.
-  adapter-demopost:
-    profiles: ["couriers", "demopost"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demopost"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demopost.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      # Its Engine token, to fetch a person's answer to a challenge (Review_1 part 2).
-      - path: ./worker-tokens/demopost.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOPOST_WORKER_CONCURRENCY:-2}
-      DEMOPOST_BASE_URL: ${DEMOPOST_BASE_URL:-http://demo-site:8090}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Trans (adapter written by the AI repair service). Started only on request.
-  adapter-demotrans:
-    profiles: ["couriers", "demotrans"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demotrans"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demotrans.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demotrans.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOTRANS_WORKER_CONCURRENCY:-2}
-      DEMOTRANS_BASE_URL: ${DEMOTRANS_BASE_URL:-}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Swift (adapter written by the AI repair service). Started only on request.
-  adapter-demoswift:
-    profiles: ["couriers", "demoswift"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demoswift"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demoswift.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demoswift.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOSWIFT_WORKER_CONCURRENCY:-2}
-      DEMOSWIFT_BASE_URL: ${DEMOSWIFT_BASE_URL:-}
-      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
-      LOG_FORMAT: json
-    depends_on:
-      engine:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Demo Guard Logistics (adapter written by the AI repair service). Started only on request.
-  adapter-demoguard:
-    profiles: ["couriers", "demoguard"]
-    build: *worker-build
-    image: courier-adapter-worker:local
-    <<: *worker-hardening
-    command: ["-m", "adapters.demoguard"]
-    restart: unless-stopped
-    stop_grace_period: 40s
-    env_file:
-      - path: ./worker-accounts/demoguard.env   # its own accounts (make worker-accounts)
-        required: false   # without it the worker does not start
-      - path: ./worker-tokens/demoguard.env
-        required: false
-    environment:
-      WORKER_CONCURRENCY: ${DEMOGUARD_WORKER_CONCURRENCY:-2}
-      DEMOGUARD_BASE_URL: ${DEMOGUARD_BASE_URL:-}
       WORKER_ENGINE_INTERNAL_URL: http://engine:8081
       LOG_FORMAT: json
     depends_on:
