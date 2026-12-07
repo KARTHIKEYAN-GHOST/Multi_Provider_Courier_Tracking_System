@@ -1,10 +1,8 @@
 """Scraping adapter for the Demo Cargo courier website.
 
-PROVISIONAL: the reading of the answer is unconfirmed. No example answer was supplied with
-the task; the parser was written from one result page and one "not found" page of the site.
-
 It fetches one page (``GET /track?number=<number>``) and parses it. It contacts only the
-configured Demo Cargo site.
+configured Demo Cargo site. The parser reads both the older history table and the newer
+timeline layout of the result page.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ DEFAULT_BASE_URL = "http://demo-site:8090"
 
 class DemoCargoAdapter(Adapter):
     key: ClassVar[str] = "democargo"
-    version: ClassVar[str] = "0.1.0"
+    version: ClassVar[str] = "0.1.1"
 
     def __init__(
         self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None
