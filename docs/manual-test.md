@@ -16,16 +16,26 @@ step below was run on 2026-12-06 (live test of Review_1 part 3) unless it says o
 The couriers on `main` are demo couriers on this machine: `dummy` and `demosite` (written by
 people), and two the AI built in earlier tests: `democargo` (broken and repaired in test 8)
 and `demosecure` (the login test 7). The other demo couriers the AI built were removed on
-2026-12-07 (migration 0047). The tests below add new couriers under new codes, so nothing has
-to be reverted first.
+2026-12-07 (migrations 0047 and 0050). The tests below add new couriers under new codes, so
+nothing has to be reverted first.
+
+**The AI's pull requests never go into `main`.** Each run uses a temporary branch,
+`live-test`: the AI opens its pull requests into it, you merge them there, and the automatic
+update deploys from it. Afterwards the branch is deleted and `main` is as before. (Merging the
+test couriers into `main` is how `demonova` and `demoshield` got there on 2026-12-07.)
 
 ## Part A: before every test run
 
 1. Nothing else may use the ports 18080, 18081, 18088 and 18090 (`ss -ltn | grep -E
    ':180(80|81|88|90)'` prints nothing). An earlier test stack: `TEST_STACK_NAME=<its name>
    infrastructure/test-stack/stack.sh stop`.
-2. The checkout is on `main` and up to date (`git switch main && git pull`): the automatic
-   update follows `main`.
+2. A temporary branch from an up-to-date `main`, on GitHub too; the checkout stays on it
+   during the run (the automatic update follows the branch the checkout is on):
+
+   ```bash
+   git switch main && git pull
+   git switch -c live-test && git push -u origin live-test
+   ```
 3. Once, in `.env`: `AI_REPAIR_MODEL_SUPPLIER=claude-code`, `CLAUDE_CODE_OAUTH_TOKEN`,
    `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN`, `AUTO_UPDATE_AI_LOGIN` (`same-as-owner`
    when the token is your own account) and `TAVILY_API_KEY` (the site search). No value may
@@ -52,8 +62,8 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 | Terminal | Command | What you see |
 |---|---|---|
 | T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine, every courier's worker and the human interface "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
-| T2 | `AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` | `repair_service_started … supplier=claude-code`, then the agent's steps |
-| T3 | `infrastructure/test-stack/stack.sh follow` | "following 'main' on GitHub", then pull, check and deploy |
+| T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line) | `repair_service_started … supplier=claude-code`, then the agent's steps |
+| T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy |
 | T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
 
 `stack.sh status` lists the processes and the couriers (all `live`). Then paste into T4 once:
@@ -163,14 +173,14 @@ made-up name.
 tdb <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized, permission_recorded_at)
-VALUES (gen_random_uuid(), 'demonova', 'Demo Nova', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+VALUES (gen_random_uuid(), 'demorapid', 'Demo Rapid', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
   'building', 'http://127.0.0.1:18090/track?number=DEMO-OK-1', '{127.0.0.1}',
   'Website on this machine (port 18090). GET /track?number=<number> returns an HTML page with the scans in a table. Test numbers: DEMO-OK-1 (delivered), DEMO-TRANSIT-1 (in transit), DEMO-NOPE-1 (not found).',
   true, now());
 SQL
-X=$(track demonova DEMO-TRANSIT-2 | id_of)
+X=$(track demorapid DEMO-TRANSIT-2 | id_of)
 show $X      # courier status: building (the request waits)
-sleep 30; tasks   # new_provider | demonova | running
+sleep 30; tasks   # new_provider | demorapid | running
 ```
 
 The address of a courier on this machine can only be set in the database: the API and
@@ -179,7 +189,7 @@ The address of a courier on this machine can only be set in the database: the AP
 1. In T2 the agent explores the site, writes the adapter, its tests and a fixture, runs them
    in the sandbox, tries the adapter on real numbers (`trial_run … ok=True`) and opens a pull
    request (about 2 minutes). `tasks` shows `published` and the commit.
-2. Review and merge the pull request on GitHub.
+2. Review and merge the pull request on GitHub: its base is `live-test`, never `main`.
 3. T3: "new on GitHub", "checking: make check-update" (about 4 minutes), "deploying", "done:
    this device runs …".
 4. `show $X` turns `COMPLETED` by itself; `stored DEMO-TRANSIT-2` shows the raw page and the
@@ -188,27 +198,29 @@ The address of a courier on this machine can only be set in the database: the AP
 ### 7. A courier that needs a login
 
 The build may use only the platform's login or that of the organization that added the
-courier (bug fixes 6a), so the row names the organization. (Not yet run live in this form.)
+courier (bug fixes 6a), so the row names the organization. Run live on 2026-12-07.
 
 ```bash
 tdb <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
   permission_recorded_at, requires_credential, build_failure, added_by_organization)
-VALUES (gen_random_uuid(), 'demoshield', 'Demo Shield Logistics', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+VALUES (gen_random_uuid(), 'demoguard', 'Demo Guard Logistics', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
   'failed', 'http://127.0.0.1:18090/secure/track?number=DEMO-OK-1', '{127.0.0.1}',
   'Courier website on this machine (port 18090). GET /secure/track?number=<number> redirects to /secure/login when not signed in; the form posts email, password and a hidden one-time form_token and answers with a session cookie. Scans newest first, India Standard Time. Test numbers: DEMO-OK-1, DEMO-TRANSIT-1, DEMO-NOPE-1. Use the stored login.',
   true, now(), true, 'waiting for its login',
   (SELECT id FROM organizations WHERE name = 'Manual Traders'));
 SQL
-store_login demoshield right                 # HTTP 204
-admin retry-provider --code demoshield
-Y=$(track demoshield DEMO-TRANSIT-3 | id_of)
+store_login demoguard right                 # HTTP 204
+admin retry-provider --code demoguard
+Y=$(track demoguard DEMO-TRANSIT-3 | id_of)
 show $Y                                      # building
 ```
 
 The courier goes in as `failed` so that its login is stored before the agent starts. The agent
-signs in through placeholders and never sees the password. Merge its pull request as in test
+signs in through placeholders and never sees the password; its trial fails an adapter that
+never sends the stored login (T2: "the adapter never sent it"), so it cannot settle for a
+public page. Merge its pull request as in test
 6: `show $Y` turns `COMPLETED`. Without a login the build may use, the task fails at once
 ("needs a login, and none this build may use is stored") and the courier waits for one:
 storing it starts the build again.
@@ -239,8 +251,8 @@ tasks                     # repair | democargo: opens by itself after the third 
 N4=$(track democargo DEMO-OK-5 | id_of); sleep 5; show $N4   # waits: the courier is paused
 ```
 
-The agent fixes the parser and opens a pull request; merge it, and T3 deploys it. Then,
-without doing anything more:
+The agent fixes the parser and opens a pull request into `live-test`; merge it there, and T3
+deploys it. Then, without doing anything more:
 
 ```bash
 show $N1; show $N2; show $N3; show $N4    # COMPLETED: the failed lookups ran again by themselves
@@ -280,7 +292,7 @@ All 422 (not https, an IP address, not a public name, another port). Nothing is 
 ### Final check
 
 - On GitHub the agent's pull requests hold only commits starting with `AI:`; their checks pass.
-- `tasks` lists demonova, demoshield and the democargo repair as `published`; the repair's
+- `tasks` lists demorapid, demoguard and the democargo repair as `published`; the repair's
   verification is `passed`.
 
 ## Part D: stop
@@ -288,8 +300,16 @@ All 422 (not https, an IP address, not a public name, another port). Nothing is 
 1. Ctrl+C in T2 and T3.
 2. `infrastructure/test-stack/stack.sh stop` (the database `courier_<name>` is kept).
 3. The development stack again: `make up` (and `make up-ai`).
-4. To remove what the agent added: `git log --oneline --grep '^AI:'`, then `git revert` those
-   commits, newest first, in a pull request (`main` is protected).
+4. Remove the temporary branch, and with it everything the agent added:
+
+   ```bash
+   git switch main
+   git branch -D live-test && git push origin --delete live-test
+   ```
+
+   Branches the agent left on GitHub (`ai-repair/...`, e.g. a pull request you closed) can be
+   deleted on the repository's Branches page. Never merge `live-test` or an `ai-repair/...`
+   branch into `main`.
 
 When something goes wrong: `tasks` says why a task failed, the automatic update's check log is
 `.git/courier-auto-update-check.log`, and every process logs to
