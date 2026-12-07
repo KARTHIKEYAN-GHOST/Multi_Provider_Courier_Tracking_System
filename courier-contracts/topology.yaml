@@ -53,21 +53,6 @@ queues:
       - exchange: courier.jobs
         routing_key: job.resume.v1.demosite
 
-  - name: adapter.demoexpress.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demoexpress.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demoexpress
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demoexpress
-
   - name: adapter.demosecure.jobs
     durable: true
     consumer: adapter-worker
@@ -83,51 +68,6 @@ queues:
       - exchange: courier.jobs
         routing_key: job.resume.v1.demosecure
 
-  - name: adapter.demoparcel.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demoparcel.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demoparcel
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demoparcel
-
-  - name: adapter.demovault.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demovault.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demovault
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demovault
-
-  - name: adapter.demolocker.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demolocker.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demolocker
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demolocker
-
   - name: adapter.democargo.jobs
     durable: true
     consumer: adapter-worker
@@ -142,81 +82,6 @@ queues:
       # A lookup continued after a human answer; same queue, same delivery limit.
       - exchange: courier.jobs
         routing_key: job.resume.v1.democargo
-
-  - name: adapter.demofreight.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demofreight.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demofreight
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demofreight
-
-  - name: adapter.demopost.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demopost.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demopost
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demopost
-
-  - name: adapter.demotrans.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demotrans.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demotrans
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demotrans
-
-  - name: adapter.demoswift.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demoswift.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demoswift
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demoswift
-
-  - name: adapter.demoguard.jobs
-    durable: true
-    consumer: adapter-worker
-    arguments:
-      x-queue-type: quorum
-      x-delivery-limit: 3
-      x-dead-letter-exchange: courier.dlx
-      x-dead-letter-routing-key: adapter.demoguard.jobs
-    bindings:
-      - exchange: courier.jobs
-        routing_key: job.track.v1.demoguard
-      # A lookup continued after a human answer; same queue, same delivery limit.
-      - exchange: courier.jobs
-        routing_key: job.resume.v1.demoguard
 
   - name: engine.events
     durable: true
@@ -254,15 +119,6 @@ queues:
       - exchange: courier.dlx
         routing_key: adapter.demosite.jobs
 
-  - name: adapter.demoexpress.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demoexpress.jobs
-
   - name: adapter.demosecure.jobs.dlq
     durable: true
     consumer: engine-dead-letter-consumer
@@ -272,33 +128,6 @@ queues:
       - exchange: courier.dlx
         routing_key: adapter.demosecure.jobs
 
-  - name: adapter.demoparcel.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demoparcel.jobs
-
-  - name: adapter.demovault.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demovault.jobs
-
-  - name: adapter.demolocker.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demolocker.jobs
-
   - name: adapter.democargo.jobs.dlq
     durable: true
     consumer: engine-dead-letter-consumer
@@ -307,51 +136,6 @@ queues:
     bindings:
       - exchange: courier.dlx
         routing_key: adapter.democargo.jobs
-
-  - name: adapter.demofreight.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demofreight.jobs
-
-  - name: adapter.demopost.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demopost.jobs
-
-  - name: adapter.demotrans.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demotrans.jobs
-
-  - name: adapter.demoswift.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demoswift.jobs
-
-  - name: adapter.demoguard.jobs.dlq
-    durable: true
-    consumer: engine-dead-letter-consumer
-    arguments:
-      x-queue-type: quorum
-    bindings:
-      - exchange: courier.dlx
-        routing_key: adapter.demoguard.jobs
 
   # Events the Engine itself rejected as malformed. Parked for operators; not auto-consumed.
   - name: engine.events.dlq

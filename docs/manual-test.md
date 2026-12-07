@@ -14,8 +14,10 @@ step below was run on 2026-12-06 (live test of Review_1 part 3) unless it says o
 | http://127.0.0.1:18088 | the human interface (one-time codes, CAPTCHAs, sign-ins) |
 
 The couriers on `main` are demo couriers on this machine: `dummy` and `demosite` (written by
-people) and the ones the AI built in earlier tests (`democargo`, `demoexpress`, `demosecure`,
-…). The tests below add new couriers under new codes, so nothing has to be reverted first.
+people), and two the AI built in earlier tests: `democargo` (broken and repaired in test 8)
+and `demosecure` (the login test 7). The other demo couriers the AI built were removed on
+2026-12-07 (migration 0047). The tests below add new couriers under new codes, so nothing has
+to be reverted first.
 
 ## Part A: before every test run
 
