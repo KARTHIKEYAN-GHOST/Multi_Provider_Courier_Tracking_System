@@ -171,6 +171,20 @@ def _https_public(url: str) -> tuple[str, str] | None:
     return (clean, host) if len(clean) <= 500 else (f"https://{host}/", host)
 
 
+def _refused_because(error: NetRefused) -> str:
+    """Why the fence refused, in fixed words: its own text can name the address with the query.
+    A name that could not be looked up is usually a short network drop, and the search is
+    tried again later (the live test of 2026-12-07 showed only "NetRefused")."""
+    text = str(error)
+    if "cannot be resolved" in text:
+        return "NetRefused: its name could not be looked up (DNS); is the network up?"
+    if "private network" in text:
+        return "NetRefused: its name leads into this machine or a private network"
+    if "allowance" in text:
+        return "NetRefused: the allowance of requests is used up"
+    return "NetRefused: not an approved address"
+
+
 class Finder:
     """Looks the courier up on Wikidata (``wikidata_url``, no key) and searches with ``api_key``
     at ``search_url`` (Tavily; empty: no web search). ``transport`` (both APIs) and
@@ -211,7 +225,7 @@ class Finder:
         try:
             net.spend(url)
         except NetRefused as error:
-            raise DiscoveryFailed(f"{what}: its address is not usable ({error})") from None
+            raise DiscoveryFailed(f"{what}: its address is not usable ({_refused_because(error)})") from None
         transport = self._transport or checked_transport(net)
         sent = {"Accept": "application/json", "User-Agent": USER_AGENT, **_PLAIN, **(headers or {})}
         with httpx.Client(transport=transport, timeout=self._timeout(), follow_redirects=False) as client:
@@ -234,7 +248,9 @@ class Finder:
                     raw = _read_capped(response, MAX_SEARCH_BYTES, self._deadline)
             except _TooSlow:
                 raise DiscoveryFailed(f"{what} answered too slowly") from None
-            except (httpx.HTTPError, NetRefused) as error:
+            except NetRefused as error:
+                raise DiscoveryFailed(f"{what} could not be reached ({_refused_because(error)})") from None
+            except httpx.HTTPError as error:
                 # Only the kind: the text can carry the address with the query, or the key.
                 raise DiscoveryFailed(f"{what} could not be reached ({type(error).__name__})") from None
         try:

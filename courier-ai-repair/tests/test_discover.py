@@ -13,12 +13,25 @@ import pytest
 
 import ai_repair.__main__ as main
 import ai_repair.discover as discover
+from ai_repair.agent.net import NetRefused
 from ai_repair.discover import DiscoveryFailed, Finder, name_words, registrable, reportable
 from ai_repair.engine import EngineClient, Task
 
 KEY = "tvly-test-key-0123456789"
 SEARCH = "https://search.test.example/search"
 WIKI = "https://wikidata.test.example/w/api.php"
+
+
+@pytest.fixture(autouse=True)
+def no_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No real name lookups: every request here goes to a stand-in, and a slow resolver made the
+    file stall for minutes (2026-12-07). An unknown name is what the fence sees for these
+    made-up hosts anyway; addresses and "localhost" are refused before any lookup."""
+
+    def unknown(host: str) -> list[str]:
+        raise OSError(f"{host}: no name lookups in these tests")
+
+    monkeypatch.setattr("ai_repair.agent.net._addresses", unknown)
 
 
 def task(name: str = "Acme Ship", rejected: list[str] | None = None) -> Task:
@@ -206,17 +219,42 @@ def test_a_search_api_that_refuses_says_why_without_the_key(status: int, reason:
 
 
 def test_a_search_address_inside_this_machine_is_refused_by_the_fence() -> None:
-    with pytest.raises(DiscoveryFailed, match="not usable"):
+    with pytest.raises(DiscoveryFailed, match="not usable") as refused:
         Finder(
             KEY,
-            "https://127.0.0.1:8081/internal/v1/repairs/claim",
-            wikidata_url="https://127.0.0.1:8081/internal/v1/repairs/claim",
+            "https://127.0.0.1:8081/internal/v1/repairs/claim?token=secret",
+            wikidata_url="https://127.0.0.1:8081/internal/v1/repairs/claim?token=secret",
             pause_s=0,
         ).find(task())
+    # The configured address (which may carry a token) is never repeated in the reason.
+    assert "8081" not in str(refused.value)
+    assert "secret" not in str(refused.value)
     with pytest.raises(DiscoveryFailed, match="not usable"):
         Finder(KEY, "https://localhost/search", wikidata_url="https://localhost/w/api.php", pause_s=0).find(
             task()
         )
+
+
+@pytest.mark.parametrize(
+    ("refusal", "said"),
+    [
+        ("search.test.example cannot be resolved", "could not be looked up (DNS)"),
+        ("search.test.example leads into this machine or a private network", "private network"),
+        ("the allowance of requests for this task is used up", "allowance"),
+        ("not an approved address: https://search.test.example/search?q=acme", "not an approved address"),
+    ],
+)
+def test_a_refused_connection_says_why_without_the_address(refusal: str, said: str) -> None:
+    # The live test of 2026-12-07 logged only "NetRefused" for a short network drop.
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise NetRefused(refusal)
+
+    transport = httpx.MockTransport(refuse)
+    with pytest.raises(DiscoveryFailed) as failed:
+        Finder(KEY, SEARCH, wikidata_url=WIKI, transport=transport, pause_s=0).find(task())
+    assert said in str(failed.value)
+    assert "test.example" not in str(failed.value)
+    assert "acme" not in str(failed.value).lower()
 
 
 def test_domains_and_name_words() -> None:

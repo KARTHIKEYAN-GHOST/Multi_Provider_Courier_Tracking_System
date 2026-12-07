@@ -40,7 +40,8 @@ to be reverted first.
 
 ## Part B: four terminals
 
-In every terminal, first:
+In **every** terminal, T4 included (without it, T4's commands use the stack named `manual`),
+first. Paste only the command lines, not the explanations around them:
 
 ```bash
 cd ~/courier-tracking-system
@@ -60,6 +61,7 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 ```bash
 id_of() { grep -m1 '"id"' | cut -d'"' -f4; }
 admin() { infrastructure/test-stack/stack.sh admin "$@"; }
+tdb() { PGPASSWORD=$_TS_PW psql -v ON_ERROR_STOP=1 "$DB" "$@"; }   # the test database, with its password
 store_login() {  # store_login CODE right|wrong: the organization's login, encrypted, never shown
   python3 -I -c '
 import json, sys
@@ -145,12 +147,18 @@ admin reject-site --code bluedart --reason "demo only"
 ```
 
 A rejected site is never proposed again. Do not approve here: that builds an adapter for the
-real courier's site.
+real courier's site. If the network drops for a moment, the search fails (`tasks` says "its
+name could not be looked up (DNS)") and `reject-site` says no site is waiting: the search is
+tried again after 10 minutes, up to three times, so run `admin list-discoveries` again later.
 
 ### 6. A courier without an adapter: the agent builds it
 
+Add the courier **before** tracking it: tracking a code the system does not know adds that
+courier by itself and searches the web for its site (as in test 5), which finds nothing for a
+made-up name.
+
 ```bash
-psql "$DB" <<'SQL'
+tdb <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized, permission_recorded_at)
 VALUES (gen_random_uuid(), 'demonova', 'Demo Nova', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
@@ -160,7 +168,7 @@ VALUES (gen_random_uuid(), 'demonova', 'Demo Nova', 'scrape', 20000, 900000, 300
 SQL
 X=$(track demonova DEMO-TRANSIT-2 | id_of)
 show $X      # courier status: building (the request waits)
-tasks        # new_provider | demonova | running
+sleep 30; tasks   # new_provider | demonova | running
 ```
 
 The address of a courier on this machine can only be set in the database: the API and
@@ -181,7 +189,7 @@ The build may use only the platform's login or that of the organization that add
 courier (bug fixes 6a), so the row names the organization. (Not yet run live in this form.)
 
 ```bash
-psql "$DB" <<'SQL'
+tdb <<'SQL'
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
   max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
   permission_recorded_at, requires_credential, build_failure, added_by_organization)
