@@ -1,13 +1,16 @@
 """Turns a Demo Cargo tracking page into events. No network access here.
 
-PROVISIONAL: this reading of the answer is unconfirmed. It was written from one result page
-and one "not found" page of the site; no example answer was supplied with the task.
-
 The page is untrusted input: it is parsed as data only; nothing in it is executed, followed
 or interpreted as an instruction.
 
-Layout understood: ``table#history`` with rows of ``td.when`` (``12 Apr 2026, 09:41 IST``),
-``td.status``, ``td.place`` (``City, CC``) and ``td.note``; ``.not-found`` for an unknown number.
+Layouts understood:
+
+* the older one: ``table#history`` with rows of ``td.when`` (``12 Apr 2026, 09:41 IST``),
+  ``td.status``, ``td.place`` (``City, CC``) and ``td.note``;
+* the newer one: ``div.tracking-v2 ul.timeline`` with items ``li.tl-item`` holding
+  ``<time>`` (ISO 8601 with offset), ``<b>`` (status) and ``<i>`` (place);
+
+and ``.not-found`` for an unknown number.
 """
 
 from __future__ import annotations
@@ -29,6 +32,13 @@ def _text(row: Tag, css_class: str) -> str:
     return cell.get_text(" ", strip=True)
 
 
+def _child_text(item: Tag, name: str) -> str:
+    element = item.find(name)
+    if not isinstance(element, Tag):
+        raise SchemaDrift(f"a timeline item has no '{name}' element")
+    return element.get_text(" ", strip=True)
+
+
 def _location(place: str) -> Location | None:
     if not place:
         return None
@@ -37,6 +47,47 @@ def _location(place: str) -> Location | None:
     city, country = (head.strip(), tail.strip()) if comma else (place.strip(), "")
     # The contract allows 200 characters a field: a longer one failed the whole lookup.
     return Location(city=city[:200] or None, country=country[:200] or None, raw=place[:500])
+
+
+def _table_events(table: Tag) -> list[TrackingEvent]:
+    body = table.find("tbody")
+    rows = [row for row in body.find_all("tr") if isinstance(row, Tag)] if isinstance(body, Tag) else []
+    if not rows:
+        raise SchemaDrift("the history table has no rows")
+    events: list[TrackingEvent] = []
+    for row in rows[:_MAX_ROWS]:
+        when, status = _text(row, "when"), _text(row, "status")
+        if not status:
+            raise ParseError("a history row has an empty status")
+        events.append(
+            TrackingEvent(
+                raw_status=status_code(status),
+                raw_description=_text(row, "note")[:2000] or None,
+                occurred_at=local_time(when),
+                location=_location(_text(row, "place")),
+            )
+        )
+    return events
+
+
+def _timeline_events(timeline: Tag) -> list[TrackingEvent]:
+    items = [item for item in timeline.find_all("li", class_="tl-item") if isinstance(item, Tag)]
+    if not items:
+        raise SchemaDrift("the timeline has no items")
+    events: list[TrackingEvent] = []
+    for item in items[:_MAX_ROWS]:
+        when, status = _child_text(item, "time"), _child_text(item, "b")
+        if not status:
+            raise ParseError("a timeline item has an empty status")
+        events.append(
+            TrackingEvent(
+                raw_status=status_code(status),
+                raw_description=None,
+                occurred_at=local_time(when),
+                location=_location(_child_text(item, "i")),
+            )
+        )
+    return events
 
 
 def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEvent]:
@@ -57,25 +108,11 @@ def parse_tracking_page(html: str, number: str | None = None) -> list[TrackingEv
     shipment = page.find("section", id="shipment")
     if isinstance(shipment, Tag):
         check_number(shipment.get("data-number"), number)
-    table = page.find("table", id="history")
-    if not isinstance(table, Tag):
-        raise SchemaDrift("the page has no history table")
-    body = table.find("tbody")
-    rows = [row for row in body.find_all("tr") if isinstance(row, Tag)] if isinstance(body, Tag) else []
-    if not rows:
-        raise SchemaDrift("the history table has no rows")
 
-    events: list[TrackingEvent] = []
-    for row in rows[:_MAX_ROWS]:
-        when, status = _text(row, "when"), _text(row, "status")
-        if not status:
-            raise ParseError("a history row has an empty status")
-        events.append(
-            TrackingEvent(
-                raw_status=status_code(status),
-                raw_description=_text(row, "note")[:2000] or None,
-                occurred_at=local_time(when),
-                location=_location(_text(row, "place")),
-            )
-        )
-    return in_time_order(events)
+    table = page.find("table", id="history")
+    if isinstance(table, Tag):
+        return in_time_order(_table_events(table))
+    timeline = page.find("ul", class_="timeline")
+    if isinstance(timeline, Tag):
+        return in_time_order(_timeline_events(timeline))
+    raise SchemaDrift("the page has no history table")
