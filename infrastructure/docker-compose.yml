@@ -443,6 +443,31 @@ services:
       redis:
         condition: service_healthy
 
+  # Demo Shield Logistics (adapter written by the AI repair service). Started only on request.
+  adapter-demoshield:
+    profiles: ["couriers", "demoshield"]
+    build: *worker-build
+    image: courier-adapter-worker:local
+    <<: *worker-hardening
+    command: ["-m", "adapters.demoshield"]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/demoshield.env   # its own accounts (make worker-accounts)
+        required: false   # without it the worker does not start
+      - path: ./worker-tokens/demoshield.env
+        required: false
+    environment:
+      WORKER_CONCURRENCY: ${DEMOSHIELD_WORKER_CONCURRENCY:-2}
+      DEMOSHIELD_BASE_URL: ${DEMOSHIELD_BASE_URL:-}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   rabbitmq-data:
