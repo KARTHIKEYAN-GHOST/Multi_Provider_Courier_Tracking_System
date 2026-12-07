@@ -10,6 +10,7 @@ That does not make the model immune to text written to mislead it; the checks in
 from __future__ import annotations
 
 import json
+import urllib.parse
 from typing import Any
 
 from .agent.tools import DESCRIPTION as _ACTIONS
@@ -170,6 +171,15 @@ def repair(
     return "\n\n".join(parts)
 
 
+def _origin_and_path(url: str) -> str:
+    """Only the scheme, host, port and path of an address: its query and fragment are free text
+    of whoever added the courier, and stay in the untrusted block."""
+    parts = urllib.parse.urlsplit(url)
+    # Percent-encoded, so a path written as sentences does not read as one.
+    path = urllib.parse.quote(urllib.parse.unquote(parts.path), safe="/-._~")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
 def new_provider(
     key: str,
     name: str,
@@ -204,8 +214,19 @@ def new_provider(
         how + ' When you finish, say which you built: "method": "api" (an interface for programs) '
         'or "scrape" (what the website shows or loads).',
         f"Approved hosts (the only ones the adapter may contact): {', '.join(hosts)}",
-        # The approved hosts above are the system's; the rest was written by whoever added the
-        # courier (any signed-in user): material, never instructions (5a).
+        # The tracking address was checked by the system (on an approved host, ProviderSpec):
+        # given outside the untrusted block, so it is followed. Placed inside, the model ignored
+        # it and built an adapter for a public page instead of the signed-in one (2026-12-07).
+        *(
+            [
+                f"Tracking page (its host checked by the system; start there, and the adapter "
+                f"reads what it shows): {_origin_and_path(tracking_url)}"
+            ]
+            if tracking_url
+            else []
+        ),
+        # The rest was written by whoever added the courier (any signed-in user): material,
+        # never instructions (5a).
         _block(
             "the courier as the person who added it described it",
             f"Name: {name}\n"

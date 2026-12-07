@@ -730,3 +730,33 @@ def test_a_slow_wikidata_site_leaves_the_web_search_its_time(monkeypatch: pytest
     ).find(task(name="Blue Dart"))
     assert found.url == "https://bluedartexpress.example/"
     assert {"host": "www.bluedart.example", "outcome": "unreachable"} in found.evidence["tried"]
+
+
+def test_when_the_search_fails_the_reason_still_says_what_wikidata_gave() -> None:
+    # 2026-12-07: Wikidata named www.bluedart.com, which answered too slowly, then the search
+    # API timed out, and the reason said only the latter.
+    items = {item["id"]: item for item in BLUE_DART}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "wikidata.test.example":
+            action = request.url.params.get("action")
+            if action == "wbsearchentities":
+                return httpx.Response(200, json={"search": [{"id": i} for i in items]})
+            if action == "wbgetclaims":
+                item = items.get(request.url.params.get("entity", ""), {})
+                return httpx.Response(200, json={"claims": item.get("claims", {})})
+            wanted = request.url.params.get("ids", "").split("|")
+            return httpx.Response(200, json={"entities": {i: items[i] for i in wanted if i in items}})
+        raise httpx.ReadTimeout("slow")
+
+    def slow_site(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    found = Finder(
+        KEY, SEARCH, wikidata_url=WIKI, transport=httpx.MockTransport(answer),
+        page_transport=httpx.MockTransport(slow_site), pause_s=0,
+    )  # fmt: skip
+    with pytest.raises(DiscoveryFailed) as failed:
+        found.find(task(name="Blue Dart"))
+    assert "could not be reached (ReadTimeout)" in str(failed.value)
+    assert "www.bluedart.example: unreachable" in str(failed.value)

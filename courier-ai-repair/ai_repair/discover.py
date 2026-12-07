@@ -66,7 +66,9 @@ MAX_SEARCH_BYTES = 2 * 1024 * 1024
 MAX_PAGE_BYTES = 512 * 1024
 #: Per connect or read; and the whole task's time: a site that sends a byte every few seconds
 #: must not hold the repair service, which does one task at a time.
-TIMEOUT_S = 15.0
+#: One request's time. 30 s: a real courier's site answered in 15-23 s from a slow network on
+#: 2026-12-07 and was taken for unreachable; the task's own deadline still bounds the whole.
+TIMEOUT_S = 30.0
 TASK_DEADLINE_S = 120.0
 #: How much of a page is looked at for the name and the title.
 MAX_ANALYSED_BYTES = 128 * 1024
@@ -521,7 +523,11 @@ class Finder:
         for number, query in enumerate(queries):
             if number:
                 time.sleep(self._pause_s)
-            results.append(self._search(query))
+            try:
+                results.append(self._search(query))
+            except DiscoveryFailed as error:
+                # What Wikidata gave is said too: a site it named may be right but slow.
+                raise DiscoveryFailed(f"{error}" + (f" ({_tried(tried)})" if tried else "")) from None
         candidates = self._rank(name, rejected, results)
         if not candidates:
             raise DiscoveryFailed(

@@ -945,3 +945,50 @@ def test_a_new_courier_s_agent_reaches_only_the_origin_of_its_tracking_address(
             Task("task-9", "new_provider", "fastship", None, 1, request)
         )
     assert seen == [{("api.fastship.example", None)}]
+
+
+def test_a_new_courier_s_migration_is_numbered_after_one_merged_meanwhile(
+    tmp_path: Path, source: Path, remote: Path
+) -> None:
+    # 2026-12-07: demoshield was built while demonova was merged, and both took 0048.
+    from ai_repair.service import _migration_numbered_after_base
+    from ai_repair.workspace import Workspace
+
+    ws = Workspace(f"file://{remote}", "main", tmp_path / "work")
+    ws.clone()
+    folder = ws.repo / "courier-engine" / "migrations"
+    last = max(int(p.name[:4]) for p in folder.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+    ours = f"courier-engine/migrations/{last + 1:04d}_provider_slowship.sql"
+    ws.write(ours, "SELECT 1;\n")
+    other = [*ws.changed(), "infrastructure/docker-compose.yml"]
+    task = Task("t-1", "new_provider", "slowship", None, 1, {}, [])
+    # Nothing merged meanwhile: the number stays.
+    assert _migration_numbered_after_base(ws, task, other) == other
+    # Another courier's migration lands on the base branch with the same number.
+    (source / "courier-engine" / "migrations" / f"{last + 1:04d}_provider_other.sql").write_text(
+        "SELECT 2;\n"
+    )
+    git(source, "add", "-A")
+    git(source, "commit", "--quiet", "-m", "another courier merged")
+    git(source, "push", "--quiet", str(remote), "main")
+    moved = f"courier-engine/migrations/{last + 2:04d}_provider_slowship.sql"
+    assert _migration_numbered_after_base(ws, task, other) == [moved, "infrastructure/docker-compose.yml"]
+    assert (ws.repo / moved).read_text() == "SELECT 1;\n"
+    assert not (ws.repo / ours).exists()
+    # A pull request of this service still open (not merged) holds the next number.
+    git(source, "switch", "--quiet", "-c", "ai-repair/other-task-1")
+    (source / "courier-engine" / "migrations" / f"{last + 2:04d}_provider_third.sql").write_text(
+        "SELECT 3;\n"
+    )
+    git(source, "add", "-A")
+    git(source, "commit", "--quiet", "-m", "AI: another courier, pull request open")
+    git(source, "push", "--quiet", str(remote), "ai-repair/other-task-1")
+    again = [moved, "infrastructure/docker-compose.yml"]
+    # Another prefix's branches are not this service's pull requests.
+    assert _migration_numbered_after_base(ws, task, again, "elsewhere/") == again
+    third = f"courier-engine/migrations/{last + 3:04d}_provider_slowship.sql"
+    assert _migration_numbered_after_base(ws, task, again, "ai-repair/") == [
+        third,
+        "infrastructure/docker-compose.yml",
+    ]
+    ws.remove()

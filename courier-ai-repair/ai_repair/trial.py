@@ -109,7 +109,17 @@ class Trial:
         browser: bool = False,
     ) -> None:
         self._sandbox, self._python, self._new_net = sandbox, python, net
-        self._fill, self._hide, self._timeout_s, self._transport = fill, hide, timeout_s, transport
+        self._hide, self._timeout_s, self._transport = hide, timeout_s, transport
+
+        def filled(text: str) -> str:
+            out = fill(text)
+            if out != text and "{{login." in text:  # a one-time code is not the login
+                self._filled_now = True
+            return out
+
+        #: Fills placeholders, noting that it did, for the login check of ``run``.
+        self._fill = filled
+        self._filled_now = False
         # Whether an answer that is not text holds a login (Toolbox.holds_login): required, so
         # a trial without it cannot pass such answers on unchecked (bug fixes 6a).
         self._holds = holds
@@ -118,16 +128,30 @@ class Trial:
         #: The adapter reads its courier in a browser (Review_1 part 3d): the harness starts
         #: one in the sandbox, whose every request comes here like the adapter's own.
         self._browser = browser
+        #: Whether a request of the current run carried a login placeholder.
+        self._login_sent = False
         if browser:
             roots = browser_roots()
             if roots:
                 self._env = {**self._env, "PLAYWRIGHT_BROWSERS_PATH": str(roots[0])}
 
-    def run(self, repo: Path, key: str, cases: list[Case], fields: list[str], *, new: bool) -> Report:
-        """Looks each case up once with the adapter in ``repo``. ``new``: a new adapter."""
+    def run(
+        self,
+        repo: Path,
+        key: str,
+        cases: list[Case],
+        fields: list[str],
+        *,
+        new: bool,
+        login_needed: bool = False,
+    ) -> Report:
+        """Looks each case up once with the adapter in ``repo``. ``new``: a new adapter.
+        ``login_needed``: the courier needs its stored login, so an adapter that never sends it
+        fails (2026-12-07: one built for a site behind a sign-in read a public page instead)."""
         report = Report()
         if not cases:
             return report
+        self._login_sent = False
         net = self._new_net()
         refused: list[str] = []
         #: Numbers (1, 2 …) whose requests went wrong, as seen here (not as the adapter says).
@@ -198,6 +222,11 @@ class Trial:
                 )
             if problem:
                 report.problems.append(shown(f"trial number {i} ({_expected(case)}): {problem}"))
+        if login_needed and fields and not self._login_sent:
+            report.problems.append(
+                "the courier needs its stored login, but the adapter never sent it: sign in with "
+                "`await ctx.credentials()` on every lookup, at the address the courier was added with"
+            )
         if new and not seen_data and any(case.expect in ("found", "agent") for case in cases):
             report.problems.append(
                 "no trial number gave events, although numbers you saw found were among them"
@@ -209,6 +238,7 @@ class Trial:
     def _forward(
         self, client: httpx.Client, net: Net, request: dict[str, Any], refused: list[str]
     ) -> dict[str, Any]:
+        self._filled_now = False
         try:
             url = self._fill_url(str(request["url"]))
             net.spend(url)
@@ -248,6 +278,8 @@ class Trial:
             return {"refused": "not reached"}
         try:
             response = client.request(str(request["method"]), url, headers=headers, content=body or None)
+            # The courier got the login only if a placeholder was filled into what was sent.
+            self._login_sent = self._login_sent or self._filled_now
         except NetRefused:
             # The name led inside when the connection was made, though not when it was asked.
             refused.append(urllib.parse.urlsplit(url)._replace(query="").geturl())
