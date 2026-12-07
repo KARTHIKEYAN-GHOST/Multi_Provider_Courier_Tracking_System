@@ -257,10 +257,15 @@ pull request was merged. `adapter_repaired` names the version that was broken.
 ```bash
 admin create-user --email plain@manual.example --organization "Manual Traders"   # prints a key
 P=ctk_...   # the printed key (fine for a test; never put a real key on a command line)
-for t in "PUT webhook" "PUT providers/demosecure/login"; do m=${t% *}; p=${t#* }
-  printf '%s -> ' "$t"; curl -s -o /dev/null -w '%{http_code}\n' -X $m -H "Authorization: Bearer $P" \
-    -H 'Content-Type: application/json' -d '{"url":"https://example.com/x","login":{"email":"a","password":"b"}}' "$E/$p"; done
+curl -s -o /dev/null -w 'webhook: %{http_code}\n' -X PUT -H "Authorization: Bearer $P" \
+  -H 'Content-Type: application/json' -d '{"url":"https://example.com/x"}' "$E/webhook"
+curl -s -o /dev/null -w 'login: %{http_code}\n' -X PUT -H "Authorization: Bearer $P" \
+  -H 'Content-Type: application/json' -d '{"login":{"email":"a@b.example","password":"not-a-real-one"}}' \
+  "$E/providers/demosecure/login"
 ```
+
+(Each address gets its own body: one carrying the other's fields is refused with 422 before
+anyone is asked who sends it.)
 
 Both 403: only an organization's admin may. The webhook's address is fenced:
 

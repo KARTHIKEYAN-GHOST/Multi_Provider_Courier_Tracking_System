@@ -135,6 +135,30 @@ class Workspace:
         self._git("commit", "--quiet", "--no-verify", "-m", message)
         return self._git("rev-parse", "HEAD")
 
+    def files_on_base_now(self, folder: str, *, open_prefix: str = "") -> list[str]:
+        """The file names in ``folder`` on the base branch as it is now on the remote, which may
+        have moved since the clone (another pull request merged while this one was built), and
+        on every remote branch starting with ``open_prefix`` (this service's pull requests still
+        open: they are deleted once merged or closed). The fetch is shallow: afterwards this
+        clone's history may be cut to its last commit, which nothing after the commit uses."""
+        refs = [f"+refs/heads/{self._branch}:refs/remotes/origin/{self._branch}"]
+        if open_prefix:
+            refs.append(f"+refs/heads/{open_prefix}*:refs/remotes/origin/{open_prefix}*")
+        self._git("fetch", "--quiet", "--depth", "1", "origin", *refs, remote=True)
+        heads = self._git("for-each-ref", "--format=%(refname)", "refs/remotes/origin/").splitlines()
+        names: set[str] = set()
+        for head in heads:
+            listed = self._git("ls-tree", "--name-only", head, f"{folder.rstrip('/')}/")
+            names.update(line.rsplit("/", 1)[-1] for line in listed.splitlines() if line)
+        return sorted(names)
+
+    def rename(self, old: str, new: str) -> None:
+        """Moves a new, uncommitted file of the work."""
+        source, target = self.repo / old, self.repo / new
+        if self._through_link(old) or self._through_link(new) or target.exists():
+            raise GitError(f"{old} cannot be moved to {new}")
+        source.rename(target)
+
     def push(self, branch: str) -> None:
         """Pushes the commit to a new branch of its own (S4: a pull request takes it into the
         base branch after a person merges it). Never the base branch, never forced: a branch

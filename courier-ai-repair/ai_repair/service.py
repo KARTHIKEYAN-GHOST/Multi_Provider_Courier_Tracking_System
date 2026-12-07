@@ -601,6 +601,8 @@ class Repairer:
                 f"pull request, after its automatic checks passed "
                 f"(code rules, ruff, mypy, the adapter's tests in a sandbox).\n\nRepair-Task: {task.id}"
             )
+            if task.kind == "new_provider":
+                paths = _migration_numbered_after_base(ws, task, paths, settings.ai_repair_branch_prefix)
             sha = ws.commit(sorted(set(paths)), message)
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
@@ -617,3 +619,32 @@ class Repairer:
             raise TaskFailed(f"the result broke a rule after formatting: {error}") from None
         finally:
             ws.remove()
+
+
+_NEW_MIGRATION = re.compile(r"courier-engine/migrations/(\d{4})_(provider_[a-z][a-z0-9_]{0,49}\.sql)")
+
+
+def _migration_numbered_after_base(
+    ws: Workspace, task: Task, paths: list[str], prefix: str = ""
+) -> list[str]:
+    """The paths, with the new courier's migration numbered after every migration on the base
+    branch as it is now. Another pull request merged while this one was built may have taken
+    the number (2026-12-07: demoshield got 0048, which demonova had just taken), and so may a
+    pull request of this service still open (``prefix``: its branches); two migrations with one
+    number are refused by the update's checks, so the work would be wasted. Two tasks finishing
+    in the same seconds can still meet; the update's check stays the last guard."""
+    ours = [(path, match) for path in paths if (match := _NEW_MIGRATION.fullmatch(path))]
+    if len(ours) != 1:
+        return paths
+    path, match = ours[0]
+    there = [
+        int(name[:4])
+        for name in ws.files_on_base_now("courier-engine/migrations", open_prefix=prefix)
+        if name[:4].isdigit()
+    ]
+    if not there or int(match.group(1)) > max(there):
+        return paths
+    moved = f"courier-engine/migrations/{max(there) + 1:04d}_{match.group(2)}"
+    ws.rename(path, moved)
+    log.info("migration_renumbered", task=task.id, was=path, now=moved)
+    return [moved if p == path else p for p in paths]
