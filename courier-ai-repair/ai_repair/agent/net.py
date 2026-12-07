@@ -76,9 +76,26 @@ def _local(host: str) -> bool:
     return _leads_inside(address)
 
 
-def _addresses(host: str) -> list[str]:
-    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    return [str(info[4][0]).split("%")[0] for info in infos]
+#: Tries of a name lookup that failed for the moment (EAI_AGAIN), and the pause between them: a
+#: resolver behind a VPN drops a lookup now and then, which failed a whole site search on
+#: 2026-12-07. A name that does not exist is answered at once and never asked again. Only the
+#: lookup a connection goes to is tried again (``connect_address``): the earlier checks treat
+#: a failed lookup as "not local" anyway, and a resolver that is down would slow them all.
+LOOKUP_TRIES = 3
+LOOKUP_PAUSE_S = 1.0
+
+
+def _addresses(host: str, tries: int = 1) -> list[str]:
+    for attempt in range(tries):
+        try:
+            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as error:
+            if error.errno != socket.EAI_AGAIN or attempt == tries - 1:
+                raise
+            time.sleep(LOOKUP_PAUSE_S)
+            continue
+        return [str(info[4][0]).split("%")[0] for info in infos]
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _resolves_local(host: str) -> bool:
@@ -145,11 +162,11 @@ class Net:
             if not self._origin_named(host, port):
                 raise NetRefused(f"not an approved address: {host}:{port}")
             try:
-                return _addresses(host)[0]
+                return _addresses(host, LOOKUP_TRIES)[0]
             except (OSError, UnicodeError, IndexError):
                 raise NetRefused(f"{host} cannot be resolved") from None
         try:
-            addresses = _addresses(host)
+            addresses = _addresses(host, LOOKUP_TRIES)
         except (OSError, UnicodeError):
             raise NetRefused(f"{host} cannot be resolved") from None
         if not addresses or any(_leads_inside(ipaddress.ip_address(a)) for a in addresses):
