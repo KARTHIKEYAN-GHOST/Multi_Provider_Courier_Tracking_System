@@ -296,3 +296,36 @@ def test_the_browser_writes_only_its_own_tmp_and_profile(
     finally:
         shutil.rmtree(host_tmp, ignore_errors=True)
         shutil.rmtree(profile, ignore_errors=True)
+
+
+def test_a_lookup_dropped_for_the_moment_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2026-12-07: a resolver behind a VPN dropped one lookup and the whole site search failed.
+    import ai_repair.agent.net as net
+
+    monkeypatch.setattr(net, "LOOKUP_PAUSE_S", 0)
+    asked: list[str] = []
+
+    def flaky(host: str, *args: Any, **kwargs: Any) -> Any:
+        asked.append(host)
+        if host == "gone.example":
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        if host == "down.example" or len(asked) == 1:
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", flaky)
+    fence = Net({"track.example", "gone.example", "down.example"}, pause_s=0)
+    assert fence.connect_address("track.example", 443) == "93.184.215.14"
+    assert asked == ["track.example", "track.example"]
+    asked.clear()
+    with pytest.raises(NetRefused, match="cannot be resolved"):
+        fence.connect_address("gone.example", 443)
+    assert asked == ["gone.example"]  # a name that does not exist is not asked again
+    asked.clear()
+    with pytest.raises(NetRefused, match="cannot be resolved"):
+        fence.connect_address("down.example", 443)
+    assert asked == ["down.example"] * net.LOOKUP_TRIES
+    asked.clear()
+    # The earlier check (is the name local?) asks once: its answer is only "no" on a failure.
+    assert fence.allowed("https://down.example/track")
+    assert asked == ["down.example"]

@@ -111,7 +111,9 @@ digits are in its picture. Answer each once: `show $O; show $K` are `COMPLETED`.
 G=$(track dummy DUMMY-LOGIN-1 | id_of); sleep 6; show $G   # waiting: a login challenge in the UI
 ```
 
-In the human interface, answer with `demo` and a wrong password: a new challenge asks again.
+The lookup shows `WAITING_FOR_OTP`: a sign-in waits in the same state as a one-time code
+(anything a person types). In the human interface, answer with `demo` and a wrong password: a
+new challenge asks again.
 Then `demo` / `demo-pass`: `show $G` is `COMPLETED`. The courier ending a session:
 
 ```bash
