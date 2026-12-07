@@ -49,6 +49,15 @@ _MIN_HIDDEN = 4
 #: (a form field to 60 characters, an address to 300) can cut a value, and the cut-off part
 #: no longer matches the whole value.
 _PIECE = 6
+_IDENTIFIER_VALUE = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}|[0-9+()\s.-]{4,32}")
+#: Login fields that say who signs in, not a secret: hidden whole, never piece by piece, when
+#: the value looks like one too (an email address, a phone or account number); a field named
+#: "user" that holds an API key keeps being hidden piece by piece.
+_IDENTIFIER = re.compile(
+    r"\{\{login\.(?:e_?mail|mail|user|user_?name|user_?id|login|login_?id|account|account_?(?:id|number)"
+    r"|customer_?(?:id|number)|client_?id|phone|mobile)\}\}",
+    re.IGNORECASE,
+)
 #: Where a short value may begin: not inside a word, but after a %-escape (%3Dab is "=ab").
 _WORD_START = r"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{2}))"
 
@@ -421,7 +430,21 @@ class Toolbox:
         """Makes the finders of ``hide`` for the values known now."""
         self._hidden = self._variants()
         self._pieces: dict[str, str] = {}
+        # Placeholders of fields that say who signs in, judged by name and by the stored value
+        # itself (its encoded forms below would not look like one).
+        who = {
+            placeholder
+            for name, stored in self._login.items()
+            if _IDENTIFIER.fullmatch(placeholder := f"{{{{login.{name}}}}}")
+            and _IDENTIFIER_VALUE.fullmatch(stored)
+        }
         for value, shown in self._hidden:
+            if shown in who:
+                # Who signs in (an email, a user name) is hidden whole, but not piece by piece:
+                # its pieces are ordinary words. "secure" of ops@demo-secure.example turned the
+                # tracking address /secure/track into /{{login.email}}/track, and a login at
+                # the courier's own domain would hide the courier's name (2026-12-07).
+                continue
             for start in range(len(value) - _PIECE + 1):
                 self._pieces.setdefault(value[start : start + _PIECE].lower(), shown)
 

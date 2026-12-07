@@ -965,3 +965,20 @@ def test_letters_the_matcher_folds_differently_are_hidden_not_a_crash(
 def test_what_the_fourth_review_found_is_hidden(tmp_path: Path, value: str, sent: str) -> None:
     shown = login_tools(tmp_path, {"pw": value}).hide(sent)
     assert "{{login.pw}}" in shown, shown
+
+
+def test_who_signs_in_is_hidden_whole_but_its_pieces_stay_ordinary_words(tmp_path: Path) -> None:
+    # 2026-12-07: "secure" of the email turned /secure/track into /{{login.email}}/track, and
+    # the agent built an adapter for a public page instead of the signed-in one.
+    tools = login_tools(tmp_path, {"email": "ops@demo-secure.example", "password": "Demo-7f3a9c2e1b"})
+    shown = tools.hide("GET http://127.0.0.1:18090/secure/track?number=DEMO-OK-1 (see example.com)")
+    assert "/secure/track" in shown
+    assert "example.com" in shown
+    assert tools.hide("signed in as ops@demo-secure.example") == "signed in as {{login.email}}"
+    # A secret's leftover piece (a line cut short) is still hidden.
+    assert "7f3a9c" not in tools.hide("token: ...7f3a9c2...")
+    # Its URL-encoded form leaves the word alone as well.
+    assert "%2Fsecure%2F" in tools.hide("next=%2Fsecure%2Ftrack&email=ops%40demo-secure.example")
+    # A field named like an identifier but holding a key is still hidden piece by piece.
+    keyed = login_tools(tmp_path, {"user": "sk_live_0123456789abcdefghij"})
+    assert "456789abcdef" not in keyed.hide("key: ...456789abcdef...")

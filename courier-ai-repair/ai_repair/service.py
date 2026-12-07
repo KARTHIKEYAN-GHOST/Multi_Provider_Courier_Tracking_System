@@ -37,7 +37,7 @@ from .agent.net import origins_in
 from .agent.tools import ASK_NOTE, LOGIN_NOTE, REAL_COURIER_NOTE, Asker
 from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
-from .github import GitHub, GitHubError
+from .github import GitHub, GitHubError, PullRequest
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import Metered, Model, ModelError
 from .sandbox import Sandbox
@@ -169,6 +169,8 @@ class Repairer:
         self._trial_note = "not tried"
         #: The task's courier is a real one, not on this machine (its answers reach fixtures).
         self._real_courier = False
+        #: A new courier that needs its login: its trial must see the adapter send it.
+        self._login_needed = False
         #: Where the trial run's requests go; set by the tests (None: the courier itself).
         self.trial_transport: httpx.BaseTransport | None = None
         #: For a new courier: "api" or "scrape", as the agent said when its work was accepted.
@@ -312,7 +314,9 @@ class Repairer:
                 transport=self.trial_transport, env={variable: base} if base else None,
                 browser=in_browser,
             )  # fmt: skip
-            report = trial.run(ws.repo, key, tried[:4], tools.login_fields, new=not before)
+            report = trial.run(
+                ws.repo, key, tried[:4], tools.login_fields, new=not before, login_needed=self._login_needed
+            )
             self._trial_note = report.note() + (
                 " (the courier could not always be asked)" if report.inconclusive else ""
             )
@@ -412,6 +416,7 @@ class Repairer:
             scaffolded = scaffold(ws.repo, spec)
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
+        self._login_needed = spec.needs_credential and not spec.login_optional
         if spec.needs_credential and not spec.login_optional and not login and self._settings.ai_repair_trial:
             # Its adapter signs in with the stored login, and its trial run with it too: without
             # one, every step would be spent in vain (bug fixes 2026-12-06: 40 steps).
@@ -500,9 +505,7 @@ class Repairer:
             f"{quoted}\n"
         )
         try:
-            pull = self.github().open_pull_request(
-                head=branch, base=settings.ai_repair_push_branch, title=title, body=body
-            )
+            pull = self._open_pull_request(branch, settings.ai_repair_push_branch, title, body)
         except GitHubError as error:
             # GitHub may have opened it before the answer was lost (a timeout): then it is
             # reported, not left without a task (bug fixes 4b).
@@ -528,6 +531,29 @@ class Repairer:
                 f"the work was pushed to {branch}, but no pull request could be opened: {error}; {left}"
             ) from None
         return pull.url
+
+    #: Tries at opening a pull request when GitHub could not be reached, and the pause between
+    #: them: one network drop left pushed work without a pull request (2026-12-07), and a
+    #: person then merged its branch by hand, past the review flow.
+    PULL_REQUEST_TRIES = 3
+    pull_request_wait_s = 15.0
+
+    def _open_pull_request(self, branch: str, base: str, title: str, body: str) -> PullRequest:
+        """Opens the pull request, trying again while GitHub cannot be reached. Before each new
+        try it asks whether the last one was opened after all (the answer may have been lost),
+        so it never opens two."""
+        for attempt in range(self.PULL_REQUEST_TRIES):
+            try:
+                return self.github().open_pull_request(head=branch, base=base, title=title, body=body)
+            except GitHubError as error:
+                if error.status is not None or attempt == self.PULL_REQUEST_TRIES - 1:
+                    raise
+            time.sleep(self.pull_request_wait_s)
+            with contextlib.suppress(GitHubError):
+                opened = self.github().open_from(branch)
+                if opened is not None:
+                    return opened
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def earlier_proposal(self, task: Task) -> Published | None:
         """The pull request an earlier claim of this task opened, if the Engine never heard of
@@ -581,6 +607,7 @@ class Repairer:
         try:
             base = ws.clone()
             self._trial_note, self._built_method, self._real_courier = "not tried", None, False
+            self._login_needed = False
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
                 summary, paths, title = self._repair(ws, task, login)

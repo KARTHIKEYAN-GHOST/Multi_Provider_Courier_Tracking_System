@@ -447,3 +447,58 @@ def test_a_login_value_of_four_characters_echoed_in_an_answer_that_is_not_text_i
     request_ = {"method": "GET", "url": "http://127.0.0.1:8090/x", "headers": []}
     with httpx.Client(transport=httpx.MockTransport(courier)) as client:
         assert made._forward(client, net, request_, [])["body"] == ""
+
+
+def test_a_courier_that_needs_its_login_fails_an_adapter_that_never_sends_it(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    # 2026-12-07: an adapter for a site behind a sign-in read a public page instead, and passed.
+    login = {"email": EMAIL, "password": PASSWORD}
+    fields = ["email", "password"]
+    public = trial(sandbox, page("ok.html"), login=login).run(
+        source, "demosite", [Case(NUMBER, "found", 5)], fields, new=True, login_needed=True
+    )
+    assert any("never sent it" in problem for problem in public.problems)
+    # Without the need (a login only some lookups carry), reading the public page is fine.
+    optional = trial(sandbox, page("ok.html"), login=login).run(
+        source, "demosite", [Case(NUMBER, "found", 5)], fields, new=True
+    )
+    assert not any("never sent it" in problem for problem in optional.problems)
+
+    adapter = source / "courier-adapters" / "adapters" / "acmelogin"
+    adapter.mkdir()
+    (adapter / "__init__.py").write_text(SIGN_IN)
+    signed_in = trial(sandbox, lambda request: httpx.Response(200, text="ok"), login=login).run(
+        source, "acmelogin", [Case(NUMBER)], fields, new=True, login_needed=True
+    )
+    assert not any("never sent it" in problem for problem in signed_in.problems)
+
+    # A login sent as HTTP Basic authentication counts too (the header is base64 of it).
+    basic = adapter.parent / "acmebasic"
+    basic.mkdir()
+    (basic / "__init__.py").write_text(
+        SIGN_IN.replace('"acmelogin"', '"acmebasic"').replace(
+            "await client.post(\n"
+            '            "http://127.0.0.1:9999/login", data={"email": secret["email"], '
+            '"password": secret["password"]}\n'
+            "        )",
+            'await client.get("http://127.0.0.1:9999/login", auth=(secret["email"], secret["password"]))',
+        )
+    )
+    assert "auth=(" in (basic / "__init__.py").read_text()
+    by_basic = trial(sandbox, lambda request: httpx.Response(200, text="ok"), login=login).run(
+        source, "acmebasic", [Case(NUMBER)], fields, new=True, login_needed=True
+    )
+    assert not any("never sent it" in problem for problem in by_basic.problems)
+
+
+def test_only_a_filled_login_counts_as_the_login_sent(sandbox: Bubblewrap) -> None:
+    # Second review, 2026-12-07: a one-time code filled in counted as the stored login.
+    def fill(text: str) -> str:
+        return text.replace("{{answer.code}}", "123456").replace("{{login.email}}", "a@b.example")
+
+    checked = Trial(sandbox, "python", lambda: Net(set()), fill=fill, holds=lambda text: False)
+    assert checked._fill("X-OTP: {{answer.code}}") == "X-OTP: 123456"
+    assert not checked._filled_now
+    assert checked._fill("{{login.email}}") == "a@b.example"
+    assert checked._filled_now

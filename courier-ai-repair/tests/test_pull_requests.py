@@ -586,3 +586,51 @@ def test_a_pull_request_merged_after_a_person_rebased_it_is_never_reported_unlin
         github = github_answering({}, deleted=[other])
         assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/", now) == 1  # type: ignore[arg-type]
         engine.told.clear()
+
+
+def test_opening_a_pull_request_is_tried_again_when_github_cannot_be_reached() -> None:
+    # 2026-12-07: one network drop left pushed work without a pull request.
+    from types import SimpleNamespace
+
+    from ai_repair.github import PullRequest
+    from ai_repair.service import Repairer
+
+    made = PullRequest(7, "https://github.example/pull/7", "ai-repair/t-1")
+
+    class Flaky:
+        def __init__(self, drops: int, opened_meanwhile: bool = False) -> None:
+            self.drops, self.opened_meanwhile, self.asked = drops, opened_meanwhile, 0
+
+        def open_pull_request(self, **_: str) -> PullRequest:
+            self.asked += 1
+            if self.asked <= self.drops:
+                raise GitHubError("GitHub could not be reached (ConnectError)")
+            return made
+
+        def open_from(self, branch: str) -> PullRequest | None:
+            return made if self.opened_meanwhile else None
+
+    def service(github: Flaky) -> SimpleNamespace:
+        return SimpleNamespace(github=lambda: github, PULL_REQUEST_TRIES=3, pull_request_wait_s=0)
+
+    once = Flaky(drops=1)
+    assert Repairer._open_pull_request(service(once), "ai-repair/t-1", "main", "t", "b") == made  # type: ignore[arg-type]
+    assert once.asked == 2
+    # The lost answer of a try that worked: found, not opened a second time.
+    lost = Flaky(drops=1, opened_meanwhile=True)
+    assert Repairer._open_pull_request(service(lost), "ai-repair/t-1", "main", "t", "b") == made  # type: ignore[arg-type]
+    assert lost.asked == 1
+    always = Flaky(drops=9)
+    with pytest.raises(GitHubError):
+        Repairer._open_pull_request(service(always), "ai-repair/t-1", "main", "t", "b")  # type: ignore[arg-type]
+    assert always.asked == 3
+
+    class Refuses(Flaky):
+        def open_pull_request(self, **_: str) -> PullRequest:
+            self.asked += 1
+            raise GitHubError("GitHub answered 422", 422)
+
+    refused = Refuses(drops=0)
+    with pytest.raises(GitHubError):
+        Repairer._open_pull_request(service(refused), "ai-repair/t-1", "main", "t", "b")  # type: ignore[arg-type]
+    assert refused.asked == 1  # an answer from GitHub is not asked again
