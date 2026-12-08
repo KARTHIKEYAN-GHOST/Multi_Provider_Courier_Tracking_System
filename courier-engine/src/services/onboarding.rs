@@ -34,9 +34,9 @@ pub const MAX_BUILD_TRIES: i64 = 3;
 /// the pull request waits for review.
 pub const DEPLOY_WAIT_HOURS: i32 = 6;
 /// After a failed try the next one waits this long (the site may be down for a moment).
+/// There is no daily limit on new couriers (the owner's decision, Phase 3): the cost of
+/// building them is bounded by the optional AI token caps (`services::spend`).
 pub const RETRY_AFTER_MINUTES: i32 = 10;
-/// New couriers one organization may add per day. Admins are not limited.
-pub const MAX_PER_ORGANIZATION_PER_DAY: i64 = 5;
 
 /// Who adds the courier.
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +67,10 @@ pub struct NewCourier {
     /// organization (or as the platform's login when an admin adds it).
     pub login: Option<SecretFields>,
     pub sample: Option<String>,
+    /// A link a requester gave with a tracking request (Phase 3), its readable part only.
+    /// The courier then waits for a platform admin to approve it as its site, as a found one
+    /// does: a requester's link never skips that.
+    pub site_link: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,8 +79,6 @@ pub enum OnboardError {
     Invalid(&'static str),
     #[error("a courier with the code '{0}' exists already")]
     Exists(String),
-    #[error("this organization has added the most couriers allowed for one day")]
-    TooMany,
     #[error("logins cannot be stored: the Engine has no CREDENTIAL_MASTER_KEY")]
     NoMasterKey,
     #[error(transparent)]
@@ -268,7 +270,21 @@ pub async fn add_courier<S: SecretStore>(
              searched for and approved by a platform admin)",
         ));
     }
-    if discover && !searchable_name(&input.name) {
+    let site_link = input
+        .site_link
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    if let Some(link) = site_link
+        && (!discover
+            || link.chars().count() > 500
+            || host_of(link).filter(|h| public_host(h)).is_none())
+    {
+        return Err(OnboardError::Invalid(
+            "link: the http(s) address of the courier's site, on a public host",
+        ));
+    }
+    if discover && site_link.is_none() && !searchable_name(&input.name) {
         return Err(OnboardError::Invalid(
             "tracking_url: needed for a name without Latin letters or digits (the search for \
              the courier's site matches the name in Latin letters)",
@@ -339,25 +355,6 @@ pub async fn add_courier<S: SecretStore>(
     }
 
     let mut tx = pool.begin().await?;
-    if !adder.is_admin
-        && let Some(organization) = adder.organization_id
-    {
-        // Serializes two additions of one organization, so the daily limit holds.
-        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
-            .bind(organization)
-            .execute(&mut *tx)
-            .await?;
-        let today: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM providers
-              WHERE added_by_organization = $1 AND created_at > now() - interval '1 day'",
-        )
-        .bind(organization)
-        .fetch_one(&mut *tx)
-        .await?;
-        if today >= MAX_PER_ORGANIZATION_PER_DAY {
-            return Err(OnboardError::TooMany);
-        }
-    }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM providers WHERE code = $1)
              OR EXISTS (SELECT 1 FROM adapters WHERE key = $1)",
@@ -374,10 +371,21 @@ pub async fn add_courier<S: SecretStore>(
              (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
               max_attempts, retry_base_ms, retry_max_ms, requires_credential,
               min_dispatch_interval_ms, status, tracking_url, hosts, notes, added_by,
-              added_by_organization, build_started_at, build_sample, discovery)
+              added_by_organization, build_started_at, build_sample, discovery,
+              discovered_url, discovery_evidence, site_approved_by, domain)
          VALUES ($1, $2, $3, $4::tracking_method, 20000, 900000, 30000, 3, 5000, 300000, $5,
                  2000, 'building', NULLIF($6, ''), $7, NULLIF($8, ''), $9, $10, now(), $11,
-                 CASE WHEN $12 THEN 'searching' END)",
+                 CASE WHEN $12 THEN 'searching' END,
+                 $13,
+                 CASE WHEN $13::text IS NOT NULL THEN
+                      jsonb_build_object('source', 'requester', 'note',
+                          'a user gave this link; check it before approving') END,
+                 -- The adder's own address: a platform admin's is approved; an organization
+                 -- admin's is only that organization's word (Phase 3).
+                 CASE WHEN $12 THEN NULL WHEN $14 THEN 'admin' ELSE 'adder' END,
+                 -- Its registrable domain opens to the AI only on a platform admin's word
+                 -- (Phase 4); an organization admin's address keeps its exact hosts.
+                 CASE WHEN NOT $12 AND $14 THEN $15 END)",
     )
     .bind(provider_id)
     .bind(&code)
@@ -395,6 +403,9 @@ pub async fn add_courier<S: SecretStore>(
     .bind(adder.organization_id)
     .bind(&input.sample)
     .bind(discover)
+    .bind(site_link)
+    .bind(adder.is_admin)
+    .bind(hosts.first().and_then(|h| super::psl::domain_for_host(h)))
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -407,6 +418,26 @@ pub async fn add_courier<S: SecretStore>(
             other?;
         }
     }
+    if site_link.is_some() {
+        // Set apart from the insert so the `domain_waiting` alert (an update trigger) tells a
+        // platform admin, as for a site the search found.
+        sqlx::query("UPDATE providers SET discovery = 'waiting' WHERE id = $1")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // The name it was added by finds it again in any spelling (`intake::match_courier`).
+    let alias = super::intake::normalise(input.name.trim()).key;
+    if !alias.is_empty() {
+        sqlx::query(
+            "INSERT INTO provider_aliases (normalized, provider_id) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&alias)
+        .bind(provider_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     audit(
         &mut tx,
         Audit {
@@ -417,7 +448,8 @@ pub async fn add_courier<S: SecretStore>(
             provider_id: Some(provider_id),
             details: Some(json!({ "code": code, "method": method, "hosts": hosts,
                                   "organization_id": adder.organization_id,
-                                  "login": input.login.is_some(), "discovery": discover })),
+                                  "login": input.login.is_some(), "discovery": discover,
+                                  "link_given": site_link.is_some() })),
             ..Audit::default()
         },
     )
@@ -470,6 +502,8 @@ struct Building {
     notes: Option<String>,
     requires_credential: bool,
     sample: Option<String>,
+    domain: Option<String>,
+    verify_site: bool,
     failed: i64,
     last_failure: Option<String>,
     waiting: bool,
@@ -521,7 +555,8 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
 
     let due = sqlx::query_as::<_, Building>(
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,
-                p.notes, p.requires_credential, p.build_sample AS sample,
+                p.notes, p.requires_credential, p.build_sample AS sample, p.domain,
+                p.site_approved_by IS NOT DISTINCT FROM 'auto' AS verify_site,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
@@ -535,7 +570,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                            AND t.finished_at > now() - make_interval(mins => $1)) AS waiting,
                 EXISTS (SELECT 1 FROM provider_credentials c
                          WHERE c.provider_id = p.id AND c.revoked_at IS NULL
-                           AND c.refused_at IS NULL
+                           AND c.refused_at IS NULL AND c.held_at IS NULL
                            -- One the build may use (bug fixes 4c1), as login_for_repair.
                            AND (c.organization_id IS NULL
                                 OR c.organization_id = p.added_by_organization)) AS login
@@ -596,10 +631,18 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             code: courier.code.clone(),
             name: courier.name.trim().to_string(),
             method: courier.method,
-            hosts,
             needs_credential: courier.requires_credential,
             notes,
             sample: courier.sample,
+            // Only the first host's own domain, and only when every host is under it: a
+            // further host elsewhere (an API on another domain) keeps the exact hosts, as
+            // before, since the deploy gate refuses any host outside the domain.
+            domain: courier.domain.filter(|d| {
+                super::psl::registrable(&hosts[0]).as_deref() == Some(d.as_str())
+                    && hosts.iter().all(|h| super::psl::under(h, d))
+            }),
+            verify_site: courier.verify_site,
+            hosts,
             tracking_url: courier.tracking_url,
             login: courier.login,
         };

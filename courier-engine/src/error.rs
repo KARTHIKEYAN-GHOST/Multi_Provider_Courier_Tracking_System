@@ -36,6 +36,12 @@ pub enum ApiError {
         code: &'static str,
         message: &'static str,
     },
+    /// A courier name matched more than one courier, or only nearly matched one: the caller
+    /// picks (Phase 3). The candidates are (code, name) of couriers the caller may see.
+    #[error(
+        "Did you mean one of these couriers? Send provider_code, or new_courier: true if it is another one."
+    )]
+    Suggest(Vec<(String, String)>),
     #[error("request timed out")]
     Timeout,
     #[error("service unavailable: {0}")]
@@ -91,6 +97,14 @@ impl IntoResponse for ApiError {
                 (StatusCode::FORBIDDEN, *code, self.to_string(), Value::Null)
             }
             ApiError::Gone { code, .. } => (StatusCode::GONE, *code, self.to_string(), Value::Null),
+            ApiError::Suggest(candidates) => (
+                StatusCode::CONFLICT,
+                "did_you_mean",
+                self.to_string(),
+                json!({ "candidates": candidates.iter()
+                    .map(|(code, name)| json!({ "code": code, "name": name }))
+                    .collect::<Vec<_>>() }),
+            ),
             ApiError::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "timeout",

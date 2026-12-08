@@ -1,11 +1,13 @@
 # Engine image. Build from the repository root:
 #   docker build -f courier-engine/Dockerfile .
-# (the Engine embeds courier-contracts/topology.yaml at compile time)
+# (the Engine embeds courier-contracts/topology.yaml, the public suffix list and the hosting
+# denylist at compile time)
 
 # pinned (audit L52); the same Debian as below
 FROM rust:1.100.0-slim-trixie AS build
 WORKDIR /src
 COPY courier-contracts/topology.yaml courier-contracts/topology.yaml
+COPY courier-contracts/public_suffix_list.dat courier-contracts/hosting_denylist.txt courier-contracts/
 COPY courier-engine courier-engine
 WORKDIR /src/courier-engine
 # Parallel compile jobs: each can take about a gigabyte, and an unlimited build has run a

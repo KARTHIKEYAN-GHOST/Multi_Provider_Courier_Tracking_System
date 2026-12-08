@@ -63,10 +63,13 @@ unknown:
 
 - an organization's admin or a platform admin: the courier is added by that name (the code's
   own when left out) and the request waits like any request for a courier being built
-  (`201`). It counts toward the organization's five new couriers a day; a code no courier can
+  (`201`). There is no daily limit on new couriers any more (Phase 3 of the intake: the
+  optional AI token caps bound the cost); a code no courier can
   have stays unknown (`404`); a bad name is `422` on `provider_name`; a code another
   organization is adding stays `404`, as unknown as one nobody added (bug fixes 4c4);
-- a plain user: `404` as before. A typo must not start a search and a build.
+- a plain user: `404` as before. A typo must not start a search and a build. (Since Phase 3 of
+  the intake, a plain user starts an unknown courier by its NAME, `provider_name` without
+  `provider_code`; a near match answers `409 did_you_mean` first. See docs/courier-cli.md.)
 
 ## Why a person approves
 
@@ -74,6 +77,40 @@ The approved host becomes the fence of everything that follows: the AI's reach w
 builds, and the adapter's in production. A look-alike domain or a reseller ranking well in
 search results must never get there by itself. What the service saw is shown to the admin as
 data; it was read from search results and a stranger's page.
+
+## The courier's domain, and approval without a person (Phase 4 of the intake)
+
+An approved site opens its **registrable domain** (`live.skyking.co` approved: `skyking.co` and
+every host under it), read from the public suffix list (`courier-contracts/public_suffix_list.dat`,
+a dated snapshot; both the Engine's `psl.rs` and the AI service's `psl.py` read it and answer the
+shared vectors of `psl_vectors.json` identically). Never a public suffix (`co.in`, `vercel.app`)
+and never shared hosting (`courier-contracts/hosting_denylist.txt`: wixsite.com, github.io …):
+there only the exact host is reached, and the approval answer says so (`"domain": null`).
+
+- Within the domain the AI may reach any host **written out in full** in the code, for requests
+  that carry no secret. A login or a person's answer goes only to the approved host and to a host
+  the courier's own page sent it to while the AI looked (the browser learns that host). A page on
+  another subdomain cannot teach one: a taken-over `evil.skyking.co` never gets the password.
+- The trial run uses the same rule. The guard refuses a wildcard or a host built at run time in
+  an adapter. The deploy gate checks every host of the adapter against the `domain:` line the
+  templates write into the courier's topology entry, refuses a public suffix or shared hosting
+  there, and refuses a change of that line.
+- An organization admin's own address keeps its exact hosts; only a platform admin's approval
+  (or the automatic one below) opens the domain. Couriers approved before Phase 4 keep their
+  exact hosts until approved again.
+
+**Automatic approval.** A site found on Wikidata is approved without a person only when all of
+these hold: its registrable domain equals the one of the courier's official website on Wikidata
+(P856), recomputed by the Engine from both addresses (domain words in the evidence are not
+trusted); that domain is acceptable; nobody ever gave secrets for the courier (held, used or
+revoked); and no live courier's domain is one or two letters away (`skyklng.co` beside
+`skyking.co`). Otherwise it waits as before, and the evidence says which rule failed
+(`auto_approval`). An automatically approved courier is built with a **negative control**: the
+trial also looks up a made-up number of the same shape, which must come back "not found". A
+site that answers it with data, or cannot be asked about it, goes back to a platform admin
+(`domain_waiting`), the try is not counted, and no pull request is opened. Secrets a requester
+gives for such a courier stay held until a platform admin confirms the site
+(`courier approve`).
 
 ## Safety
 

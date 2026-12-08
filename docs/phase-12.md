@@ -103,7 +103,9 @@ this machine or in a private network, so nobody can point the AI at the deployme
 | `needs_login` | no | every lookup needs a login (each organization then stores its own, or an admin the platform's: `PUT /v1/providers/{code}/login`). Without it, an organization's own `login` is used for its lookups only, and other organizations look the courier up without one |
 | `sample` | no | an example answer (JSON or HTML), if you have one |
 
-An organization may add five couriers per day (admins: no limit). The answer never contains
+There is no daily limit on new couriers (the owner's decision, Phase 3 of the intake; there
+used to be five per organization a day): the cost of building them is bounded by the optional
+AI token caps (`AI_TOKENS_PER_DAY`, `AI_TOKENS_PER_ORGANIZATION_PER_DAY`). The answer never contains
 the login; `GET /v1/providers` lists the couriers with their `status`: the live ones, and those
 being built (or whose build failed) that the caller's organization or the platform added.
 Another organization's courier is shown, and usable, once it is live.

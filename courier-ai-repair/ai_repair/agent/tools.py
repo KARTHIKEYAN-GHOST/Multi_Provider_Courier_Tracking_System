@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import binascii
 import contextlib
 import html
 import html.entities
@@ -75,6 +76,11 @@ _SENT_HEADERS = frozenset({"accept", "content-type", "x-requested-with", "refere
 #: Sent only when the value is made from the stored login's placeholders, never with a key
 #: the agent found somewhere (for example in a page's script).
 _LOGIN_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+#: How much of a request the browser's gate looks through for a secret, and how many base64
+#: runs in it are read back (a page's request can be large; the gate must stay quick).
+_MAX_SECRET_SCAN = 200_000
+_MAX_BASE64_RUNS = 200
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
 #: ``{{login.<field>}}`` (the stored login) and ``{{answer.<name>}}`` (what a person answered).
 _PLACEHOLDER = re.compile(r"\{\{(login|answer)\.([A-Za-z0-9_]{1,40})\}\}")
 #: Values shorter than this are hidden only as whole words ("ops" in "password=ops&", not in
@@ -457,6 +463,9 @@ class Toolbox:
         self._asker, self._deadline, self._sleep, self._clock = asker, deadline, sleep, clock
         self._asked = 0
         self._rebuild()
+        # The browser's gate asks the net whether what a page sends carries a secret.
+        if net.carries_secret is None:
+            net.carries_secret = self.carries_secret
         # Connections go only to the address the net checked when connecting (DNS rebinding).
         self._http = httpx.Client(
             timeout=30.0,
@@ -762,30 +771,62 @@ class Toolbox:
 
     def _fill(self, text: str) -> str:
         """``text`` with each placeholder replaced by the login value."""
+        return self._fill_report(text)[0]
+
+    def _fill_report(self, text: str) -> tuple[str, bool]:
+        """``text`` with each placeholder replaced, and whether any was a login or answer value
+        (Phase 4: such a request goes only to the hosts secrets may go to)."""
+        filled = False
 
         def value(match: re.Match[str]) -> str:
-            kind, name = match.group(1), match.group(2)
-            if kind == "answer":
-                if name not in self._answers:
-                    known = ", ".join(sorted(self._answers)) or "none yet: ask_person first"
-                    raise BadAction(f"there is no answer {name!r} (answers: {known})")
-                return self._answers[name]
-            if name not in self._login:
-                known = ", ".join(self.login_fields) or "none: no login is stored for this courier"
-                raise BadAction(f"there is no login field {name!r} (fields: {known})")
-            self._login_sent = True
-            return self._login[name]
+            nonlocal filled
+            filled = True
+            return self._replace_placeholder(match)
 
-        return _PLACEHOLDER.sub(value, text)
+        return _PLACEHOLDER.sub(value, text), filled
 
-    def _fill_any(self, value: Any) -> Any:
+    def _fill_any_report(self, value: Any) -> tuple[Any, bool]:
         if isinstance(value, str):
-            return self._fill(value)
+            return self._fill_report(value)
         if isinstance(value, dict):
-            return {str(k): self._fill_any(v) for k, v in value.items()}
+            pairs = {str(k): self._fill_any_report(v) for k, v in value.items()}
+            return {k: v for k, (v, _) in pairs.items()}, any(f for _, f in pairs.values())
         if isinstance(value, list):
-            return [self._fill_any(v) for v in value]
-        return value
+            items = [self._fill_any_report(v) for v in value]
+            return [v for v, _ in items], any(f for _, f in items)
+        return value, False
+
+    def carries_secret(self, text: str) -> bool:
+        """Whether ``text`` holds a login or answer value, in any of the encodings a page or a
+        request may write it in (the browser's gate asks this of what a page sends), base64
+        included (``Authorization: Basic`` of "user:password"). Values under four characters
+        are too short to tell apart from ordinary text and are left to the placeholders."""
+        values = [value for _, value in self._secret_values() if len(value) >= 4]
+        if not values or not text:
+            return False
+        text = text[:_MAX_SECRET_SCAN]
+        texts = [text.lower()]
+        # Base64 runs, read back (at most a few hundred, of a bounded text).
+        for run in _BASE64_RUN.findall(text)[:_MAX_BASE64_RUNS]:
+            padded = run + "=" * (-len(run) % 4)
+            with contextlib.suppress(binascii.Error, ValueError):
+                texts.append(base64.b64decode(padded, altchars=b"-_" if "-" in run or "_" in run else None)
+                             .decode("utf-8", "ignore").lower())  # fmt: skip
+        forms = {form.lower() for value in values for form in encodings(value)}
+        return any(form in candidate for candidate in texts for form in forms)
+
+    def _replace_placeholder(self, match: re.Match[str]) -> str:
+        kind, name = match.group(1), match.group(2)
+        if kind == "answer":
+            if name not in self._answers:
+                known = ", ".join(sorted(self._answers)) or "none yet: ask_person first"
+                raise BadAction(f"there is no answer {name!r} (answers: {known})")
+            return self._answers[name]
+        if name not in self._login:
+            known = ", ".join(self.login_fields) or "none: no login is stored for this courier"
+            raise BadAction(f"there is no login field {name!r} (fields: {known})")
+        self._login_sent = True
+        return self._login[name]
 
     # ------------------------------------------------------------------ browser
 
@@ -797,7 +838,19 @@ class Toolbox:
     def _do_open_page(self, action: Action) -> str:
         url = action.text("url")
         self._note_sent(url=url)
-        return self._page_shown("the page", self._need_browser().open(self._fill(url)))
+        browser = self._need_browser()
+        filled, secret = self._fill_report(url)
+        if secret and not self._net.allowed(filled, secret=True):
+            # A login or answer in the address: only where secrets may go (Phase 4, H1).
+            raise NetRefused(self._secret_refusal())
+        return self._page_shown("the page", browser.open(filled))
+
+    def _secret_refusal(self) -> str:
+        hosts = ", ".join(sorted(self._net.secret_hosts)) or "none"
+        return (
+            f"secrets go only to {hosts}; this host is in the domain but never received them from "
+            "the courier's own page"
+        )
 
     def _do_click(self, action: Action) -> str:
         return self._page_shown(
@@ -807,7 +860,15 @@ class Toolbox:
     def _do_type(self, action: Action) -> str:
         typed = action.text("text", default="", limit=200)
         self._note_sent(typed=typed)
-        return self._need_browser().type(action.text("selector", limit=300), self._fill(typed))
+        browser = self._need_browser()
+        filled, secret = self._fill_report(typed)
+        # A login or answer typed into a page reaches that page's script, which can send it
+        # home in a form the page gate cannot read (reversed, XOR'd, over a WebSocket). So it
+        # is typed only into a page served by a host secrets may go to: the rest of the
+        # courier's domain (open without secrets since Phase 4) never gets it (critique H1).
+        if secret and not self._net.allowed(browser.address(), secret=True):
+            raise NetRefused(self._secret_refusal())
+        return browser.type(action.text("selector", limit=300), filled)
 
     def _do_select(self, action: Action) -> str:
         return self._need_browser().select(
@@ -833,15 +894,18 @@ class Toolbox:
         if form is not None and not isinstance(form, dict):
             raise BadAction('"form" must be an object of field names and values')
         self._note_sent(url=url, fields=[form, body])
-        url = self._fill(url)
-        sent = {
-            str(name): self._fill(str(value)[:500])
-            for name, value in (headers.items() if isinstance(headers, dict) else [])
-            if str(name).lower() in _SENT_HEADERS
-            or (str(name).lower() in _LOGIN_HEADERS and _PLACEHOLDER.search(str(value)))
-        }
-        form, body = self._fill_any(form), self._fill_any(body)
-        self._net.spend(url)
+        url, secret = self._fill_report(url)
+        sent: dict[str, str] = {}
+        for name, value in headers.items() if isinstance(headers, dict) else []:
+            if str(name).lower() in _SENT_HEADERS or (
+                str(name).lower() in _LOGIN_HEADERS and _PLACEHOLDER.search(str(value))
+            ):
+                sent[str(name)], filled = self._fill_report(str(value)[:500])
+                secret = secret or filled
+        (form, form_secret), (body, body_secret) = self._fill_any_report(form), self._fill_any_report(body)
+        # A login or answer goes only to the hosts secrets may go to (Phase 4, critique H1);
+        # the rest of the courier's domain gets requests without them.
+        self._net.spend(url, secret=secret or form_secret or body_secret)
         try:
             response = self._http.request(
                 method, url, headers=sent,

@@ -170,6 +170,29 @@ real courier's site. If the network drops for a moment, the search fails (`tasks
 name could not be looked up (DNS)") and `reject-site` says no site is waiting: the search is
 tried again after 10 minutes, up to three times, so run `admin list-discoveries` again later.
 
+### 5b. A user names a courier and gives what it gave them (Phase 3)
+
+The same intake the `courier` tool uses: a name in any spelling, the number, and extras.
+
+```bash
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_name":"Demo  SITE","tracking_number":"DEMO-OK-7"}' | _ts_json   # demosite, any spelling
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_name":"Demosiet","tracking_number":"DEMO-OK-7"}' | _ts_json     # 409 did_you_mean: demosite
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_code":"dummy","tracking_number":"sk-live-0123456789abcdef"}' | _ts_json  # 422: a key, not a number
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456",
+       "extras":{"api_key":"demo-key-1","link":"https://pigeon.example/track?t=SECRET"}}' | _ts_json
+# stage waiting_site_approval, secrets_held ["api_key","link_full"]; nothing of the values anywhere:
+sql "SELECT discovery, discovered_url FROM providers WHERE code = 'pigeonpost'"   # waiting | https://pigeon.example/
+sql "SELECT origin, held_at IS NOT NULL FROM provider_credentials WHERE provider_id = (SELECT id FROM providers WHERE code = 'pigeonpost')"
+_ts_curl -s "$E/tracking-requests?scope=organization" | _ts_json   # the admin of the organization: every member's, with requested_by
+admin reject-site --code pigeonpost --reason "demo only"            # do not approve: pigeon.example is no courier
+```
+
+There is no daily limit on new couriers any more; the optional AI token caps bound the cost.
+
 ### 6. A courier without an adapter: the agent builds it
 
 Add the courier **before** tracking it: tracking a code the system does not know adds that

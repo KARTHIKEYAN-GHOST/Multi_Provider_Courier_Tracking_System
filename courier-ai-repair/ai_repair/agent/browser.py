@@ -30,6 +30,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import seccomp
 from .net import FenceProxy, Net, NetRefused
@@ -197,6 +198,35 @@ NO_UDP = (
 )
 
 
+def gate_decision(
+    net: Net, url: str, kind: str, post_data: str | None, headers: dict[str, str], frame_url: str
+) -> str:
+    """What the page gate does with one request of a page: "allowed", "learned" (allowed, and
+    its host may now receive secrets) or "refused".
+
+    A request that carries a login or answer value (``Net.carries_secret``, in any encoding, in
+    the address, the body or a header) goes only to a host secrets may go to, or to a host under
+    the courier's domain that the courier's own page sends it to: the requesting frame's
+    document is on a host secrets may go to (critique H1). That host is learned. A page on
+    another subdomain (a blog, a taken-over host) cannot teach one. Other requests follow
+    ``Net.static_allowed``, which reaches the whole domain."""
+    carries = net.carries_secret
+    texts = [url, post_data or "", *(str(value) for value in headers.values())]
+    if carries is None or not any(carries(text) for text in texts if text):
+        return "allowed" if net.static_allowed(url, kind) else "refused"
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        page_host = (urlsplit(frame_url).hostname or "").lower()
+    except ValueError:
+        return "refused"
+    if net.allowed(url, secret=True):
+        return "allowed"
+    if net.allowed(url) and net.in_domain(host) and page_host in net.secret_hosts:
+        net.learn_secret_host(host)
+        return "learned"
+    return "refused"
+
+
 class Browser:
     def __init__(self, net: Net, *, timeout_s: float = 30.0) -> None:
         self._net, self._timeout_ms = net, int(timeout_s * 1000)
@@ -267,7 +297,22 @@ class Browser:
 
     def _gate(self, route: Any) -> None:
         request = route.request
-        if self._net.static_allowed(request.url, request.resource_type):
+        try:
+            frame_url = str(request.frame.url)
+        except Exception:  # a request of no frame (a worker's): no page vouches for it
+            frame_url = ""
+        try:
+            headers = dict(request.headers)
+        except Exception:
+            headers = {}
+        decision = gate_decision(
+            self._net, request.url, request.resource_type, request.post_data, headers, frame_url
+        )
+        if decision == "learned":
+            host = (urlsplit(request.url).hostname or "").lower()
+            if len(self._requests) < 200:
+                self._requests.append(f"secret host learned: {host}")
+        if decision != "refused":
             route.continue_()
         else:
             if len(self._refused) < 20:

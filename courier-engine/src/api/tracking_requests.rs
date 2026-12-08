@@ -2,6 +2,8 @@
 //!
 //! Every handler resolves the `{id}` together with the caller's user ID. A request that does
 //! not exist and a request that belongs to someone else are indistinguishable: both are 404.
+//! An organization's admin may also read (never refresh or cancel) the requests of the
+//! organization's users (Phase 3); another organization's stay 404.
 
 use axum::{
     Extension, Json,
@@ -18,10 +20,12 @@ use super::{
 };
 use crate::{
     db::tracking,
+    domain::tracking_number,
     error::ApiError,
     services::{
-        api_keys::Caller,
+        api_keys::{Caller, Role},
         dispatch::{self, DispatchError, NewTrackingRequest, RefreshResult},
+        intake::{self, Match},
         onboarding::{self, Adder, NewCourier, OnboardError},
     },
     state::AppState,
@@ -70,6 +74,8 @@ impl From<DispatchError> for ApiError {
                 code: "adapter_build_failed",
                 message: "no adapter could be built for this courier; an admin can try again",
             },
+            DispatchError::NoCredentialStore => ApiError::Unavailable("credential store"),
+            DispatchError::Credential(e) => e.into(),
             DispatchError::Database(e) => e.into(),
         }
     }
@@ -88,16 +94,60 @@ fn is_valid_provider_code(code: &str) -> bool {
 }
 
 /// POST /v1/tracking-requests — 201 for a new subscription, 200 if the caller already had one.
+///
+/// The courier is named by its code, or by its name in any spelling (Phase 3): a name nobody
+/// knows starts the courier, for any user; a name that nearly matches answers 409
+/// `did_you_mean`. `extras` holds what the courier gave the user: secrets are stored encrypted
+/// and held until a platform admin approves the courier's site. Nothing of the body is logged.
 pub async fn create(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Extension(CorrelationId(correlation_id)): Extension<CorrelationId>,
     ApiJson(body): ApiJson<CreateTrackingRequest>,
 ) -> Result<Response, ApiError> {
-    if !is_valid_provider_code(&body.provider_code) {
+    let code = body
+        .provider_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if code.is_some_and(|c| !is_valid_provider_code(c)) {
         return Err(ApiError::validation(
             "provider_code",
             "must be a lowercase provider code such as \"dummy\"",
+        ));
+    }
+    let name = body
+        .provider_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if code.is_none() && name.is_none() {
+        return Err(ApiError::validation(
+            "provider_name",
+            "give the courier's name (or its provider_code)",
+        ));
+    }
+    // A key pasted into a plain field is refused before it is stored or logged anywhere.
+    if intake::looks_like_key(&body.tracking_number) {
+        return Err(ApiError::validation(
+            "tracking_number",
+            intake::KEY_IN_PLAIN_FIELD,
+        ));
+    }
+    if body
+        .reference
+        .as_deref()
+        .is_some_and(intake::looks_like_key)
+    {
+        return Err(ApiError::validation(
+            "reference",
+            intake::KEY_IN_PLAIN_FIELD,
+        ));
+    }
+    if name.is_some_and(intake::looks_like_key) {
+        return Err(ApiError::validation(
+            "provider_name",
+            intake::KEY_IN_PLAIN_FIELD,
         ));
     }
     let reference = body
@@ -111,22 +161,54 @@ pub async fn create(
             "must be at most 200 characters",
         ));
     }
+    // Checked before a courier is started for it.
+    tracking_number::normalize(&body.tracking_number)
+        .map_err(|problem| ApiError::validation("tracking_number", problem))?;
+    let intake = match &body.extras {
+        Some(extras) => intake::classify(extras).map_err(|(field, problem)| {
+            ApiError::validation(&format!("extras.{field}"), problem)
+        })?,
+        None => intake::Intake::default(),
+    };
+    let held = (!intake.secrets.is_empty()).then_some(&intake.secrets);
+    if held.is_some() && state.secrets.is_none() {
+        return Err(ApiError::Unavailable("credential store"));
+    }
 
+    let (code, join_building) = match code {
+        Some(code) => (code.to_string(), false),
+        None => {
+            by_name(
+                &state,
+                &caller,
+                name.expect("checked above"),
+                &body,
+                &intake,
+            )
+            .await?
+        }
+    };
     let request = NewTrackingRequest {
         user_id: caller.user_id,
         organization_id: caller.organization_id,
         sees_everything: caller.is_admin(),
-        provider_code: &body.provider_code,
+        join_building,
+        provider_code: &code,
         tracking_number: &body.tracking_number,
         reference,
         correlation_id,
+        held,
+        store: state.secrets.as_deref(),
     };
     let subscribed = match dispatch::create_tracking_request(&state.pool, &request).await {
-        // A courier nobody has added: an organization's admin or a platform admin starts it
-        // here (Phase 1), and the lookup waits for it like any courier being built. A plain
-        // user's request starts nothing: a typo must not start a search and an AI build.
-        Err(DispatchError::UnknownProvider) if caller.may_add_couriers() => {
-            add_unknown_courier(&state, &caller, &body).await?;
+        // A courier code nobody has added: an organization's admin or a platform admin starts
+        // it here (Phase 1), and the lookup waits for it like any courier being built. A plain
+        // user's unknown CODE starts nothing: a mistyped code must not start a build (a name
+        // does, above).
+        Err(DispatchError::UnknownProvider)
+            if body.provider_code.is_some() && caller.may_add_couriers() =>
+        {
+            add_unknown_courier(&state, &caller, &code, name, intake.link.clone()).await?;
             // Another organization's courier being built stays as unknown as before (bug
             // fixes 4c4, L6): 404, without saying that someone is adding it.
             dispatch::create_tracking_request(&state.pool, &request).await?
@@ -134,30 +216,178 @@ pub async fn create(
         other => other?,
     };
 
+    // Each further number is its own request on the same courier, without the secrets.
+    let mut extra_requests = Vec::new();
+    for number in &intake.extra_numbers {
+        let extra = NewTrackingRequest {
+            tracking_number: number,
+            held: None,
+            ..request
+        };
+        let made = dispatch::create_tracking_request(&state.pool, &extra).await?;
+        extra_requests.push(json!({ "id": made.request_id, "tracking_number": number }));
+    }
+
     let row = tracking::find_request(&state.pool, caller.user_id, subscribed.request_id)
         .await?
         .ok_or(NOT_FOUND)?;
+    tracing::info!(provider = %row.provider_code, request_id = %row.id, "tracking request accepted");
     let status = if subscribed.created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(TrackingRequestView::from(row))).into_response())
+    let mut answer = json!(TrackingRequestView::from(row));
+    if !intake.secrets.is_empty() {
+        // Names only: a value is never sent back.
+        answer["secrets_held"] = json!(intake.secrets.keys().collect::<Vec<_>>());
+    }
+    if !extra_requests.is_empty() {
+        answer["extra_requests"] = json!(extra_requests);
+    }
+    Ok((status, Json(answer)).into_response())
 }
 
-/// Adds the courier a tracking request names but nobody has added, by its name only: its site
-/// is searched for, a platform admin approves it, and its adapter is built.
+/// The courier a typed name stands for: the one it matches, one started for it, or (the
+/// owner's choice) another organization's courier of the same name still being built, which
+/// the request then waits on instead of building it twice. Returns the code and whether the
+/// request joins such a courier.
+async fn by_name(
+    state: &AppState,
+    caller: &Caller,
+    name: &str,
+    body: &CreateTrackingRequest,
+    intake: &intake::Intake,
+) -> Result<(String, bool), ApiError> {
+    let typed = intake::normalise(name);
+    {
+        let mut conn = state.pool.acquire().await?;
+        match intake::match_courier(&mut conn, &typed, caller).await? {
+            Match::Known(code) => return Ok((code, false)),
+            Match::Suggest(candidates) if !body.new_courier => {
+                return Err(ApiError::Suggest(candidates));
+            }
+            Match::Suggest(_) | Match::Unknown => {}
+        }
+    }
+    if typed.non_latin && intake.link.is_none() {
+        return Err(ApiError::validation(
+            "provider_name",
+            "a name without Latin letters needs the courier's website: give it as the link \
+             (courier track --extra)",
+        ));
+    }
+    // A name in another script makes no code of its own (`Ѕkyking` would become `kyking`):
+    // the code comes from the link's host instead.
+    let base = if typed.non_latin {
+        intake
+            .link
+            .as_deref()
+            .and_then(onboarding::host_of)
+            .and_then(|host| onboarding::code_from_name(host.strip_prefix("www.").unwrap_or(&host)))
+    } else {
+        onboarding::code_from_name(name)
+    }
+    .ok_or_else(|| {
+        ApiError::validation(
+            "provider_name",
+            "the name has no letters to make a courier code from",
+        )
+    })?;
+    for attempt in 1..=9 {
+        // The next code has a random suffix, never `skyking2`: a numbered one counted the
+        // hidden couriers (another organization's being built, switched-off ones) holding the
+        // codes before it (review of Phase 4; bug fixes 4c4 L6 keeps those hidden). That the
+        // plain code is in use is still seen, as it is for any code a caller picks.
+        let code = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{}{}", &base[..base.len().min(26)], random_suffix())
+        };
+        let taken: Option<(String, String, bool, Option<uuid::Uuid>)> = sqlx::query_as(
+            "SELECT p.name, p.status, p.enabled, p.added_by_organization FROM providers p
+              WHERE p.code = $1
+             UNION ALL
+             SELECT '', 'adapter', false, NULL FROM adapters a
+              WHERE a.key = $1 AND NOT EXISTS (SELECT 1 FROM providers q WHERE q.code = $1)
+             LIMIT 1",
+        )
+        .bind(&code)
+        .fetch_optional(&state.pool)
+        .await?;
+        match taken {
+            None => {
+                let added = onboarding::add_courier(
+                    &state.pool,
+                    state.secrets.as_deref(),
+                    Adder {
+                        user_id: Some(caller.user_id),
+                        organization_id: caller.organization_id,
+                        is_admin: caller.is_admin(),
+                    },
+                    NewCourier {
+                        code: Some(code.clone()),
+                        name: name.to_string(),
+                        site_link: intake.link.clone(),
+                        ..NewCourier::default()
+                    },
+                )
+                .await;
+                match added {
+                    Ok(added) => return Ok((added.code, false)),
+                    // Added by someone else at this moment: looked at again as taken.
+                    Err(OnboardError::Exists(_)) => continue,
+                    Err(OnboardError::Invalid(problem)) if problem.starts_with("link") => {
+                        return Err(ApiError::validation("extras.link", problem));
+                    }
+                    Err(OnboardError::Invalid(problem)) => {
+                        return Err(ApiError::validation("provider_name", problem));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Some((existing, status, enabled, by))
+                if enabled
+                    && status == "building"
+                    && !caller.is_admin()
+                    && by.is_some()
+                    && by != caller.organization_id
+                    && intake::normalise(&existing).key == typed.key =>
+            {
+                // Another organization's courier of this very name, being built: the request
+                // waits on it. It answers "being built" as a new one would, so nothing more is
+                // told (the owner's decision; by code it stays 404, bug fixes 4c4 L6).
+                return Ok((code, true));
+            }
+            // Another courier's code, one the caller sees (then it was not wanted:
+            // new_courier), or switched off: the next code.
+            Some(_) => continue,
+        }
+    }
+    Err(ApiError::Conflict {
+        code: "provider_exists",
+        message: "a courier with this code exists already",
+    })
+}
+
+/// Four random lower-case letters and digits, for a courier code whose plain form is taken.
+fn random_suffix() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    (0..4)
+        .map(|_| CHARS[rand::random::<u32>() as usize % CHARS.len()] as char)
+        .collect()
+}
+
+/// Adds the courier a tracking request names by an unknown code, by its name only: its site
+/// is searched for (or the requester's link waits for approval), a platform admin approves it,
+/// and its adapter is built.
 async fn add_unknown_courier(
     state: &AppState,
     caller: &Caller,
-    body: &CreateTrackingRequest,
+    code: &str,
+    name: Option<&str>,
+    site_link: Option<String>,
 ) -> Result<(), ApiError> {
-    let name = body
-        .provider_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .unwrap_or(&body.provider_code);
     let added = onboarding::add_courier(
         &state.pool,
         state.secrets.as_deref(),
@@ -167,8 +397,9 @@ async fn add_unknown_courier(
             is_admin: caller.is_admin(),
         },
         NewCourier {
-            code: Some(body.provider_code.clone()),
-            name: name.to_string(),
+            code: Some(code.to_string()),
+            name: name.unwrap_or(code).to_string(),
+            site_link,
             ..NewCourier::default()
         },
     )
@@ -178,6 +409,9 @@ async fn add_unknown_courier(
         // Added by someone else meanwhile, or there already (switched off, or another
         // organization's being built): the lookup is tried once more and answers as it does.
         Err(OnboardError::Exists(_)) => Ok(()),
+        Err(OnboardError::Invalid(problem)) if problem.starts_with("link") => {
+            Err(ApiError::validation("extras.link", problem))
+        }
         // A bad name, or one that cannot be searched for: the caller's to fix.
         Err(OnboardError::Invalid(problem))
             if problem.starts_with("name") || problem.starts_with("tracking_url") =>
@@ -190,7 +424,15 @@ async fn add_unknown_courier(
     }
 }
 
-/// GET /v1/tracking-requests — the caller's own requests, newest first.
+/// The organization an organization's admin sees every request of; none for anyone else.
+fn admin_organization(caller: &Caller) -> Option<Uuid> {
+    (caller.role == Role::OrgAdmin)
+        .then_some(caller.organization_id)
+        .flatten()
+}
+
+/// GET /v1/tracking-requests — the caller's own requests, newest first. `scope=organization`:
+/// an organization's admin sees every request of the organization's users, with who asked.
 pub async fn list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -200,7 +442,30 @@ pub async fn list(
     let before = params.id_cursor()?;
 
     // One extra row tells us whether another page exists.
-    let mut rows = tracking::list_requests(&state.pool, caller.user_id, before, limit + 1).await?;
+    let mut rows = match params.scope.as_deref() {
+        None | Some("mine") => {
+            tracking::list_requests(&state.pool, caller.user_id, before, limit + 1).await?
+        }
+        Some("organization") => {
+            if caller.is_admin() {
+                return Err(ApiError::validation(
+                    "scope",
+                    "platform admins have no organization",
+                ));
+            }
+            let Some(organization) = admin_organization(&caller) else {
+                return Err(ApiError::Forbidden {
+                    code: "organization_admins_only",
+                    message: "only an organization's admin sees the organization's requests",
+                });
+            };
+            tracking::list_requests_of_organization(&state.pool, organization, before, limit + 1)
+                .await?
+        }
+        Some(_) => {
+            return Err(ApiError::validation("scope", "mine or organization"));
+        }
+    };
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let next_cursor = if has_more {
@@ -213,16 +478,40 @@ pub async fn list(
     Ok(Json(json!({ "items": items, "next_cursor": next_cursor })).into_response())
 }
 
-/// GET /v1/tracking-requests/{id}
+/// GET /v1/tracking-requests/{id} — the caller's own; an organization's admin also reads its
+/// users' (read-only).
 pub async fn get_one(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<Json<TrackingRequestView>, ApiError> {
-    let row = tracking::find_request(&state.pool, caller.user_id, parse_id(&id)?)
-        .await?
-        .ok_or(NOT_FOUND)?;
-    Ok(Json(row.into()))
+    let id = parse_id(&id)?;
+    let mut row = tracking::find_request(&state.pool, caller.user_id, id).await?;
+    if row.is_none()
+        && let Some(organization) = admin_organization(&caller)
+    {
+        row = tracking::find_request_in_organization(&state.pool, organization, id).await?;
+    }
+    Ok(Json(row.ok_or(NOT_FOUND)?.into()))
+}
+
+/// The shipment behind a request the caller may read: its own, or (an organization's admin)
+/// one of its users'.
+async fn readable_shipment(state: &AppState, caller: &Caller, id: &str) -> Result<Uuid, ApiError> {
+    let id = parse_id(id)?;
+    if let Some(shipment) =
+        tracking::shipment_id_for_request(&state.pool, caller.user_id, id).await?
+    {
+        return Ok(shipment);
+    }
+    match admin_organization(caller) {
+        Some(organization) => {
+            tracking::shipment_id_for_request_in_organization(&state.pool, organization, id)
+                .await?
+                .ok_or(NOT_FOUND)
+        }
+        None => Err(NOT_FOUND),
+    }
 }
 
 /// GET /v1/tracking-requests/{id}/events — tracking history, oldest first.
@@ -232,10 +521,7 @@ pub async fn events(
     super::ApiPath(id): super::ApiPath<String>,
     super::ApiQuery(params): super::ApiQuery<ListParams>,
 ) -> Result<Response, ApiError> {
-    let shipment_id =
-        tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
-            .await?
-            .ok_or(NOT_FOUND)?;
+    let shipment_id = readable_shipment(&state, &caller, &id).await?;
     let limit = params.page_size(MAX_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let rows =
         tracking::list_events(&state.pool, shipment_id, params.id_cursor()?, limit + 1).await?;
@@ -249,10 +535,7 @@ pub async fn jobs(
     super::ApiPath(id): super::ApiPath<String>,
     super::ApiQuery(params): super::ApiQuery<ListParams>,
 ) -> Result<Response, ApiError> {
-    let shipment_id =
-        tracking::shipment_id_for_request(&state.pool, caller.user_id, parse_id(&id)?)
-            .await?
-            .ok_or(NOT_FOUND)?;
+    let shipment_id = readable_shipment(&state, &caller, &id).await?;
     let limit = params.page_size(MAX_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let rows =
         tracking::list_jobs(&state.pool, shipment_id, params.id_cursor()?, limit + 1).await?;

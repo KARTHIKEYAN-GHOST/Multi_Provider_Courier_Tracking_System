@@ -210,6 +210,7 @@ pub async fn cancel_request(
 pub struct RequestRow {
     pub id: Uuid,
     pub provider_code: String,
+    pub provider_name: String,
     pub provider_status: String,
     pub tracking_number: String,
     pub reference: Option<String>,
@@ -233,19 +234,63 @@ pub struct RequestRow {
     pub job_execution_count: Option<i32>,
     pub job_created_at: Option<Timestamp>,
     pub job_completed_at: Option<Timestamp>,
+    // Where the courier stands, for the request's stage (Phase 3, `dto::stage`).
+    pub discovery: Option<String>,
+    pub waiting_for_login: bool,
+    pub build_failure: Option<String>,
+    /// The latest new-adapter task of the courier: its status, and when its pull request was
+    /// merged.
+    pub task_status: Option<String>,
+    pub task_merged_at: Option<Timestamp>,
+    /// A challenge of the shipment's lookups waits for a person.
+    pub needs_person: bool,
+    pub under_repair: bool,
+    /// The requester's organization has secrets held for this courier and no login in use.
+    pub secrets_held: bool,
+    /// The requester's email: only in an organization admin's view.
+    pub requested_by: Option<String>,
 }
 
+// `$by` is what `requested_by` shows: NULL for the caller's own requests.
 macro_rules! request_select {
-    () => {
-        "SELECT r.id, p.code AS provider_code, p.status AS provider_status, s.tracking_number, r.reference,
+    ($by:literal) => {
+        concat!(
+            "SELECT r.id, p.code AS provider_code, p.name AS provider_name,
+                p.status AS provider_status, s.tracking_number, r.reference,
                 s.current_status AS shipment_status, s.last_event_at, s.next_poll_at, s.archived_at,
                 r.created_at, s.eta, s.origin, s.destination, s.weight_value::float8 AS weight_value,
                 s.weight_unit,
                 j.id AS job_id, j.status AS job_status, j.attempt AS job_attempt,
                 j.max_attempts AS job_max_attempts, j.trigger AS job_trigger, j.outcome AS job_outcome,
                 j.last_error_class AS job_last_error_class, j.execution_count AS job_execution_count,
-                j.created_at AS job_created_at, j.completed_at AS job_completed_at
+                j.created_at AS job_created_at, j.completed_at AS job_completed_at,
+                p.discovery, p.waiting_for_login, p.build_failure,
+                t.status AS task_status, t.merged_at AS task_merged_at,
+                EXISTS (SELECT 1 FROM human_interventions hi
+                          JOIN tracking_jobs hj ON hj.id = hi.job_id
+                         WHERE hj.shipment_id = s.id AND hi.status = 'pending') AS needs_person,
+                EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
+                         WHERE ra.provider_id = p.id AND rt.kind = 'repair'
+                           AND ((rt.status IN ('pending', 'running')
+                                 AND rt.created_at > clock_timestamp() - interval '6 hours')
+                             OR (rt.status = 'published'
+                                 AND (rt.merged_at IS NULL
+                                      OR (rt.verification IS NULL
+                                          AND rt.merged_at > clock_timestamp() - interval '6 hours')))))
+                    AS under_repair,
+                (EXISTS (SELECT 1 FROM provider_credentials hc
+                          WHERE hc.provider_id = p.id AND hc.organization_id = u.organization_id
+                            AND hc.revoked_at IS NULL AND hc.held_at IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM provider_credentials ac
+                                  WHERE ac.provider_id = p.id
+                                    AND ac.organization_id = u.organization_id
+                                    AND ac.revoked_at IS NULL AND ac.held_at IS NULL))
+                    AS secrets_held,
+                ",
+            $by,
+            " AS requested_by
          FROM tracking_requests r
+         JOIN users u ON u.id = r.user_id
          JOIN shipments s ON s.id = r.shipment_id
          JOIN providers p ON p.id = s.provider_id
          LEFT JOIN LATERAL (
@@ -257,7 +302,13 @@ macro_rules! request_select {
              ORDER BY j.created_at DESC, j.id DESC
              LIMIT 1
          ) j ON true
-         WHERE r.user_id = $1 AND r.status = 'active'"
+         LEFT JOIN LATERAL (
+             SELECT t.status, t.merged_at FROM repair_tasks t
+              WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+              ORDER BY t.created_at DESC, t.id DESC
+              LIMIT 1
+         ) t ON true"
+        )
     };
 }
 
@@ -266,11 +317,14 @@ pub async fn find_request(
     user_id: Uuid,
     request_id: Uuid,
 ) -> Result<Option<RequestRow>, sqlx::Error> {
-    sqlx::query_as::<_, RequestRow>(concat!(request_select!(), " AND r.id = $2"))
-        .bind(user_id)
-        .bind(request_id)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as::<_, RequestRow>(concat!(
+        request_select!("NULL::text"),
+        " WHERE r.user_id = $1 AND r.status = 'active' AND r.id = $2"
+    ))
+    .bind(user_id)
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Newest first. `before` is the ID of the last item of the previous page.
@@ -281,13 +335,67 @@ pub async fn list_requests(
     limit: i64,
 ) -> Result<Vec<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
-        request_select!(),
-        " AND ($2::uuid IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3"
+        request_select!("NULL::text"),
+        " WHERE r.user_id = $1 AND r.status = 'active'
+            AND ($2::uuid IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3"
     ))
     .bind(user_id)
     .bind(before)
     .bind(limit)
     .fetch_all(pool)
+    .await
+}
+
+/// Every active request of the users of `organization`, newest first, with who asked: an
+/// organization admin's view (Phase 3). Only the organization's own users' requests.
+pub async fn list_requests_of_organization(
+    pool: &PgPool,
+    organization: Uuid,
+    before: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<RequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, RequestRow>(concat!(
+        request_select!("u.email"),
+        " WHERE u.organization_id = $1 AND r.status = 'active'
+            AND ($2::uuid IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3"
+    ))
+    .bind(organization)
+    .bind(before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// One active request of a user of `organization`, with who asked.
+pub async fn find_request_in_organization(
+    pool: &PgPool,
+    organization: Uuid,
+    request_id: Uuid,
+) -> Result<Option<RequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, RequestRow>(concat!(
+        request_select!("u.email"),
+        " WHERE u.organization_id = $1 AND r.status = 'active' AND r.id = $2"
+    ))
+    .bind(organization)
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The shipment of an active request of a user of `organization`: an organization admin reads
+/// its events and jobs, read-only (Phase 3).
+pub async fn shipment_id_for_request_in_organization(
+    pool: &PgPool,
+    organization: Uuid,
+    request_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT r.shipment_id FROM tracking_requests r JOIN users u ON u.id = r.user_id
+          WHERE r.id = $1 AND u.organization_id = $2 AND r.status = 'active'",
+    )
+    .bind(request_id)
+    .bind(organization)
+    .fetch_optional(pool)
     .await
 }
 

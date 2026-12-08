@@ -25,6 +25,7 @@ More in [docs/architecture.md](docs/architecture.md).
 ## Documents
 
 - [docs/install.md](docs/install.md) — installing a server (`./install.sh`) and how updates arrive
+- [docs/courier-cli.md](docs/courier-cli.md) — the `courier` command-line tool: track a parcel by the courier's name, list requests, answer challenges, approve a courier's website
 - [docs/architecture.md](docs/architecture.md) — system-wide architecture
 - [docs/contracts.md](docs/contracts.md) — the messages between Engine and workers
 - [docs/milestone-1.md](docs/milestone-1.md) — Milestone 1 plan and acceptance criteria
@@ -83,6 +84,7 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | `courier-contracts/` | JSON Schemas, fixtures and RabbitMQ topology shared by Rust and Python |
 | `courier-adapters/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website (the demo website and the demo and dummy adapters are for tests only) |
 | `courier-ai-repair/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, opens a pull request on GitHub (Phase 9, S4) |
+| `courier` | The command-line tool for users and admins: one Python file, standard library only ([docs/courier-cli.md](docs/courier-cli.md)) |
 | `install.sh` | Sets up a server, or brings it up to date, with the images CI published ([docs/install.md](docs/install.md)) |
 | `infrastructure/` | Docker Compose, PostgreSQL, RabbitMQ and Redis configuration |
 | `tests-e2e/` | End-to-end tests: real Engine and worker processes on a private database and queues |
@@ -99,6 +101,23 @@ cd Multi_Provider_Courier_Tracking_System
 That is the whole install: nothing is built on the server. It needs Docker with Compose 2.24
 or newer, git and openssl, pulls the images CI published for that commit, and prints the first
 admin's API key once. What to do once on GitHub, and how updates arrive: [docs/install.md](docs/install.md).
+
+## Using it
+
+There is no web application: the server has an HTTP API, and `courier` is the command-line tool
+for it. A user gives only the courier's name and the tracking number, plus whatever the courier
+gave them (an API key, a password, an account code, a link) when asked with `--extra`:
+
+```
+./courier login                                  # paste your API key (hidden); stored readable by you only
+./courier track "Sky King" AB123456789           # any spelling; an unknown courier is found and learned
+./courier track "Sky King" AB123456789 --extra   # also asks for keys, passwords, codes, a link
+./courier list                                   # your requests (--all: your organization's, for its admin)
+./courier show 0193a1b2                          # one request and its history
+```
+
+Secret values are stored encrypted and are not used until a platform admin has approved the
+courier's website (`./courier approve <courier>`). Details: [docs/courier-cli.md](docs/courier-cli.md).
 
 ## Requirements (development)
 

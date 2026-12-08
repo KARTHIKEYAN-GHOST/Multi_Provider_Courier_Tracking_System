@@ -142,3 +142,6 @@ fi
 port=$(setting ENGINE_HOST_PORT)
 say "done: this server runs $(git rev-parse --short=12 HEAD). The API: http://127.0.0.1:${port:-8080} (this machine only;"
 say "put an https reverse proxy in front for the internet). Updates: docs/install.md"
+say "the command-line tool: ./courier login   (paste an API key), then for example:"
+say "    ./courier track \"Sky King\" AB123456789      ./courier list      ./courier help"
+say "to use it from anywhere: sudo install -m 755 courier /usr/local/bin/courier"

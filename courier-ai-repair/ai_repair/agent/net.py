@@ -25,11 +25,14 @@ import socket
 import socketserver
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpcore
 import httpx
+
+from .. import psl
 
 #: As the worker's fence reads an address (courier_adapter_sdk.fence._ORIGIN): a user part is
 #: skipped (bug fixes 4b).
@@ -114,6 +117,13 @@ def _inside(host: str) -> bool:
 
 
 class Net:
+    """The agent's reach. ``hosts``: the hosts a person approved (or the courier's code names).
+    ``domain`` (Phase 4): the registrable domain of the approved site; any host under it may be
+    reached by a request that carries no secret. ``secret_hosts``: where a login or an answer may
+    be sent (the approved hosts unless given; a host the courier's own page sends one to is
+    added by the browser, ``learn_secret_host``). ``carries_secret``: whether a text holds a
+    login or answer value, in any encoding (set by the Toolbox and the trial)."""
+
     def __init__(
         self,
         hosts: set[str],
@@ -121,16 +131,30 @@ class Net:
         *,
         max_requests: int = 60,
         pause_s: float = 1.0,
+        domain: str | None = None,
+        secret_hosts: set[str] | None = None,
+        carries_secret: Callable[[str], bool] | None = None,
     ) -> None:
         self.hosts = {host.lower() for host in hosts}
+        # Only a domain that is a company's own opens: never a public suffix or shared hosting.
+        self.domain = domain if domain and psl.acceptable_domain(domain) else None
+        self.secret_hosts = {h.lower() for h in secret_hosts} if secret_hosts is not None else set(self.hosts)
+        self.carries_secret = carries_secret
         self._origins = origins or set()
         #: Public hosts the page gate let a static part load from (``static_allowed``): the
         #: browser's proxy connects to these besides the approved hosts.
         self._static_hosts: set[str] = set()
         self._left, self._pause_s, self._last = max_requests, pause_s, 0.0
 
-    def allowed(self, url: str) -> bool:
-        """May the agent itself ask for this address (a page, a form, an API call)?"""
+    def in_domain(self, host: str) -> bool:
+        """Whether ``host`` is under the courier's domain (and not inside): reachable without
+        secrets."""
+        host = host.lower()
+        return self.domain is not None and psl.under(host, self.domain) and not _inside(host)
+
+    def allowed(self, url: str, *, secret: bool = False) -> bool:
+        """May the agent itself ask for this address (a page, a form, an API call)? With
+        ``secret``, the request carries a login or answer value: only to ``secret_hosts``."""
         try:
             parts = urlsplit(url)
             host, port = (parts.hostname or "").lower(), parts.port
@@ -139,6 +163,11 @@ class Net:
         if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
             return False
         if host not in self.hosts:
+            # Under the approved domain: requests without secrets anywhere; secrets only to a
+            # host the courier sends them to (critique H1: a taken-over subdomain must not get
+            # the login because a page asked for it).
+            return self.in_domain(host) and (not secret or host in self.secret_hosts)
+        if secret and host not in self.secret_hosts:
             return False
         if not _inside(host):
             return True
@@ -193,11 +222,28 @@ class Net:
         sees a redirect hop or a WebSocket; without this the proxy reached any public host.
         Where it may then connect is still decided by ``connect_address``."""
         host = host.lower().strip("[]")
-        return host in {h.strip("[]") for h in self.hosts} or host in self._static_hosts
+        return (
+            host in {h.strip("[]") for h in self.hosts}
+            or host in self._static_hosts
+            or (self.domain is not None and psl.under(host, self.domain))
+        )
 
-    def spend(self, url: str) -> None:
+    def learn_secret_host(self, host: str) -> None:
+        """A host under the domain that the courier's own page sent a secret to: the agent may
+        send it there too."""
+        host = host.lower()
+        if self.in_domain(host):
+            self.secret_hosts.add(host)
+
+    def spend(self, url: str, *, secret: bool = False) -> None:
         """Counts one request of the agent and keeps a polite distance to the last one."""
-        if not self.allowed(url):
+        if not self.allowed(url, secret=secret):
+            if secret and self.allowed(url):
+                hosts = ", ".join(sorted(self.secret_hosts)) or "none"
+                raise NetRefused(
+                    f"secrets go only to {hosts}; this host is in the domain but never received "
+                    "them from the courier's own page"
+                )
             raise NetRefused(f"not an approved address: {url[:200]}")
         if self._left <= 0:
             raise NetRefused("the allowance of requests for this task is used up")

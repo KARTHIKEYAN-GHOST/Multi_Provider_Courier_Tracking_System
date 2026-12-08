@@ -52,8 +52,11 @@ from ..india / from ..tables. Tests may also import pytest, base64, pathlib, url
 adapters.<key> and from .adapter_support.
 - No eval, exec, open, getattr, setattr, subprocess, sockets, threads, file writing or attributes \
 starting with two underscores.
-- Web addresses: only the hosts listed as approved. Never add, change or guess another host. Keep \
-the adapter's existing addresses unless the task says otherwise.
+- Web addresses: only the hosts listed as approved, and, when the task names the courier's \
+domain, any host under that domain written out in full in the code (never a wildcard, never a host \
+built at run time). Logins and answers are sent only to the approved hosts and those the \
+courier's own page sends them to. Never another domain; never add, change or guess another host. \
+Keep the adapter's existing addresses unless the task says otherwise.
 - Environment variables: only os.environ.get("<KEY>_BASE_URL"), the courier's address where \
 the worker reaches it (as the reference adapter does). Never put a \
 password, token or key in code; a credential comes from `secret = await ctx.credentials()`, and \
@@ -141,6 +144,8 @@ def repair(
     context: dict[str, str],
     failures: list[tuple[str, str, str, str]],
     hosts: set[str],
+    *,
+    domain: str | None = None,
 ) -> str:
     """``failures``: (kept page's local name, error class, error message, scrubbed answer)."""
     parts = [
@@ -150,7 +155,7 @@ def repair(
         "found that it found before (NOT_FOUND). The provider probably changed its pages or its "
         "answers. Change the adapter so that it handles the recorded answers below correctly, "
         "and keep what it already did right.",
-        f"Approved hosts: {', '.join(sorted(hosts)) or '(none)'}",
+        f"Approved hosts: {', '.join(sorted(hosts)) or '(none)'}" + _domain_line(domain, hosts),
         "The adapter's files (you may replace these):\n\n" + _files(files),
         "Write only the files you change: usually the parser, and adapter.py for the higher version. "
         f"Leave the existing test file alone unless one of its tests must change. Put your new tests "
@@ -206,6 +211,7 @@ def new_provider(
     *,
     tracking_url: str | None = None,
     login_optional: bool = False,
+    domain: str | None = None,
 ) -> str:
     if method:
         how = (
@@ -227,7 +233,8 @@ def new_provider(
         f'Start at version "0.1.0".',
         how + ' When you finish, say which you built: "method": "api" (an interface for programs) '
         'or "scrape" (what the website shows or loads).',
-        f"Approved hosts (the only ones the adapter may contact): {', '.join(hosts)}",
+        f"Approved hosts (the only ones the adapter may contact): {', '.join(hosts)}"
+        + _domain_line(domain, set(hosts)),
         # The tracking address was checked by the system (on an approved host, ProviderSpec):
         # given outside the untrusted block, so it is followed. Placed inside, the model ignored
         # it and built an adapter for a public page instead of the signed-in one (2026-12-07).
@@ -318,11 +325,24 @@ back as a placeholder ({{answer.code}}, {{answer.<name>}}); you never see it.
 )
 
 
-def agent_task(base: str, hosts: set[str], *, browser: bool) -> str:
+def _domain_line(domain: str | None, hosts: set[str]) -> str:
+    """What the courier's approved domain allows (Phase 4), or nothing without one."""
+    if not domain:
+        return ""
+    return (
+        f". You may use any host under {domain}, written literally in the code. Logins and answers "
+        f"are sent only to {', '.join(sorted(hosts)) or '(none)'} (and to a host the courier's own "
+        "page sends them to). Never another domain."
+    )
+
+
+def agent_task(base: str, hosts: set[str], *, browser: bool, domain: str | None = None) -> str:
     """The task for the agent: the same facts as for a single answer, and where it may go."""
     reach = (
         "You have a browser and an HTTP client. Both reach only these approved hosts: "
         if browser
         else "You have an HTTP client (no browser in this task). It reaches only these approved hosts: "
     )
-    return base + "\n\n" + reach + (", ".join(sorted(hosts)) or "(none)") + "."
+    return (
+        base + "\n\n" + reach + (", ".join(sorted(hosts)) or "(none)") + (_domain_line(domain, hosts) or ".")
+    )

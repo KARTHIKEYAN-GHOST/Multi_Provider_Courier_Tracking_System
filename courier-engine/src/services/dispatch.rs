@@ -13,6 +13,7 @@ use sqlx::{PgConnection, PgPool};
 use time::Duration;
 use uuid::Uuid;
 
+use super::credentials::{self, CredentialError, PgSecretStore, SecretFields};
 use crate::db::{
     self,
     providers::DispatchTarget,
@@ -44,10 +45,16 @@ pub enum DispatchError {
     AdapterBeingBuilt,
     #[error("no adapter could be built for the provider")]
     AdapterBuildFailed,
+    /// Secrets were given, but the Engine has no CREDENTIAL_MASTER_KEY to store them with.
+    #[error("secrets cannot be stored: no credential store")]
+    NoCredentialStore,
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
 
+#[derive(Clone, Copy)]
 pub struct NewTrackingRequest<'a> {
     pub user_id: Uuid,
     /// The caller's organization (`None` for an admin): its own login, if it has one for the
@@ -56,10 +63,17 @@ pub struct NewTrackingRequest<'a> {
     /// A platform admin: sees every courier switched on, another organization's being built
     /// too (bug fixes 4c4).
     pub sees_everything: bool,
+    /// The request named, by its name, another organization's courier still being built: it
+    /// waits on it (Phase 3, the owner's decision) instead of a second one being built.
+    pub join_building: bool,
     pub provider_code: &'a str,
     pub tracking_number: &'a str,
     pub reference: Option<&'a str>,
     pub correlation_id: Uuid,
+    /// What the requester typed as secrets (Phase 3): stored encrypted and held, in the same
+    /// transaction as the request, before the shipment's scope is chosen.
+    pub held: Option<&'a SecretFields>,
+    pub store: Option<&'a PgSecretStore>,
 }
 
 #[derive(Debug)]
@@ -105,9 +119,14 @@ async fn try_create(
         // Another organization's courier being built is not shown (bug fixes 4c4).
         let state = db::providers::state_by_code(&mut tx, input.provider_code)
             .await?
-            .filter(|p| input.sees_everything || p.visible_to(input.organization_id));
+            .filter(|p| {
+                input.sees_everything
+                    || (input.join_building && p.enabled && p.status == "building")
+                    || p.visible_to(input.organization_id)
+            });
         return match state {
             Some(p) if p.enabled && p.status == "building" => {
+                hold_secrets(&mut tx, input, p.id).await?;
                 let subscribed = subscribe_waiting(&mut tx, input, number, p.id).await?;
                 tx.commit().await?;
                 Ok(subscribed)
@@ -135,10 +154,15 @@ async fn try_create(
     if !input.sees_everything
         && !db::providers::state_by_code(&mut tx, input.provider_code)
             .await?
-            .is_some_and(|p| p.visible_to(input.organization_id))
+            .is_some_and(|p| {
+                p.visible_to(input.organization_id)
+                    || (input.join_building && p.status == "building")
+            })
     {
         return Err(DispatchError::UnknownProvider);
     }
+
+    hold_secrets(&mut tx, input, target.provider_id).await?;
 
     // 1. Shipment: find or create, and lock the row for the rest of this transaction.
     let scope =
@@ -155,6 +179,26 @@ async fn try_create(
     let shipment =
         tracking::upsert_active_shipment(&mut tx, target.provider_id, number, &scope).await?;
     let target = db::providers::scoped(&mut tx, target, shipment.id).await?;
+    if target.blocked_reason().is_some()
+        && target.credential_id.is_none()
+        && secrets_held_for(&mut tx, target.provider_id, input.organization_id).await?
+    {
+        // The organization's only login is a requester's, held until a platform admin
+        // approves the courier's site. Refusing here rolled the held secret back with the
+        // request, so the courier never reached `list-discoveries` and could never be approved
+        // (review of Phase 4). The request waits instead: polling looks again and starts the
+        // lookup once the secret is released (`confirm-site`).
+        let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+        if created {
+            super::polling::defer_for_build(&mut tx, shipment.id).await?;
+        }
+        tx.commit().await?;
+        return Ok(Subscribed {
+            request_id,
+            created,
+            job_id: None,
+        });
+    }
     if let Some(reason) = target.blocked_reason() {
         tracing::warn!(provider = %target.provider_code, reason, "tracking request refused");
         return Err(if target.login_refused() {
@@ -165,17 +209,7 @@ async fn try_create(
     }
 
     // 2. Subscription: create, or find the caller's existing one.
-    let (request_id, created) =
-        match tracking::insert_request(&mut tx, input.user_id, shipment.id, input.reference).await?
-        {
-            Some(id) => (id, true),
-            None => {
-                let id = tracking::find_active_request_id(&mut tx, input.user_id, shipment.id)
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
-                (id, false)
-            }
-        };
+    let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
 
     // 3. Job: only for a new subscription, only if the shipment can still change,
     //    and only if no job is already active for the shipment.
@@ -211,6 +245,84 @@ async fn try_create(
     })
 }
 
+/// Stores the requester's secrets held (Phase 3). They are released at once only where a
+/// platform admin already approved the courier's site (or it is the requester's own
+/// organization's address) and the organization has no login in use: nothing else ever makes
+/// a typed secret usable.
+async fn hold_secrets(
+    conn: &mut PgConnection,
+    input: &NewTrackingRequest<'_>,
+    provider_id: Uuid,
+) -> Result<(), DispatchError> {
+    let Some(secrets) = input.held.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let store = input.store.ok_or(DispatchError::NoCredentialStore)?;
+    credentials::hold_in(
+        &mut *conn,
+        store,
+        provider_id,
+        input.organization_id,
+        input.user_id,
+        secrets,
+    )
+    .await?;
+    let approved: Option<bool> = sqlx::query_scalar(
+        "SELECT site_approved_by = 'admin'
+                OR (site_approved_by = 'adder' AND added_by_organization = $2)
+           FROM providers WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(input.organization_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if approved.unwrap_or(false) {
+        credentials::release_held_of(&mut *conn, provider_id, Some(input.organization_id)).await?;
+    }
+    Ok(())
+}
+
+/// The caller's subscription to the shipment: created, or the one it already has (false).
+async fn subscribe(
+    conn: &mut PgConnection,
+    input: &NewTrackingRequest<'_>,
+    shipment_id: Uuid,
+) -> Result<(Uuid, bool), DispatchError> {
+    Ok(
+        match tracking::insert_request(&mut *conn, input.user_id, shipment_id, input.reference)
+            .await?
+        {
+            Some(id) => (id, true),
+            None => (
+                tracking::find_active_request_id(conn, input.user_id, shipment_id)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?,
+                false,
+            ),
+        },
+    )
+}
+
+/// Whether `organization` has a requester's secret held (not yet released) for the courier.
+async fn secrets_held_for(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    organization: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let Some(organization) = organization else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM provider_credentials
+                         WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL
+                           AND held_at IS NOT NULL AND origin = 'requester')",
+    )
+    .bind(provider_id)
+    .bind(organization)
+    .fetch_one(conn)
+    .await
+}
+
 /// Subscribes the caller to a shipment of a courier whose adapter is still being built. No
 /// job is created: the polling scheduler looks again shortly and starts the lookup once the
 /// adapter is live.
@@ -222,16 +334,7 @@ async fn subscribe_waiting(
 ) -> Result<Subscribed, DispatchError> {
     let scope = db::providers::scope_for(conn, provider_id, input.organization_id).await?;
     let shipment = tracking::upsert_active_shipment(conn, provider_id, number, &scope).await?;
-    let (request_id, created) =
-        match tracking::insert_request(conn, input.user_id, shipment.id, input.reference).await? {
-            Some(id) => (id, true),
-            None => (
-                tracking::find_active_request_id(conn, input.user_id, shipment.id)
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?,
-                false,
-            ),
-        };
+    let (request_id, created) = subscribe(conn, input, shipment.id).await?;
     super::polling::defer_for_build(conn, shipment.id).await?;
     Ok(Subscribed {
         request_id,

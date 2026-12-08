@@ -122,6 +122,8 @@ fn spec() -> NewProvider {
         sample: Some("{\"scans\": []}".into()),
         tracking_url: None,
         login: false,
+        domain: None,
+        verify_site: false,
     }
 }
 
@@ -245,6 +247,7 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         login_refused: false,
         login_missing: false,
         dry_run: false,
+        site_unverified: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -506,6 +509,7 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
         login_refused: false,
         login_missing: false,
         dry_run: false,
+        site_unverified: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)

@@ -371,12 +371,17 @@ class EngineClient:
         login_refused: bool = False,
         login_missing: bool = False,
         dry_run: bool = False,
+        site_unverified: bool = False,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
         if login_refused:
             body["login_refused"] = True
         if login_missing:
             body["login_missing"] = True
+        if site_unverified:
+            # The negative control failed (Phase 4): an automatically approved site goes back to
+            # a platform admin; the Engine ignores it for a site a person approved.
+            body["site_unverified"] = True
         if dry_run:
             # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
             body["dry_run"] = True

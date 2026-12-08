@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""courier: track parcels with the courier tracking system from a terminal.
+
+One file, Python 3.10 or newer, the standard library only. It talks to the Engine's HTTP API
+with your API key, which it reads from COURIER_API_KEY or ~/.config/courier/key (written by
+`courier login`), never from the command line: a key in argv is visible to every user of the
+machine (`ps`) and stays in the shell's history.
+
+Run `courier help` for the commands.
+"""
+
+from __future__ import annotations
+
+import base64
+import getpass
+import ipaddress
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, NoReturn
+
+DEFAULT_URL = "http://127.0.0.1:8080"
+TIMEOUT_S = 30
+MAX_TEXT = 2000
+MAX_LIST = 1000
+USER_AGENT = "courier-cli/1"
+
+USAGE = """\
+courier: track parcels with the courier tracking system.
+
+  courier login
+      Store your API key (asked for, hidden) in ~/.config/courier/key.
+  courier track <courier name> <number> [--ref TEXT] [--extra]
+      Look a parcel up:   courier track "Sky King" AB123456789
+      --extra asks for anything else the courier gave you (an API key, a password, an
+      account code, a link); secret values are typed hidden and stored encrypted.
+  courier list [--all]
+      Your requests:      courier list      (--all: your organization's, for its admin)
+  courier show <id>
+      One request and its history:   courier show 0193a1b2
+  courier challenges
+      Codes or picture checks a courier asks a person for.
+  courier answer <id>
+      Answer one:         courier answer 0193a1b2-...
+  courier approve <courier> [--url URL] [--yes]     (platform admins)
+      Approve the website found for a courier:   courier approve skyking
+  courier reject <courier> [--reason TEXT] [--yes]  (platform admins)
+      Reject it; the search starts again:        courier reject skyking --reason "a shop"
+  courier help
+
+  --json (anywhere) prints the server's answer as JSON.
+
+Settings: COURIER_URL (default http://127.0.0.1:8080), COURIER_API_KEY. Plain http to another
+machine is refused (the key would travel readable) unless COURIER_ALLOW_HTTP=1.
+Exit codes: 0 done, 1 error, 2 wrong usage, 3 a choice is needed (did you mean ...?).
+"""
+
+# Text the server sends can hold what a courier's page said; a page can carry terminal escape
+# sequences (rewrite the title, hide text) and text-direction marks (show text reversed).
+_UNSAFE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f‎‏؜‪-‮⁦-⁩]")
+
+
+class Failure(Exception):
+    """An error shown to the user, with the exit code it ends with."""
+
+    def __init__(self, message: str, code: int = 1) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def clean(text: Any) -> str:
+    """Server text, safe to print: no control characters but line breaks, no escape sequences
+    and no text-direction marks, at most 2,000 characters."""
+    return _UNSAFE.sub("", str(text))[:MAX_TEXT]
+
+
+def normalise(name: str) -> str:
+    """A courier's name or code made comparable, as the Engine does: lower case, a-z and 0-9."""
+    folded = unicodedata.normalize("NFKC", name).lower()
+    return "".join(c for c in folded if c.isascii() and c.isalnum())
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def server_url(env: Mapping[str, str] | None = None) -> str:
+    """The Engine's address: http(s)://host[:port] and nothing else."""
+    settings: Mapping[str, str] = os.environ if env is None else env
+    raw = settings.get("COURIER_URL", "").strip() or DEFAULT_URL
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        raise Failure("COURIER_URL is not a valid address") from None
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or "@" in parts.netloc
+    ):
+        raise Failure("COURIER_URL must be http(s)://host[:port], without a path or a user part")
+    if parts.scheme == "http" and not _is_loopback(parts.hostname):
+        if settings.get("COURIER_ALLOW_HTTP") != "1":
+            raise Failure(
+                "COURIER_URL uses plain http to another machine: your key would travel readable. "
+                "Use https, or set COURIER_ALLOW_HTTP=1 if you accept that."
+            )
+        print("warning: plain http to another machine; your key travels readable", file=sys.stderr)
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+def key_path() -> Path:
+    return Path.home() / ".config" / "courier" / "key"
+
+
+def read_key(env: Mapping[str, str] | None = None) -> str:
+    """The API key: COURIER_API_KEY, else the key file, which must be readable by its owner
+    only and not a symbolic link."""
+    settings: Mapping[str, str] = os.environ if env is None else env
+    key = settings.get("COURIER_API_KEY", "").strip()
+    if key:
+        return key
+    path = key_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise Failure("Not signed in. Run: courier login") from None
+    except OSError:
+        raise Failure(f"{path} cannot be read (is it a symbolic link?); run: courier login") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Failure(f"{path} is not a plain file; run: courier login")
+        if info.st_mode & 0o077:
+            raise Failure("The key file can be read by others. Run: chmod 600 ~/.config/courier/key")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            key = handle.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not key:
+        raise Failure("Not signed in. Run: courier login")
+    return key
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: it would carry the key to wherever it points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+# No proxy from the environment either: it would see every request, key included.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+class Api:
+    def __init__(self, base: str, key: str) -> None:
+        self.base = base
+        self.key = key
+
+    def call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + path, data=data, method=method)
+        request.add_header("Authorization", f"Bearer {self.key}")
+        request.add_header("User-Agent", USER_AGENT)
+        request.add_header("Accept", "application/json")
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with _OPENER.open(request, timeout=TIMEOUT_S) as response:
+                status, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, error.read()
+        except (urllib.error.URLError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            raise Failure(f"cannot reach the server at {self.base}: {clean(reason)}") from None
+        if 300 <= status < 400:
+            raise Failure("the server answered with a redirect; it is not followed (check COURIER_URL)")
+        try:
+            answer = json.loads(raw) if raw else None
+        except ValueError:
+            answer = None
+        return status, answer
+
+    def ok(self, method: str, path: str, body: Any = None) -> Any:
+        status, answer = self.call(method, path, body)
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        return answer
+
+
+def error_message(status: int, answer: Any) -> str:
+    error = answer.get("error") if isinstance(answer, dict) else None
+    if isinstance(error, dict) and error.get("message"):
+        return clean(error["message"])
+    return f"the server answered {status}"
+
+
+def out(text: str = "") -> None:
+    print(text)
+
+
+class Cli:
+    def __init__(self, as_json: bool, env: Mapping[str, str] | None = None) -> None:
+        self.as_json = as_json
+        self.env: Mapping[str, str] = os.environ if env is None else env
+        self._api: Api | None = None
+
+    @property
+    def api(self) -> Api:
+        if self._api is None:
+            self._api = Api(server_url(self.env), read_key(self.env))
+        return self._api
+
+    def dump(self, answer: Any) -> None:
+        out(json.dumps(answer, indent=2, ensure_ascii=True))
+
+    # ------------------------------------------------------------------------ login
+
+    def login(self, args: list[str]) -> None:
+        if args:
+            usage("courier login takes no arguments: the key is asked for, hidden")
+        key = getpass.getpass("API key: ").strip()
+        if not key:
+            raise Failure("no key given")
+        status, answer = Api(server_url(self.env), key).call("GET", "/v1/tracking-requests?limit=1")
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        path = key_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (key + "\n").encode())
+        finally:
+            os.close(fd)
+        out("Signed in. The key is stored in ~/.config/courier/key (only you can read it).")
+
+    # ------------------------------------------------------------------------ track
+
+    def track(self, args: list[str]) -> None:
+        words: list[str] = []
+        reference = None
+        extra = False
+        rest = list(args)
+        while rest:
+            arg = rest.pop(0)
+            if arg == "--ref":
+                if not rest:
+                    usage("--ref needs a text")
+                reference = rest.pop(0)
+            elif arg == "--extra":
+                extra = True
+            elif arg.startswith("-") and len(arg) > 1:
+                usage(f"unknown option {arg}")
+            else:
+                words.append(arg)
+        if len(words) < 2:
+            usage('give the courier\'s name and the tracking number: courier track "Sky King" AB123')
+        body: dict[str, Any] = {"provider_name": " ".join(words[:-1]), "tracking_number": words[-1]}
+        if reference:
+            body["reference"] = reference
+        if extra:
+            extras = ask_extras()
+            if extras:
+                body["extras"] = extras
+        status, answer = self.api.call("POST", "/v1/tracking-requests", body)
+        if status == 409 and _code(answer) == "did_you_mean":
+            body = self.choose(body, answer)
+            status, answer = self.api.call("POST", "/v1/tracking-requests", body)
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(
+            f"Request {clean(answer['id'])}  {clean(answer['provider_name'])}  "
+            f"{clean(answer['tracking_number'])}"
+        )
+        out(clean(answer.get("message", "")))
+        if answer.get("secrets_held"):
+            out("Stored encrypted (held): " + ", ".join(clean(n) for n in answer["secrets_held"]))
+        for item in answer.get("extra_requests") or []:
+            out(
+                f"Request {clean(item['id'])}  {clean(answer['provider_name'])}  "
+                f"{clean(item['tracking_number'])}"
+            )
+
+    def choose(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
+        candidates = answer["error"].get("details", {}).get("candidates", [])
+        out(clean(answer["error"]["message"]))
+        for i, candidate in enumerate(candidates, 1):
+            out(f"  {i}) {clean(candidate['name'])} ({clean(candidate['code'])})")
+        out("  n) none of these: a new courier")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise Failure("a choice is needed; run the command in a terminal", 3)
+        choice = input("Which one? ").strip().lower()
+        if choice == "n":
+            return {**body, "new_courier": True}
+        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+            return {**body, "provider_code": candidates[int(choice) - 1]["code"]}
+        raise Failure("no courier chosen", 3)
+
+    # ------------------------------------------------------------------------ list / show
+
+    def requests(self, organization: bool) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        cursor = None
+        while len(items) < MAX_LIST:
+            query = {"limit": "200"}
+            if organization:
+                query["scope"] = "organization"
+            if cursor:
+                query["cursor"] = cursor
+            page = self.api.ok("GET", "/v1/tracking-requests?" + urllib.parse.urlencode(query))
+            items.extend(page.get("items") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        return items[:MAX_LIST]
+
+    def list_requests(self, args: list[str]) -> None:
+        organization = False
+        for arg in args:
+            if arg == "--all":
+                organization = True
+            else:
+                usage(f"unknown argument {arg}")
+        items = self.requests(organization)
+        if self.as_json:
+            self.dump(items)
+            return
+        if not items:
+            out("No requests.")
+            return
+        rows = [["ID", "COURIER", "NUMBER", "STAGE", "LAST UPDATE"] + (["BY"] if organization else [])]
+        for item in items:
+            row = [
+                clean(item["id"])[:8],
+                clean(item.get("provider_name", item.get("provider_code", ""))),
+                clean(item.get("tracking_number", "")),
+                clean(item.get("stage", "")),
+                clean(item.get("last_event_at") or "-"),
+            ]
+            if organization:
+                row.append(clean(item.get("requested_by") or ""))
+            rows.append(row)
+        widths = [min(30, max(len(r[i]) for r in rows)) for i in range(len(rows[0]))]
+        for row in rows:
+            out("  ".join(cell[:30].ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
+
+    def resolve_request(self, given: str) -> str:
+        given = given.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", given):
+            return given
+        if not re.fullmatch(r"[0-9a-f-]{6,36}", given):
+            usage("give a request id, or at least its first 6 characters")
+        found = {i["id"] for i in self.requests(False) if str(i["id"]).startswith(given)}
+        if not found:
+            status, _ = self.api.call("GET", "/v1/tracking-requests?scope=organization&limit=1")
+            if status == 200:
+                found = {i["id"] for i in self.requests(True) if str(i["id"]).startswith(given)}
+        if len(found) != 1:
+            raise Failure(
+                "no request starts with that"
+                if not found
+                else "more than one request starts with that; give more of it"
+            )
+        return str(found.pop())
+
+    def show(self, args: list[str]) -> None:
+        if len(args) != 1:
+            usage("courier show <id>")
+        request_id = self.resolve_request(args[0])
+        request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+        events: list[dict[str, Any]] = []
+        cursor = None
+        while len(events) < MAX_LIST:
+            query = "?limit=200" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+            page = self.api.ok("GET", f"/v1/tracking-requests/{request_id}/events{query}")
+            events.extend(page.get("items") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        if self.as_json:
+            self.dump({"request": request, "events": events})
+            return
+        out(f"Request   {clean(request['id'])}")
+        out(
+            f"Courier   {clean(request.get('provider_name', ''))} ({clean(request.get('provider_code', ''))})"
+        )
+        out(f"Number    {clean(request.get('tracking_number', ''))}")
+        if request.get("reference"):
+            out(f"Reference {clean(request['reference'])}")
+        if request.get("requested_by"):
+            out(f"By        {clean(request['requested_by'])}")
+        out(f"Stage     {clean(request.get('stage', ''))}")
+        out(f"          {clean(request.get('message', ''))}")
+        out("History:" if events else "No history yet.")
+        for event in events:
+            line = f"  {clean(event.get('occurred_at', ''))}  {clean(event.get('raw_status', ''))}"
+            if event.get("raw_description"):
+                line += f"  {clean(event['raw_description'])}"
+            out(line)
+
+    # ------------------------------------------------------------------------ challenges
+
+    def challenges(self, args: list[str]) -> None:
+        if args:
+            usage("courier challenges takes no arguments")
+        answer = self.api.ok("GET", "/v1/interventions")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or []
+        if not items:
+            out("No challenge waits for you.")
+        for item in items:
+            fields = ", ".join(clean(f.get("label") or f.get("name")) for f in item.get("fields") or [])
+            parts = [clean(item["id"]), clean(item.get("kind", "")), clean(item.get("provider_code", ""))]
+            if item.get("tracking_number"):
+                parts.append(clean(item["tracking_number"]))
+            if fields:
+                parts.append(f"asks for: {fields}")
+            if item.get("has_image"):
+                parts.append("picture")
+            out("  ".join(parts))
+            out(f"  {clean(item.get('prompt', ''))}")
+        if items:
+            out("Answer one with: courier answer <id>")
+
+    def answer(self, args: list[str]) -> None:
+        if len(args) != 1 or not re.fullmatch(r"[0-9a-fA-F-]{36}", args[0]):
+            usage("courier answer <id> (the full id, as courier challenges shows it)")
+        challenge_id = args[0].lower()
+        item = self.api.ok("GET", f"/v1/interventions/{challenge_id}")
+        out(clean(item.get("prompt", "")))
+        image = item.get("image")
+        if isinstance(image, dict) and image.get("data"):
+            ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}.get(
+                str(image.get("content_type")), "img"
+            )
+            path = Path(f"challenge-{challenge_id[:8]}.{ext}")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                raise Failure(f"{path} exists already; it is not overwritten (move it away first)") from None
+            try:
+                os.write(fd, base64.b64decode(str(image["data"]), validate=True))
+            except ValueError:
+                raise Failure("the picture could not be read") from None
+            finally:
+                os.close(fd)
+            out(f"Picture saved: {path}")
+        fields = item.get("fields") or []
+        if fields:
+            values: dict[str, str] = {}
+            for field in fields:
+                name = str(field.get("name", ""))
+                label = clean(field.get("label") or name).replace("\n", " ")
+                secret = field.get("secret", True) is not False
+                value = getpass.getpass(f"{label}: ") if secret else input(f"{label}: ")
+                if value or not field.get("optional"):
+                    values[name] = value
+            body: dict[str, Any] = {"answer": values}
+        else:
+            body = {"response": input("Answer: ")}
+        status, answer = self.api.call("POST", f"/v1/interventions/{challenge_id}/response", body)
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        out("Answer sent.")
+
+    # ------------------------------------------------------------------------ approve / reject
+
+    def discovery_of(self, given: str) -> dict[str, Any]:
+        answer = self.api.ok("GET", "/v1/discoveries")
+        items: list[dict[str, Any]] = (answer or {}).get("items") or []
+        wanted = normalise(given)
+        found = [
+            item
+            for item in items
+            if item.get("code") == given
+            or wanted in (normalise(str(item.get("code", ""))), normalise(str(item.get("name", ""))))
+        ]
+        if len(found) != 1:
+            raise Failure(
+                "no courier waits for approval by that name or code"
+                if not found
+                else "more than one courier matches; give its code"
+            )
+        return found[0]
+
+    def describe(self, item: dict[str, Any]) -> str:
+        raw = item.get("evidence")
+        evidence: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        site = item.get("discovered_url") or item.get("tracking_url") or ""
+        out(f"Courier   {clean(item.get('name', ''))} ({clean(item.get('code', ''))})")
+        out(f"Site      {clean(site)}")
+        if evidence.get("source"):
+            out(f"Found by  {clean(evidence['source'])}")
+        if evidence.get("official_website"):
+            out(f"Official  {clean(evidence['official_website'])}")
+        if evidence.get("page_title"):
+            out(f"Title     {clean(evidence['page_title'])}")
+        if evidence.get("auto_approval"):
+            out(f"Not auto  {clean(evidence['auto_approval'])}")
+        if item.get("site_approved_by"):
+            out(f"Approved  by {clean(item['site_approved_by'])}")
+        if item.get("held_secrets"):
+            out("Note      users gave secrets for this courier; approving lets them be used on this site")
+        return str(site)
+
+    def approve(self, args: list[str]) -> None:
+        given, options = split_options(args, {"--url": True, "--yes": False})
+        item = self.discovery_of(given)
+        site = self.describe(item)
+        url = options.get("--url")
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        if item.get("discovery") == "waiting":
+            confirm(options, f"Approve {clean(url or site)} for {clean(item.get('name', ''))}? [y/N] ")
+            body = {"tracking_url": url} if url else {}
+            answer = self.api.ok("POST", f"/v1/providers/{code}/discovery/approve", body)
+            reach = (
+                f"its domain {clean(answer['domain'])}"
+                if answer.get("domain")
+                else clean(answer.get("note") or "the exact host only")
+            )
+            done = f"Approved: {clean(answer.get('host', ''))} ({reach}). The courier is built now."
+        elif item.get("confirm_needed"):
+            if url:
+                usage("--url only applies to a site waiting for approval")
+            confirm(options, f"Confirm {clean(site)} for {clean(item.get('name', ''))}? [y/N] ")
+            answer = self.api.ok("POST", f"/v1/providers/{code}/discovery/confirm")
+            done = f"Confirmed. {answer.get('held_secrets_released', 0)} held secret(s) released."
+        else:
+            raise Failure("this courier has nothing to approve yet (its site is still searched for)")
+        if self.as_json:
+            self.dump(answer)
+        else:
+            out(done)
+
+    def reject(self, args: list[str]) -> None:
+        given, options = split_options(args, {"--reason": True, "--yes": False})
+        item = self.discovery_of(given)
+        site = self.describe(item)
+        confirm(options, f"Reject {clean(site)} for {clean(item.get('name', ''))}? [y/N] ")
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        body = {"reason": options["--reason"]} if options.get("--reason") else {}
+        answer = self.api.ok("POST", f"/v1/providers/{code}/discovery/reject", body)
+        if self.as_json:
+            self.dump(answer)
+        elif answer.get("status") == "failed":
+            out("Rejected. The courier is marked failed: " + clean(answer.get("build_failure", "")))
+        else:
+            out("Rejected. The search starts again.")
+
+
+def _code(answer: Any) -> str | None:
+    if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
+        return str(answer["error"].get("code"))
+    return None
+
+
+def split_options(args: list[str], known: dict[str, bool]) -> tuple[str, dict[str, Any]]:
+    """One positional and the options of `known` (True: takes a value)."""
+    positional: list[str] = []
+    options: dict[str, Any] = {}
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg in known:
+            if known[arg]:
+                if not rest:
+                    usage(f"{arg} needs a value")
+                options[arg] = rest.pop(0)
+            else:
+                options[arg] = True
+        elif arg.startswith("-") and len(arg) > 1:
+            usage(f"unknown option {arg}")
+        else:
+            positional.append(arg)
+    if len(positional) != 1:
+        usage("give one courier (its code or name)")
+    return positional[0], options
+
+
+def confirm(options: dict[str, Any], question: str) -> None:
+    if options.get("--yes"):
+        return
+    if input(question).strip().lower() not in ("y", "yes"):
+        raise Failure("nothing done")
+
+
+SECRET_SLOTS = [
+    ("api_key", "API key"),
+    ("token", "Token"),
+    ("password", "Password"),
+    ("client_secret", "Client secret"),
+    ("account_code", "Account or customer code"),
+]
+VISIBLE_SLOTS = [
+    ("username", "Username / email"),
+    ("client_id", "Client id"),
+    ("link", "Link the courier gave you"),
+]
+
+
+def ask_extras() -> dict[str, Any]:
+    """Asks for each thing a courier may have given; Enter skips it. Secret ones are typed
+    hidden and go only into the request's body."""
+    out("Anything else the courier gave you? Press Enter to skip a question.")
+    extras: dict[str, Any] = {}
+    for name, label in VISIBLE_SLOTS[:2]:
+        value = input(f"{label}: ").strip()
+        if value:
+            extras[name] = value
+    for name, label in SECRET_SLOTS:
+        value = getpass.getpass(f"{label} (hidden): ")
+        if value:
+            extras[name] = value
+    link = input(f"{VISIBLE_SLOTS[2][1]}: ").strip()
+    if link:
+        extras["link"] = link
+    numbers = input("Other tracking numbers (comma-separated): ")
+    more = [n.strip() for n in numbers.split(",") if n.strip()]
+    if more:
+        extras["extra_tracking_numbers"] = more
+    return extras
+
+
+def usage(problem: str) -> NoReturn:
+    raise Failure(f"{problem}\n(courier help shows every command)", 2)
+
+
+COMMANDS = {
+    "login": "login",
+    "track": "track",
+    "list": "list_requests",
+    "show": "show",
+    "challenges": "challenges",
+    "answer": "answer",
+    "approve": "approve",
+    "reject": "reject",
+}
+
+
+def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    if not args or args[0] in ("help", "-h", "--help"):
+        out(USAGE)
+        return 0
+    command, rest = args[0], args[1:]
+    if command not in COMMANDS:
+        print(
+            f"courier: unknown command {clean(command)}\n(courier help shows every command)", file=sys.stderr
+        )
+        return 2
+    if any(a in ("-h", "--help") for a in rest):
+        out(USAGE)
+        return 0
+    try:
+        getattr(Cli(as_json, env), COMMANDS[command])(rest)
+    except Failure as failure:
+        print(f"courier: {failure}", file=sys.stderr)
+        return failure.code
+    except KeyboardInterrupt:
+        print("", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
