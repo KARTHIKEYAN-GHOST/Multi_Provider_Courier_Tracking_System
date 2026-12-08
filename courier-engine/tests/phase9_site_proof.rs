@@ -842,9 +842,12 @@ async fn the_proof_releases_held_secrets_and_raises_site_chosen(pool: PgPool) {
         json!({ "api_key": "requester-key-12345" }),
     )
     .await;
+    // Named by a web search too, not only guessed from the name (Phase 10, R1).
+    let mut searched = seen(false);
+    searched["sources"] = json!(["guess", "tavily"]);
     report(
         &internal,
-        &[("https://track.skyking-online.example/", seen(false))],
+        &[("https://track.skyking-online.example/", searched)],
     )
     .await;
     assert_eq!(held(&pool).await, [true]);
@@ -1097,7 +1100,9 @@ async fn no_tracking_on_an_unconfirmed_chosen_site_moves_to_the_next_candidate(p
     let app = app(&pool);
     let internal = internal(&pool);
     let (code, _, user) = added(&pool, &app, "Sky King").await;
-    request(&app, &user, &code, "SK123456", Value::Null).await;
+    let id = request(&app, &user, &code, "SK123456", Value::Null)
+        .await
+        .id();
     report(
         &internal,
         &[
@@ -1119,8 +1124,9 @@ async fn no_tracking_on_an_unconfirmed_chosen_site_moves_to_the_next_candidate(p
     assert_eq!(by.as_deref(), Some("auto"));
     let build = tasks(&pool, &code).await.pop().unwrap();
     assert_eq!(build.1, "pending", "the next candidate is built at once");
-    // The last candidate: the courier searches again in a later round, still not marked.
-    let (_, reply) = finish(
+    // The last candidate says the same: every site found has no tracking, so the courier has
+    // none (Phase 10, B2). It is not searched for again in rounds that tell the user nothing.
+    let (last, reply) = finish(
         &internal,
         json!({ "status": "failed", "reason": "no tracking form on the site",
                 "no_online_tracking": { "kind": "agent" } }),
@@ -1128,8 +1134,136 @@ async fn no_tracking_on_an_unconfirmed_chosen_site_moves_to_the_next_candidate(p
     .await;
     assert_eq!(reply.status, 204);
     let (status, discovery, ..) = site(&pool, &code).await;
+    assert_eq!(status, "no_online_tracking");
+    assert_eq!(discovery.as_deref(), Some("approved"));
+    let (by, reason, recheck, round, evidence): (String, String, bool, Option<bool>, Value) =
+        sqlx::query_as(
+            "SELECT no_tracking_by, no_tracking_reason, recheck_at > now(), next_round_at IS NULL,
+                    COALESCE(discovery_evidence, '{}'::jsonb)
+               FROM providers WHERE code = $1",
+        )
+        .bind(&code)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(by, "agent");
+    assert!(reason.contains("no tracking form on the site"), "{reason}");
+    assert!(recheck, "looked at again after the configured days");
+    assert_eq!(round, Some(true), "no retry round");
+    assert!(
+        evidence.get("proof_failed").is_none(),
+        "the re-check starts a fresh round: {evidence}"
+    );
+    let marked: bool =
+        sqlx::query_scalar("SELECT no_online_tracking FROM repair_tasks WHERE id = $1")
+            .bind(last)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(marked);
+    assert_eq!(
+        tasks(&pool, &code).await.pop().unwrap().1,
+        "failed",
+        "nothing built"
+    );
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &user).await;
+    assert_eq!(
+        shown.body["stage"], "no_online_tracking",
+        "{:?}",
+        shown.body
+    );
+    assert!(
+        shown.body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sky King has no online tracking."),
+        "{:?}",
+        shown.body
+    );
+}
+
+/// Phase 10, B2: only when every candidate of the round had no tracking. One that failed for
+/// another reason (no events: perhaps it was down) leaves the courier to search again.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn no_tracking_on_the_last_candidate_after_another_failure_searches_again(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (code, _, user) = added(&pool, &app, "Sky King").await;
+    request(&app, &user, &code, "SK123456", Value::Null).await;
+    report(
+        &internal,
+        &[
+            ("https://skyking.example/", seen(false)),
+            ("https://skyking-cargo.example/track", seen(false)),
+        ],
+    )
+    .await;
+    finish(
+        &internal,
+        json!({ "status": "failed", "reason": "x", "proof": "no_events" }),
+    )
+    .await;
+    let (_, reply) = finish(
+        &internal,
+        json!({ "status": "failed", "reason": "no tracking form on the site",
+                "no_online_tracking": { "kind": "agent" } }),
+    )
+    .await;
+    assert_eq!(reply.status, 204);
+    let (status, discovery, _, _, failure) = site(&pool, &code).await;
     assert_eq!(status, "failed");
     assert_eq!(discovery.as_deref(), Some("searching"));
+    assert_eq!(failure.as_deref(), Some(SITE_NOT_FOUND_FAILURE));
+}
+
+/// Hostile (Phase 10, R1): someone registers a domain that is exactly the courier's name, runs
+/// a site there and proves it with a number of their own. Found only by the guess, it gives
+/// that requester a first result and is built, but no login of anybody is released to it, and
+/// the admins are told it waits for their confirmation.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_only_the_guess_named_is_not_proven_by_its_own_requesters_number(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (code, _, user) = added(&pool, &app, "Sky King").await;
+    request(
+        &app,
+        &user,
+        &code,
+        "SK123456",
+        json!({ "api_key": "requester-key-12345" }),
+    )
+    .await;
+    report(&internal, &[("https://skyking.example/", seen(true))]).await;
+    let (task, reply) = finish(
+        &internal,
+        json!({ "status": "published", "commit_sha": "a".repeat(40), "summary": "built",
+                "proven": true }),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert_eq!(held(&pool).await, [true], "the login stays held");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM providers WHERE site_proven_at IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    let details: Value =
+        sqlx::query_scalar("SELECT details FROM alerts WHERE kind = 'site_chosen'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["proven"], false);
+    assert_eq!(details["task_id"], json!(task));
+    assert_eq!(details["not_proven"], discovery::GUESSED_SITE_NOT_TRUSTED);
+    assert!(details.get("held_secrets_released").is_none());
+    // A platform admin's confirmation is what lets the login go there.
+    discovery::confirm(&pool, &code, discovery::Decider { user_id: None })
+        .await
+        .unwrap();
+    assert_eq!(held(&pool).await, [false]);
 }
 
 /// Hostile (review of Phase 9): a requester's link to a domain they registered with the

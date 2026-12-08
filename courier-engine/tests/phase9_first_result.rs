@@ -730,3 +730,66 @@ async fn a_trial_with_an_organizations_own_login_does_not_fill_a_shared_shipment
     assert_eq!(reply.status, 404, "{:?}", reply.body);
     assert_eq!(stored_events(&pool).await, 0);
 }
+
+/// Phase 10, R2: the trial that sends a first result proved the chosen site, so the site is
+/// proven then, not only when the pull request is reported: a task claimed again after its
+/// pull request was opened reports it without a trial (and without `proven`).
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_first_result_proves_a_site_a_search_named(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (code, _, _, build, token) = building(&pool, &app, &internal).await;
+    let proven = |pool: PgPool, code: String| async move {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT site_proven_at IS NOT NULL FROM providers WHERE code = $1",
+        )
+        .bind(code)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // Only the guess named it (Phase 10, R1): the first result is stored, the site not proven.
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "first-result",
+        first("SK123456", events()),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert!(!proven(pool.clone(), code.clone()).await);
+    // Named by a search too: the same first result proves it.
+    sqlx::query(
+        "UPDATE providers SET site_candidates =
+                jsonb_build_array(jsonb_build_object('host', 'skyking.example',
+                                                     'sources', jsonb_build_array('guess', 'tavily')))
+          WHERE code = $1",
+    )
+    .bind(&code)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "first-result",
+        first("SK123456", events()),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert!(proven(pool.clone(), code.clone()).await);
+    // The pull request found again later is reported without `proven`: the site stays proven.
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "result",
+        json!({ "status": "published", "commit_sha": "b".repeat(40),
+                "summary": "Proposed by an earlier attempt at this task." }),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    assert!(proven(pool.clone(), code.clone()).await);
+}

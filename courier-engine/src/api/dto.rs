@@ -408,6 +408,18 @@ pub fn user_stage(
             if r.last_event_at.is_some() {
                 // The build's first result, or what the courier showed before (a repair).
                 let (_, status) = status_sentence(r);
+                if detail == "retry_scheduled" {
+                    // Nothing is looked up while the courier cannot be read (Phase 10, B10):
+                    // what the user recorded is shown, with when the system tries again.
+                    return (
+                        "tracked",
+                        format!(
+                            "{status} {name}'s tracking cannot be read yet; the system tries \
+                             again by itself on {}.",
+                            r.next_round_at.map(|at| at.date()).unwrap_or_default()
+                        ),
+                    );
+                }
                 return if r.first_result_at.is_some() && detail != "under_repair" {
                     (
                         "first_result",
@@ -497,7 +509,7 @@ fn status_sentence(r: &RequestRow) -> (&'static str, String) {
         .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().replace('_', " ")))
         .unwrap_or_else(|| "unknown".into());
     let mut message = match r.last_event_at {
-        Some(at) => format!("Status: {status} (last update {at})."),
+        Some(at) => format!("Status: {status} (last update {} UTC).", at.minute()),
         None => format!("Status: {status}."),
     };
     // The courier's newest wording is not classified yet (A9): said beside the status, so a
@@ -673,10 +685,7 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
             "under_repair",
             format!("{name}'s reader is being repaired. Lookups resume by themselves."),
         ),
-        _ if r.needs_person => (
-            "needs_person",
-            format!("{name} asks for a code or a picture check. Run: courier challenges"),
-        ),
+        _ if r.needs_person => ("needs_person", needs_person_message(r)),
         _ if latest_job.is_some_and(|j| !j.status.is_terminal()) => {
             ("looking_up", "Looking the parcel up.".to_string())
         }
@@ -690,11 +699,36 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
                 looks_like(r)
             );
             if let Some(at) = r.next_poll_at {
-                message.push_str(&format!(" It is looked up again by itself at {at}."));
+                message.push_str(&format!(
+                    " It is looked up again by itself at {} UTC.",
+                    at.minute()
+                ));
             }
             ("number_not_found", message)
         }
         _ => status_sentence(r),
+    }
+}
+
+/// What a request whose lookup waits for a person says (Phase 10, B3/B4): what the courier
+/// asks for, by the challenge's kind, and either how to answer it or, when the requester may
+/// not (a challenge on the platform's own login), that the service's staff answer it.
+fn needs_person_message(r: &RequestRow) -> String {
+    let name = r.provider_name.as_str();
+    let what = match r.needs_person_kind.as_deref() {
+        Some("otp") => "a one-time code",
+        Some("captcha") => "a picture check",
+        Some("login" | "relogin") => "a login",
+        Some("session") => "a signed-in session",
+        _ => "a code or a picture check",
+    };
+    if r.requester_answers {
+        format!("{name} asks for {what}. Run: courier challenges")
+    } else {
+        format!(
+            "{name} asks for {what} on the service's own account; the service's staff answer \
+             it, and the lookup goes on by itself."
+        )
     }
 }
 
@@ -822,6 +856,8 @@ mod stage_tests {
             task_status: None,
             task_merged_at: None,
             needs_person: false,
+            needs_person_kind: None,
+            requester_answers: false,
             under_repair: false,
             secrets_held: false,
             requested_by: None,
@@ -1070,6 +1106,24 @@ mod stage_tests {
             ..failed
         };
         assert_eq!(detail_stage(&login, None).0, "login_refused");
+        // An update the user recorded by hand on it (Phase 10, B10): shown, and nothing says
+        // the parcel is checked again, since nothing is looked up until the courier is read.
+        let recorded = RequestRow {
+            provider_status: "failed".into(),
+            build_failure: Some(SENTINEL.into()),
+            next_round_at: Some(at),
+            last_event_at: Some(at),
+            ..row()
+        };
+        let (stage_word, message) = stage(&recorded, None);
+        assert_eq!(stage_word, "tracked");
+        assert!(message.starts_with("Status: "), "{message}");
+        assert!(!message.contains("checked again"), "{message}");
+        assert!(
+            message
+                .ends_with("cannot be read yet; the system tries again by itself on 2026-12-09."),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1084,11 +1138,16 @@ mod stage_tests {
             provider_status: "live".into(),
             tracking_number: "AB 12/3".into(),
             not_found_checks: 1,
-            next_poll_at: Some(Timestamp::now()),
+            next_poll_at: Some(Timestamp::parse_rfc3339("2026-12-08T22:15:58.246491Z").unwrap()),
             ..row()
         };
         let (stage_word, message) = detail_stage(&row, Some(&finished));
         assert_eq!(stage_word, "number_not_found");
+        // To the minute, as every other time a user is told (Phase 10, B8).
+        assert!(
+            message.ends_with("looked up again by itself at 2026-12-08 22:15 UTC."),
+            "{message}"
+        );
         assert!(
             message.starts_with("Sky King does not know number AB 12/3: check it"),
             "{message}"
@@ -1470,5 +1529,41 @@ mod stage_tests {
         let json = serde_json::to_value(&plain).unwrap();
         assert!(json.get("detail_stage").is_none(), "{json}");
         assert!(json.get("detail_message").is_none(), "{json}");
+    }
+
+    /// Phase 10, B3/B4: a challenge is described by its kind, and only one the requester may
+    /// answer sends them to `courier challenges`.
+    #[test]
+    fn a_challenge_is_described_by_its_kind_and_who_answers_it() {
+        let row = || RequestRow {
+            provider_status: "live".into(),
+            needs_person: true,
+            ..row()
+        };
+        for (kind, words) in [
+            ("otp", "a one-time code"),
+            ("captcha", "a picture check"),
+            ("login", "a login"),
+            ("relogin", "a login"),
+            ("session", "a signed-in session"),
+        ] {
+            let mine = RequestRow {
+                needs_person_kind: Some(kind.into()),
+                requester_answers: true,
+                ..row()
+            };
+            let (stage, message) = detail_stage(&mine, None);
+            assert_eq!(stage, "needs_person");
+            assert!(message.contains(words), "{kind}: {message}");
+            assert!(message.ends_with("Run: courier challenges"), "{message}");
+            let staff = RequestRow {
+                requester_answers: false,
+                ..mine
+            };
+            let (_, message) = detail_stage(&staff, None);
+            assert!(message.contains(words), "{kind}: {message}");
+            assert!(!message.contains("courier challenges"), "{message}");
+            assert!(message.ends_with('.'), "{message}");
+        }
     }
 }

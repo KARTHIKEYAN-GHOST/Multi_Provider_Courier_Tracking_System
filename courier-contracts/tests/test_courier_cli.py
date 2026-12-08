@@ -307,7 +307,9 @@ def _did_you_mean(method: str, path: str, body: Any) -> Reply:
         {
             "error": {
                 "code": "did_you_mean",
-                "message": "Did you mean one of these couriers?",
+                # The Engine's own sentence, written for programs (error.rs, Suggest).
+                "message": "Did you mean one of these couriers? Send provider_code, or "
+                "new_courier: true if it is another one.",
                 "details": {"candidates": [{"code": "skyking", "name": "Sky King"}]},
             }
         },
@@ -452,7 +454,7 @@ def test_answer_saves_the_picture_without_overwriting_a_file(
 ) -> None:
     fake = engine(_challenge(image=True))
     monkeypatch.setattr("builtins.input", lambda prompt="": "abcd")
-    picture = home / f"challenge-{CHALLENGE_ID[:8]}.png"
+    picture = home / f"challenge-{CHALLENGE_ID}.png"
     picture.write_bytes(b"mine")
     assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 1
     assert picture.read_bytes() == b"mine"
@@ -1271,6 +1273,7 @@ def test_in_a_terminal_the_name_is_asked_about_again_while_it_is_looked_for(
     monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     assert cli.main(["track", "Sky King"], env(fake)) == 0
     assert [r["path"] for r in fake.requests] == [
         "/v1/couriers/find", "/v1/couriers/find?code=skyking", "/v1/couriers/find?code=skyking"
@@ -1527,3 +1530,128 @@ def test_an_unknown_name_and_a_code_send_the_code_as_the_number_and_say_so(
     made.clear()
     assert cli.main(["track", "Swift", "Cargo"], env(fake)) == 0
     assert made == [{"find": {"provider_name": "Swift Cargo"}}]
+
+
+# --------------------------------------------------------------------------- Phase 10
+
+
+def test_a_name_alone_in_a_terminal_asks_for_the_number_and_tracks_it(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """B12: the number is asked for at once, and the request is made with it as typed."""
+    found = {"code": "skyking", "name": "Sky King", "state": "ready", "site": "skyking.example",
+             "message": "Sky King is ready; send a tracking number to track."}  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path.startswith("/v1/couriers/find"):
+            return 200, found, {}
+        return 201, view(tracking_number="446 629464", stage="tracked", message="Status: delivered."), {}
+
+    fake = engine(route)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", answers({"Tracking number": "446 629464"}))
+    assert cli.main(["track", "SkyKing"], env(fake)) == 0
+    assert fake.requests[1]["path"] == "/v1/tracking-requests"
+    assert fake.requests[1]["body"] == {"provider_name": "Sky King", "tracking_number": "446 629464"}
+    assert "Status: delivered." in capsys.readouterr().out
+
+
+def test_track_in_a_terminal_waits_for_the_first_answer_and_prints_the_history(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """B6 and B9: the user gets the result straight away, with each event's place."""
+    stages = iter(
+        [
+            view(stage="looking_up", message="Looking up your parcel at Sky King."),
+            view(stage="first_result", message="Status: out for delivery. First result.",
+                 last_event_at="2026-12-07T09:05:00Z"),
+        ]
+    )  # fmt: skip
+    events = [
+        {"occurred_at": "2026-12-06T08:40:00Z", "raw_status": "In Transit", "source": "courier",
+         "location": {"raw": "AMBALA\x1b[2J", "city": "Ambala"}},
+        {"occurred_at": "2026-12-07T09:05:00Z", "raw_status": "Out For Delivery", "source": "courier",
+         "location": {"city": "Ambala", "state": "Haryana", "country": "IN"}},
+    ]  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST":
+            return 201, view(stage="looking_up", message="Looking up your parcel at Sky King."), {}
+        if "/events" in path:
+            return 200, {"items": events, "next_cursor": None}, {}
+        return 200, next(stages), {}
+
+    fake = engine(route)
+    slept: list[float] = []
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert slept == [5.0, 5.0]
+    printed = capsys.readouterr().out
+    assert printed.count("Looking up your parcel at Sky King.") == 1
+    assert "Status: out for delivery. First result." in printed
+    assert "In Transit  at AMBALA[2J" in printed
+    assert "Out For Delivery  at Ambala, Haryana, IN" in printed
+    assert "\x1b" not in printed
+
+
+def test_track_stops_waiting_after_ten_minutes_and_never_waits_outside_a_terminal(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    looking = view(stage="looking_up", message="Looking up your parcel at Sky King.")
+    fake = engine(lambda m, p, b: (201 if m == "POST" else 200, looking, {}))
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert len(fake.requests) == 1 + 120
+    assert f"courier show {REQUEST_ID}" in capsys.readouterr().out
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
+    fake = engine(lambda m, p, b: (201, looking, {}))
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert len(fake.requests) == 1
+
+
+def test_did_you_mean_asks_in_plain_words(engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    """B7: the server's sentence names API fields; the person never sees them."""
+    fake = engine(_did_you_mean)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    assert cli.main(["track", "SkyKimg", "SK123456"], env(fake)) == 3
+    printed = capsys.readouterr().out
+    assert "Did you mean one of these couriers?" in printed
+    assert "provider_code" not in printed
+    assert "new_courier" not in printed
+
+
+def test_ids_made_within_a_minute_are_listed_as_long_as_it_takes_to_tell_them_apart(
+    engine: Any, capsys: Any
+) -> None:
+    """B5: UUIDv7 ids of one minute share their first 8 characters."""
+    ids = [
+        "01a2574c-1111-7000-8000-000000000001",
+        "01a2574c-1112-7000-8000-000000000002",
+        "01a2574c-2000-7000-8000-000000000003",
+        "0193a1b2-0000-7000-8000-000000000004",
+    ]
+    items = [view(id=i, stage="tracked") for i in ids]
+    fake = engine(lambda m, p, b: (200, {"items": items, "next_cursor": None}, {}))
+    assert cli.main(["list"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    for shown in ("01a2574c-1111 ", "01a2574c-1112 ", "01a2574c-2 ", "0193a1b2 "):
+        assert shown in printed, printed
+    shown = cli.short_ids(ids)
+    assert len(set(shown.values())) == len(ids)
+    for full, short in shown.items():
+        assert [i for i in ids if i.startswith(short)] == [full]
+        assert len(short) >= 8
+        assert not short.endswith("-")
+
+
+def test_the_picture_file_carries_the_whole_challenge_id(tmp_path: Path) -> None:
+    """B5: two challenges of the same minute never share a picture file."""
+    one = cli.save_picture(b"a", "png", "01a2574c-1111-7000-8000-000000000001")
+    two = cli.save_picture(b"b", "png", "01a2574c-1112-7000-8000-000000000002")
+    assert one != two
+    assert one.name == "challenge-01a2574c-1111-7000-8000-000000000001.png"

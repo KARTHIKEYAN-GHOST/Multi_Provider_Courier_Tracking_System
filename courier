@@ -47,6 +47,8 @@ courier: track parcels with the courier tracking system.
       Store your API key (asked for, hidden) in ~/.config/courier/key.
   courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
       Look a parcel up:   courier track "Sky King" AB123456789
+      In a terminal it waits for the answer and prints it (10 minutes at most; Ctrl+C stops
+      only the waiting).
       The name alone finds the courier (or starts finding it) and asks for a number:
       courier track "Sky King"     (a number without any digit goes with --number)
       A number with spaces or symbols goes in quotes: courier track "Azeem Transport" "IND-67101 (LR)"
@@ -68,7 +70,8 @@ courier: track parcels with the courier tracking system.
       Codes or picture checks a courier asks a person for, with the time left and what the
       answer looks like.
   courier answer <id>
-      Answer one:         courier answer 0193a1b2   (the first 6 characters are enough)
+      Answer one:         courier answer 0193a1b2   (the start of its id that courier
+                          challenges or courier list shows is enough)
       A picture is shown in the terminal when it can be (kitty, iTerm2, WezTerm, colours,
       chafa/viu/img2sixel), else saved and opened. COURIER_GRAPHICS=kitty|iterm forces a protocol.
   courier approve <courier> [--url URL] [--yes]     (platform admins, an override)
@@ -479,9 +482,10 @@ def _true_colour(env: Mapping[str, str]) -> bool:
 
 
 def save_picture(data: bytes, ext: str, challenge_id: str) -> Path:
-    """Saves the picture beside you as challenge-<id8>.<ext>, readable by you only, and never
-    over a file that is there (it may be yours, or a link planted to make it write elsewhere)."""
-    path = Path(f"challenge-{challenge_id[:8]}.{ext}")
+    """Saves the picture beside you as challenge-<id>.<ext>, readable by you only, and never
+    over a file that is there (it may be yours, or a link planted to make it write elsewhere).
+    The whole id: ids made within a minute share their first characters (Phase 10, B5)."""
+    path = Path(f"challenge-{challenge_id}.{ext}")
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
@@ -865,6 +869,39 @@ class Cli:
                 f"Request {clean(item['id'])}  {clean(answer['provider_name'])}  "
                 f"{clean(item['tracking_number'])}"
             )
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            self.wait_for_answer(str(answer["id"]), answer)
+
+    #: How often and how long ``courier track`` waits in a terminal for the first answer: a
+    #: courier the system is still learning to read can take several minutes.
+    TRACK_EVERY_S = 5.0
+    TRACK_FOR_S = 600.0
+
+    def wait_for_answer(self, request_id: str, answer: Mapping[str, Any]) -> None:
+        """In a terminal, the result is shown straight away (Phase 10, B6): the request is asked
+        about again (5 s apart, 10 minutes at most) while its parcel is being looked up, each new
+        message is said once, and the history is printed when it comes. Ctrl+C stops waiting
+        only; the lookup goes on."""
+        if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
+            return
+        said = answer.get("message")
+        waited = 0.0
+        try:
+            while answer.get("stage") == "looking_up" and waited < self.TRACK_FOR_S:
+                self.sleep(self.TRACK_EVERY_S)
+                waited += self.TRACK_EVERY_S
+                answer = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+                if answer.get("message") != said:
+                    said = answer.get("message")
+                    out(clean(said or ""))
+        except KeyboardInterrupt:
+            out()
+        if answer.get("stage") == "looking_up":
+            out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
+            return
+        if answer.get("last_event_at"):
+            events = self.api.ok("GET", f"/v1/tracking-requests/{request_id}/events?limit=200")
+            print_history(list(events.get("items") or []))
 
     def name_only(self, words: list[str]) -> bool:
         """Whether unquoted words with no digit in the last are a courier's name alone, or a
@@ -935,6 +972,14 @@ class Cli:
                 said = answer.get("message")
                 out(clean(said or ""))
         if answer.get("state") in ("ready", "found"):
+            # The number is asked for here (Phase 10, B12); Enter alone only says how to give it.
+            try:
+                number = input("Tracking number (Enter to skip): ").strip()
+            except EOFError:
+                number = ""
+            if number:
+                self.track(["--number", number, str(answer.get("name") or name)])
+                return
             out(f'Track a parcel with: courier track "{clean(name)}" <number>')
 
     def kept_for_login(self, answer: Any) -> None:
@@ -992,7 +1037,9 @@ class Cli:
 
     def choose(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
         candidates = answer["error"].get("details", {}).get("candidates", [])
-        out(clean(answer["error"]["message"]))
+        # The server's sentence is written for programs (it names the fields to send): the
+        # person is asked in plain words (Phase 10, B7).
+        out("Did you mean one of these couriers?")
         for i, candidate in enumerate(candidates, 1):
             out(f"  {i}) {clean(candidate['name'])} ({clean(candidate['code'])})")
         out("  n) none of these: a new courier")
@@ -1037,10 +1084,13 @@ class Cli:
         if not items:
             out("No requests.")
             return
+        # Ids made within a minute share their first 8 characters (UUIDv7): each is shown as
+        # long as it takes to tell it apart from the others (Phase 10, B5).
+        shown_ids = short_ids([str(item["id"]) for item in items])
         rows = [["ID", "COURIER", "NUMBER", "STAGE", "LAST UPDATE"] + (["BY"] if organization else [])]
         for item in items:
             row = [
-                clean(item["id"])[:8],
+                clean(shown_ids[str(item["id"])]),
                 clean(item.get("provider_name", item.get("provider_code", ""))),
                 clean(item.get("tracking_number", "")),
                 clean(item.get("stage", "")),
@@ -1049,9 +1099,11 @@ class Cli:
             if organization:
                 row.append(clean(item.get("requested_by") or ""))
             rows.append(row)
-        widths = [min(30, max(len(r[i]) for r in rows)) for i in range(len(rows[0]))]
+        widths = [min(36 if i == 0 else 30, max(len(r[i]) for r in rows)) for i in range(len(rows[0]))]
         for row in rows:
-            out("  ".join(cell[:30].ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
+            out(
+                "  ".join(cell[:width].ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+            )
 
     def resolve_request(self, given: str) -> str:
         given = given.strip().lower()
@@ -1115,17 +1167,7 @@ class Cli:
             out(f"Needs     {names} (courier login-for {clean(request['id'])})")
         if detail and request.get("pending_host"):
             out(f"Waiting   for an administrator to allow {clean(request['pending_host'])}")
-        out("History:" if events else "No history yet.")
-        for event in events:
-            line = f"  {event_time(event)}  {clean(event.get('raw_status', ''))}"
-            if event.get("raw_description"):
-                line += f"  {clean(event['raw_description'])}"
-            if event.get("source") == "manual":
-                # Recorded by a person of the organization, not read from the courier.
-                line += f"  (manual, {clean(event.get('recorded_by') or 'unknown')})"
-            if event.get("withdrawn"):
-                line += "  (withdrawn by the courier)"
-            out(line)
+        print_history(events)
 
     # ------------------------------------------------------------------------ update
 
@@ -1227,7 +1269,7 @@ class Cli:
                 courier = clean(item.get("provider_name") or item.get("provider_code") or "the courier")
                 out("  " + BUILD_WARNING.format(courier=courier))
         if items:
-            out("Answer one with: courier answer <id>   (its first 6 characters are enough)")
+            out("Answer one with: courier answer <id>   (enough of its start to tell it apart)")
 
     def resolve_challenge(self, given: str) -> str:
         given = given.strip().lower()
@@ -1645,6 +1687,60 @@ def event_time(event: Mapping[str, Any]) -> str:
     if precision == "none":
         return f"undated (seen {at[:16].replace('T', ' ')})"
     return at
+
+
+def short_ids(ids: list[str], least: int = 8) -> dict[str, str]:
+    """Each id's shortest start (at least ``least`` characters) that no other of ``ids`` shares
+    (Phase 10, B5): request ids are UUIDv7, whose first 8 characters are the same for ids made
+    within about a minute."""
+    ordered = sorted(set(ids))
+    shown: dict[str, str] = {}
+    for at, one in enumerate(ordered):
+        common = 0
+        for other in (ordered[at - 1] if at else None, ordered[at + 1] if at + 1 < len(ordered) else None):
+            if other is None:
+                continue
+            same = 0
+            while same < min(len(one), len(other)) and one[same] == other[same]:
+                same += 1
+            common = max(common, same)
+        length = max(least, common + 1)
+        # A cut never ends on a dash: the next character is what tells it apart.
+        while length < len(one) and one[length - 1] == "-":
+            length += 1
+        shown[one] = one[:length]
+    return shown
+
+
+def place(event: Mapping[str, Any]) -> str:
+    """Where an event happened, as the courier said it (Phase 10, B9): its own words, else the
+    city, state and country that are known."""
+    location = event.get("location")
+    if not isinstance(location, dict):
+        return ""
+    if location.get("raw"):
+        return clean(location["raw"])
+    parts = [clean(location[k]) for k in ("city", "state", "country") if location.get(k)]
+    return ", ".join(p for p in parts if p)
+
+
+def print_history(events: list[dict[str, Any]]) -> None:
+    """A request's events, one a line: time, status, description, place, and who recorded
+    one by hand."""
+    out("History:" if events else "No history yet.")
+    for event in events:
+        line = f"  {event_time(event)}  {clean(event.get('raw_status', ''))}"
+        if event.get("raw_description"):
+            line += f"  {clean(event['raw_description'])}"
+        where = place(event)
+        if where:
+            line += f"  at {where}"
+        if event.get("source") == "manual":
+            # Recorded by a person of the organization, not read from the courier.
+            line += f"  (manual, {clean(event.get('recorded_by') or 'unknown')})"
+        if event.get("withdrawn"):
+            line += "  (withdrawn by the courier)"
+        out(line)
 
 
 def when_day(given: str) -> str:

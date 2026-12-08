@@ -2693,3 +2693,39 @@ test stack's user).
   request on the shipment, with only its own request ids and the new and previous status: no
   number, courier wording or name.
 
+## Phase 10: the whole-system test (2026-12-09) and its fixes
+
+- **A site only the guess named is not proven by its own requester's number (R1).** Anyone may
+  register a domain that is exactly a courier's name and prove it with a number of their own.
+  A site no independent source names (Wikidata, the keyless search, Tavily) still gives its
+  requester the first result and its adapter is built, but it is not proven: nobody's login is
+  released there, and the `site_chosen` alert says `proven: false` with why, until a platform
+  admin confirms it (`courier approve`). Tests: phase9_site_proof.rs
+  (a_site_only_the_guess_named_is_not_proven_by_its_own_requesters_number).
+- **The proof is recorded with the first result (R2).** The service sends a first result only
+  from a trial that proved the site, so the Engine marks the site proven then. A task claimed
+  again after its pull request was opened reports that pull request without a trial; the proof
+  is no longer lost. Tests: phase9_first_result.rs (a_first_result_proves_a_site_a_search_named).
+- **A courier with no online tracking gets that answer (B2, R3).** When the AI found no tracking
+  on the last candidate and on every candidate of the round, the courier is marked as having no
+  online tracking (by the agent; looked at again after `ENGINE_NO_TRACKING_RECHECK_DAYS`, on a
+  fresh round), and its users are told to ask the courier and record what it says. Any other
+  failure among the candidates (a site that was down, a wrong proof) still searches again in
+  the next round. Tests: phase9_site_proof.rs.
+- **The page's own fixed values are not a login (B1).** A tracking page may send a fixed key or
+  a shared e-mail for every visitor. The prompt says such values belong in the adapter, and the
+  agent's `needs_login` is refused once a trial proved the site, or once an answer of the
+  courier (its own request, the page after typing, or a request of the page) held a requester's
+  number with at least two dates without anyone's login. Data read with a stored login never
+  counts. Tests: test_agent.py (needs_login tests).
+- **People are asked only for what they can answer (B3, B4).** A request whose lookup waits for
+  a person names what is asked (a one-time code, a picture check, a login, a signed-in session)
+  and sends the requester to `courier challenges` only when they may answer it; one on the
+  platform's own login says the service's staff answer it. Who may answer is unchanged (OTPs
+  and logins of the platform's login stay with platform admins). Tests: interventions.rs,
+  dto.rs unit tests.
+- **Messages.** The CLI asks "Did you mean one of these couriers?" without the API's field
+  names; times are given to the minute in UTC; short ids are unique among those listed and a
+  challenge's picture file carries its whole id; `courier track` waits in a terminal and prints
+  the result and each event's place. `stack.sh ai` runs in dry run with
+  `TEST_STACK_AI_DRY_RUN=true`. Tests: test_courier_cli.py.

@@ -324,6 +324,11 @@ pub struct RequestRow {
     pub task_merged_at: Option<Timestamp>,
     /// A challenge of the shipment's lookups waits for a person.
     pub needs_person: bool,
+    /// The kind of the newest such challenge (`otp`, `captcha`, `login`, `relogin`,
+    /// `session`), and whether the requester may answer one of them (Phase 10, B3/B4): a
+    /// challenge on the platform's own login is answered by its staff only.
+    pub needs_person_kind: Option<String>,
+    pub requester_answers: bool,
     pub under_repair: bool,
     /// The requester's organization has secrets held for this courier and no login in use.
     pub secrets_held: bool,
@@ -413,6 +418,21 @@ macro_rules! request_select {
                 EXISTS (SELECT 1 FROM human_interventions hi
                           JOIN tracking_jobs hj ON hj.id = hi.job_id
                          WHERE hj.shipment_id = s.id AND hi.status = 'pending') AS needs_person,
+                (SELECT hi.kind FROM human_interventions hi
+                   JOIN tracking_jobs hj ON hj.id = hi.job_id
+                  WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                  ORDER BY hi.created_at DESC, hi.id DESC LIMIT 1) AS needs_person_kind,
+                -- Who may answer, as `interventions::visible_to_caller` says, for the requester.
+                EXISTS (SELECT 1 FROM human_interventions hi
+                          JOIN tracking_jobs hj ON hj.id = hi.job_id
+                         WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                           AND u.status = 'active'
+                           AND (u.role = 'admin'
+                                OR (hi.organization_id IS NOT NULL
+                                    AND hi.organization_id = u.organization_id
+                                    AND (u.role = 'org_admin' OR hi.requester_id = u.id))
+                                OR (hi.organization_id IS NULL AND hi.kind = 'captcha'
+                                    AND hi.requester_id = u.id))) AS requester_answers,
                 EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
                          WHERE ra.provider_id = p.id AND rt.kind = 'repair'
                            AND ((rt.status IN ('pending', 'running')

@@ -302,7 +302,12 @@ def new_provider(
         'with "credential_kinds" (api_key, token, username, password, client_id, client_secret, '
         "account_code): the trial runs the adapter with and without the login and checks it. If "
         "the courier answers only with a login and none is stored, use needs_login with the kinds "
-        "it asks for; if it is reached on a host outside the approved ones, needs_host. A host "
+        "it asks for. Values the courier's own page or script sends for every visitor (a fixed "
+        "key, a shared e-mail or account name, a token it fetches first) are part of its public "
+        "request, not a login: put them in the adapter (or fetch them as the page does) and do "
+        "not ask the user for them; needs_login is refused once the courier gave the requester's "
+        "parcel data without the user's login. If it is reached on a host outside the approved "
+        "ones, needs_host. A host "
         "approved for reading only is read with read_doc, never by the adapter. If the courier's "
         "own site has no tracking form, page or data request, say so with no_online_tracking "
         "after you looked; do not search other sites for it.",

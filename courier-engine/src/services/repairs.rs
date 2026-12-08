@@ -1196,6 +1196,10 @@ async fn courier_not_answering(
 /// chosen by the system and is not proven yet; for any other courier the task is an ordinary
 /// failure. None of these counts as a failed try: the courier's round starts again
 /// (`build_started_at`).
+///
+/// Returns true only for the AI's "no tracking there" on the last candidate when every
+/// candidate of this round said the same (Phase 10, B2): the caller then marks the courier as
+/// having no online tracking instead of searching again.
 async fn failed_proof(
     conn: &mut PgConnection,
     task_id: Uuid,
@@ -1203,9 +1207,9 @@ async fn failed_proof(
     proof: Option<&str>,
     proof_numbers: &[String],
     site_not_trusted: bool,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if proof.is_none() && !site_not_trusted {
-        return Ok(());
+        return Ok(false);
     }
     let courier: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM providers
@@ -1220,7 +1224,7 @@ async fn failed_proof(
     let Some(provider_id) = courier else {
         tracing::warn!(%task_id, adapter = %adapter_key,
             "a proof result is not taken for a courier whose site is not an unproven chosen one");
-        return Ok(());
+        return Ok(false);
     };
     if site_not_trusted {
         // Nobody is asked and nothing is retried by itself: the login is never sent there.
@@ -1235,13 +1239,13 @@ async fn failed_proof(
         .await?;
         tracing::warn!(%task_id, adapter = %adapter_key,
             "the courier needs a login and its site is not confirmed; the login is not sent");
-        return Ok(());
+        return Ok(false);
     }
     match proof {
         Some(why @ ("site_answers_anything" | "no_events" | NO_TRACKING_THERE)) => {
             let words = match why {
                 "no_events" => "the requester's numbers gave no events there",
-                NO_TRACKING_THERE => "the AI found no tracking on it",
+                NO_TRACKING_THERE => super::discovery::NO_TRACKING_THERE_WORDS,
                 _ => "it answered a made-up tracking number with data",
             };
             // Recorded for this round only, never rejected for good (review of Phase 9): a
@@ -1251,6 +1255,18 @@ async fn failed_proof(
                 .await?
                 .is_none()
             {
+                // Every site this round found was looked at by the AI and none has tracking:
+                // the courier has none, said plainly and looked at again later (Phase 10, B2;
+                // searching again for ever told the user nothing). Any other failure among
+                // them (a site that was down, a wrong proof) leaves it to the next round.
+                if why == NO_TRACKING_THERE
+                    && super::discovery::take_round_without_tracking(&mut *conn, provider_id)
+                        .await?
+                {
+                    tracing::warn!(%task_id, adapter = %adapter_key,
+                        "no candidate site of this courier has tracking");
+                    return Ok(true);
+                }
                 super::discovery::none_left(&mut *conn, provider_id).await?;
             }
             tracing::warn!(%task_id, adapter = %adapter_key, proof = why,
@@ -1287,7 +1303,7 @@ async fn failed_proof(
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The repair service says the courier has no online tracking (Phase 7.1). Taken only from
@@ -1308,7 +1324,8 @@ async fn no_tracking_verdict(
         // A site the system chose and nobody confirmed is only the best candidate: the AI
         // finding no tracking there says the candidate is wrong, not that the courier has no
         // tracking (review of Phase 9). The next candidate is tried, as after a failed proof;
-        // only a confirmed site (a person's, or a proven one) marks the whole courier.
+        // only a confirmed site (a person's, or a proven one) marks the whole courier, and so
+        // does the last candidate when every one of this round said so (Phase 10, B2).
         let unconfirmed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM providers
                              WHERE code = $1 AND status = 'building' AND site_approved_by = 'auto'
@@ -1317,8 +1334,8 @@ async fn no_tracking_verdict(
         .bind(adapter_key)
         .fetch_one(&mut *conn)
         .await?;
-        if unconfirmed {
-            failed_proof(
+        if unconfirmed
+            && !failed_proof(
                 conn,
                 task_id,
                 adapter_key,
@@ -1326,7 +1343,8 @@ async fn no_tracking_verdict(
                 &[],
                 false,
             )
-            .await?;
+            .await?
+        {
             return Ok(true);
         }
     }
@@ -2405,6 +2423,12 @@ pub async fn first_result(
         .await?;
         super::events::recompute_shipment_status(&mut tx, *shipment_id).await?;
     }
+    // The service sends a first result only from a trial that proved the chosen site (the
+    // requester's number gave events, the made-up one was not found first and last): the site
+    // is proven now, not only when the pull request is reported (Phase 10, R2). A task claimed
+    // again after its pull request was opened reports that pull request without a trial, and
+    // the proof would otherwise be lost.
+    super::discovery::proven(&mut tx, task_id, &code).await?;
     audit(
         &mut tx,
         Audit {

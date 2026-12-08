@@ -1817,6 +1817,112 @@ def test_needs_login_while_a_login_is_stored_is_refused(tmp_path: Path) -> None:
     assert tools.needs_login == ["api_key", "token"]
 
 
+#: What SkyKing's own tracking page sends for every visitor (2026-12-09): a fixed key and a
+#: shared e-mail, which the agent took for an account login (Phase 10, B1).
+SKYKING_ANSWER = {
+    "cnote": "990012345",
+    "scans": [
+        {"date": "05/12/2026 10:12", "status": "Booked", "place": "DELHI"},
+        {"date": "06/12/2026 08:40", "status": "In Transit", "place": "AMBALA"},
+        {"date": "07/12/2026 09:05", "status": "Out For Delivery", "place": "AMBALA"},
+    ],
+}
+
+
+def _skyking(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/api/track":
+        body = json.loads(request.content or b"{}")
+        if body.get("key") == "skm" and body.get("cnote") == "990012345":
+            return httpx.Response(200, json=SKYKING_ANSWER)
+        return httpx.Response(200, json={"cnote": body.get("cnote"), "scans": [], "error": "no record"})
+    return httpx.Response(200, text="<html>Track your consignment</html>")
+
+
+def skyking_tools(tmp_path: Path, *, proven: bool = False) -> Toolbox:
+    net = Net({"api.acme.example"}, pause_s=0)
+    return Toolbox(
+        Folder(tmp_path), "acme", net, lambda saved: None, transport=httpx.MockTransport(_skyking),
+        ask_method=True, new_courier=True, known_numbers=["990012345", "999000111222"],
+        requester_numbers=["990012345"], proven=lambda: proven,
+    )  # fmt: skip
+
+
+def test_needs_login_is_refused_once_the_courier_gave_the_requesters_data_without_one(tmp_path: Path) -> None:
+    tools = skyking_tools(tmp_path)
+    shown = run(
+        tools,
+        act("http", method="POST", url="https://api.acme.example/api/track",
+            json={"cnote": "990012345", "key": "skm", "Email": "skm@example.com"}),
+    )  # fmt: skip
+    assert "Out For Delivery" in shown
+    assert tools.data_seen_at == "api.acme.example"
+    with pytest.raises(BadAction, match="no login is needed") as refused:
+        tools.run(parse_action(act("needs_login", kinds=["account_code", "username"], why="key and Email")))
+    assert "part of its public request" in str(refused.value)
+    assert tools.needs_login is None
+
+
+def test_needs_login_is_refused_after_a_trial_proved_the_site(tmp_path: Path) -> None:
+    tools = skyking_tools(tmp_path, proven=True)
+    with pytest.raises(BadAction, match="the trial already gave"):
+        tools.run(parse_action(act("needs_login", kinds=["api_key"], why="x")))
+
+
+def test_needs_login_stays_possible_when_no_data_came_back(tmp_path: Path) -> None:
+    """Neighbours: a "not found" answer, data for a number that is not the requester's, or an
+    answer about the number without dates do not count as the parcel's data."""
+    tools = skyking_tools(tmp_path)
+    run(tools, act("http", method="POST", url="https://api.acme.example/api/track",
+                   json={"cnote": "990012345", "key": "wrong"}))  # fmt: skip
+    run(tools, act("http", method="POST", url="https://api.acme.example/api/track",
+                   json={"cnote": "999000111222", "key": "skm"}))  # fmt: skip
+    run(tools, act("http", url="https://api.acme.example/track?cnote=990012345"))
+    assert tools.data_seen_at is None
+    assert tools.run(parse_action(act("needs_login", kinds=["api_key"], why="401 without a key"))) == (
+        "",
+        True,
+    )
+    assert tools.needs_login == ["api_key"]
+
+
+def test_data_read_with_the_users_login_does_not_count_as_public(tmp_path: Path) -> None:
+    """Hostile to the check itself: data the courier gave only with a stored login must never
+    be taken as public (then a login is needed; login_refused, not needs_login, applies)."""
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(
+        Folder(tmp_path), "acme", net, lambda saved: None, transport=httpx.MockTransport(_skyking),
+        ask_method=True, new_courier=True, login={"api_key": "skm"},
+        requester_numbers=["990012345"],
+    )  # fmt: skip
+    run(tools, act("http", method="POST", url="https://api.acme.example/api/track",
+                   json={"cnote": "990012345", "key": "{{login.api_key}}"}))  # fmt: skip
+    assert tools.data_seen_at is None
+
+
+def test_data_read_through_the_users_own_link_does_not_count_as_public(tmp_path: Path) -> None:
+    """Hostile to the check itself: a share link the user gave is theirs (a secret), so what it
+    shows is no proof that the courier answers everyone."""
+
+    def shared(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("t") == "user-share-token-1":
+            return httpx.Response(200, json=SKYKING_ANSWER)
+        return httpx.Response(404)
+
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(
+        Folder(tmp_path), "acme", net, lambda saved: None, transport=httpx.MockTransport(shared),
+        ask_method=True, new_courier=True, link="https://api.acme.example/s?t=user-share-token-1",
+        requester_numbers=["990012345"],
+    )  # fmt: skip
+    shown = run(tools, act("http", url="{{link.full}}"))
+    assert "Out For Delivery" in shown
+    assert tools.data_seen_at is None
+    assert tools.run(parse_action(act("needs_login", kinds=["token"], why="only the share link works"))) == (
+        "",
+        True,
+    )
+
+
 @pytest.mark.parametrize(
     "host",
     [

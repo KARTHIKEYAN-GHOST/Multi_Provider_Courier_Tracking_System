@@ -626,6 +626,8 @@ class Repairer:
             known_numbers=[case.number for case in cases or []],
             asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
             new_courier=ask_method,
+            requester_numbers=[case.number for case in cases or [] if case.expect == "requester"],
+            proven=lambda: self._proven,
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:

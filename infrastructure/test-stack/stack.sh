@@ -7,7 +7,9 @@
 #
 #   stack.sh start     demo site, Engine, workers (in the background)
 #   stack.sh users     the organization "Manual Traders", a user and an admin (keys in run/)
-#   stack.sh ai        the AI repair service, in this terminal (Ctrl+C stops it)
+#   stack.sh ai        the AI repair service, in this terminal (Ctrl+C stops it); it opens
+#                      real pull requests unless TEST_STACK_AI_DRY_RUN=true (everything but
+#                      the push and the pull request)
 #   stack.sh follow    the automatic update from GitHub, in this terminal (Ctrl+C stops it)
 #   stack.sh deploy    rebuild, migrate, restart the Engine and the workers (follow runs this)
 #   stack.sh status    what is running, and the couriers
@@ -63,7 +65,8 @@ case ${1:-} in
         cd "$REPO/courier-ai-repair"
         env TEST_STACK="$NAME-ai" \
             AI_REPAIR_ENGINE_URL="http://127.0.0.1:$INTERNAL_PORT" ENGINE_REPAIR_TOKEN="$REPAIR" \
-            AI_REPAIR_DRY_RUN=false AI_REPAIR_POLL_S=10 AI_REPAIR_WORK_DIR="$RUN/ai-work" \
+            AI_REPAIR_DRY_RUN="${TEST_STACK_AI_DRY_RUN:-false}" AI_REPAIR_POLL_S=10 \
+            AI_REPAIR_WORK_DIR="$RUN/ai-work" \
             AI_REPAIR_TRIAL_BASE_URL="$SITE" \
             AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
             uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"

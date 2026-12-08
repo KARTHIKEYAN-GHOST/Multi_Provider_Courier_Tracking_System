@@ -62,7 +62,7 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 | Terminal | Command | What you see |
 |---|---|---|
 | T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine and every courier's worker "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
-| T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line) | `repair_service_started … supplier=claude-code`, then the agent's steps |
+| T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line; add `TEST_STACK_AI_DRY_RUN=true` for a run without push or pull request) | `repair_service_started … supplier=claude-code`, then the agent's steps |
 | T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy (built from the checkout: CI publishes images for main only) |
 | T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
 
@@ -183,8 +183,11 @@ How a site is chosen (the Engine's rules, from the address only):
    and must be "not found", and the requester's own number must give events. A failed proof
    moves to the next candidate without counting a try (the failed site is only left out for
    that round, never rejected for good); none left: the courier tries again by itself after 1,
-   3 and 7 days. A requester's login reaches the site only once a lookup of a requester's own
-   number proved it; the strong checks (exactly the name or Wikidata's own website, the name on
+   3 and 7 days, except when the AI found no tracking on every candidate of the round: then
+   the courier has no online tracking (looked at again later). A requester's login reaches the
+   site only once a lookup of a requester's own number proved it, and only on a site that an
+   independent source (Wikidata or a search) names too: one found only by guessing its domain
+   waits for a platform admin's `courier approve`; the strong checks (exactly the name or Wikidata's own website, the name on
    its page, a form, no bot wall) are only a hint, as whoever runs a site can fake them. A link
    a requester gives is only a hint too: the site is still searched for, and the link only
    puts first a found candidate of its domain that Wikidata or the exact name also points to.

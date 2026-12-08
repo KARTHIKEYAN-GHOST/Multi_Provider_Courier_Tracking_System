@@ -782,6 +782,41 @@ pub(crate) async fn next_candidate(
     Ok(next["host"].as_str().map(str::to_owned))
 }
 
+/// What a candidate's failed proof records when the AI found no tracking on it.
+pub(crate) const NO_TRACKING_THERE_WORDS: &str = "the AI found no tracking on it";
+
+/// Whether every candidate of this round failed only because the AI found no tracking on it
+/// (Phase 10, B2): then the courier has no online tracking, rather than a wrong set of
+/// candidates. When so, the round's record is cleared, so the re-check after
+/// `ENGINE_NO_TRACKING_RECHECK_DAYS` starts a fresh round on the same site.
+pub(crate) async fn take_round_without_tracking(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let failed: Option<Value> = sqlx::query_scalar(
+        "SELECT discovery_evidence->'proof_failed' FROM providers WHERE id = $1",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let all_without_tracking = failed
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|f| !f.is_empty() && f.iter().all(|e| e["why"] == NO_TRACKING_THERE_WORDS));
+    if all_without_tracking {
+        sqlx::query(
+            "UPDATE providers SET discovery_evidence = discovery_evidence - 'proof_failed',
+                                  updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(all_without_tracking)
+}
+
 /// No candidate is left for a courier being built: it searches again in its next round, and
 /// fails for now (Phase 7.4 rounds; a wrong set of candidates is no verdict on the courier).
 pub(crate) async fn none_left(
@@ -802,18 +837,34 @@ pub(crate) async fn none_left(
     onboarding::give_up_in(conn, provider_id, Some(SITE_NOT_FOUND_FAILURE), true).await
 }
 
+/// The sources that name a site independently of its own address: a source that is only a
+/// domain made from the courier's name (`guess`) is not one (Phase 10, R1).
+pub const INDEPENDENT_SOURCES: [&str; 3] = ["wikidata", "keyless", "tavily"];
+
+/// What the `site_chosen` alert says of a site the build proved that no independent source
+/// names (Phase 10, R1).
+pub const GUESSED_SITE_NOT_TRUSTED: &str = "found only by trying a domain made from the \
+     courier's name: whoever registered it could prove it with a number of their own, so no \
+     login is sent there until a platform admin confirms it (courier approve)";
+
 /// The build proved the courier's chosen site (Phase 9, 1.4): the made-up number was "not
 /// found" and the requester's own number gave events. Held logins may now be sent there, and
 /// the admins are told which site was chosen (they can still reject it).
+///
+/// Hostile (Phase 10, R1): anyone may register a domain that is exactly a courier's name, run
+/// a site there and prove it with a number of their own. A site that only the guess named
+/// (no Wikidata, no search) still gives its requester the first result and its adapter is
+/// built, but it is not proven: no login of anybody is sent there until a platform admin
+/// confirms it. The alert tells the admins so.
 pub(crate) async fn proven(
     conn: &mut PgConnection,
     task_id: Uuid,
     code: &str,
 ) -> Result<(), sqlx::Error> {
     let row: Option<(Uuid, Vec<String>, Option<String>, Value)> = sqlx::query_as(
-        "UPDATE providers SET site_proven_at = now(), updated_at = now()
+        "SELECT id, hosts, domain, site_candidates FROM providers
           WHERE code = $1 AND site_approved_by = 'auto' AND site_proven_at IS NULL
-         RETURNING id, hosts, domain, site_candidates",
+          FOR UPDATE",
     )
     .bind(code)
     .fetch_optional(&mut *conn)
@@ -821,20 +872,38 @@ pub(crate) async fn proven(
     let Some((provider_id, hosts, domain, candidates)) = row else {
         return Ok(());
     };
-    let released = super::credentials::release_held(&mut *conn, provider_id).await?;
     let host = hosts.first().cloned().unwrap_or_default();
     let sources = candidates
         .as_array()
         .and_then(|c| c.iter().find(|c| c["host"] == host.as_str()))
         .map(|c| c["sources"].clone())
         .unwrap_or_else(|| json!([]));
+    let independent = sources
+        .as_array()
+        .is_some_and(|s| s.iter().any(|v| INDEPENDENT_SOURCES.iter().any(|k| v == k)));
+    let mut details = json!({
+        "code": code, "host": host, "domain": domain, "sources": sources,
+        "trial": "events for the requester's number; the made-up number not found twice",
+        "task_id": task_id,
+    });
+    if independent {
+        sqlx::query(
+            "UPDATE providers SET site_proven_at = now(), updated_at = now() WHERE id = $1",
+        )
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await?;
+        details["held_secrets_released"] =
+            json!(super::credentials::release_held(&mut *conn, provider_id).await?);
+    } else {
+        details["proven"] = json!(false);
+        details["not_proven"] = json!(GUESSED_SITE_NOT_TRUSTED);
+        tracing::warn!(courier = %code, %host,
+            "the build proved a site only the guess named; it waits for an admin's confirmation");
+    }
     sqlx::query("SELECT raise_alert('site_chosen', $1, $2, $3)")
         .bind(code)
-        .bind(json!({
-            "code": code, "host": host, "domain": domain, "sources": sources,
-            "trial": "events for the requester's number; the made-up number not found twice",
-            "task_id": task_id, "held_secrets_released": released,
-        }))
+        .bind(details)
         .bind(task_id.to_string())
         .execute(&mut *conn)
         .await?;

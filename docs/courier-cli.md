@@ -57,7 +57,7 @@ a refresh (`POST /v1/tracking-requests/{id}/refresh`) asks once more. This never
 reader. What happens with the courier's name:
 
 - A name the system knows: the parcel is looked up.
-- A name it nearly knows: it asks "Did you mean ...?" and lists the couriers. Pick one by its
+- A name it nearly knows: it asks "Did you mean one of these couriers?" and lists them. Pick one by its
   number, or `n` for "none of these: a new courier". Outside a terminal it prints them and
   exits with code 3.
 - A name nobody knows: the courier is started. The system finds its website by itself, proves
@@ -65,10 +65,17 @@ reader. What happens with the courier's name:
   the first result as soon as the system has read your parcel (stage `first_result`), and the
   lookup goes on by itself. `courier list` shows where it stands.
 
+In a terminal, `track` waits for the answer (Phase 10): while the parcel is being looked up it
+asks again every 5 seconds, for 10 minutes at most, says each new message once, and prints the
+history (with each event's place) as soon as there is one: the first result, the status, or a
+plain error. Ctrl+C stops the waiting only; the lookup goes on, and `courier show <id>` shows it
+later. Outside a terminal, and with `--json`, it answers once and returns.
+
 A name alone (`courier track "Sky King"`, no number) finds the courier, or starts finding it,
 and asks for a number: "Found Sky King (skyking.example); send a tracking number to track." In
-a terminal it waits while the courier is looked for (every 5 seconds, at most 3 minutes) and
-says each change once. Unquoted words whose last has no digit (`courier track DHL ABCXYZ`) are
+a terminal it waits while the courier is looked for (every 5 seconds, at most 3 minutes), says
+each change once, and then asks "Tracking number (Enter to skip):" and tracks the number typed
+there exactly as `courier track` would. Unquoted words whose last has no digit (`courier track DHL ABCXYZ`) are
 looked up first, read-only: when the whole text names a courier it is a name alone; when the
 words before the last name one, the last word is the number; otherwise a last word that looks
 like a code (no small letters, or symbols) is the number, and a note on stderr says so. Quote a
@@ -105,7 +112,7 @@ Give it later with: courier login-for 0193a1b2-...
 ## Giving a login for a request
 
 ```
-courier login-for 0193a1b2       # an id or its first 6+ characters
+courier login-for 0193a1b2       # an id, or its start as courier list shows it (6+ characters)
 ```
 
 It shows the request's stage and asks only for what the courier needs (the kinds the Engine
@@ -124,7 +131,7 @@ new stage. A platform admin (no organization) is told to store the platform's lo
 ```
 courier list               # your requests: ID, COURIER, NUMBER, STAGE, LAST UPDATE
 courier list --all         # an organization's admin: every request of the organization, with BY
-courier show 0193a1b2      # one request (an id or its first 6+ characters) and its history
+courier show 0193a1b2      # one request (an id, or its start as courier list shows it) and its history
 courier show 0193a1b2 --detail   # a platform admin: also the system's own step behind it
 ```
 
@@ -138,7 +145,7 @@ and reviewing the reader, repairs) is not yours to follow. It is one of:
 | `tracked` | the parcel's status and last update |
 | `needs_login` | the courier needs a login: give it with `courier login-for <id>` (the kinds asked for are shown) |
 | `login_refused` | the courier refused the stored login |
-| `needs_person` | the courier asks a person for a code or a picture check |
+| `needs_person` | the courier asks a person for a one-time code, a picture check or a login: run `courier challenges` when it is yours to answer; one on the service's own account is answered by its staff, and the message says so |
 | `number_not_found` | the courier does not know the number; it is looked up again by itself a few times |
 | `no_online_tracking` | the courier has no online tracking: ask them and record what they say with `courier update` |
 | `site_not_confirmed` | the courier's website could not be confirmed, so your login was not sent anywhere |
@@ -146,6 +153,12 @@ and reviewing the reader, repairs) is not yours to follow. It is one of:
 | `courier_unreachable` | the courier's website does not answer; it is asked again by itself at the time shown |
 | `bot_wall` | the courier's website blocks automated tracking: ask them, or record what they say with `courier update` |
 | `retired` | the courier closed its tracking; the message names the courier that took over, if any |
+
+`courier list` shows each id as long as it takes to tell it apart from the others: ids made
+within about a minute share their first 8 characters (Phase 10). A saved picture of a challenge
+is named after its whole id. `courier show` prints each event's place after its description
+(`at Ambala, Haryana, IN`, or the courier's own words for it). A status recorded by hand on a
+courier the system cannot read yet says when it tries again, not that the parcel is checked.
 
 `courier show` also marks, in the history, a date the courier gave without a time
 (`2026-11-25 (time not given)`), a status it gave with no date at all (`undated (seen ...)`) and an
@@ -187,7 +200,7 @@ at most 500. API: `POST /v1/tracking-requests/{id}/updates` with `description`, 
 
 ```
 courier challenges             # codes, picture checks or logins a courier asks a person for
-courier answer <id>            # answer one (its first 6 characters are enough)
+courier answer <id>            # answer one (the start of its id is enough when no other shares it)
 ```
 
 Each challenge shows the courier, the number, the time left (`answer before 14:05 (in 9 min)`)
