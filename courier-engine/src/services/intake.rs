@@ -203,6 +203,31 @@ pub fn split_link(link: &str) -> (Option<String>, bool) {
     (Some(plain), !after.is_empty() && after != "/")
 }
 
+/// An admin's tracking address cut in two (Phase 6, the critique's leak): `plain` is
+/// `scheme://host[:port]/path`, kept readable (it names the page, which the AI must reach);
+/// `rest` is the query and fragment (`?k=v#x`), which can hold a customer's key and is stored
+/// encrypted (`credentials::seal_for_provider`). None when the address has no public host. A
+/// requester's link keeps its stricter rule ([`split_link`]: even its path stays secret).
+pub fn split_url_keep_path(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let host = host_of(url).filter(|h| public_host(h))?;
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port = rest[..authority_end]
+        .split_once(':')
+        .map(|(_, port)| format!(":{port}"))
+        .unwrap_or_default();
+    let after = &rest[authority_end..];
+    let cut = after.find(['?', '#']).unwrap_or(after.len());
+    let path = if after[..cut].is_empty() {
+        "/"
+    } else {
+        &after[..cut]
+    };
+    let plain = format!("{}://{host}{port}{path}", scheme.to_ascii_lowercase());
+    Some((plain, after[cut..].to_string()))
+}
+
 /// A courier name, made comparable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Normalised {
@@ -398,6 +423,34 @@ fn match_among(typed: &Normalised, rows: &[Candidate]) -> Match {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_admins_address_keeps_its_path_and_hides_its_query() {
+        assert_eq!(
+            split_url_keep_path("https://Live.SkyKing.co:8443/track/view?key=SECRET#frag"),
+            Some((
+                "https://live.skyking.co:8443/track/view".to_string(),
+                "?key=SECRET#frag".to_string()
+            ))
+        );
+        assert_eq!(
+            split_url_keep_path("https://skyking.co"),
+            Some(("https://skyking.co/".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_url_keep_path("https://skyking.co#x"),
+            Some(("https://skyking.co/".to_string(), "#x".to_string()))
+        );
+        // Hostile: a user part, an internal host or no scheme gives nothing readable.
+        for url in [
+            "https://user:pw@skyking.co/t?k=1",
+            "http://10.0.0.1/t?k=1",
+            "skyking.co/t?k=1",
+            "https://printer.local/?k=1",
+        ] {
+            assert_eq!(split_url_keep_path(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn real_tracking_numbers_are_not_mistaken_for_keys() {

@@ -76,7 +76,16 @@ from .contracts import (
     utc_now,
 )
 from .credentials import CredentialDenied, CredentialResolver, HttpCredentialResolver
-from .errors import AdapterError, AuthExpired, SavedSessionLost, ShipmentNotFound, WrongShipment, describe
+from .errors import (
+    AdapterError,
+    AuthExpired,
+    Blocked,
+    ProviderServerError,
+    SavedSessionLost,
+    ShipmentNotFound,
+    WrongShipment,
+    describe,
+)
 from .interventions import Challenge, NeedsHuman, relogin_required
 from .logging import get_logger
 from .saved_logins import LoginStore, login_key
@@ -659,6 +668,14 @@ class Worker:
             unreadable = info.error_class in (ErrorClass.PARSE_ERROR, ErrorClass.SCHEMA_DRIFT)
             unreadable = unreadable and not isinstance(error, WrongShipment)
             evidence = ctx.evidence_without_login() if unreadable or crashed_on_answer(error) else None
+            # Phase 6: a block or a server error right after the courier's address moved (a
+            # redirect elsewhere, 404, 410) is a moved page, which a repair can fix: it goes with
+            # the answer (or a note of the move) and its message says so. No other failure
+            # carries anything.
+            if isinstance(error, (Blocked, ProviderServerError)) and ctx.last_url_changed:
+                evidence = ctx.evidence_without_login() or ctx.moved_evidence()
+                if evidence is not None:
+                    info = info.model_copy(update={"message": ("moved: " + info.message)[:2000]})
             return False, _Outcome(Outcome.FAILURE, error=info, evidence=evidence)
 
     async def _call_adapter(self, job: JobTrack, request: TrackRequest, ctx: JobContext) -> TrackingResult:

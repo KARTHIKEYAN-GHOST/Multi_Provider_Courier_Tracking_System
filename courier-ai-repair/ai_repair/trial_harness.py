@@ -11,7 +11,13 @@ back). The adapter's login is made of placeholders, so its code never holds a se
 It uses only the standard library, httpx and the SDK, and prints nothing but its messages:
 anything else the adapter writes to stdout goes to stderr.
 
-Usage: python trial_harness.py <adapter key> <JSON: {"numbers": [...], "fields": [...], "replay": bool}>
+Usage: python trial_harness.py <adapter key> <JSON: {"numbers": [...], "fields": [...], "replay": bool,
+"ask": bool}>
+
+With "ask" (Phase 6), a challenge the adapter raises (a one-time code, a CAPTCHA) is put to a
+person through the service, at most three times per run: ``{"request": {"ask": {...}}}`` is
+answered with ``{"answer": ...}`` (or nothing, when nobody answered), and the adapter's
+``resume`` runs in this same process. The answer lives only in a local variable.
 
 With "replay", the service answers every request from a page kept on this machine, not from
 the courier (``Trial.replay``), and the stored login is given as placeholders of any field the
@@ -111,6 +117,8 @@ def main() -> int:
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
     fields: list[str] = [str(f) for f in config.get("fields", [])]
     replaying = config.get("replay") is True
+    #: Questions this run may still put to a person (Phase 6): at most three.
+    asks_left = [3 if config.get("ask") is True and not replaying else 0]
     code_of: Any = str  # an adapter tree without status_code: every status counts as unmapped
     with contextlib.suppress(Exception):
         from adapters.india import status_code
@@ -246,37 +254,69 @@ def main() -> int:
                     return value
         raise LookupError(f"no adapter class with key {key!r}")
 
+    def question(challenge: Any) -> dict[str, Any]:
+        """What the person is asked: the kind, the adapter's prompt, a CAPTCHA's picture and a
+        login's fields. Never the session."""
+        asked: dict[str, Any] = {"kind": str(challenge.kind), "prompt": str(challenge.prompt)[:500]}
+        image = getattr(challenge, "image", None)
+        if image is not None:
+            asked["picture"] = {"content_type": str(image.content_type), "data": str(image.data)}
+        if challenge.fields:
+            asked["fields"] = [
+                {"name": f.name, "label": f.label, "secret": f.secret} for f in challenge.fields
+            ][:8]
+        return asked
+
+    async def outcome_of(call: Any) -> tuple[dict[str, Any], Any]:
+        """The outcome of one ``track`` or ``resume``, and the challenge it raised, if any."""
+        try:
+            result = await asyncio.wait_for(call, LOOKUP_TIMEOUT_S)
+            return {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}, None
+        except ShipmentNotFound:
+            return {"outcome": "not_found"}, None
+        except NeedsHuman as asked:
+            return {"outcome": "person", "kind": str(asked.challenge.kind)}, asked.challenge
+        except AdapterError as error:
+            return {"outcome": "error", "class": type(error).__name__, "message": str(error)[:300]}, None
+        except TimeoutError:
+            return {"outcome": "error", "class": "Timeout", "message": "the lookup took too long"}, None
+        # As in the worker (courier_adapter_sdk.errors.describe): the HTTP client's own network
+        # failures mean the courier could not be reached, not that the adapter is wrong.
+        except httpx.TimeoutException as error:
+            return {"outcome": "error", "class": "NetworkTimeout", "message": type(error).__name__}, None
+        except httpx.TransportError as error:
+            return {"outcome": "error", "class": "NetworkConnectError", "message": type(error).__name__}, None
+        except Exception as error:
+            trace = "".join(traceback.format_exception(error))
+            return {
+                "outcome": "crash", "class": type(error).__name__,
+                "message": str(error)[:300], "trace": trace[-1500:],
+            }, None  # fmt: skip
+
     async def look_up(adapter: Adapter, number: str) -> dict[str, Any]:
         ctx = TrialContext(
             job_id="trial", attempt=1, execution_id="trial", delivery_count=0,
             correlation_id="trial", log=structlog.get_logger().bind(),
             _browser=trial_browser if getattr(adapter, "uses_browser", False) is True else None,
         )  # fmt: skip
+        request = TrackRequest(provider_code=key, tracking_number=number)
         try:
-            result = await asyncio.wait_for(
-                adapter.track(TrackRequest(provider_code=key, tracking_number=number), ctx), LOOKUP_TIMEOUT_S
-            )
-            return {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}
-        except ShipmentNotFound:
-            return {"outcome": "not_found"}
-        except NeedsHuman as asked:
-            return {"outcome": "person", "kind": str(asked.challenge.kind)}
-        except AdapterError as error:
-            return {"outcome": "error", "class": type(error).__name__, "message": str(error)[:300]}
-        except TimeoutError:
-            return {"outcome": "error", "class": "Timeout", "message": "the lookup took too long"}
-        # As in the worker (courier_adapter_sdk.errors.describe): the HTTP client's own network
-        # failures mean the courier could not be reached, not that the adapter is wrong.
-        except httpx.TimeoutException as error:
-            return {"outcome": "error", "class": "NetworkTimeout", "message": type(error).__name__}
-        except httpx.TransportError as error:
-            return {"outcome": "error", "class": "NetworkConnectError", "message": type(error).__name__}
-        except Exception as error:
-            trace = "".join(traceback.format_exception(error))
-            return {
-                "outcome": "crash", "class": type(error).__name__,
-                "message": str(error)[:300], "trace": trace[-1500:],
-            }  # fmt: skip
+            outcome, challenge = await outcome_of(adapter.track(request, ctx))
+            answered = False
+            while challenge is not None and asks_left[0] > 0:
+                asks_left[0] -= 1
+                reply = await asyncio.to_thread(ask, {"ask": question(challenge)})
+                if "answer" not in reply:
+                    break
+                answered = True
+                # Only here, passed straight on: never printed, stored or sent back.
+                outcome, challenge = await outcome_of(
+                    adapter.resume(request, ctx, challenge.session, reply.pop("answer"))
+                )
+                del reply
+            if answered:
+                outcome["answered"] = True
+            return outcome
         finally:
             await ctx._close(5.0)
 

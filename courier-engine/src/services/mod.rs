@@ -5,13 +5,20 @@
 /// the broken adapter in the `$2` hours before the task (bug fixes 2, item 10). Rows `p`
 /// (the courier) and `c` (the login). Shared by `repairs::claim` and
 /// `credentials::login_for_repair` (bug fixes 6a).
+/// With `link`, also a held link-only row (`link_for_repair` only: a link is no login).
 macro_rules! repair_logins {
     () => {
-        "  FROM repair_tasks t
+        repair_logins!("false")
+    };
+    (link) => {
+        repair_logins!("c.link_only")
+    };
+    ($held_too:literal) => {
+        concat!("  FROM repair_tasks t
            JOIN providers p ON p.id = COALESCE((SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
                                                (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
            JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
-                                       AND c.refused_at IS NULL AND c.held_at IS NULL
+                                       AND c.refused_at IS NULL AND (c.held_at IS NULL OR ", $held_too, ")
           WHERE t.id = $1
             AND (c.organization_id IS NULL
                  OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
@@ -21,7 +28,7 @@ macro_rules! repair_logins {
                           JOIN shipments s ON s.id = j.shipment_id
                          WHERE f.adapter_key = t.adapter_key
                            AND f.created_at <= t.created_at
-                           AND f.created_at > t.created_at - make_interval(hours => $2))))"
+                           AND f.created_at > t.created_at - make_interval(hours => $2))))")
     };
 }
 

@@ -68,7 +68,8 @@ def valid_name(name: str) -> bool:
 class ProviderSpec:
     code: str
     name: str
-    #: "api" or "scrape"; "" when nobody said: the agent finds out and reports it (Phase 13).
+    #: "api", "scrape" or "browser"; "" when nobody said: the agent finds out and reports it
+    #: (Phase 13).
     method: str
     hosts: tuple[str, ...]
     needs_credential: bool
@@ -84,6 +85,20 @@ class ProviderSpec:
     #: The site was approved automatically: the trial also tries a made-up number, which the
     #: site must answer with "not found" (the negative control).
     verify_site: bool = False
+    #: Phase 6: none, optional or required, as the trial proved ("": decided from
+    #: ``needs_credential`` and ``login_optional`` as before), and the kinds of login it asks.
+    credential_mode: str = ""
+    credential_kinds: tuple[str, ...] = ()
+    #: Hosts outside the domain a platform admin approved for reading only (``read_doc``).
+    doc_hosts: tuple[str, ...] = ()
+
+    @property
+    def topology_domain(self) -> str | None:
+        """The domain the deploy gate checks every host of the adapter against: none when an
+        admin-approved API host lies outside it (the gate would refuse that host)."""
+        if self.domain is None or not all(psl.under(h, self.domain) for h in self.hosts):
+            return None
+        return self.domain
 
     @classmethod
     def from_request(cls, request: dict[str, object]) -> ProviderSpec:
@@ -96,19 +111,25 @@ class ProviderSpec:
             raise ScaffoldError("the provider code is not valid")
         if not valid_name(name.strip()):
             raise ScaffoldError("the provider name is not valid")
-        if method not in ("", "api", "scrape"):
-            raise ScaffoldError("the method must be api or scrape, or not given")
+        if method not in ("", "api", "scrape", "browser"):
+            raise ScaffoldError("the method must be api, scrape or browser, or not given")
+        mode = str(request.get("credential_mode") or "")
+        if mode not in ("", "none", "optional", "required"):
+            raise ScaffoldError("the credential mode must be none, optional or required, or not given")
+        docs_value = request.get("doc_hosts")
+        doc_hosts = tuple(str(h) for h in docs_value) if isinstance(docs_value, list) else ()
+        if len(doc_hosts) > 5 or not all(_HOST.match(h) and psl.public_host(h) for h in doc_hosts):
+            raise ScaffoldError("doc_hosts must be at most five public host names")
         if not 1 <= len(hosts) <= 5 or not all(_HOST.match(h) for h in hosts):
             raise ScaffoldError("hosts must be one to five host names")
         domain_value = request.get("domain")
         domain = str(domain_value) if domain_value else None
         # Checked here again: the domain opens every host under it to the AI and the adapter.
-        if domain is not None and (
-            psl.registrable(hosts[0]) != domain
-            or not psl.acceptable_domain(domain)
-            or not all(psl.under(h, domain) for h in hosts)
-        ):
-            raise ScaffoldError("the domain must be the registrable domain of every host")
+        # Another host may sit outside it only when a platform admin approved it as an API
+        # host (Phase 6: it joins ``hosts``, the domain stays); the guard and the fence take
+        # hosts OR domain, and the topology then names no domain (``topology_domain``).
+        if domain is not None and (psl.registrable(hosts[0]) != domain or not psl.acceptable_domain(domain)):
+            raise ScaffoldError("the domain must be the registrable domain of the first host")
         return cls(
             code=code,
             name=name.strip(),
@@ -123,6 +144,8 @@ class ProviderSpec:
             login_optional=bool(request.get("login")) and not bool(request.get("needs_credential")),
             domain=domain,
             verify_site=request.get("verify_site") is True,
+            credential_mode=mode,
+            doc_hosts=doc_hosts,
         )
 
 
@@ -201,13 +224,32 @@ def _topology(text: str, code: str, domain: str | None = None) -> str:
     return text
 
 
+#: What a courier gives its customers, as the intake names it (the Engine's
+#: ``repairs::CANONICAL_KINDS`` and the 0054 check on ``providers.credential_kinds``).
+CANONICAL_KINDS = ("api_key", "token", "username", "password", "client_id", "client_secret", "account_code")
+
+
+def credential_mode(spec: ProviderSpec) -> str:
+    """The mode the migration writes: the trial's (Phase 6), or, without one, as before: a
+    login only some organizations have (`login_optional`) still needs the worker's token, but
+    does not make every lookup need one (bug fixes 4c1)."""
+    if spec.credential_mode:
+        return spec.credential_mode
+    return "required" if spec.needs_credential and not spec.login_optional else "optional"
+
+
 def _migration(spec: ProviderSpec) -> str:
-    if spec.method not in ("api", "scrape"):
-        raise ScaffoldError("the migration needs the method the adapter uses: api or scrape")
+    if spec.method not in ("api", "scrape", "browser"):
+        raise ScaffoldError("the migration needs the method the adapter uses: api, scrape or browser")
+    if spec.credential_mode not in ("", "none", "optional", "required"):
+        raise ScaffoldError("the credential mode must be none, optional or required")
+    unknown = [kind for kind in spec.credential_kinds if kind not in CANONICAL_KINDS]
+    if unknown:
+        raise ScaffoldError(f"unknown credential kinds: {', '.join(sorted(unknown))[:200]}")
     provider_id, adapter_id = uuid.uuid4(), uuid.uuid4()
-    # A login only some organizations have (`login_optional`) still needs the worker's token,
-    # but does not make every lookup need one (bug fixes 4c1).
-    required = spec.needs_credential and not spec.login_optional
+    mode = credential_mode(spec)
+    required = mode == "required"
+    kinds = "ARRAY[" + ", ".join(f"'{kind}'" for kind in sorted(set(spec.credential_kinds))) + "]::text[]"
     gate = (
         "\n-- Elsewhere the provider cannot be used until its credential is stored (admin set-credential)."
         if required
@@ -222,9 +264,10 @@ def _migration(spec: ProviderSpec) -> str:
 -- ({spec.method}): nobody had to know it when the courier was added.{gate}
 INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
                        max_attempts, retry_base_ms, retry_max_ms, requires_credential,
-                       min_dispatch_interval_ms)
+                       credential_mode, credential_kinds, min_dispatch_interval_ms)
 VALUES ('{provider_id}', '{spec.code}', '{spec.name}', '{spec.method}',
-        20000, 900000, 30000, 3, 5000, 300000, {"true" if required else "false"}, 2000)
+        20000, 900000, 30000, 3, 5000, 300000, {"true" if required else "false"},
+        '{mode}', {kinds}, 2000)
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO adapters (id, provider_id, key, method, queue_name)
@@ -243,7 +286,8 @@ SELECT m.id::uuid, p.id, m.raw_status, m.normalized_status::shipment_status
 ON CONFLICT (provider_id, raw_status) DO NOTHING;
 
 UPDATE providers SET status = 'live', tracking_method = '{spec.method}', build_failure = NULL,
-       updated_at = now()
+       requires_credential = {"true" if required else "false"}, credential_mode = '{mode}',
+       credential_kinds = {kinds}, updated_at = now()
  WHERE code = '{spec.code}';
 """
 
@@ -345,7 +389,7 @@ def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
         raise ScaffoldError("the Engine's migrations were not found")
     migration = f"{MIGRATIONS}/{max(numbers) + 1:04d}_provider_{spec.code}.sql"
 
-    topology = _topology((repo / TOPOLOGY).read_text(), spec.code, spec.domain)
+    topology = _topology((repo / TOPOLOGY).read_text(), spec.code, spec.topology_domain)
     compose = _compose((repo / COMPOSE).read_text(), spec)
     (repo / TOPOLOGY).write_text(topology)
     (repo / COMPOSE).write_text(compose)

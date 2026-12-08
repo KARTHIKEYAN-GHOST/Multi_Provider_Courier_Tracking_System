@@ -73,9 +73,8 @@ def test_a_new_provider_gets_queues_database_rows_and_a_worker_service(source: P
 
     sql = (source / migration).read_text()
     assert "'fastship', 'FastShip Express', 'api'" in sql
-    assert "300000, true, 2000)\nON CONFLICT (code) DO NOTHING;" in sql, (
-        "an API provider with a credential starts unusable; one added at runtime is kept"
-    )
+    inserted = "300000, true,\n        'required', ARRAY[]::text[], 2000)\nON CONFLICT (code) DO NOTHING;"
+    assert inserted in sql, "an API provider with a credential starts unusable; one added at runtime is kept"
     assert "'fastship', 'api', 'adapter.fastship.jobs'" in sql
     assert sql.count("INSERT INTO") == 3
     assert sql.count("ON CONFLICT") == 3, "applying it where the courier was added changes nothing else"
@@ -99,7 +98,7 @@ def test_a_website_provider_without_a_login_still_gets_a_token_but_no_permission
     ]
     assert worker["environment"]["WORKER_ENGINE_INTERNAL_URL"] == "http://engine:8081"
     sql = (source / paths[2]).read_text()
-    assert "300000, false, 2000)" in sql
+    assert "300000, false,\n        'optional', ARRAY[]::text[], 2000)" in sql
     assert "scraping_authorized" not in sql
     assert "tracking_method = 'scrape'" in sql, "the method of the adapter is recorded"
 
@@ -110,7 +109,7 @@ def test_without_a_method_the_migration_waits_for_the_agents_answer(source: Path
     assert spec.method == ""
     paths = scaffold(source, spec)
     assert not (source / paths[2]).exists(), "not written before the agent says what it built"
-    with pytest.raises(ScaffoldError, match="api or scrape"):
+    with pytest.raises(ScaffoldError, match="api, scrape or browser"):
         write_migration(source, paths[2], spec)
     write_migration(source, paths[2], replace(spec, method="api"))
     sql = (source / paths[2]).read_text()
@@ -133,7 +132,10 @@ def test_without_a_method_the_migration_waits_for_the_agents_answer(source: Path
         {"name": "Fast\u202eShip"},
         {"name": "Fast\x07Ship"},
         {"name": ""},
-        {"method": "browser"},
+        {"method": "Browser"},
+        {"method": "selenium"},
+        {"credential_mode": "maybe"},
+        {"doc_hosts": ["10.0.0.1"]},
         {"hosts": []},
         {"hosts": "api.fastship.example"},
         {"hosts": ["https://api.fastship.example"]},
@@ -283,7 +285,7 @@ def test_an_organizations_own_login_is_optional_for_everyone_else(
     assert spec.login_optional is optional
     paths = scaffold(source, spec)
     migration = _migration(source, paths)
-    assert f"300000, {required}, 2000)" in migration
+    assert f"300000, {required},\n" in migration
     assert ("cannot be used until its credential is stored" in migration) is (required == "true")
     worker = yaml.safe_load((source / paths[1]).read_text())["services"]["adapter-fastship"]
     assert "worker-tokens" in str(worker), "it fetches the login from the Engine either way"
@@ -388,10 +390,68 @@ def test_the_topology_entry_names_the_domain_and_still_loads(source: Path) -> No
         (["live.fastship.co"], "live.fastship.co"),  # a host, not the registrable domain
         (["fastship.vercel.app"], "fastship.vercel.app"),  # shared hosting
         (["fastship.co.in"], "co.in"),  # a public suffix
-        (["live.fastship.co", "api.other.co"], "fastship.co"),  # a host outside it
         (["xn--fstshp-9za.co"], "xn--fstshp-9za.co"),  # punycode
     ],
 )
 def test_a_domain_not_matching_the_first_host_is_refused(hosts: list[str], domain: str) -> None:
     with pytest.raises(ScaffoldError, match="domain"):
         ProviderSpec.from_request({**REQUEST, "hosts": hosts, "domain": domain})
+
+
+def test_an_approved_outside_api_host_keeps_the_domain_but_the_topology_names_none(
+    source: Path,
+) -> None:
+    request = {**REQUEST, "hosts": ["live.fastship.co", "api.partner.co"], "domain": "fastship.co"}
+    spec = ProviderSpec.from_request(request)
+    assert spec.domain == "fastship.co", "the agent still reaches the key endpoint's subdomain"
+    assert spec.topology_domain is None, "the deploy gate would refuse the outside host"
+    paths = scaffold(source, spec)
+    queues = {q["name"]: q for q in yaml.safe_load((source / paths[0]).read_text())["queues"]}
+    assert "domain" not in queues["adapter.fastship.jobs"]
+    inside = ProviderSpec.from_request({**request, "hosts": ["live.fastship.co"]})
+    assert inside.topology_domain == "fastship.co"
+
+
+# ----------------------------------------------------------------------------- Phase 6
+
+
+def test_browser_method_is_written_as_browser(source: Path) -> None:
+    spec = ProviderSpec.from_request({**REQUEST, "method": None})
+    paths = scaffold(source, spec)
+    write_migration(source, paths[2], replace(spec, method="browser"))
+    sql = (source / paths[2]).read_text()
+    assert "'fastship', 'FastShip Express', 'browser'" in sql
+    assert "'fastship', 'browser', 'adapter.fastship.jobs'" in sql
+    assert "SET status = 'live', tracking_method = 'browser'" in sql
+
+
+@pytest.mark.parametrize(
+    ("mode", "required"), [("none", "false"), ("optional", "false"), ("required", "true")]
+)
+def test_credential_mode_and_kinds_are_written(source: Path, mode: str, required: str) -> None:
+    """The mode the trial proved goes into the INSERT and again into the final UPDATE (the row
+    may exist from onboarding), with requires_credential matching it (0054's check)."""
+    spec = ProviderSpec.from_request({**REQUEST, "method": None})
+    paths = scaffold(source, spec)
+    write_migration(
+        source,
+        paths[2],
+        replace(
+            spec, method="api", credential_mode=mode, credential_kinds=("username", "api_key", "api_key")
+        ),
+    )
+    sql = (source / paths[2]).read_text()
+    assert f"300000, {required},\n        '{mode}', ARRAY['api_key', 'username']::text[], 2000)" in sql
+    assert (
+        f"requires_credential = {required}, credential_mode = '{mode}',\n"
+        "       credential_kinds = ARRAY['api_key', 'username']::text[]"
+    ) in sql
+
+
+@pytest.mark.parametrize("kind", ["secret", "api_key'); DROP TABLE providers; --", "API_KEY", ""])
+def test_unknown_credential_kind_is_refused(source: Path, kind: str) -> None:
+    spec = ProviderSpec.from_request({**REQUEST, "method": None})
+    paths = scaffold(source, spec)
+    with pytest.raises(ScaffoldError, match="unknown credential kinds"):
+        write_migration(source, paths[2], replace(spec, method="api", credential_kinds=(kind,)))
+    assert not (source / paths[2]).exists()

@@ -30,7 +30,7 @@ fn app_with_store(pool: &PgPool) -> Router {
 fn courier(name: &str) -> Value {
     json!({
         "name": name,
-        "tracking_url": "https://track.newcourier.example/status?awb=",
+        "tracking_url": "https://track.newcourier.example/status",
         "notes": "Enter the number, press Track; a table of scans appears.",
     })
 }

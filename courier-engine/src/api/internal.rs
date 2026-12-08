@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
             post(question_answer),
         )
         .route("/internal/v1/repairs/{id}/login", post(repair_login))
+        .route("/internal/v1/repairs/{id}/link", post(repair_link))
         .route(
             "/internal/v1/repairs/{id}/not-merged",
             post(repair_not_merged),
@@ -284,6 +285,37 @@ async fn repair_login(
     }
 }
 
+/// POST /internal/v1/repairs/{id}/link
+/// The whole link behind a running task (Phase 6): an admin's tracking address with its
+/// hidden query, or a requester's link (`credentials::link_for_repair`). 204 when there is none
+/// or the claim is not the task's current one. A link is never a login: the login route leaves
+/// it out. Never cached.
+async fn repair_link(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    let Some(store) = state.secrets.as_deref() else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    match credentials::link_for_repair(&state.pool, store, id, token).await {
+        Ok(Some(link)) => {
+            let mut response = Json(json!({ "link": link })).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
+        }
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(credentials::CredentialError::Database(e)) => Err(e.into()),
+        Err(error) => {
+            tracing::error!(%error, repair_task_id = %id, "the link for a repair cannot be read");
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+    }
+}
+
 /// POST /internal/v1/repairs/{id}/result
 /// 404 when the task is not running or is held by another claim.
 async fn finish_repair(
@@ -470,6 +502,7 @@ async fn site_found(
         Err(DiscoveryError::NotWaiting | DiscoveryError::NothingToConfirm) => {
             Err(ApiError::NotFound("repair task"))
         }
+        Err(DiscoveryError::NoCredentialStore) => Err(ApiError::Unavailable("credential store")),
         Err(DiscoveryError::Database(error)) => Err(error.into()),
     }
 }

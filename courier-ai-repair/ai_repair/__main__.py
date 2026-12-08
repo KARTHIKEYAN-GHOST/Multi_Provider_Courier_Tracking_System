@@ -103,7 +103,9 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
         # The courier's login, if one is stored: the agent may log in with it, through
         # placeholders; it is never shown to the model, written to Git or logged.
         login = engine.login(task)
-        done = repairer.process(task, login=login)
+        # The whole link behind a new courier (Phase 6): never a login, kept only in memory.
+        link = engine.link(task) if task.kind == "new_provider" and task.request.get("has_link") else None
+        done = repairer.process(task, login=login, link=link)
     except KeyboardInterrupt:
         # Stopped by hand or by the container: hand the task back, so that the adapter's
         # lookups are not held back for a task nobody works on.
@@ -127,6 +129,8 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
             login_refused=error.login_refused,
             login_missing=error.login_missing,
             site_unverified=error.site_unverified,
+            needs_login=error.needs_login,
+            needs_host=error.needs_host,
         )
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.

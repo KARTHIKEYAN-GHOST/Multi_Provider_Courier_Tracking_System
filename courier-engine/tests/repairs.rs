@@ -124,6 +124,9 @@ fn spec() -> NewProvider {
         login: false,
         domain: None,
         verify_site: false,
+        credential_mode: None,
+        doc_hosts: Vec::new(),
+        has_link: false,
     }
 }
 
@@ -187,7 +190,18 @@ async fn other_failures_and_failures_without_the_answer_leave_no_sample(pool: Pg
         let job_id = new_job(&pool, &format!("DUMMY-X-{i}")).await;
         fail(&pool, job_id, "0.1.0", class, evidence).await;
     }
-    assert_eq!(samples(&pool).await, 0);
+    // Phase 6: a timeout leaves a signal without the answer (it counts toward a repair only
+    // over two hours without any success); nothing else leaves anything.
+    let (answers, timeouts): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE signal IS NULL),
+                count(*) FILTER (WHERE signal = 'timeout' AND body IS NULL AND content_type IS NULL)
+           FROM adapter_failure_samples",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((answers, timeouts), (0, 2));
+    assert_eq!(samples(&pool).await, 2);
     assert!(tasks(&pool).await.is_empty());
 }
 
@@ -248,6 +262,8 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         login_missing: false,
         dry_run: false,
         site_unverified: false,
+        needs_login: None,
+        needs_host: None,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -510,6 +526,8 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
         login_missing: false,
         dry_run: false,
         site_unverified: false,
+        needs_login: None,
+        needs_host: None,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -810,7 +828,7 @@ async fn a_request_that_could_harm_the_generated_files_is_refused(pool: PgPool) 
         Box::new(|s| s.code = "Blue-Dart".into()),
         Box::new(|s| s.code = "../etc".into()),
         Box::new(|s| s.name = "Blue'); DROP TABLE providers; --".into()),
-        Box::new(|s| s.method = Some("browser".into())),
+        Box::new(|s| s.method = Some("selenium".into())),
         Box::new(|s| s.hosts = vec![]),
         Box::new(|s| s.hosts = vec!["https://api.example.com/x".into()]),
         Box::new(|s| s.hosts = vec!["localhost".into()]),

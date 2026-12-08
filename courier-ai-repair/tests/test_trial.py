@@ -776,3 +776,204 @@ def test_a_login_sent_by_the_adapter_to_an_unlearned_domain_host_is_refused(
         # Never sent (the adapter stops at the refusal), and the trial fails naming the host.
         assert seen == []
         assert any("not approved" in p and "auth.skyking.co" in p for p in report.problems)
+
+
+# Phase 5: the trial forwards no header the agent may never send either (one rule, net.header_refused).
+@pytest.mark.parametrize(
+    "name",
+    ["Host", "Cookie", "Content-Length", "Transfer-Encoding", "Connection", "TE", "Upgrade", "Forwarded",
+     "X-Real-IP", "X-Rewrite-URL", "Proxy-Authorization", "X-Forwarded-For", "X-Forwarded-Host",
+     "X-Original-URL", "X-HTTP-Method-Override"],
+)  # fmt: skip
+def test_trial_never_forwards_refused_header_names(sandbox: Bubblewrap, name: str) -> None:
+    seen: list[httpx.Request] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text="ok")
+
+    made = trial(sandbox, server)
+    net = Net({"127.0.0.1"}, LOCAL, pause_s=0)
+    request_ = {
+        "method": "GET",
+        "url": "http://127.0.0.1:8090/x",
+        "headers": [[name, "evil"], ["KeyValue", "k"]],
+    }
+    with httpx.Client(transport=httpx.MockTransport(server)) as client:
+        assert made._forward(client, net, request_, [])["status"] == 200
+    assert seen[0].headers.get(name) != "evil"
+    assert seen[0].headers["keyvalue"] == "k", "a courier's own header name is forwarded"
+
+
+# ----------------------------------------------------------------------------- Phase 6
+
+OTP_COURIER = '''\
+"""A courier that sends a one-time code before it shows a shipment (Phase 6 trial)."""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any, ClassVar
+
+from courier_adapter_sdk import (
+    Adapter, JobContext, RawResponse, ShipmentNotFound, TrackingEvent, TrackingResult, TrackRequest,
+)
+from courier_adapter_sdk.interventions import otp_required
+
+
+class OtpAdapter(Adapter):
+    key: ClassVar[str] = "otpcourier"
+    version: ClassVar[str] = "0.1.0"
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        client = ctx.http()
+        await client.get("http://127.0.0.1:9999/start", params={"n": request.tracking_number})
+        raise otp_required("Enter the code the courier sent", {"n": request.tracking_number})
+
+    async def resume(
+        self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: Any
+    ) -> TrackingResult:
+        client = ctx.http()
+        asked = {"n": session["n"], "code": response}
+        answer = await client.get("http://127.0.0.1:9999/verify", params=asked)
+        if answer.text != "ok":
+            raise ShipmentNotFound("no such shipment")
+        event = TrackingEvent(raw_status="Delivered", occurred_at=dt.datetime(2026, 1, 1, tzinfo=dt.UTC))
+        return TrackingResult(RawResponse(content_type="text/plain", body=answer.text), [event])
+'''
+
+
+def otp_courier(source: Path) -> None:
+    folder = source / "courier-adapters" / "adapters" / "otpcourier"
+    folder.mkdir()
+    (folder / "__init__.py").write_text(OTP_COURIER)
+
+
+def otp_site(code: str, seen: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/verify":
+            return httpx.Response(200, text="ok" if request.url.params.get("code") == code else "wrong")
+        return httpx.Response(200, text="code sent")
+
+    return answer
+
+
+def asking_trial(
+    sandbox: Bubblewrap, handler: object, answers: list[object], asked: list[dict[str, object]]
+) -> Trial:
+    def ask(question: dict[str, object]) -> object:
+        asked.append(question)
+        return answers.pop(0) if answers else None
+
+    tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None)
+    return Trial(
+        sandbox, str(VENV / "bin" / "python"),
+        lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),
+        fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=120,
+        transport=httpx.MockTransport(handler), ask=ask,  # type: ignore[arg-type]
+    )  # fmt: skip
+
+
+def test_new_courier_whose_user_number_returns_only_not_found_is_not_proposed(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    report = trial(sandbox, page("notfound.html")).run(source, "demosite", [Case("ANY-1")], [], new=True)
+    assert not report.ok
+    assert report.problems[0].startswith(trial_module.NO_DATA_FOR_NUMBER)
+    assert not report.found_for_requester
+
+
+def test_asks_a_person_alone_is_no_data(sandbox: Bubblewrap, source: Path) -> None:
+    otp_courier(source)
+    seen: list[str] = []
+    # Nobody to ask: the lookup ends asking a person, which is no data.
+    report = trial(sandbox, otp_site("123456", seen)).run(source, "otpcourier", [Case("ANY-1")], [], new=True)
+    assert "asks a person (otp)" in report.note()
+    assert not report.found_for_requester
+    assert report.problems
+    assert report.problems[0].startswith(trial_module.NO_DATA_FOR_NUMBER)
+
+
+def test_answered_challenge_counts_only_when_events_follow(sandbox: Bubblewrap, source: Path) -> None:
+    otp_courier(source)
+    seen: list[str] = []
+    asked: list[dict[str, object]] = []
+    # A wrong code: the person answered, the courier says not found: still no data.
+    wrong = asking_trial(sandbox, otp_site("123456", seen), ["999999"], asked).run(
+        source, "otpcourier", [Case("ANY-1")], [], new=True
+    )
+    assert not wrong.found_for_requester
+    assert asked
+    assert asked[0]["kind"] == "otp"
+    assert "session" not in asked[0], "the adapter's session never leaves the sandbox"
+    # The right code: the adapter resumed in the same process, and events followed.
+    right = asking_trial(sandbox, otp_site("123456", seen), ["123456"], []).run(
+        source, "otpcourier", [Case("ANY-1")], [], new=True
+    )
+    assert right.ok, right.problems
+    assert right.found_for_requester
+    assert "123456" not in right.note()
+
+
+def test_a_trial_asks_at_most_three_times_per_run(sandbox: Bubblewrap, source: Path) -> None:
+    otp_courier(source)
+    asked: list[dict[str, object]] = []
+    trial_run = asking_trial(sandbox, otp_site("never", []), ["1", "2", "3", "4", "5"], asked)
+    trial_run.run(
+        source, "otpcourier", [Case("ANY-1"), Case("ANY-2"), Case("ANY-3"), Case("ANY-4")], [], new=True
+    )
+    assert len(asked) == 3
+
+
+@pytest.mark.parametrize(
+    ("login_ok", "bare_ok", "stored", "mode"),
+    [
+        (True, True, True, "optional"),
+        (False, True, False, "none"),
+        # A public courier built from just a name and a number: no login was stored, so the
+        # one run that found data ran without a login and proves "none", never "required".
+        (True, False, False, "none"),
+        (False, False, False, None),
+        (True, False, True, "required"),
+        (False, False, True, None),
+    ],
+)
+def test_the_credential_mode_is_what_the_two_runs_prove(
+    login_ok: bool, bare_ok: bool, stored: bool, mode: str | None
+) -> None:
+    assert trial_module.credential_mode_of(login_ok=login_ok, bare_ok=bare_ok, login_stored=stored) == mode
+
+
+def test_found_for_requester_reads_the_users_numbers_first() -> None:
+    report = Report(found=[("any", 0), ("agent", 4)])
+    assert not report.found_for_requester, "the agent's own number is not the user's"
+    assert Report(found=[("agent", 2)]).found_for_requester
+    assert Report(found=[("any", 1), ("any", 0)]).found_for_requester
+    assert not Report(found=[("found", 3)]).found_for_requester
+
+
+def test_trial_without_a_login_never_fills_placeholders(sandbox: Bubblewrap, source: Path) -> None:
+    """The bare run (fields=[]): an adapter that writes the login's placeholder itself sends
+    the placeholder, never the stored value, and its credentials() is refused."""
+    adapter = source / "courier-adapters" / "adapters" / "acmelogin"
+    adapter.mkdir()
+    (adapter / "__init__.py").write_text(
+        SIGN_IN.replace(
+            "secret = await ctx.credentials()",
+            'secret = {"email": "{{login.email}}", "password": "{{login.password}}"}',
+        )
+    )
+    seen: list[bytes] = []
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content + str(request.url).encode())
+        return httpx.Response(200, text="nothing")
+
+    bare = trial(sandbox, courier, login={"email": EMAIL, "password": PASSWORD})
+    report = bare.run(source, "acmelogin", [Case(NUMBER)], [], new=False)
+    assert seen, report.note()
+    for body in seen:
+        assert PASSWORD.encode() not in body
+        assert b"ops%40acme" not in body
+        assert EMAIL.encode() not in body

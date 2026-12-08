@@ -42,6 +42,17 @@ pub enum ApiError {
         "Did you mean one of these couriers? Send provider_code, or new_courier: true if it is another one."
     )]
     Suggest(Vec<(String, String)>),
+    /// The courier needs a login the caller's organization has not given (Phase 6). The
+    /// request is kept: its id and the kinds asked for are in the answer, never a value.
+    #[error(
+        "this courier needs a login, and your organization has none stored; your request is kept and starts once it is given"
+    )]
+    NeedsLogin {
+        request_id: uuid::Uuid,
+        kinds: Vec<String>,
+        /// The further numbers of the same POST, kept the same way (`{id, tracking_number}`).
+        extra_requests: Vec<Value>,
+    },
     #[error("request timed out")]
     Timeout,
     #[error("service unavailable: {0}")]
@@ -105,6 +116,12 @@ impl IntoResponse for ApiError {
                     .map(|(code, name)| json!({ "code": code, "name": name }))
                     .collect::<Vec<_>>() }),
             ),
+            ApiError::NeedsLogin { .. } => (
+                StatusCode::CONFLICT,
+                "needs_login",
+                self.to_string(),
+                Value::Null,
+            ),
             ApiError::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "timeout",
@@ -136,7 +153,20 @@ impl IntoResponse for ApiError {
                 )
             }
         };
-        let body = json!({ "error": { "code": code, "message": message, "details": details } });
+        let mut body = json!({ "error": { "code": code, "message": message, "details": details } });
+        if let ApiError::NeedsLogin {
+            request_id,
+            kinds,
+            extra_requests,
+        } = &self
+        {
+            body["error"]["request_id"] = json!(request_id);
+            body["error"]["kinds"] = json!(kinds);
+            if !extra_requests.is_empty() {
+                body["error"]["extra_requests"] = json!(extra_requests);
+            }
+            body["error"]["next"] = json!(format!("courier login-for {request_id}"));
+        }
         let mut response = (status, Json(body)).into_response();
         if let ApiError::TooManyRequests(wait) = self {
             // Whole seconds, rounded up, at least one.

@@ -268,6 +268,21 @@ secure_login right; R2=$(track demosecure DEMO-OK-5 | id_of); sleep 10; show $R2
 The demo account's password is `SECURE_PW` in `infrastructure/test-stack/run/<name>/secrets`;
 `git show <commit> | grep -c '<password>'` gives 0.
 
+Phase 6: a request for a courier that needs a login nobody in the user's scope gave is kept.
+With `demosecure` and no login of the user's organization (nor the platform's):
+
+```bash
+track demosecure DEMO-OK-7                     # 409 needs_login, "request_id", "kinds", "next"
+list | grep demosecure                         # the request is there, stage needs_login
+courier login-for <request id>                 # asks only the kinds named, hidden; "Stored encrypted."
+sleep 70; show <request id>                    # the lookup ran with the organization's own login
+```
+
+A build that finds the courier answers only with a login pauses (`needs_login`, the kinds the
+agent named) instead of spending its tries; `courier login-for` from the adding organization
+resumes it, another organization's never does. After 7 days without a login it fails with
+"nobody gave one within 7 days" and the held secrets are deleted.
+
 ### 8. An adapter breaks; the agent repairs it
 
 `democargo` reads only the original table; `DEMO-NEWLAYOUT-*` pages are redesigned.

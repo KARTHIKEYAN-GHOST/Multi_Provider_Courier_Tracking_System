@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import ast
 import codecs
+import contextlib
 import importlib
 import io
 import ipaddress
+import itertools
+import math
 import re
 import sys
 import tokenize
@@ -200,6 +203,8 @@ _PRIVATE_OF_OTHERS = frozenset(
     # Audit 2026-12-04: the SDK's new evidence check, slot waiters, worker id check and call
     # spacing.
     {"_last_call_at", "_sendable", "_spaced", "_spacing", "_waiting", "_worker_id_fits"} |
+    # Phase 6: the context's watch on moved addresses (an adapter must not fake a move).
+    {"_moved_note", "_observe"} |
     # Bug fixes 6b: the login the context keeps and hides, and the size limit's parts.
     {"_broken", "_capped_coding", "_fit_after_hiding", "_hide_cloudflare", "_hide_event", "_hide_tail",
      "_cleanup_failed", "_ordinary_word_or_number",
@@ -720,6 +725,192 @@ def _syntax(source: str | bytes) -> str | None:
             return None
 
 
+#: Request headers whose values are the same for every request and no one's key (Phase 5).
+_STANDARD_HEADERS = frozenset({
+    "accept", "accept-language", "accept-encoding", "content-type", "user-agent", "referer", "origin",
+    "x-requested-with", "cache-control", "pragma", "soapaction",
+})  # fmt: skip
+#: A run of characters a key is written in (base64, base64url, hex).
+_KEY_RUN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_HEX_RUN = re.compile(r"[0-9a-fA-F]{32,}")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_ADDRESS_START = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#\s\"'<>]*")
+#: What makes a test's literal look invented, not copied from a courier.
+_INVENTED_WORDS = ("fake", "test", "example", "invented", "dummy", "xxxx")
+_LITERAL_HEADER = (
+    "{where}: the value of header '{name}' is written into the code; fetch it from the courier on "
+    "every lookup (or read it with ctx.credentials())"
+)
+_LITERAL_KEY = (
+    "{where}: a literal that looks like a key or token is written into the code; fetch it from the "
+    "courier on every lookup (or read it with ctx.credentials())"
+)
+
+
+def _entropy(text: str) -> float:
+    counts: dict[str, int] = {}
+    for char in text:
+        counts[char] = counts.get(char, 0) + 1
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+def _jumps(letters: list[str]) -> int:
+    """How often a run turns from a lower-case letter to a capital, or between a letter and a
+    digit. A random key does at about four characters in ten; words written together
+    (ConsignmentMTrack_WebSite_AuthNew) only where a word starts, two in ten at most."""
+    count = 0
+    for a, b in itertools.pairwise(letters):
+        if (a.islower() and b.isupper()) or (a.isdigit() != b.isdigit()):
+            count += 1
+    return count
+
+
+def _secret_like(text: str) -> bool:
+    """Whether a literal holds a run that looks like a key: 24 characters or more of base64
+    with high entropy, mixing cases and digits as random text does (``_jumps``), or 32 hex
+    digits with six letters among them. An address's scheme and host are not measured.
+    Shannon entropy alone also takes long names for keys (4.4 bits per character for SkyKing's
+    own ConsignmentMTrack_WebSite_AuthNew)."""
+    text = _ADDRESS_START.sub("/", text)
+    for run in _KEY_RUN.findall(text):
+        letters = [char for char in run if char.isascii() and char.isalnum()]
+        classes = {char.islower() for char in letters if char.isalpha()} | {
+            "digit" for char in letters if char.isdigit()
+        }
+        if (
+            len(letters) >= 24
+            and _entropy(run) >= 3.5
+            and len(classes) >= 2
+            and _jumps(letters) >= 0.3 * (len(letters) - 1)
+        ):
+            return True
+    for run in _HEX_RUN.findall(text.replace("-", "")):
+        if sum(char in "abcdefABCDEF" for char in run) >= 6:
+            return True
+    return False
+
+
+def _form_field_name(text: str) -> bool:
+    """An ASP.NET form field's or button's name (ctl00$Main$txtNo, __VIEWSTATE): the names are
+    the page's machinery the adapter posts; their values are read from the page."""
+    return "$" in text or "ctl00" in text or re.fullmatch(r"__[A-Z]+", text) is not None
+
+
+def _header_dicts(tree: ast.AST) -> list[ast.Dict]:
+    """Dicts that are a request's headers: ``headers={...}``, ``x.headers.update({...})`` and a
+    name assigned ``{...}`` that a call then passes as ``headers=name`` (in the same function)."""
+    found: list[ast.Dict] = []
+    scopes: list[ast.AST] = [
+        tree,
+        *(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))),
+    ]
+    for scope in scopes:
+        assigned: dict[str, list[ast.Dict]] = {}
+        passed: set[str] = set()
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        assigned.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
+                if isinstance(node.target, ast.Name):
+                    assigned.setdefault(node.target.id, []).append(node.value)
+            elif isinstance(node, ast.Call):
+                for keyword in node.keywords:
+                    if keyword.arg == "headers":
+                        if isinstance(keyword.value, ast.Dict):
+                            found.append(keyword.value)
+                        elif isinstance(keyword.value, ast.Name):
+                            passed.add(keyword.value.id)
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "update"
+                    and isinstance(func.value, ast.Attribute)
+                    and func.value.attr == "headers"
+                    and node.args
+                    and isinstance(node.args[0], ast.Dict)
+                ):
+                    found.append(node.args[0])
+        for name in passed:
+            found += assigned.get(name, [])
+    return found
+
+
+def _constant_text(node: ast.AST | None) -> str | None:
+    """The text of a literal: a string, or an f-string of constants only."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and all(isinstance(part, ast.Constant) for part in node.values):
+        return "".join(str(part.value) for part in node.values if isinstance(part, ast.Constant))
+    return None
+
+
+def _check_literal_secrets(tree: ast.AST, path: str, kind: str, previous: str | None) -> None:
+    """No key is written into an adapter (Phase 5): a courier's key header gets a value the
+    adapter fetches on every lookup (keys expire, and the repository is public), and no
+    literal looks like a key. A test may hold invented-looking keys. What the file held before
+    was accepted by a person and stays."""
+    kept: set[str] = set()
+    if previous is not None:
+        with contextlib.suppress(SyntaxError, ValueError):
+            kept = {
+                node.value
+                for node in ast.walk(ast.parse(previous))
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            }
+
+    def refused_value(text: str) -> bool:
+        if text in kept:
+            return False
+        if kind == "test":
+            return _secret_like(text) and not any(word in text.lower() for word in _INVENTED_WORDS)
+        return True
+
+    pairs: list[tuple[ast.AST, ast.AST | None, ast.AST]] = []
+    for headers in _header_dicts(tree):
+        pairs += [
+            (key, value, headers) for key, value in zip(headers.keys, headers.values, strict=False) if key
+        ]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Attribute)
+                    and target.value.attr == "headers"
+                ):
+                    pairs.append((target.slice, node.value, node))
+    for key, value, at in pairs:
+        name = _constant_text(key)
+        if name is None or name.lower() in _STANDARD_HEADERS:
+            continue
+        text = _constant_text(value)
+        if text is not None and refused_value(text):
+            where = f"{path}:{getattr(value, 'lineno', getattr(at, 'lineno', '?'))}"
+            raise Rejected(_LITERAL_HEADER.format(where=where, name=name))
+
+    # Literals that look like a key, anywhere. A UUID-shaped form id as a dict's key or value is
+    # the page's machinery (an ASP.NET or Salesforce form), not a secret.
+    in_dicts: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            in_dicts |= {id(part) for part in (*node.keys, *node.values) if part is not None}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        text = node.value
+        if text in kept or not _secret_like(text):
+            continue
+        if _UUID.fullmatch(text) and id(node) in in_dicts:
+            continue
+        if _form_field_name(text):
+            continue
+        if kind == "test" and any(word in text.lower() for word in _INVENTED_WORDS):
+            continue
+        raise Rejected(_LITERAL_KEY.format(where=f"{path}:{getattr(node, 'lineno', '?')}"))
+
+
 def check_python(
     file: ProposedFile,
     key: str,
@@ -788,6 +979,7 @@ def check_python(
 
     _check_module_use(tree, file.path, imports, kind)
     _check_private_use(tree, file.path, kind)
+    _check_literal_secrets(tree, file.path, kind, previous)
     _check_browser_flag(tree, file.path)
     for node in ast.walk(tree):
         where = f"{file.path}:{getattr(node, 'lineno', '?')}"

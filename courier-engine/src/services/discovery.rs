@@ -50,6 +50,9 @@ pub enum DiscoveryError {
     /// Confirming needs a courier with a site that is not waiting for approval (Phase 3).
     #[error("this courier has no site to confirm (approve a waiting one instead)")]
     NothingToConfirm,
+    /// The address's query must be stored encrypted, and there is no credential store.
+    #[error("the address's query cannot be stored: no CREDENTIAL_MASTER_KEY")]
+    NoCredentialStore,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -334,11 +337,27 @@ pub const EXACT_HOST_ONLY: &str =
 /// then built from it.
 pub async fn approve(
     pool: &PgPool,
+    store: Option<&super::credentials::PgSecretStore>,
     code: &str,
     decider: Decider,
     url: Option<&str>,
 ) -> Result<Approved, DiscoveryError> {
     let own = url.map(|u| checked_url(u, false)).transpose()?;
+    // Phase 6 (the critique's leak): only scheme, host, port and path of the admin's own
+    // address are kept readable; its query and fragment are stored encrypted.
+    let own = match own {
+        Some((url, host)) => {
+            let (plain, rest) =
+                super::intake::split_url_keep_path(&url).ok_or(DiscoveryError::Invalid(
+                    "url: the http(s) address of the courier's site, on a public host",
+                ))?;
+            if !rest.is_empty() && store.is_none() {
+                return Err(DiscoveryError::NoCredentialStore);
+            }
+            Some((plain, host, rest))
+        }
+        None => None,
+    };
     let mut tx = pool.begin().await?;
     let waiting: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT id, discovered_url FROM providers
@@ -350,11 +369,21 @@ pub async fn approve(
     let Some((provider_id, found_url)) = waiting else {
         return Err(DiscoveryError::NotWaiting);
     };
-    let (url, host) = match own {
+    let (url, host, rest) = match own {
         Some(own) => own,
-        // Checked again: written before this rule, or by hand.
-        None => checked_url(&found_url, true)?,
+        // Checked again: written before this rule, or by hand. A found address keeps only its
+        // readable part too: search results can carry a query.
+        None => {
+            let (url, host) = checked_url(&found_url, true)?;
+            let plain = super::intake::split_url_keep_path(&url)
+                .map(|(plain, _)| plain)
+                .unwrap_or(url);
+            (plain, host, String::new())
+        }
     };
+    if let Some(store) = store {
+        super::credentials::seal_for_provider(&mut tx, store, provider_id, &rest).await?;
+    }
     // The whole registrable domain opens only when it is a company's own: on vercel.app or
     // wixsite.com every other tenant would be reachable too (critique M1).
     let domain = psl::domain_for_host(&host);
@@ -535,6 +564,169 @@ pub async fn reject(
     Ok(outcome)
 }
 
+/// How a platform admin lets a waiting host in (Phase 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostUse {
+    /// Read once as plain text by the AI, never sent a secret, never written into an adapter.
+    Doc,
+    /// One of the courier's hosts: the adapter may send the courier's login there. Only for a
+    /// host the AI asked for.
+    Api,
+}
+
+/// Why a host decision changed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    #[error("no courier with this code has a host waiting")]
+    NotWaiting,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// id, pending_host, pending_host_source, hosts, doc_hosts, status, domain.
+type WaitingHost = (
+    Uuid,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Vec<String>,
+    String,
+    Option<String>,
+);
+
+/// Approves the host waiting for a courier, exactly as it waits (Phase 6, M6).
+pub async fn approve_host(
+    pool: &PgPool,
+    code: &str,
+    decider: Decider,
+    host: &str,
+    use_as: HostUse,
+) -> Result<(), HostError> {
+    let host = host.trim().to_ascii_lowercase();
+    let mut tx = pool.begin().await?;
+    let waiting: Option<WaitingHost> = sqlx::query_as(
+        "SELECT id, pending_host, pending_host_source, hosts, doc_hosts, status, domain
+               FROM providers WHERE code = $1 FOR UPDATE",
+    )
+    .bind(code)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((provider_id, Some(pending), Some(source), hosts, doc_hosts, status, _domain)) =
+        waiting
+    else {
+        return Err(HostError::NotWaiting);
+    };
+    if pending != host {
+        return Err(HostError::Invalid(
+            "host: give exactly the host that waits (see list-discoveries)",
+        ));
+    }
+    match use_as {
+        HostUse::Doc => {
+            if doc_hosts.len() >= 5 {
+                return Err(HostError::Invalid("host: at most five read-only hosts"));
+            }
+            sqlx::query(
+                "UPDATE providers SET doc_hosts = array_append(doc_hosts, $2) WHERE id = $1",
+            )
+            .bind(provider_id)
+            .bind(&host)
+            .execute(&mut *tx)
+            .await?;
+        }
+        HostUse::Api => {
+            if source != "agent" {
+                return Err(HostError::Invalid(
+                    "as: a user's link is only ever read (doc), never sent a login",
+                ));
+            }
+            if hosts.len() >= 5 {
+                return Err(HostError::Invalid("host: at most five hosts"));
+            }
+            // The domain is kept: the page and its key endpoint on other subdomains (learned
+            // at run time, never listed) stay reachable. The approved host is one more exact
+            // host; the scaffold then writes no domain line for the deploy gate, and the guard
+            // and the fence check hosts OR domain as before.
+            sqlx::query("UPDATE providers SET hosts = array_append(hosts, $2) WHERE id = $1")
+                .bind(provider_id)
+                .bind(&host)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE providers SET pending_host = NULL, pending_host_source = NULL, updated_at = now(),
+                              build_started_at = CASE WHEN status = 'building' THEN now()
+                                                      ELSE build_started_at END
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "admin",
+            actor_id: decider.audit_id(),
+            action: "provider.host_approved",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(json!({ "code": code, "host": host, "source": source,
+                                  "as": if use_as == HostUse::Doc { "doc" } else { "api" } })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    if status == "building"
+        && let Err(error) = onboarding::open_build_tasks(pool).await
+    {
+        tracing::error!(%error, courier = %code, "the build is asked for later");
+    }
+    Ok(())
+}
+
+/// Rejects the host waiting for a courier. One the AI asked for fails the build: it said the
+/// courier cannot be reached without it.
+pub async fn reject_host(pool: &PgPool, code: &str, decider: Decider) -> Result<(), HostError> {
+    let mut tx = pool.begin().await?;
+    let rejected: Option<(Uuid, String, String)> = sqlx::query_as(
+        "UPDATE providers p SET pending_host = NULL, pending_host_source = NULL, updated_at = now(),
+                status = CASE WHEN q.pending_host_source = 'agent' AND p.status = 'building'
+                              THEN 'failed' ELSE p.status END,
+                build_failure = CASE WHEN q.pending_host_source = 'agent' AND p.status = 'building'
+                                     THEN $2 ELSE p.build_failure END
+           FROM (SELECT id, pending_host, pending_host_source FROM providers
+                  WHERE code = $1 AND pending_host IS NOT NULL FOR UPDATE) q
+          WHERE p.id = q.id
+         RETURNING p.id, q.pending_host, q.pending_host_source",
+    )
+    .bind(code)
+    .bind(super::repairs::HOST_REJECTED)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((provider_id, host, source)) = rejected else {
+        return Err(HostError::NotWaiting);
+    };
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "admin",
+            actor_id: decider.audit_id(),
+            action: "provider.host_rejected",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(json!({ "code": code, "host": host, "source": source })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A courier's discovery, as a platform admin sees it.
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct View {
@@ -560,6 +752,15 @@ pub struct View {
     /// Held secrets wait while no platform admin approved the site: approve a waiting site,
     /// or confirm the one in use (`POST /v1/providers/{code}/discovery/confirm`).
     pub confirm_needed: bool,
+    /// A host outside the courier's domain waiting for a platform admin (Phase 6), where it
+    /// came from (`user_link` or `agent`) and what that means in words.
+    pub pending_host: Option<String>,
+    pub pending_host_source: Option<String>,
+    pub pending_host_note: Option<String>,
+    /// Hosts approved for reading only.
+    pub doc_hosts: Vec<String>,
+    /// The admin's tracking address had a query or fragment, stored encrypted (Phase 6).
+    pub has_hidden_query: bool,
 }
 
 macro_rules! view_sql {
@@ -568,7 +769,12 @@ macro_rules! view_sql {
                 discovery_evidence AS evidence, discovery_rejected AS rejected_hosts,
                 tracking_url, discovery_decided_at AS decided_at, build_failure,
                 held_secrets, site_approved_by, domain,
-                held_secrets AND site_approved_by IS DISTINCT FROM 'admin' AS confirm_needed
+                held_secrets AND site_approved_by IS DISTINCT FROM 'admin' AS confirm_needed,
+                pending_host, pending_host_source,
+                CASE pending_host_source WHEN 'user_link' THEN 'a user gave this link'
+                                         WHEN 'agent' THEN 'the AI asked for this host' END
+                    AS pending_host_note,
+                doc_hosts, tracking_url_rest IS NOT NULL AS has_hidden_query
            FROM (SELECT p.*,
                         EXISTS (SELECT 1 FROM provider_credentials c
                                  WHERE c.provider_id = p.id AND c.revoked_at IS NULL
@@ -591,6 +797,7 @@ pub async fn pending(pool: &PgPool) -> Result<Vec<View>, sqlx::Error> {
         view_sql!(),
         " WHERE (status = 'building' AND discovery IN ('searching', 'waiting'))
              OR (enabled AND held_secrets AND site_approved_by IS DISTINCT FROM 'admin')
+             OR pending_host IS NOT NULL
           ORDER BY created_at, code LIMIT 200"
     ))
     .fetch_all(pool)

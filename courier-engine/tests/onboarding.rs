@@ -33,7 +33,7 @@ fn app_with_store(pool: &PgPool) -> Router {
 fn courier(name: &str) -> Value {
     json!({
         "name": name,
-        "tracking_url": "https://track.newcourier.example/status?awb=",
+        "tracking_url": "https://track.newcourier.example/status",
         "notes": "Enter the number, press Track; a table of scans appears.",
     })
 }
@@ -161,7 +161,7 @@ async fn an_organization_user_adds_a_courier_and_a_build_task_opens_by_itself(po
     assert_eq!(request["method"], Value::Null);
     assert_eq!(
         request["tracking_url"],
-        "https://track.newcourier.example/status?awb="
+        "https://track.newcourier.example/status"
     );
     assert_eq!(request["login"], false);
 
@@ -853,8 +853,11 @@ async fn an_organizations_own_login_is_used_for_its_lookups_only(pool: PgPool) {
 async fn without_a_login_of_its_own_an_organization_uses_the_platforms(pool: PgPool) {
     let (_, key) = common::org_admin_of(&pool, "a@acme.example.com", "Acme").await;
     let app = app_with_store(&pool);
-    // The keyed courier needs a login and nobody has stored one: refused as before.
-    assert_eq!(track(&app, &key, "keyed", "1234567890").await.status, 409);
+    // The keyed courier needs a login and nobody has stored one: 409 needs_login, and the
+    // request is kept (Phase 6).
+    let kept = track(&app, &key, "keyed", "1234567890").await;
+    assert_eq!(kept.status, 409);
+    assert_eq!(kept.body["error"]["code"], "needs_login");
     credentials::set_credential(
         &pool,
         &store(),
@@ -864,7 +867,14 @@ async fn without_a_login_of_its_own_an_organization_uses_the_platforms(pool: PgP
     )
     .await
     .unwrap();
-    assert_eq!(track(&app, &key, "keyed", "1234567890").await.status, 201);
+    // Asked again, the kept request is looked up now.
+    let again = track(&app, &key, "keyed", "1234567890").await;
+    assert_eq!(again.status, 200, "{:?}", again.body);
+    assert!(
+        again.body["latest_job"]["id"].is_string(),
+        "{:?}",
+        again.body
+    );
     let scope: String = sqlx::query_scalar("SELECT access_scope FROM shipments")
         .fetch_one(&pool)
         .await
@@ -1466,8 +1476,9 @@ async fn a_build_without_a_login_it_may_use_waits_for_one_without_spending_tries
     assert_eq!((state.as_str(), waiting), ("failed", true));
     assert!(failure.contains("none the build may use"), "{failure}");
     let reply = track(&app, &key, "portalcourier", "PC123456").await;
+    // Phase 6: the request is kept and waits for the login.
     assert_eq!(reply.status, 409);
-    assert_eq!(reply.body["error"]["code"], "provider_unavailable");
+    assert_eq!(reply.body["error"]["code"], "needs_login");
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(
         tasks(&pool, "portalcourier").await.len(),

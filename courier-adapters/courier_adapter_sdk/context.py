@@ -154,6 +154,12 @@ class JobContext:
     _browser: Any = field(default=None, repr=False)
     #: A signed-in state kept across lookups with the same login (see saved_logins.py).
     saved_login: SavedLogin = field(init=False, repr=False)
+    #: Phase 6: the last answer's status, and whether it said the courier's address moved (a
+    #: redirect to another host or path, 404, 410). A block or server error after it is sent
+    #: with a note of the move, which counts toward a repair (``moved_evidence``).
+    last_status: int | None = field(default=None, repr=False)
+    last_url_changed: bool = field(default=False, repr=False)
+    _moved_note: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.saved_login = SavedLogin(
@@ -313,9 +319,35 @@ class JobContext:
         """``keep_evidence`` for a page read in the browser."""
         self.keep_evidence(httpx.Response(200, headers={"content-type": content_type}, text=html))
 
+    def _observe(self, request: httpx.Request, response: httpx.Response) -> None:
+        """Notes each answer's status, and whether the courier's address moved. Only scheme,
+        host and path are kept: a query can hold the number or a key."""
+        status = response.status_code
+        self.last_status = status
+        moved = status in (404, 410)
+        location = response.headers.get("location", "")
+        target = ""
+        if 300 <= status < 400 and location:
+            try:
+                there = request.url.join(location)
+                target = f"{there.scheme}://{there.host}{there.path}"
+                moved = there.host != request.url.host or there.path != request.url.path
+            except (httpx.InvalidURL, ValueError, TypeError):
+                moved, target = True, "(an address that cannot be read)"
+        self.last_url_changed = moved
+        here = f"{request.url.scheme}://{request.url.host}{request.url.path}"
+        self._moved_note = f"HTTP {status} at {here}" + (f" -> {target}" if target else "") if moved else None
+
+    def moved_evidence(self) -> RawResponse | None:
+        """The note of a moved address, without the login; none when the last answer did not
+        move or the login is not known."""
+        if self._moved_note is None or self._login_unknown:
+            return None
+        return self._login_hider.raw(RawResponse(content_type="text/plain", body=self._moved_note))
+
     def http(self, **options: Any) -> httpx.AsyncClient:
         """An HTTP client for this job. It is closed when the job ends, however it ends."""
-        client = new_client(**options)
+        client = new_client(observe=self._observe, **options)
         self._stack.push_async_callback(client.aclose)
         return client
 

@@ -134,8 +134,16 @@ class Net:
         domain: str | None = None,
         secret_hosts: set[str] | None = None,
         carries_secret: Callable[[str], bool] | None = None,
+        doc_hosts: set[str] | None = None,
     ) -> None:
         self.hosts = {host.lower() for host in hosts}
+        #: Hosts outside the domain a platform admin approved for READING ONLY (Phase 6, M6):
+        #: ``read_doc`` reads one address there once, as plain text. ``allowed`` never includes
+        #: them, so no http, browser or adapter request goes there, and no secret.
+        self.doc_hosts = {
+            h.lower() for h in doc_hosts or set()
+            if psl.public_host(h.lower()) and not psl.paste_or_file_host(h.lower())
+        }  # fmt: skip
         # Only a domain that is a company's own opens: never a public suffix or shared hosting.
         self.domain = domain if domain and psl.acceptable_domain(domain) else None
         self.secret_hosts = {h.lower() for h in secret_hosts} if secret_hosts is not None else set(self.hosts)
@@ -144,6 +152,10 @@ class Net:
         #: Public hosts the page gate let a static part load from (``static_allowed``): the
         #: browser's proxy connects to these besides the approved hosts.
         self._static_hosts: set[str] = set()
+        #: In-domain hosts the courier's own page called by script (Phase 5, M2): a value the
+        #: agent captures (a short-lived key) may come from their answers. Never a place a login
+        #: goes: that stays ``secret_hosts``.
+        self.page_hosts: set[str] = set()
         self._left, self._pause_s, self._last = max_requests, pause_s, 0.0
 
     def in_domain(self, host: str) -> bool:
@@ -235,6 +247,62 @@ class Net:
         if self.in_domain(host):
             self.secret_hosts.add(host)
 
+    def learn_page_host(self, host: str, frame_host: str) -> None:
+        """A host under the domain that a document on a secret host called by script (xhr,
+        fetch): the courier's own page uses it, so a key it answers with may be captured. A
+        page on any other subdomain (a blog, a taken-over host) teaches nothing."""
+        host = host.lower()
+        if frame_host.lower() in self.secret_hosts and self.in_domain(host):
+            self.page_hosts.add(host)
+
+    def capture_allowed(self, host: str) -> bool:
+        """May a value be captured from an answer of ``host`` (Phase 5, M2)?"""
+        host = host.lower()
+        return host in self.secret_hosts or host in self.page_hosts
+
+    def allowed_for_captured(self, url: str, origin_host: str) -> bool:
+        """May a request carrying a value captured from ``origin_host`` go to ``url``? Only
+        back to where it came from, or to a host secrets may go to: another subdomain the
+        model was talked into never gets the courier's key (M2)."""
+        if not self.allowed(url):
+            return False
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return False
+        return host == origin_host.lower() or host in self.secret_hosts
+
+    def doc_allowed(self, url: str, *, link_host: str | None = None) -> bool:
+        """May ``read_doc`` read this address (Phase 6, M6)? Only on a read-only host a platform
+        admin approved; the user's own link (``link_host``) also on the courier's own hosts or
+        domain. A link elsewhere waits for that approval like any host (``note_user_link``):
+        it is never read just because a user typed it. Never a paste site or file-sharing host,
+        never inside. Where it connects is still ``connect_address``."""
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+        except ValueError:
+            return False
+        if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
+            return False
+        if psl.paste_or_file_host(host) or _inside(host) or not psl.public_host(host):
+            return False
+        if host in self.doc_hosts:
+            return True
+        return (
+            link_host is not None
+            and host == link_host.lower()
+            and (host in self.hosts or self.in_domain(host))
+        )
+
+    def spend_doc(self, url: str, *, link_host: str | None = None) -> None:
+        """Counts one ``read_doc`` request, from the same allowance."""
+        if not self.doc_allowed(url, link_host=link_host):
+            raise NetRefused(f"not a host approved for reading: {url[:200]}")
+        if self._left <= 0:
+            raise NetRefused("the allowance of requests for this task is used up")
+        self._left -= 1
+
     def spend(self, url: str, *, secret: bool = False) -> None:
         """Counts one request of the agent and keeps a polite distance to the last one."""
         if not self.allowed(url, secret=secret):
@@ -253,6 +321,26 @@ class Net:
         if wait > 0 and not _local(host):
             time.sleep(wait)
         self._last = time.monotonic()
+
+
+#: Request headers neither the agent nor an adapter under trial may set (Phase 5, M3): they
+#: decide where a request goes or how it is framed (a proxy, a forwarded address, a smuggled
+#: second request, a method other than the one checked), or carry this side's cookies.
+_REFUSED_HEADERS = frozenset({
+    "host", "cookie", "content-length", "transfer-encoding", "connection", "te", "upgrade",
+    "forwarded", "x-real-ip", "x-rewrite-url", "trailer", "keep-alive", "expect",
+})  # fmt: skip
+_REFUSED_HEADER_PREFIXES = ("proxy-", "x-forwarded-", "x-original-")
+
+
+def header_refused(name: str) -> bool:
+    """Whether a request header of this name is never sent, whatever its value."""
+    name = name.strip().lower()
+    return (
+        name in _REFUSED_HEADERS
+        or name.startswith(_REFUSED_HEADER_PREFIXES)
+        or name.endswith("-method-override")
+    )
 
 
 # ------------------------------------------------------------------ connecting only as checked

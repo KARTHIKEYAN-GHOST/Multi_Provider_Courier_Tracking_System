@@ -247,13 +247,15 @@ async fn a_provider_that_needs_a_credential_is_refused_until_one_is_stored(pool:
         Some(body.clone()),
     )
     .await;
+    // Phase 6: the request is kept (it was refused and lost before), with no lookup.
     assert_eq!(refused.status, 409);
-    assert_eq!(refused.body["error"]["code"], "provider_unavailable");
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM shipments")
+    assert_eq!(refused.body["error"]["code"], "needs_login");
+    assert!(refused.body["error"]["request_id"].is_string());
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM tracking_jobs")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(rows, 0, "a refused request leaves nothing behind");
+    assert_eq!(jobs, 0, "no lookup without the login");
 
     let credential =
         credentials::set_credential(&pool, &store(), "keyed", "k", &secret(COURIER_KEY))
@@ -267,7 +269,8 @@ async fn a_provider_that_needs_a_credential_is_refused_until_one_is_stored(pool:
         Some(body),
     )
     .await;
-    assert_eq!(accepted.status, 201);
+    // The kept request: asked again, its lookup starts now.
+    assert_eq!(accepted.status, 200, "{:?}", accepted.body);
 
     // The message carries the reference, and nothing of the secret.
     let payload: Value = sqlx::query_scalar("SELECT payload FROM outbox_messages")

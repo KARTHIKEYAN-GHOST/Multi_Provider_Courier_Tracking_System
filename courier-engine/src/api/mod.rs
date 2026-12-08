@@ -61,6 +61,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/discoveries", get(providers::discoveries))
         .route(
+            "/providers/{code}/hosts/approve",
+            post(providers::approve_host),
+        )
+        .route(
+            "/providers/{code}/hosts/reject",
+            post(providers::reject_host),
+        )
+        .route(
             "/tracking-requests",
             post(tracking_requests::create).get(tracking_requests::list),
         )
@@ -73,6 +81,10 @@ pub fn router(state: AppState) -> Router {
             get(tracking_requests::events),
         )
         .route("/tracking-requests/{id}/jobs", get(tracking_requests::jobs))
+        .route(
+            "/tracking-requests/{id}/extras",
+            put(tracking_requests::put_extras),
+        )
         .route(
             "/tracking-requests/{id}/refresh",
             post(tracking_requests::refresh),

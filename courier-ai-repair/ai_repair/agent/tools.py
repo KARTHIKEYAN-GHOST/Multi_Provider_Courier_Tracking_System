@@ -14,6 +14,7 @@ import binascii
 import contextlib
 import html
 import html.entities
+import html.parser
 import io
 import json
 import re
@@ -21,6 +22,7 @@ import time
 import tokenize
 import unicodedata
 import urllib.parse
+import xml.sax.saxutils
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,13 +31,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 import httpx
 import structlog
 
-from .. import guard
+from .. import guard, psl
 from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
 from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
-from .browser import PAGE_LINES, Browser, BrowserUnavailable
-from .net import Net, NetRefused, checked_transport
+from .browser import PAGE_LINES, Browser, BrowserUnavailable, window
+from .net import Net, NetRefused, checked_transport, header_refused
 
 if TYPE_CHECKING:
     from ..leaks import Leaks
@@ -72,17 +74,58 @@ _NUMBER_NAME_STEMS = (
 _NUMBER_NAME_WORDS = frozenset({"no", "nos", "num", "nr", "lr", "lrno", "cn", "cnno", "q"})
 _CONSTANT_NAME_WORDS = frozenset({"id", "ids", "version", "ver", "company", "client"})
 _READABLE = ("courier-adapters/adapters/", "courier-adapters/tests/", "courier-adapters/courier_adapter_sdk/")
-_SENT_HEADERS = frozenset({"accept", "content-type", "x-requested-with", "referer", "origin"})
-#: Sent only when the value is made from the stored login's placeholders, never with a key
-#: the agent found somewhere (for example in a page's script).
-_LOGIN_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+#: Request headers the agent may send with any value it writes.
+_SENT_HEADERS = frozenset({
+    "accept", "content-type", "x-requested-with", "referer", "origin", "accept-language",
+    "user-agent", "cache-control", "soapaction",
+})  # fmt: skip
+#: Any other header (Phase 5, M3) is sent only when its whole value is one placeholder,
+#: optionally after "Bearer " or "Token ", or "Basic {{login.a}}:{{login.b}}" (encoded here): a
+#: courier's custom key header (SkyKing's KeyValue) works, a key the agent found somewhere and
+#: typed in does not.
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}")
+_ONE_PLACEHOLDER = re.compile(
+    r"((?:Bearer|Token|Basic) )?(\{\{(?:login|answer|captured)\.[A-Za-z0-9_]{1,40}\}\})"
+)
+_BASIC = re.compile(
+    r"Basic (\{\{(?:login|answer)\.[A-Za-z0-9_]{1,40}\}\}):(\{\{(?:login|answer)\.[A-Za-z0-9_]{1,40}\}\})"
+)
+_MAX_HEADERS, _MAX_HEADER_VALUE = 20, 2_000
+_BREAKS = ("\r", "\n", "\x00")
+#: A request body the agent writes, at most.
+_MAX_BODY_CHARS = 100_000
+#: Redirects the http action follows by hand, at most (M4).
+_MAX_REDIRECTS = 3
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+#: Untrusted text (a courier's answers, pages) one step shows the model, at most (M5).
+_MAX_STEP_UNTRUSTED = 20_000
+_CUT = "\n[... cut: use offset/find ...]"
+#: An answer shown per step, and the ``find`` action's bounds.
+_SHOWN_ANSWER = 15_000
+_MAX_FIND_INPUT, _MAX_FIND_HITS, _MAX_AROUND = 5_000_000, 20, 300
+#: Captured values (``capture``, M2): a name, how many per task, how long a value is.
+_CAPTURE_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_MAX_CAPTURES = 10
+_MIN_CAPTURED, _MAX_CAPTURED = 8, 512
+_JSON_PATH = re.compile(r"(?:[^.\[\]]+|\[\d+\])(?:\.[^.\[\]]+|\[\d+\])*")
+_JSON_STEP = re.compile(r"[^.\[\]]+|\[\d+\]")
 #: How much of a request the browser's gate looks through for a secret, and how many base64
 #: runs in it are read back (a page's request can be large; the gate must stay quick).
 _MAX_SECRET_SCAN = 200_000
 _MAX_BASE64_RUNS = 200
 _BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
-#: ``{{login.<field>}}`` (the stored login) and ``{{answer.<name>}}`` (what a person answered).
-_PLACEHOLDER = re.compile(r"\{\{(login|answer)\.([A-Za-z0-9_]{1,40})\}\}")
+#: ``{{login.<field>}}`` (the stored login), ``{{answer.<name>}}`` (what a person answered) and
+#: ``{{captured.<name>}}`` (a value the courier gave, ``capture``).
+_PLACEHOLDER = re.compile(r"\{\{(login|answer|captured|link)\.([A-Za-z0-9_]{1,40})\}\}")
+#: The user's whole link (Phase 6): only ever a whole address of open_page, http or read_doc.
+LINK_PLACEHOLDER = "{{link.full}}"
+#: What a courier gives its customers, as the intake names it (Phase 6). The Engine's
+#: ``repairs::CANONICAL_KINDS`` is the same list.
+CANONICAL_KINDS = ("api_key", "token", "username", "password", "client_id", "client_secret", "account_code")
+_METHODS = ("api", "scrape", "browser")
+_CREDENTIAL_MODES = ("none", "optional", "required")
+#: read_doc: how much of a page is shown.
+_MAX_DOC_CHARS = 15_000
 #: Values shorter than this are hidden only as whole words ("ops" in "password=ops&", not in
 #: "stops"): everywhere, they would blot out ordinary text (bug fixes 4b).
 _MIN_HIDDEN = 4
@@ -124,13 +167,27 @@ click        {"selector": "<CSS selector>"}       click a button or link on the 
 type         {"selector": "...", "text": "..."}   fill an input of the open page
 select       {"selector": "...", "value": "..."}  choose an option of a select box
 look         {}                                   describe the open page again, with new requests
-page_html    {"selector": "..."}                  HTML of the open page (selector optional)
-http         {"method": "GET|POST", "url": "...", "form": {...}, "json": {...}, "headers": {...}}
-                                                  one request without the browser (form/json/headers optional)
+page_html    {"selector": "...", "offset": 0}     HTML of the open page, 20,000 characters from offset
+find         {"in": "page|http|script:<n>|request:<n>", "text": "...", "around": 120}
+                                                  where a plain text occurs (at most 20 places, each with
+                                                  up to 300 characters around it)
+scripts      {}                                   the open page's scripts (address or inline size)
+requests     {"n": <number, optional>}            the page's own data requests (method, address, status,
+                                                  request headers, type, start of the answer);
+                                                  with n: that answer, up to 15,000 characters
+http_part    {"offset": 15000}                    more of the last http answer
+capture      {"name": "k", "from": "http|request:<n>", "json_path": "a.b[0].c"}  or
+             {"name": "k", "from": "...", "after": "...", "before": "..."}
+                                                  keep a value the courier gave (a short-lived key) as
+                                                  {{captured.k}}; you never see it again
+http         {"method": "GET|POST|PUT", "url": "...", "form": {...} | "json": {...} | "text": "..." |
+              "xml": "...", "headers": {...}, "follow": true}
+                                                  one request without the browser (body and headers optional;
+                                                  redirects are followed, at most 3)
 save_page    {"name": "result_page", "source": "page|http", "tracking_number": "..."}
                                                   keep the open page, or the last http answer, on this machine
                                                   (never committed); give the consignment number you used
-read_local   {"name": "result_page"}              read a kept page again
+read_local   {"name": "result_page", "offset": 0} read a kept page again (a long one in parts)
 write_fixture {"name": "delivered", "ext": "html|json|txt|xml", "content": "...", "imitates": "<kept page>",
               "tracking_number": "<invented, default TRACKING0001>"}
                                                   write a test fixture: the same structure as the kept page,
@@ -143,9 +200,21 @@ ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": 
               "secret": true}], "selector": "..."}
                                                   ask a person for what only a person can give (see the
                                                   note below); waits up to 15 minutes for the answer
-finish       {"summary": "<one sentence>", "method": "api|scrape"}
+finish       {"summary": "<one sentence>", "method": "api|scrape|browser",
+              "credential": "none|optional|required", "credential_kinds": ["api_key"]}
                                                   hand the work in; it is accepted only if the checks pass.
-                                                  "method" (new couriers): how your adapter tracks it
+                                                  New couriers: how your adapter tracks it, and whether the
+                                                  courier answers without a login (the trial checks it)
+needs_login  {"kinds": ["api_key"], "why": "<one sentence>"}
+                                                  stop: the courier answers only with a login, and none is
+                                                  stored; kinds: api_key, token, username, password,
+                                                  client_id, client_secret, account_code
+needs_host   {"host": "api.other.com", "why": "<one sentence>"}
+                                                  stop: the courier is reached on a host outside its domain;
+                                                  a platform admin decides
+read_doc     {"url": "https://<read-only host>/..." | "{{link.full}}"}
+                                                  read a page of a host approved for reading (or the user's
+                                                  link) once, as plain text; no login, no headers
 hide_personal {"values": ["<a name>", "<an address>", "<a phone>"]}
                                                   real couriers only (see the note): replace each person's
                                                   details you saw with invented ones in every fixture
@@ -156,7 +225,9 @@ login_refused {"evidence": "<what the courier said>"}
 LOGIN_NOTE = """\
 A login for this courier is stored, and you may use it to log in while you work: write
 {{{{login.<field>}}}} wherever the value belongs: in an http url, header, form or json value, in
-open_page, or in the text of type. Fields: {fields}. You never see the values: they are filled
+open_page, or in the text of type. Fields stored: {fields}. They are named after what the courier
+gave: api_key, token, username, password, client_id, client_secret, account_code (and link.full
+when the user gave a link). You never see the values: they are filled
 in when the request is sent, and shown as the placeholder in everything you read back. In the
 adapter's code, read the login with `secret = await ctx.credentials()` (secret["<field>"]); in
 tests and fixtures use made-up values. Also sign in once with a made-up wrong password, to see
@@ -236,6 +307,12 @@ def encodings(value: str) -> set[str]:
     written |= {unicodedata.normalize(form, text) for text in set(written) for form in ("NFC", "NFD", "NFKC")}
     for text in written:
         forms |= _encodings(text)
+    if len(value) >= 4:
+        # In base64, standard and URL-safe, with and without padding (M5): a page or header
+        # that encodes the value (a token in a cookie-less header, a JSON field) shows it so.
+        raw = value.encode("utf-8")
+        for coded in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+            forms |= {coded.decode(), coded.decode().rstrip("=")}
     # As an untrusted block shows it, should one be hidden after it was made.
     forms |= {_inert(form) for form in forms}
     return forms - {""}
@@ -417,6 +494,65 @@ def _personal_value(raw: object) -> str | None:
     return value
 
 
+def _offset(action: Action) -> int:
+    offset = action.args.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise BadAction('"offset" is a whole number, 0 or more')
+    return offset
+
+
+def _captured_value(action: Action, body: str) -> str:
+    """The value ``capture`` takes from an answer: at a JSON path, between two markers, or
+    the whole answer (a bare key, or a JSON string)."""
+    path = action.args.get("json_path")
+    after, before = action.args.get("after"), action.args.get("before")
+    if path is not None:
+        if not isinstance(path, str) or len(path) > 200 or not _JSON_PATH.fullmatch(path):
+            raise BadAction('"json_path" is keys and [index]es, as in a.b[0].c')
+        try:
+            value: Any = json.loads(body)
+        except ValueError:
+            raise BadAction("the answer is not JSON") from None
+        for step in _JSON_STEP.findall(path):
+            if step.startswith("["):
+                index = int(step[1:-1])
+                if not isinstance(value, list) or index >= len(value):
+                    raise BadAction(f"{path}: no item {index} there")
+                value = value[index]
+            else:
+                if not isinstance(value, dict) or step not in value:
+                    raise BadAction(f"{path}: no key {step!r} there")
+                value = value[step]
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise BadAction(f"{path} is not a text or a whole number")
+        return str(value)
+    if after is not None or before is not None:
+        if not all(isinstance(m, str) and 1 <= len(m) <= 200 for m in (after, before)):
+            raise BadAction('"after" and "before" are each 1 to 200 characters')
+        assert isinstance(after, str)
+        assert isinstance(before, str)
+        start = body.find(after)
+        end = body.find(before, start + len(after)) if start >= 0 else -1
+        if start < 0 or end < 0:
+            raise BadAction("the markers were not found in the answer")
+        return body[start + len(after) : end]
+    text = body.strip()
+    with contextlib.suppress(ValueError):
+        parsed = json.loads(text)
+        if isinstance(parsed, str):
+            return parsed
+    return text
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """(scheme, host, port) of an address, the port filled in for http and https. Raises
+    ValueError for an address that cannot be read."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port or {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
 class Toolbox:
     def __init__(
         self,
@@ -435,6 +571,7 @@ class Toolbox:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         real: bool = False,
+        link: str | None = None,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
         #: A real courier (the owner's choice, 2026-12-06: the repository stays public until
@@ -449,8 +586,22 @@ class Toolbox:
         files.leaks.add_numbers(self._known_numbers)
         #: A new courier: finish must say whether the adapter uses an API or the website.
         self._ask_method = ask_method
-        #: "api" or "scrape", as the agent said when its work was accepted.
+        #: "api", "scrape" or "browser", as the agent said when its work was accepted, and
+        #: whether the courier answers without a login (Phase 6; the trial checks the claim).
         self.method: str | None = None
+        self.credential: str | None = None
+        self.credential_kinds: list[str] = []
+        #: The credential mode the agent's pending ``finish`` claims, while its checks run (the
+        #: trial compares it with what it proves); None otherwise.
+        self.claimed_credential: str | None = None
+        #: The agent stopped: the courier needs a login nobody stored (the kinds it asks for),
+        #: or a host outside its domain (Phase 6).
+        self.needs_login: list[str] | None = None
+        self.needs_host: str | None = None
+        #: The user's whole link (or an admin's address with its hidden query): filled into
+        #: ``{{link.full}}`` as a whole address only, hidden like a login (Phase 6).
+        self._link = link.strip() if isinstance(link, str) and link.strip() else None
+        self._docs_read: set[str] = set()
         self._browser = browser
         #: The courier's login, filled into placeholders. Never part of what the model reads.
         self._login = {str(k): str(v) for k, v in (login or {}).items() if isinstance(v, (str, int))}
@@ -462,10 +613,18 @@ class Toolbox:
         #: Asking a person: the Engine, when to give up for the task, and the waiting.
         self._asker, self._deadline, self._sleep, self._clock = asker, deadline, sleep, clock
         self._asked = 0
+        #: Values the courier gave that the agent captured (``capture``): name -> (value, the
+        #: host whose answer held it). Filled into ``{{captured.<name>}}``, hidden like a login,
+        #: never part of anything committed (M2).
+        self._captured: dict[str, tuple[str, str]] = {}
+        #: Untrusted text this step may still show (``_MAX_STEP_UNTRUSTED``).
+        self._step_left = _MAX_STEP_UNTRUSTED
         self._rebuild()
         # The browser's gate asks the net whether what a page sends carries a secret.
         if net.carries_secret is None:
             net.carries_secret = self.carries_secret
+        #: The tests' stand-in for the network, if any (read_doc makes its own client).
+        self._transport = transport
         # Connections go only to the address the net checked when connecting (DNS rebinding).
         self._http = httpx.Client(
             timeout=30.0,
@@ -474,6 +633,8 @@ class Toolbox:
             trust_env=False,
         )
         self._last_http: tuple[str, str, str] | None = None  # content type, body, address
+        #: Answers of the page's own requests already added to the list of real data.
+        self._seen_requests: set[int] = set()
         #: Numbers the agent sent to the courier (``_sent``): real or not, nothing committed
         #: may hold them, and the last one is what a page kept without a number is about.
         self._sent: list[str] = []
@@ -508,6 +669,7 @@ class Toolbox:
         handler = getattr(self, f"_do_{action.name}", None)
         if handler is None:
             raise BadAction(f'there is no action "{action.name}"')
+        self._step_left = _MAX_STEP_UNTRUSTED
         try:
             result = handler(action)
         except (NetRefused, BrowserUnavailable) as error:
@@ -517,6 +679,8 @@ class Toolbox:
         if action.name == "finish":
             return self.hide(result), result == ""
         if action.name == "login_refused" and self.login_refused is not None:
+            return "", True
+        if action.name in ("needs_login", "needs_host") and result == "":
             return "", True
         return self.hide(result), False
 
@@ -545,17 +709,63 @@ class Toolbox:
             (shown, value[:cut]) for shown, value in list(found) if shown in who for cut in _SHOWN_CUTS
             if len(value) > cut
         ]  # fmt: skip
+        # Two fields joined as an Authorization: Basic header joins them, in base64 (M5).
+        for first, one in self._login.items():
+            for second, other in self._login.items():
+                if first == second or not one or not other:
+                    continue
+                raw = f"{one}:{other}".encode()
+                shown = f"{{{{login.{first}}}}}:{{{{login.{second}}}}}"
+                for coded in {base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()}:
+                    found += [(shown, coded), (shown, coded.rstrip("="))]
+        if self._link is not None:
+            found.append((LINK_PLACEHOLDER, self._link))
+            rest = self._link_rest()
+            if rest is not None:
+                found.append((LINK_PLACEHOLDER, rest))
         return found + list(self._answered)
+
+    def _link_rest(self) -> str | None:
+        """The part of the link after its path (query and fragment), when long enough to tell
+        apart: that is where a key sits."""
+        if self._link is None:
+            return None
+        cut = min((i for i in (self._link.find("?"), self._link.find("#")) if i >= 0), default=-1)
+        rest = self._link[cut + 1 :] if cut >= 0 else ""
+        return rest if len(rest) >= 8 else None
+
+    def _link_host(self) -> str | None:
+        if self._link is None:
+            return None
+        try:
+            return (urllib.parse.urlsplit(self._link).hostname or "").lower() or None
+        except ValueError:
+            return None
+
+    def _hidden_values(self) -> list[tuple[str, str]]:
+        """``_secret_values`` and the captured values: all are hidden. Captured values are no
+        secret of the user's (``carries_secret`` leaves them out): the page gate must not
+        learn a host a secret may go to because the courier's own page sends its key there."""
+        return self._secret_values() + [
+            (f"{{{{captured.{name}}}}}", value) for name, (value, _) in self._captured.items()
+        ]
 
     def _rebuild(self) -> None:
         """Makes the finders of ``hide`` for the values known now, and tells the workspace's
         list of real data (``leaks``) about them."""
         self._hidden = self._variants()
+        # Made once here, not at every request the page gate asks about: a login of several
+        # fields has a Basic pair for each two of them (Phase 5).
+        self._secret_forms = {
+            form.lower() for _, value in self._secret_values() if len(value) >= 4 for form in encodings(value)
+        }
         self._pieces: dict[str, str] = {}
         who = self._who()
-        self._files.leaks.add_values((value, shown in who) for shown, value in self._secret_values())
+        self._files.leaks.add_values((value, shown in who) for shown, value in self._hidden_values())
         for value, shown in self._hidden:
-            if shown in who:
+            if shown in who or shown == LINK_PLACEHOLDER:
+                # The link (Phase 6) is hidden whole and by its query, never piece by piece:
+                # its pieces are "https:" and the courier's own host.
                 # Who signs in (an email, a user name) is hidden whole, but not piece by piece:
                 # its pieces are ordinary words. "secure" of ops@demo-secure.example turned the
                 # tracking address /secure/track into /{{login.email}}/track, and a login at
@@ -574,7 +784,7 @@ class Toolbox:
         part of a version such as HTTP/1.1. Longer values are found in any case."""
         found: dict[str, str] = {}
         short: dict[str, str] = {}
-        for shown, value in self._secret_values():
+        for shown, value in self._hidden_values():
             if not value:
                 continue
             for form in encodings(value):
@@ -600,6 +810,7 @@ class Toolbox:
         self._long = re.compile("|".join(f"(?i:{re.escape(form)})" for form in long)) if long else None
         names = [f"{{{{login.{name}}}}}" for name in self._login]
         names += [f"{{{{answer.{name}}}}}" for name in self._answers]
+        names += [f"{{{{captured.{name}}}}}" for name in self._captured]
         names.sort(key=len, reverse=True)
         self._placeholders = re.compile("|".join(map(re.escape, names))) if names else None
         return sorted(found.items(), key=lambda item: -len(item[0]))
@@ -692,6 +903,11 @@ class Toolbox:
             self._files.leaks.add_seen_page(
                 hidden if data is None else self.hide(data), seen, [self.hide(value) for value in machinery]
             )
+        # One step shows at most so much of what strangers wrote (M5): the rest is read with an
+        # offset or ``find``, so a huge page cannot fill the model's context with its text.
+        if len(hidden) > self._step_left:
+            hidden = hidden[: max(self._step_left, 0)] + _CUT
+        self._step_left -= len(hidden)
         return untrusted(self.hide(title), hidden)
 
     def _page_shown(self, title: str, described: str) -> str:
@@ -766,43 +982,116 @@ class Toolbox:
             self._files.leaks.add_numbers([token])
 
     def fill(self, text: str) -> str:
-        """``text`` with each placeholder replaced by the login value (for the trial run)."""
-        return self._fill(text)
+        """``text`` with each login and answer placeholder replaced (for the trial run). A
+        captured value is never filled there: the adapter fetches its own key on every lookup,
+        and one that merely wrote ``{{captured.k}}`` must not pass the trial with the agent's."""
+        return self._fill_report(text, captured=False)[0]
 
     def _fill(self, text: str) -> str:
-        """``text`` with each placeholder replaced by the login value."""
+        """``text`` with each placeholder replaced by its value."""
         return self._fill_report(text)[0]
 
-    def _fill_report(self, text: str) -> tuple[str, bool]:
-        """``text`` with each placeholder replaced, and whether any was a login or answer value
-        (Phase 4: such a request goes only to the hosts secrets may go to)."""
-        filled = False
+    def _fill_report(
+        self, text: str, *, captured: bool = True, escape: Callable[[str], str] | None = None
+    ) -> tuple[str, set[str], set[str]]:
+        """``text`` with each placeholder replaced (``escape``d, for an address or XML), the
+        kinds filled in (login, answer, captured) and the hosts the captured ones came from.
+        A login or answer goes only to the hosts secrets may go to (Phase 4); a captured value
+        only back to its own host (M2): see ``_check_reach``."""
+        kinds: set[str] = set()
+        origins: set[str] = set()
 
         def value(match: re.Match[str]) -> str:
-            nonlocal filled
-            filled = True
-            return self._replace_placeholder(match)
+            if match.group(1) == "captured" and not captured:
+                return match.group(0)
+            if match.group(1) == "link":
+                # Only ever a whole address (``_fill_url``): anywhere else it stays as written.
+                return match.group(0)
+            kinds.add(match.group(1))
+            if match.group(1) == "captured" and match.group(2) in self._captured:
+                origins.add(self._captured[match.group(2)][1])
+            filled = self._replace_placeholder(match)
+            return escape(filled) if escape is not None else filled
 
-        return _PLACEHOLDER.sub(value, text), filled
+        return _PLACEHOLDER.sub(value, text), kinds, origins
 
-    def _fill_any_report(self, value: Any) -> tuple[Any, bool]:
+    def _fill_any_report(self, value: Any) -> tuple[Any, set[str], set[str]]:
         if isinstance(value, str):
             return self._fill_report(value)
+        kinds: set[str] = set()
+        origins: set[str] = set()
         if isinstance(value, dict):
-            pairs = {str(k): self._fill_any_report(v) for k, v in value.items()}
-            return {k: v for k, (v, _) in pairs.items()}, any(f for _, f in pairs.values())
+            filled: dict[str, Any] = {}
+            for key, item in value.items():
+                filled[str(key)], more, came = self._fill_any_report(item)
+                kinds |= more
+                origins |= came
+            return filled, kinds, origins
         if isinstance(value, list):
-            items = [self._fill_any_report(v) for v in value]
-            return [v for v, _ in items], any(f for _, f in items)
-        return value, False
+            items = []
+            for item in value:
+                done, more, came = self._fill_any_report(item)
+                items.append(done)
+                kinds |= more
+                origins |= came
+            return items, kinds, origins
+        return value, kinds, origins
+
+    def _fill_url(self, url: str) -> tuple[str, set[str], set[str]]:
+        """An address with its placeholders filled, each percent-encoded where it stands: a
+        value holding "&", "#" or a space stays one value of its part. None in the host."""
+        if url.strip() == LINK_PLACEHOLDER:
+            if self._link is None:
+                raise BadAction("there is no link: the user gave none for this courier")
+            # Treated as a secret: it goes only where a login may (Phase 6).
+            return self._link, {"link"}, set()
+        if LINK_PLACEHOLDER in url:
+            raise BadAction(f"{LINK_PLACEHOLDER} stands only as a whole address")
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError:
+            raise BadAction("the address cannot be read") from None
+        if _PLACEHOLDER.search(parts.scheme + parts.netloc):
+            raise BadAction("a placeholder may stand in an address's path or query, not in its host")
+        kinds: set[str] = set()
+        origins: set[str] = set()
+        filled = []
+        for part in (parts.path, parts.query, parts.fragment):
+            text, more, came = self._fill_report(part, escape=lambda v: urllib.parse.quote(v, safe=""))
+            filled.append(text)
+            kinds |= more
+            origins |= came
+        rebuilt = urllib.parse.urlunsplit((parts.scheme, parts.netloc, *filled))
+        return rebuilt, kinds, origins
+
+    def _check_reach(self, url: str, kinds: set[str], origins: set[str]) -> None:
+        """Raises ``NetRefused`` unless what was filled in may go to ``url``: a login or answer
+        only to the hosts secrets may go to, a captured value only back to its own host or
+        those (M2)."""
+        if kinds & {"login", "answer", "link"} and not self._net.allowed(url, secret=True):
+            raise NetRefused(self._secret_refusal())
+        for origin in sorted(origins):
+            if not self._net.allowed_for_captured(url, origin):
+                hosts = ", ".join(sorted({origin, *self._net.secret_hosts}))
+                raise NetRefused(f"a captured value goes only back to {origin} (or {hosts})")
+
+    def _captured_in(self, text: str) -> set[str]:
+        """The hosts whose captured values ``text`` holds, as written or percent-encoded (a
+        redirect's address may echo one)."""
+        folded = text.casefold()
+        return {
+            origin
+            for value, origin in self._captured.values()
+            if value.casefold() in folded or urllib.parse.quote(value, safe="").casefold() in folded
+        }
 
     def carries_secret(self, text: str) -> bool:
         """Whether ``text`` holds a login or answer value, in any of the encodings a page or a
         request may write it in (the browser's gate asks this of what a page sends), base64
         included (``Authorization: Basic`` of "user:password"). Values under four characters
         are too short to tell apart from ordinary text and are left to the placeholders."""
-        values = [value for _, value in self._secret_values() if len(value) >= 4]
-        if not values or not text:
+        forms = self._secret_forms
+        if not forms or not text:
             return False
         text = text[:_MAX_SECRET_SCAN]
         texts = [text.lower()]
@@ -812,11 +1101,15 @@ class Toolbox:
             with contextlib.suppress(binascii.Error, ValueError):
                 texts.append(base64.b64decode(padded, altchars=b"-_" if "-" in run or "_" in run else None)
                              .decode("utf-8", "ignore").lower())  # fmt: skip
-        forms = {form.lower() for value in values for form in encodings(value)}
         return any(form in candidate for candidate in texts for form in forms)
 
     def _replace_placeholder(self, match: re.Match[str]) -> str:
         kind, name = match.group(1), match.group(2)
+        if kind == "captured":
+            if name not in self._captured:
+                known = ", ".join(sorted(self._captured)) or "none yet: use capture first"
+                raise BadAction(f"there is no captured value {name!r} (captured: {known})")
+            return self._captured[name][0]
         if kind == "answer":
             if name not in self._answers:
                 known = ", ".join(sorted(self._answers)) or "none yet: ask_person first"
@@ -839,10 +1132,10 @@ class Toolbox:
         url = action.text("url")
         self._note_sent(url=url)
         browser = self._need_browser()
-        filled, secret = self._fill_report(url)
-        if secret and not self._net.allowed(filled, secret=True):
-            # A login or answer in the address: only where secrets may go (Phase 4, H1).
-            raise NetRefused(self._secret_refusal())
+        filled, kinds, origins = self._fill_url(url)
+        # A login or answer in the address: only where secrets may go (Phase 4, H1); a
+        # captured value only back to its own host (M2).
+        self._check_reach(filled, kinds, origins)
         return self._page_shown("the page", browser.open(filled))
 
     def _secret_refusal(self) -> str:
@@ -861,7 +1154,12 @@ class Toolbox:
         typed = action.text("text", default="", limit=200)
         self._note_sent(typed=typed)
         browser = self._need_browser()
-        filled, secret = self._fill_report(typed)
+        filled, kinds, origins = self._fill_report(typed)
+        secret = bool(kinds & {"login", "answer", "link"})
+        if origins and not all(
+            self._net.allowed_for_captured(browser.address(), origin) for origin in origins
+        ):
+            raise NetRefused("a captured value is typed only into a page of the host it came from")
         # A login or answer typed into a page reaches that page's script, which can send it
         # home in a form the page gate cannot read (reversed, XOR'd, over a WebSocket). So it
         # is typed only into a page served by a host secrets may go to: the rest of the
@@ -880,54 +1178,353 @@ class Toolbox:
 
     def _do_page_html(self, action: Action) -> str:
         selector = action.args.get("selector")
-        html = self._need_browser().html(selector if isinstance(selector, str) and selector.strip() else None)
+        offset = _offset(action)
+        html = self._need_browser().html(
+            selector if isinstance(selector, str) and selector.strip() else None, offset=offset
+        )
         return self._untrusted("HTML of the page", html, seen="text/html")
 
     # ------------------------------------------------------------------ plain HTTP
 
+    def _headers(self, given: Any) -> tuple[dict[str, str], dict[str, tuple[set[str], set[str]]]]:
+        """The headers to send, filled, and for each filled from a placeholder what it holds
+        (kinds, captured hosts). Refuses (``BadAction``) what is never sent, with why: a
+        refused name, a line break, or a value typed in where only a placeholder may stand
+        (M3). Silently dropping it taught the model nothing."""
+        if given is None:
+            return {}, {}
+        if not isinstance(given, dict):
+            raise BadAction('"headers" is an object of header names and values')
+        if len(given) > _MAX_HEADERS:
+            raise BadAction(f"at most {_MAX_HEADERS} headers")
+        sent: dict[str, str] = {}
+        filled_from: dict[str, tuple[set[str], set[str]]] = {}
+        for raw_name, raw_value in given.items():
+            name = str(raw_name)
+            if not isinstance(raw_value, (str, int)) or isinstance(raw_value, bool):
+                raise BadAction(f"header {name[:64]}: the value is a text")
+            value = str(raw_value)
+            if any(char in name + value for char in _BREAKS):
+                raise BadAction("a header name or value may not hold a line break or NUL")
+            if not _HEADER_NAME.fullmatch(name):
+                raise BadAction(f"{name[:64]!r} is not a header name")
+            lower = name.lower()
+            if header_refused(lower):
+                raise BadAction(f"header {name} is never sent (it decides where or how a request goes)")
+            if lower in _SENT_HEADERS:
+                text, kinds, origins = self._fill_report(value)
+            elif basic := _BASIC.fullmatch(value):
+                user, kinds, origins = self._fill_report(basic.group(1))
+                password, more, came = self._fill_report(basic.group(2))
+                kinds, origins = kinds | more, origins | came
+                if any(char in user + password for char in _BREAKS):
+                    raise BadAction(f"header {name}: a filled value holds a line break")
+                text = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+            elif one := _ONE_PLACEHOLDER.fullmatch(value):
+                filled, kinds, origins = self._fill_report(one.group(2))
+                text = (one.group(1) or "") + filled
+            else:
+                raise BadAction(
+                    f"header {name}: only {{{{login.*}}}}, {{{{answer.*}}}} or {{{{captured.*}}}} values "
+                    '(optionally after "Bearer " or "Token ", or "Basic {{login.a}}:{{login.b}}"). A '
+                    "key you read somewhere is not typed in: capture it from the courier's answer"
+                )
+            if any(char in text for char in _BREAKS):
+                raise BadAction(f"header {name}: a filled value holds a line break or NUL")
+            if len(text) > _MAX_HEADER_VALUE:
+                raise BadAction(f"header {name}: longer than {_MAX_HEADER_VALUE} characters")
+            sent[name] = text
+            if kinds:
+                filled_from[name] = (kinds, origins)
+        return sent, filled_from
+
+    def _body(self, action: Action, sent: dict[str, str]) -> tuple[dict[str, Any], set[str], set[str]]:
+        """The request's body as httpx takes it (``data``, ``json`` or ``content``), filled,
+        with the kinds and captured hosts it holds. At most one of form, json, text and xml."""
+        given = [key for key in ("form", "json", "text", "xml") if action.args.get(key) is not None]
+        if len(given) > 1:
+            raise BadAction('at most one of "form", "json", "text" and "xml"')
+        if not given:
+            return {}, set(), set()
+        key = given[0]
+        value = action.args[key]
+        if key == "form":
+            if not isinstance(value, dict):
+                raise BadAction('"form" must be an object of field names and values')
+            form, kinds, origins = self._fill_any_report(value)
+            if sum(len(str(k)) + len(str(v)) for k, v in form.items()) > _MAX_BODY_CHARS:
+                raise BadAction(f'"form" is too large (limit {_MAX_BODY_CHARS} characters)')
+            return {"data": {str(k): str(v) for k, v in form.items()}}, kinds, origins
+        if key == "json":
+            body, kinds, origins = self._fill_any_report(value)
+            if len(json.dumps(body, default=str)) > _MAX_BODY_CHARS:
+                raise BadAction(f'"json" is too large (limit {_MAX_BODY_CHARS} characters)')
+            return {"json": body}, kinds, origins
+        text = action.text(key, limit=_MAX_BODY_CHARS)
+        has_type = any(name.lower() == "content-type" for name in sent)
+        if key == "xml":
+            # A filled value is escaped as XML: a password with "<" or "&" stays one value.
+            filled, kinds, origins = self._fill_report(
+                text, escape=lambda v: xml.sax.saxutils.escape(v, {'"': "&quot;", "'": "&apos;"})
+            )
+            if not has_type:
+                sent["Content-Type"] = "text/xml; charset=utf-8"
+        else:
+            filled, kinds, origins = self._fill_report(text)
+            if not has_type:
+                sent["Content-Type"] = "text/plain; charset=utf-8"
+        return {"content": filled.encode("utf-8")}, kinds, origins
+
     def _do_http(self, action: Action) -> str:
         method = action.text("method", default="GET", limit=10).upper()
-        if method not in ("GET", "POST"):
-            raise BadAction("the http action supports GET and POST")
+        if method not in ("GET", "POST", "PUT"):
+            raise BadAction("the http action supports GET, POST and PUT")
         url = action.text("url")
-        form, body, headers = (action.args.get(k) for k in ("form", "json", "headers"))
-        if form is not None and not isinstance(form, dict):
-            raise BadAction('"form" must be an object of field names and values')
-        self._note_sent(url=url, fields=[form, body])
-        url, secret = self._fill_report(url)
-        sent: dict[str, str] = {}
-        for name, value in headers.items() if isinstance(headers, dict) else []:
-            if str(name).lower() in _SENT_HEADERS or (
-                str(name).lower() in _LOGIN_HEADERS and _PLACEHOLDER.search(str(value))
-            ):
-                sent[str(name)], filled = self._fill_report(str(value)[:500])
-                secret = secret or filled
-        (form, form_secret), (body, body_secret) = self._fill_any_report(form), self._fill_any_report(body)
+        follow = action.args.get("follow", True)
+        if not isinstance(follow, bool):
+            raise BadAction('"follow" is true or false')
+        self._note_sent(url=url, fields=[action.args.get("form"), action.args.get("json")])
+        url, kinds, origins = self._fill_url(url)
+        sent, filled_from = self._headers(action.args.get("headers"))
+        body, body_kinds, body_origins = self._body(action, sent)
+        for header_kinds, header_origins in filled_from.values():
+            kinds, origins = kinds | header_kinds, origins | header_origins
+        kinds, origins = kinds | body_kinds, origins | body_origins
         # A login or answer goes only to the hosts secrets may go to (Phase 4, critique H1);
-        # the rest of the courier's domain gets requests without them.
-        self._net.spend(url, secret=secret or form_secret or body_secret)
-        try:
-            response = self._http.request(
-                method, url, headers=sent,
-                data={str(k): str(v) for k, v in form.items()} if form else None,
-                json=body if body is not None and not form else None,
-            )  # fmt: skip
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-            # InvalidURL is no HTTPError, and a header that is not ASCII or JSON with NaN raise
-            # ValueError: each ended the whole task (bug fixes 4b).
-            return f"The request failed: {type(error).__name__}"
+        # the rest of the courier's domain gets requests without them. A captured value goes
+        # only back to its own host (M2).
+        self._check_reach(url, kinds, origins)
+        self._net.spend(url, secret=bool(kinds & {"login", "answer", "link"}))
+        lines: list[str] = []
+        response: httpx.Response | None = None
+        for hop in range(_MAX_REDIRECTS + 1):
+            try:
+                response = self._http.request(method, url, headers=sent, **body)
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+                # InvalidURL is no HTTPError, and a header that is not ASCII or JSON with NaN raise
+                # ValueError: each ended the whole task (bug fixes 4b).
+                return "\n".join([*lines, f"The request failed: {type(error).__name__}"])
+            location = response.headers.get("location")
+            if not follow or response.status_code not in _REDIRECTS or not location:
+                break
+            if hop == _MAX_REDIRECTS:
+                lines.append(f"redirect {hop + 1} not followed: at most {_MAX_REDIRECTS}")
+                break
+            try:
+                target = urllib.parse.urljoin(url, location)
+                # The whole origin (scheme, host, port), as browsers and httpx compare it: an
+                # https -> http move, or another port on the same name, is another service, and
+                # a login must never go there in the clear.
+                same_origin = _origin(target) == _origin(url)
+            except ValueError:
+                lines.append(f"redirect {hop + 1}: an address that cannot be read")
+                break
+            if not same_origin:
+                # Another origin never gets what was filled in for this one (M4): no filled
+                # header, no body; the typed headers (accept, referer ...) stay.
+                sent = {name: value for name, value in sent.items() if name not in filled_from}
+                filled_from, body, method = {}, {}, "GET"
+            elif response.status_code in (301, 302, 303):
+                body, method = {}, "GET"
+            now_kinds = {kind for header_kinds, _ in filled_from.values() for kind in header_kinds}
+            now_origins = {origin for _, header_origins in filled_from.values() for origin in header_origins}
+            if body:
+                now_kinds |= body_kinds
+                now_origins |= body_origins
+            if self.carries_secret(target):
+                now_kinds.add("login")
+            now_origins |= self._captured_in(target)
+            shown = self.hide(urllib.parse.urlsplit(target)._replace(query="", fragment="").geturl())
+            self._note_sent(url=self.hide(target))
+            try:
+                self._check_reach(target, now_kinds, now_origins)
+                self._net.spend(target, secret=bool(now_kinds & {"login", "answer", "link"}))
+            except NetRefused as error:
+                lines.append(f"redirect {hop + 1}: {response.status_code} -> {shown[:300]} refused ({error})")
+                break
+            lines.append(f"redirect {hop + 1}: {response.status_code} -> {shown[:300]}")
+            url = target
+        assert response is not None
         text = response.text
         self._last_http = (response.headers.get("content-type", ""), text, str(response.request.url))
-        lines = [f"HTTP {response.status_code}", f"content-type: {response.headers.get('content-type', '')}"]
+        lines += [f"HTTP {response.status_code}", f"content-type: {response.headers.get('content-type', '')}"]
         if "location" in response.headers:
-            lines.append(f"location: {response.headers['location'][:300]} (redirects are not followed)")
+            lines.append(f"location: {response.headers['location'][:300]}")
         if "set-cookie" in response.headers:
             lines.append("the answer sets cookies: " + ", ".join(sorted(response.cookies.keys()))[:300])
-        shown = text if len(text) <= 15_000 else text[:15_000] + "\n[... cut ...]"
+        shown_text = (
+            text if len(text) <= _SHOWN_ANSWER else text[:_SHOWN_ANSWER] + "\n[... cut: use http_part ...]"
+        )
         hidden = self.hide(text)
         self._note_shown(hidden)
         self._files.leaks.add_seen_page(hidden, response.headers.get("content-type", ""))
-        return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown)
+        return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown_text)
+
+    def _do_http_part(self, action: Action) -> str:
+        if self._last_http is None:
+            raise BadAction("there is no http answer yet")
+        _, body, _ = self._last_http
+        return self._untrusted("more of the server's answer", window(body, _offset(action), _SHOWN_ANSWER))
+
+    # ------------------------------------------------------------------ the page's own requests
+
+    def _do_scripts(self, action: Action) -> str:
+        listed = self._need_browser().scripts()
+        lines = [
+            f"{script['n']}. "
+            + (str(script["src"]) if script["src"] else f"inline, {script['inline_chars']} characters")
+            for script in listed
+        ]
+        # A script is the courier's code, not anyone's data: not added to the list of real data.
+        return self._untrusted("the page's scripts", "\n".join(lines) or "the page has no scripts")
+
+    def _do_requests(self, action: Action) -> str:
+        requests = self._need_browser().page_requests()
+        n = action.args.get("n")
+        if n is not None:
+            entry = self._page_request(n, requests)
+            if entry.body is None:
+                return f"The answer of request {entry.n} was not read ({entry.body_note or 'no answer'})."
+            self._seen_request(entry.n, entry.body, entry.content_type)
+            return self._untrusted(
+                f"answer of request {entry.n}",
+                f"content-type: {entry.content_type}\n" + window(entry.body, _offset(action), _SHOWN_ANSWER),
+            )
+        if not requests:
+            return "The page made no data requests to the approved addresses yet."
+        lines = []
+        for entry in requests:
+            lines.append(
+                f"{entry.n}. {entry.method} {entry.url[:500]} -> {entry.status} ({entry.content_type})"
+            )
+            if entry.request_headers:
+                lines.append(
+                    "   headers: " + "; ".join(f"{k}: {v[:200]}" for k, v in entry.request_headers.items())
+                )
+            if entry.body is None:
+                lines.append(f"   answer {entry.body_note}")
+            else:
+                self._seen_request(entry.n, entry.body, entry.content_type)
+                excerpt = entry.body[:2_000] + (" [...]" if len(entry.body) > 2_000 else "")
+                lines.append(f"   answer: {excerpt}")
+        return self._untrusted("the page's own requests", "\n".join(lines))
+
+    def _page_request(self, n: Any, requests: Sequence[Any]) -> Any:
+        if type(n) is not int or not 1 <= n <= len(requests):
+            raise BadAction(f"there is no request {n!r} (the page made {len(requests)})")
+        return requests[n - 1]
+
+    def _seen_request(self, n: int, body: str, kind: str) -> None:
+        """An answer of the page's own requests that the model was shown is real data."""
+        if n in self._seen_requests:
+            return
+        self._seen_requests.add(n)
+        hidden = self.hide(body)
+        self._note_shown(hidden)
+        self._files.leaks.add_seen_page(hidden, kind)
+
+    def _source(self, where: str) -> tuple[str, str | None]:
+        """The text ``find`` and ``capture`` read, and its content type for the list of real
+        data (None: a script, the courier's code)."""
+        if where == "page":
+            return self._need_browser().content(), "text/html"
+        if where == "http":
+            if self._last_http is None:
+                raise BadAction("there is no http answer yet")
+            return self._last_http[1], self._last_http[0]
+        kind, _, number = where.partition(":")
+        if not number.isdigit():
+            raise BadAction('"in" is "page", "http", "script:<n>" or "request:<n>"')
+        if kind == "script":
+            return self._need_browser().script_text(int(number)), None
+        if kind == "request":
+            entry = self._page_request(int(number), self._need_browser().page_requests())
+            if entry.body is None:
+                raise BadAction(f"the answer of request {entry.n} was not read ({entry.body_note})")
+            return entry.body, entry.content_type
+        raise BadAction('"in" is "page", "http", "script:<n>" or "request:<n>"')
+
+    def _do_find(self, action: Action) -> str:
+        where = action.text("in", limit=40).strip()
+        needle = action.text("text", limit=200)
+        around = action.args.get("around", 120)
+        if type(around) is not int or not 0 <= around <= _MAX_AROUND:
+            raise BadAction(f'"around" is 0 to {_MAX_AROUND}')
+        text, kind = self._source(where)
+        text = text[:_MAX_FIND_INPUT]
+        # The text is found as written, never as a pattern: re.escape makes every character
+        # itself, and the search is linear (``.*(`` is three characters to find).
+        pattern = re.compile(re.escape(needle), re.IGNORECASE)
+        places = []
+        for match in pattern.finditer(text):
+            start, end = max(match.start() - around, 0), min(match.end() + around, len(text))
+            places.append(f"at {match.start()}: {text[start:end]}")
+            if len(places) >= _MAX_FIND_HITS:
+                places.append(f"(stopped at {_MAX_FIND_HITS} places)")
+                break
+        shown = "\n---\n".join(places) or "not found"
+        if kind is not None and places:
+            hidden = self.hide(shown)
+            self._note_shown(hidden)
+            self._files.leaks.add_seen_page(hidden, "text/plain")
+        return self._untrusted(f"places of the text in {where}", shown)
+
+    def _do_capture(self, action: Action) -> str:
+        """Keeps a value the courier gave (a short-lived key) for ``{{captured.<name>}}`` (M2).
+        Only from data (JSON or plain text) of a host secrets may go to or the courier's own
+        page called, never of a page or script; never a login, never a tracking number."""
+        name = action.text("name", limit=40).strip()
+        if not _CAPTURE_NAME.fullmatch(name):
+            raise BadAction("a captured value's name is 1-32 lower-case letters, digits and _, from a letter")
+        if name not in self._captured and len(self._captured) >= _MAX_CAPTURES:
+            raise BadAction(f"at most {_MAX_CAPTURES} captured values per task")
+        where = action.text("from", limit=20).strip()
+        if where == "http":
+            if self._last_http is None:
+                raise BadAction("there is no http answer to capture from yet")
+            kind, body, address = self._last_http
+        elif where.startswith("request:") and where[8:].isdigit():
+            entry = self._page_request(int(where[8:]), self._need_browser().page_requests())
+            if entry.body is None:
+                raise BadAction(f"the answer of request {entry.n} was not read ({entry.body_note})")
+            kind, body, address = entry.content_type, entry.body, entry.url
+        else:
+            raise BadAction('"from" is "http" or "request:<n>"')
+        host = (urllib.parse.urlsplit(address).hostname or "").lower()
+        if not self._net.capture_allowed(host):
+            hosts = ", ".join(sorted(self._net.secret_hosts)) or "none"
+            raise BadAction(
+                f"values are captured only from answers of {hosts} "
+                "and of hosts the courier's own page called; not from this host"
+            )
+        lowered = kind.lower()
+        if (
+            "html" in lowered
+            or "javascript" in lowered
+            or not ("json" in lowered or lowered.split(";")[0].strip() == "text/plain")
+        ):
+            raise BadAction(
+                "values are captured only from JSON or plain-text answers, never a page or a script"
+            )
+        value = _captured_value(action, body)
+        if not _MIN_CAPTURED <= len(value) <= _MAX_CAPTURED:
+            raise BadAction(f"a captured value is {_MIN_CAPTURED} to {_MAX_CAPTURED} characters")
+        if not all(33 <= ord(char) <= 126 for char in value):
+            raise BadAction("a captured value is printable ASCII without spaces or line breaks")
+        if self.carries_secret(value):
+            raise BadAction("that value holds the stored login or an answer: it is not captured")
+        folded = value.casefold()
+        if any(number.casefold() in folded for number in self._known()):
+            raise BadAction("that value holds a tracking number: it is not captured")
+        self._captured[name] = (value, host)
+        self._rebuild()
+        others = sorted(self._net.secret_hosts - {host})
+        also = f" (or {', '.join(others)})" if others else ""
+        return (
+            f"captured as {{{{captured.{name}}}}} ({len(value)} characters) from {host}. Send it where the "
+            f"page sends it; it goes only back to {host}{also}. You never see it, and it never goes "
+            "into code: the adapter fetches it from the courier on every lookup with ctx.http()."
+        )
 
     # ------------------------------------------------------------------ kept pages and fixtures
 
@@ -1028,7 +1625,9 @@ class Toolbox:
             known = ", ".join(sorted(self.local)) or "none yet: save_page first"
             raise BadAction(f"there is no kept page {name!r} (kept: {known})")
         text = page.file.read_text(encoding="utf-8")
-        shown = text if len(text) <= 30_000 else text[:30_000] + "\n[... cut ...]"
+        offset = _offset(action)
+        # One step shows at most _MAX_STEP_UNTRUSTED characters: a longer page is read in parts.
+        shown = text if offset == 0 and len(text) <= _MAX_STEP_UNTRUSTED else window(text, offset, 19_000)
         return self._untrusted(f"kept page {name}", shown)
 
     def _do_write_fixture(self, action: Action) -> str:
@@ -1278,6 +1877,38 @@ class Toolbox:
             self._rebuild()
         return sorted(values)
 
+    def ask_for_trial(self, question: dict[str, Any]) -> str | dict[str, str] | None:
+        """A challenge the adapter raised in the trial, put to a person through the same
+        question flow as ``ask_person``, from the same allowance (Phase 6). The answer, or None
+        (nobody to ask, the allowance spent, or no answer in time). It is hidden from then on,
+        never stored, logged or committed."""
+        if self._asker is None or self._asked >= MAX_QUESTIONS:
+            return None
+        try:
+            asked = self._asker.ask(question)
+        except (QuestionRefused, EngineUnavailable):
+            return None
+        self._asked += 1
+        log.info("trial_asked_a_person", kind=question.get("kind"), question=asked.id)
+        found = self._wait_for(asked)
+        if found is None:
+            return None
+        if question.get("kind") == "login":
+            answer = found.get("answer")
+            if not isinstance(answer, dict):
+                return None
+            values = {str(k): v for k, v in answer.items() if isinstance(v, str) and v}
+            for name, value in values.items():
+                self._answered.append((f"{{{{answer.{name}}}}}", value))
+            self._rebuild()
+            return values or None
+        response = found.get("response")
+        if not isinstance(response, str) or not response:
+            return None
+        self._answered.append(("{{answer.code}}", response))
+        self._rebuild()
+        return response
+
     # ------------------------------------------------------------------ checks and the end
 
     # ------------------------------------------------------------------ real people's details
@@ -1381,20 +2012,149 @@ class Toolbox:
         self.login_refused = self.hide(" ".join(evidence.split()))[:300] or "no details given"
         return ""
 
+    def _do_needs_login(self, action: Action) -> str:
+        """The courier answers only with a login and none is stored (Phase 6): the build waits
+        for one, and the user is asked for exactly these kinds."""
+        if self._login:
+            raise BadAction("a login is stored: if the courier refuses it, use login_refused")
+        kinds = action.args.get("kinds")
+        if not isinstance(kinds, list) or not kinds or len(kinds) > len(CANONICAL_KINDS):
+            raise BadAction('"kinds": a list of ' + ", ".join(CANONICAL_KINDS))
+        unknown = [str(k)[:40] for k in kinds if k not in CANONICAL_KINDS]
+        if unknown:
+            raise BadAction(f"unknown kinds {unknown}: use {', '.join(CANONICAL_KINDS)}")
+        action.text("why", default="", limit=500)
+        self.needs_login = sorted({str(k) for k in kinds})
+        return ""
+
+    def _do_needs_host(self, action: Action) -> str:
+        """The courier is reached on a host outside its domain (Phase 6): a platform admin
+        decides. Never a host the Engine could not approve, nor one already reachable."""
+        host = action.text("host", limit=253).strip().lower()
+        action.text("why", default="", limit=500)
+        if (
+            not psl.public_host(host)
+            or not psl.acceptable_domain(psl.registrable(host) or "")
+            or psl.paste_or_file_host(host)
+        ):
+            raise BadAction(
+                "not a host that can be approved: a public name under a company's own domain "
+                "(no address, internal name, punycode, public suffix, shared hosting, paste or "
+                "file-sharing site)"
+            )
+        if host in self._net.hosts or psl.under(host, self._net.domain):
+            raise BadAction(f"{host} is already reachable: use it")
+        self.needs_host = host
+        return ""
+
+    def _do_read_doc(self, action: Action) -> str:
+        """One GET of a page on a host approved for reading (or the user's own link), as plain
+        text (Phase 6, M6): no cookies, no login, no custom header, each address once."""
+        url = action.text("url", limit=2000).strip()
+        link_host = None
+        if url == LINK_PLACEHOLDER:
+            if self._link is None:
+                raise BadAction("there is no link: the user gave none for this courier")
+            url, link_host = self._link, self._link_host()
+        elif _PLACEHOLDER.search(url):
+            raise BadAction(f"read_doc fills nothing in but a whole {LINK_PLACEHOLDER}")
+        if url in self._docs_read:
+            raise BadAction("this address was read already")
+        self._net.spend_doc(url, link_host=link_host)
+        self._docs_read.add(url)
+        # A client of its own: no cookie of the http action's, no header but Accept.
+        transport = self._transport or checked_transport(self._net)
+        with httpx.Client(
+            timeout=30.0, follow_redirects=False, transport=transport, trust_env=False
+        ) as client:
+            try:
+                response = client.get(url, headers={"accept": "text/html, text/plain, application/json"})
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+                return f"The request failed: {type(error).__name__}"
+        kind = response.headers.get("content-type", "")
+        text = response.text
+        if "html" in kind or text.lstrip()[:1] == "<":
+            text = _plain_text(text)
+        text = " ".join(text.split()) if len(text) > _MAX_DOC_CHARS else text
+        if len(text) > _MAX_DOC_CHARS:
+            text = text[:_MAX_DOC_CHARS] + "\n[... cut ...]"
+        hidden = self.hide(text)
+        self._note_shown(hidden)
+        return self._untrusted("a page approved for reading", f"HTTP {response.status_code}\n\n{text}")
+
     def _do_finish(self, action: Action) -> str:
         summary = action.text("summary", default="no summary given", limit=1000)
         method = action.text("method", default="", limit=20).strip().lower()
-        if self._ask_method and method not in ("api", "scrape"):
-            return (
-                'Not finished: also say how your adapter tracks this courier, "method": "api" (it '
-                "uses an interface the courier offers for programs, usually with an API key) or "
-                '"scrape" (it reads what the courier\'s website shows or loads)'
+        credential = action.text("credential", default="", limit=20).strip().lower()
+        raw_kinds = action.args.get("credential_kinds", [])
+        if self._ask_method:
+            problems = []
+            if method not in _METHODS:
+                problems.append(
+                    '"method": "api" (an interface the courier offers for programs), "scrape" (its '
+                    'website, read without a browser) or "browser" (its website, in a browser)'
+                )
+            if credential not in _CREDENTIAL_MODES:
+                problems.append(
+                    '"credential": "none" (it answers without a login), "optional" (with or without '
+                    'one) or "required" (only with a login)'
+                )
+            if not isinstance(raw_kinds, list) or any(k not in CANONICAL_KINDS for k in raw_kinds):
+                problems.append('"credential_kinds": a list of ' + ", ".join(CANONICAL_KINDS))
+            elif credential == "required" and not raw_kinds:
+                problems.append('"credential_kinds": which of them the courier asks for, when it is required')
+            if problems:
+                return "Not finished: also say\n- " + "\n- ".join(problems)
+            in_browser = guard.uses_browser(
+                self._files.read(f"courier-adapters/adapters/{self._key}/adapter.py") or ""
             )
+            if (method == "browser") != in_browser:
+                return f'Not finished: method says "{method}" but the adapter ' + (
+                    'uses a browser: say "browser"'
+                    if in_browser
+                    else 'uses no browser: say "api" or "scrape"'
+                )
         if (personal := self._personal_problem()) is not None:
             return personal
-        problem = self._verify(sorted(self.fixtures))
+        self.claimed_credential = credential if self._ask_method else None
+        try:
+            problem = self._verify(sorted(self.fixtures))
+        finally:
+            self.claimed_credential = None
         if problem is not None:
             return "Not finished, the checks do not pass yet:\n" + problem
         self.summary = summary.strip()[:300] or "no summary given"
         self.method = method if self._ask_method else None
+        if self._ask_method:
+            self.credential = credential
+            self.credential_kinds = sorted({str(k) for k in raw_kinds})
         return ""
+
+
+class _TextOnly(html.parser.HTMLParser):
+    """The text of a page, without its scripts and styles."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style", "noscript", "template") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+
+def _plain_text(page: str) -> str:
+    parser = _TextOnly()
+    with contextlib.suppress(Exception):
+        parser.feed(page)
+        parser.close()
+    return "\n".join(line.strip() for line in "".join(parser.parts).splitlines() if line.strip())

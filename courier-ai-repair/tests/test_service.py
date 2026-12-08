@@ -529,7 +529,8 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          finish("a new adapter from the example answer"),
          act("hide_personal", values=[]),  # a real courier: none in its sample
-         act("finish", summary="a new adapter from the example answer", method="api")]
+         act("finish", summary="a new adapter from the example answer", method="api",
+             **LOGIN_CLAIM)]
     )  # fmt: skip
     done = Repairer(settings, model, sandbox).process(
         Task("task-2", "new_provider", "fastship", None, 1, request)
@@ -572,6 +573,10 @@ FASTSHIP_SAMPLE = {"scans": [{"status": "Delivered", "time": "20-11-2026 10:30",
                             {"status": "Booked", "time": "18-11-2026 09:00", "city": "Tirupur"}]}  # fmt: skip
 
 
+#: What a finished new courier says of its login (Phase 6); no trial checks it in these tests.
+LOGIN_CLAIM = {"credential": "required", "credential_kinds": ["api_key"]}
+
+
 def fastship(*, needs_credential: bool) -> Task:
     request = {
         "code": "fastship", "name": "FastShip Express", "method": None, "hosts": ["api.fastship.example"],
@@ -588,7 +593,8 @@ def fastship_model(finishes: int = 1) -> ScriptedModel:
          *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          act("hide_personal", values=[]),
-         *[act("finish", summary="a new adapter", method="api")] * finishes]
+         *[act("finish", summary="a new adapter", method="api", credential="required",
+               credential_kinds=["api_key"])] * finishes]
     )  # fmt: skip
 
 
@@ -652,9 +658,11 @@ def test_a_real_couriers_people_are_invented_before_its_work_is_pushed(
          *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER,
                  f"{TESTS}/test_fastship_adapter.py": NEW_TEST + "\nWHO = 'Ramesh Kumar'\n"}),
-         act("finish", summary="a new adapter", method="api"),
+         act("finish", summary="a new adapter", method="api",
+             **LOGIN_CLAIM),
          act("hide_personal", values=["Ramesh Kumar", "x"]),
-         act("finish", summary="a new adapter; Ramesh Kumar's remark is ignored", method="api")]
+         act("finish", summary="a new adapter; Ramesh Kumar's remark is ignored", method="api",
+             **LOGIN_CLAIM)]
     )  # fmt: skip
     Repairer(settings, model, sandbox).process(task)
     told = [m[-1]["content"] for m in model.asked[1:]]
@@ -683,7 +691,8 @@ def test_a_courier_on_this_machine_needs_no_invented_details(
         [invented_fastship(),
          *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
-         act("finish", summary="a new adapter", method="api")]
+         act("finish", summary="a new adapter", method="api",
+             **LOGIN_CLAIM)]
     )  # fmt: skip
     Repairer(settings, model, sandbox).process(fastship(needs_credential=False))
     assert len(pull_requests.opened) == 1
@@ -1253,3 +1262,82 @@ def test_a_dry_run_passes_through_the_choke_point_too(
     assert "98765432101" not in str(refused.value)
     assert git(remote, "branch", "--list", "ai-repair/*") == ""
     assert not pull_requests.opened
+
+
+# ----------------------------------------------------------------------------- Phase 6
+
+
+@pytest.mark.parametrize(
+    ("step", "field", "value"),
+    [
+        (act("needs_login", kinds=["api_key", "token"], why="the API answers 401 without a key"),
+         "needs_login", ["api_key", "token"]),
+        (act("needs_host", host="api.partnerapi.com", why="its API is on another domain"),
+         "needs_host", "api.partnerapi.com"),
+    ],
+)  # fmt: skip
+def test_needs_login_and_needs_host_are_reported_to_the_engine(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, step: str, field: str, value: object
+) -> None:
+    from ai_repair.engine import EngineClient
+
+    model = ScriptedModel([step])
+    before = head(remote)
+    with pytest.raises(TaskFailed) as failed:
+        Repairer(settings, model, sandbox).process(fastship(needs_credential=False))
+    assert getattr(failed.value, field) == value
+    assert head(remote) == before, "nothing is proposed"
+    sent: list[dict[str, object]] = []
+
+    def engine(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    client = EngineClient("http://engine:8081", "repair-token", transport=httpx.MockTransport(engine))
+    task = Task("t", "new_provider", "fastship", None, 1, {}, claim_token="claim")
+    client.failed(
+        task, str(failed.value), needs_login=failed.value.needs_login, needs_host=failed.value.needs_host
+    )
+    [body] = sent
+    assert body["status"] == "failed"
+    if field == "needs_login":
+        assert body["needs_login"] == {"kinds": ["api_key", "token"]}
+        assert "needs_host" not in body
+    else:
+        assert body["needs_host"] == "api.partnerapi.com"
+        assert "needs_login" not in body
+
+
+def test_otp_answer_is_never_logged_or_stored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A code a person typed for the trial: passed to the adapter, hidden in everything shown,
+    refused in anything committed, and never in a log line."""
+    from ai_repair.agent import Net, Toolbox
+    from ai_repair.engine import Question
+
+    from .test_agent import Folder
+
+    sentinel = "OTP-SENTINEL-731942"
+
+    class Person:
+        def ask(self, question: dict[str, object]) -> Question:
+            return Question("q1")
+
+        def answer(self, question_id: str) -> dict[str, object]:
+            return {"status": "answered", "response": sentinel}
+
+    folder = Folder(tmp_path)
+    tools = Toolbox(folder, "acme", Net(set()), lambda saved: None, asker=Person())
+    assert tools.ask_for_trial({"kind": "otp", "prompt": "Enter the code"}) == sentinel
+    assert sentinel not in tools.hide(f"the courier echoed {sentinel}")
+    assert folder.leaks.find(f"fixture = '{sentinel}'") is not None, "nothing committed may hold it"
+    logged = capsys.readouterr()
+    assert sentinel not in logged.out + logged.err + caplog.text
+    # The allowance is shared with ask_person: at most three per task.
+    for _ in range(2):
+        tools.ask_for_trial({"kind": "otp", "prompt": "again"})
+    assert tools.ask_for_trial({"kind": "otp", "prompt": "a fourth"}) is None
+    assert not list(tmp_path.rglob("*")) or all(
+        sentinel not in path.read_text(errors="ignore") for path in tmp_path.rglob("*") if path.is_file()
+    )

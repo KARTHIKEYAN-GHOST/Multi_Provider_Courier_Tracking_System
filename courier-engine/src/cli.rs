@@ -775,8 +775,10 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 .as_deref()
                 .map(str::trim)
                 .filter(|u| !u.is_empty());
+            let store = secret_store(config)?;
             let approved = crate::services::discovery::approve(
                 pool,
+                store.as_ref(),
                 &code,
                 crate::services::discovery::Decider { user_id: None },
                 own,

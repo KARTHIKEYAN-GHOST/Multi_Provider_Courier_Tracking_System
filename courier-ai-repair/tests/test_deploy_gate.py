@@ -51,10 +51,11 @@ def new_courier(
     login: bool = False,
     name: str = "Gate Test",
     optional_login: bool = False,
+    method: str = "scrape",
 ) -> None:
     """What the repair service writes for a new courier, without committing it."""
     spec = ProviderSpec.from_request(
-        {"code": key, "name": name, "method": "scrape", "hosts": ["gate.example"],
+        {"code": key, "name": name, "method": method, "hosts": ["gate.example"],
          "needs_credential": login, "login": optional_login}
     )  # fmt: skip
     scaffold(repo, spec)
@@ -87,7 +88,7 @@ def test_a_new_courier_with_an_optional_login_passes(repo: Path) -> None:
     new_courier(repo, optional_login=True)
     [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
     assert "requires_credential" in migration.read_text()
-    assert ", false, 2000)" in migration.read_text()
+    assert "300000, false,\n" in migration.read_text()
     assert "worker-tokens/gatetest.env" in (repo / "infrastructure" / "docker-compose.yml").read_text()
     ai_commit(repo, "AI: new adapter for Gate Test")
     assert run_gate(repo, start) == []
@@ -97,7 +98,7 @@ def test_a_new_courier_with_a_required_login_passes(repo: Path) -> None:
     start = git(repo, "rev-parse", "HEAD")
     new_courier(repo, login=True, optional_login=True)
     [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
-    assert ", true, 2000)" in migration.read_text()
+    assert "300000, true,\n" in migration.read_text()
     ai_commit(repo, "AI: new adapter for Gate Test")
     assert run_gate(repo, start) == []
 
@@ -111,9 +112,9 @@ def test_a_migration_claiming_another_login_than_its_files_is_refused(repo: Path
     [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
     text = migration.read_text()
     flipped = (
-        text.replace(", true, 2000)", ", false, 2000)")
+        text.replace("300000, true,\n", "300000, false,\n")
         if login
-        else text.replace(", false, 2000)", ", true, 2000)")
+        else text.replace("300000, false,\n", "300000, true,\n")
     )
     assert flipped != text
     migration.write_text(flipped)
@@ -174,7 +175,7 @@ def test_a_new_courier_gets_the_image_every_worker_shares(repo: Path) -> None:
 
 def test_a_new_courier_that_uses_a_browser_passes_on_the_browser_image(repo: Path) -> None:
     start = git(repo, "rev-parse", "HEAD")
-    new_courier(repo)
+    new_courier(repo, method="browser")
     move_to_browser(repo)
     ai_commit(repo, "AI: new adapter")
     assert run_gate(repo, start) == []
@@ -952,3 +953,73 @@ def test_an_adapter_without_a_domain_line_is_unchanged(repo: Path) -> None:
     ai_commit(repo, "AI: repair gatetest")
     assert run_gate(repo, start) == []
     assert deploy_gate._domain_of(repo, "HEAD", "gatetest") == (True, None)
+
+
+# ----------------------------------------------------------------------------- Phase 6
+
+
+def test_gate_accepts_a_browser_courier_recorded_as_browser(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, method="browser")
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    assert "tracking_method = 'browser'" in migration.read_text()
+    move_to_browser(repo)
+    ai_commit(repo, "AI: new adapter")
+    assert run_gate(repo, start) == []
+
+
+@pytest.mark.parametrize("method", ["scrape", "api"])
+def test_gate_refuses_a_browser_adapter_recorded_as_scrape(repo: Path, method: str) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, method=method)
+    move_to_browser(repo)
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert f"records the method '{method}'" in reason
+
+
+def test_gate_refuses_browser_recorded_for_an_adapter_without_a_browser(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo, method="browser")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "uses no browser" in reason
+
+
+def test_gate_refuses_credential_mode_the_parent_templates_cannot_write(repo: Path) -> None:
+    # Templates from before Phase 6 have no credential_mode: a migration naming one was not
+    # written by them, whatever it says.
+    templates = repo / "courier-ai-repair" / "ai_repair" / "scaffold.py"
+    text = templates.read_text()
+    assert '    credential_mode: str = ""\n' in text
+    templates.write_text(text.replace('    credential_mode: str = ""\n', "", 1))
+    git(repo, "add", "-A")
+    start = human_commit(repo, "older templates")
+    new_courier(repo)
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "cannot write credential_mode" in reason
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # The final UPDATE says another mode than the INSERT.
+        ("credential_mode = 'optional',", "credential_mode = 'none',"),
+        # A kind the templates were not given, only in the INSERT.
+        ("'optional', ARRAY[]::text[], 2000)", "'optional', ARRAY['api_key']::text[], 2000)"),
+        # A mode the Engine would refuse, written by hand.
+        ("'optional', ARRAY[]::text[], 2000)", "'sometimes', ARRAY[]::text[], 2000)"),
+    ],
+)
+def test_gate_refuses_a_mode_that_differs_from_the_templates(repo: Path, old: str, new: str) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo)
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    text = migration.read_text()
+    assert old in text
+    migration.write_text(text.replace(old, new, 1))
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert migration.name in reason

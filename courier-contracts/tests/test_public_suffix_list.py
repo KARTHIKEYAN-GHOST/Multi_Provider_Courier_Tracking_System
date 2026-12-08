@@ -51,14 +51,16 @@ def test_an_old_snapshot_is_warned_about() -> None:
 
 
 def test_the_denylist_holds_plain_suffixes() -> None:
-    for line in (ROOT / "hosting_denylist.txt").read_text(encoding="utf-8").splitlines():
-        entry = line.split("#")[0].strip()
-        if entry:
-            assert re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", entry), entry
+    for name in ("hosting_denylist.txt", "paste_denylist.txt"):
+        for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
+            entry = line.split("#")[0].strip()
+            if entry:
+                assert re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", entry), entry
 
 
 def test_the_vectors_are_well_formed() -> None:
     vectors = json.loads((ROOT / "psl_vectors.json").read_text(encoding="utf-8"))
     assert len(vectors) >= 40
     for vector in vectors:
-        assert set(vector) == {"host", "registrable", "public_suffix", "acceptable"}
+        # "paste" (Phase 6) is given where the paste list is what a vector checks.
+        assert set(vector) - {"paste"} == {"host", "registrable", "public_suffix", "acceptable"}

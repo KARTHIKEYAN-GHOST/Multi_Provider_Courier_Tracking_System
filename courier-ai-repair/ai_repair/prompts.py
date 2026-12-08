@@ -146,8 +146,11 @@ def repair(
     hosts: set[str],
     *,
     domain: str | None = None,
+    signals: list[tuple[str, str, str]] | None = None,
 ) -> str:
-    """``failures``: (kept page's local name, error class, error message, scrubbed answer)."""
+    """``failures``: (kept page's local name, error class, error message, scrubbed answer).
+    ``signals`` (Phase 6): (error class, signal, error message) of failures without an answer
+    to show: a timeout, a sign-in that kept ending."""
     parts = [
         f'Task: repair the adapter "{key}". Lookups fail: the adapter can no longer read the '
         "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), its code crashes while reading it "
@@ -181,6 +184,24 @@ def repair(
             + "\n"
             + _block(f"provider answer {name}", answer)
         )
+    for error_class, signal, message in signals or []:
+        error_class = error_class if error_class in ERROR_CLASSES else "UNKNOWN"
+        what = {
+            "timeout": "the adapter timed out (the page or API it waits for may have moved or changed)",
+            "session_expired": "its sign-in kept ending (the courier may sign in differently now)",
+            "moved": "the address moved (the courier answered with a redirect elsewhere, 404 or 410)",
+        }.get(signal, "it failed without an answer to show")
+        parts.append(
+            f"A lookup failed with {error_class} and no answer to show: {what}. Look at the courier's "
+            "site afresh (open_page, requests) to see how it is tracked now.\n"
+            + _block("the adapter's error text", message[:500])
+        )
+    for name, error_class, _, _ in failures:
+        if name.startswith("unreadable_") and error_class in ("BLOCKED", "HTTP_5XX"):
+            parts.append(
+                f"local:{name} came after the courier's address moved (a redirect elsewhere, 404 or "
+                "410): find where it tracks now."
+            )
     parts.append(
         "If a recorded answer is not a tracking answer at all (an error page, a maintenance notice, a "
         "block page, a rate limit, a refused login, a one-time code or CAPTCHA page), do not pretend "
@@ -231,8 +252,14 @@ def new_provider(
         f"if useful) and courier-adapters/tests/test_{key}_adapter.py, following the reference "
         f"adapter closely: same structure, same way of building the class, same style of tests. "
         f'Start at version "0.1.0".',
-        how + ' When you finish, say which you built: "method": "api" (an interface for programs) '
-        'or "scrape" (what the website shows or loads).',
+        how + ' When you finish, say which you built: "method": "api" (an interface for programs), '
+        '"scrape" (what the website shows or loads, read without a browser) or "browser" (an '
+        'adapter with uses_browser = True); and "credential": "none", "optional" or "required" '
+        'with "credential_kinds" (api_key, token, username, password, client_id, client_secret, '
+        "account_code): the trial runs the adapter with and without the login and checks it. If "
+        "the courier answers only with a login and none is stored, use needs_login with the kinds "
+        "it asks for; if it is reached on a host outside the approved ones, needs_host. A host "
+        "approved for reading only is read with read_doc, never by the adapter.",
         f"Approved hosts (the only ones the adapter may contact): {', '.join(hosts)}"
         + _domain_line(domain, set(hosts)),
         # The tracking address was checked by the system (on an approved host, ProviderSpec):
@@ -305,7 +332,22 @@ For write_file you may put the file after the JSON object in a ``` fenced block 
 How to work:
 - Find out first, then write. Look at the courier's page, see which request brings the tracking \
 answer (the browser lists the requests it made, with what was sent), and write the adapter so that \
-it makes that same request with httpx. The adapter never uses a browser.
+it makes that same request with httpx. Prefer making the page's own data request with httpx. Use a \
+browser adapter only when no request you can repeat brings the answer (see the browser adapter \
+rule above).
+- Find where the page gets its data: open the tracking page, enter a number the task gives, then \
+use `requests` to list the page's own data requests (method, address, headers, answer). If the page \
+sends a header you cannot see the source of, use `scripts` and `find` to find how its script makes it.
+- Call that request directly with http, the way the page does. When the page first fetches a key \
+from the courier (for example a GET that returns a short-lived value), `capture` it and send it as \
+`{{captured.<name>}}` in the same header. You never see the value, and it never goes into code.
+- In the adapter, do the same on every lookup: fetch the key from the courier with `ctx.http()` and \
+send it in the header. A key written into the code is refused by the checks (keys expire, and the \
+repository is public).
+- SOAP/XML: use `xml`, with the SOAPAction header if the service wants it. OAuth client \
+credentials: POST the token address with `{{login.client_id}}`/`{{login.client_secret}}` (form, or \
+`Basic {{login.client_id}}:{{login.client_secret}}`), capture `access_token`, send \
+`Bearer {{captured.access_token}}`.
 - Keep one real answer on this machine with save_page, then write an invented copy of it with \
 write_fixture and test the adapter against that.
 - Be sparing with the courier's site: a few page views, at most two tracking lookups. Use only a \
@@ -339,7 +381,8 @@ def _domain_line(domain: str | None, hosts: set[str]) -> str:
 def agent_task(base: str, hosts: set[str], *, browser: bool, domain: str | None = None) -> str:
     """The task for the agent: the same facts as for a single answer, and where it may go."""
     reach = (
-        "You have a browser and an HTTP client. Both reach only these approved hosts: "
+        "You have a browser and an HTTP client; with the browser, `requests`, `scripts`, `find` and "
+        "`capture` show how the page gets its data. Both reach only these approved hosts: "
         if browser
         else "You have an HTTP client (no browser in this task). It reaches only these approved hosts: "
     )

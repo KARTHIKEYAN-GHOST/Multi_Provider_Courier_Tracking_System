@@ -39,6 +39,13 @@ pub enum DispatchError {
     ProviderUnavailable,
     #[error("the courier refused the stored login")]
     LoginRefused,
+    /// The courier needs a login and the caller's organization has none (nor the platform):
+    /// the request is kept, and starts once one is given (Phase 6). It was lost before.
+    #[error("the courier needs a login")]
+    NeedsLogin {
+        request_id: Uuid,
+        kinds: Vec<String>,
+    },
     #[error("the provider's adapter is being repaired")]
     UnderRepair,
     #[error("the provider's adapter is being built")]
@@ -131,17 +138,27 @@ async fn try_create(
                 tx.commit().await?;
                 Ok(subscribed)
             }
+            Some(p)
+                if p.enabled
+                    && p.status == "failed"
+                    && p.waiting_for_login
+                    && p.build_failure.as_deref()
+                        == Some(super::repairs::LOGIN_MISSING_BUILD_FAILURE) =>
+            {
+                // Its build waits for a first login (bug fixes 2026-12-06): the request is
+                // kept and starts by itself once the build has one and is done (Phase 6; it
+                // was refused and lost before).
+                hold_secrets(&mut tx, input, p.id).await?;
+                let subscribed = subscribe_waiting(&mut tx, input, number, p.id).await?;
+                tx.commit().await?;
+                Err(DispatchError::NeedsLogin {
+                    request_id: subscribed.request_id,
+                    kinds: p.credential_kinds,
+                })
+            }
+            // Waiting for a new login after the courier refused one.
             Some(p) if p.enabled && p.status == "failed" && p.waiting_for_login => {
-                // Waiting for a first login is no refused one (bug fixes 2026-12-06).
-                Err(
-                    if p.build_failure.as_deref()
-                        == Some(super::repairs::LOGIN_MISSING_BUILD_FAILURE)
-                    {
-                        DispatchError::ProviderUnavailable
-                    } else {
-                        DispatchError::LoginRefused
-                    },
-                )
+                Err(DispatchError::LoginRefused)
             }
             Some(p) if p.enabled && p.status == "failed" => Err(DispatchError::AdapterBuildFailed),
             // A disabled courier is not shown to users: as unknown as one that never existed.
@@ -199,26 +216,41 @@ async fn try_create(
             job_id: None,
         });
     }
-    if let Some(reason) = target.blocked_reason() {
-        tracing::warn!(provider = %target.provider_code, reason, "tracking request refused");
-        return Err(if target.login_refused() {
-            DispatchError::LoginRefused
-        } else {
-            DispatchError::ProviderUnavailable
+    if target.login_refused() {
+        tracing::warn!(provider = %target.provider_code, "tracking request refused: the courier refused the stored login");
+        return Err(DispatchError::LoginRefused);
+    }
+    if target.blocked_reason().is_some() {
+        // The courier needs a login, and neither the organization nor the platform has one:
+        // the request is kept and waits (Phase 6; it was refused and rolled back before, so
+        // the user had to ask again once a login was stored). Polling starts it once a login
+        // is stored (`credentials::move_waiting_requests`, or the platform's login).
+        let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+        if created {
+            super::polling::defer_for_build(&mut tx, shipment.id).await?;
+        }
+        tx.commit().await?;
+        tracing::info!(provider = %target.provider_code, %request_id, "tracking request kept: the courier needs a login");
+        return Err(DispatchError::NeedsLogin {
+            request_id,
+            kinds: target.credential_kinds.clone(),
         });
     }
 
     // 2. Subscription: create, or find the caller's existing one.
     let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+    // A request kept while the courier had no login (Phase 6) is looked up when its user asks
+    // again, now that it can be: its shipment never had a lookup.
+    let start = created || never_looked_up(&mut tx, shipment.id).await?;
 
     // 3. Job: only for a new subscription, only if the shipment can still change,
     //    and only if no job is already active for the shipment.
-    let job_id = if created && !shipment.current_status.is_terminal() && target.under_repair {
+    let job_id = if start && !shipment.current_status.is_terminal() && target.under_repair {
         // The adapter is being repaired: the request is accepted, and the lookup starts by
         // itself once the repair has ended.
         super::polling::defer_for_repair(&mut tx, shipment.id).await?;
         None
-    } else if created && !shipment.current_status.is_terminal() {
+    } else if start && !shipment.current_status.is_terminal() {
         let job_id = ensure_job(
             &mut tx,
             &target,
@@ -303,6 +335,14 @@ async fn subscribe(
     )
 }
 
+/// Whether no lookup was ever made for the shipment.
+async fn never_looked_up(conn: &mut PgConnection, shipment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM tracking_jobs WHERE shipment_id = $1)")
+        .bind(shipment_id)
+        .fetch_one(conn)
+        .await
+}
+
 /// Whether `organization` has a requester's secret held (not yet released) for the courier.
 async fn secrets_held_for(
     conn: &mut PgConnection,
@@ -315,7 +355,10 @@ async fn secrets_held_for(
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM provider_credentials
                          WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL
-                           AND held_at IS NOT NULL AND origin = 'requester')",
+                           AND held_at IS NOT NULL AND origin = 'requester'
+                           -- A link given alone is no login and is never released: the
+                           -- request must not wait for it, but ask for a login (409).
+                           AND NOT link_only)",
     )
     .bind(provider_id)
     .bind(organization)
@@ -403,7 +446,11 @@ pub async fn refresh(
         return Err(if target.login_refused() {
             DispatchError::LoginRefused
         } else {
-            DispatchError::ProviderUnavailable
+            // The request stays; it starts once a login is given (Phase 6).
+            DispatchError::NeedsLogin {
+                request_id,
+                kinds: target.credential_kinds.clone(),
+            }
         });
     }
     if target.under_repair {

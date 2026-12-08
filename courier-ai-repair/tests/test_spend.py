@@ -130,6 +130,8 @@ class Engine:
         task: Task,
         reason: str,
         *,
+        needs_login: object = None,
+        needs_host: object = None,
         login_refused: bool = False,
         login_missing: bool = False,
         dry_run: bool = False,
@@ -145,7 +147,7 @@ class SpendsItAll:
         self.metered: Metered | None = None
         self.pushed_task: str | None = None
 
-    def process(self, task: Task, *, login: object = None) -> None:
+    def process(self, task: Task, *, login: object = None, link: object = None) -> None:
         self.metered = Metered(answering({"prompt_tokens": 900, "completion_tokens": 200}), task.token_budget)
         self.metered.complete("rules", [])
         try:

@@ -249,6 +249,13 @@ pub struct RequestRow {
     pub secrets_held: bool,
     /// The requester's email: only in an organization admin's view.
     pub requested_by: Option<String>,
+    /// Phase 6: a build paused for a login since, the kinds it asks for, a host the AI asked
+    /// for that waits for a platform admin (a host name only, plain by design), and whether
+    /// this request's lookups need a login nobody in its scope has given.
+    pub needs_login_since: Option<Timestamp>,
+    pub credential_kinds: Vec<String>,
+    pub pending_host: Option<String>,
+    pub login_missing: bool,
 }
 
 // `$by` is what `requested_by` shows: NULL for the caller's own requests.
@@ -280,12 +287,23 @@ macro_rules! request_select {
                     AS under_repair,
                 (EXISTS (SELECT 1 FROM provider_credentials hc
                           WHERE hc.provider_id = p.id AND hc.organization_id = u.organization_id
-                            AND hc.revoked_at IS NULL AND hc.held_at IS NOT NULL)
+                            AND hc.revoked_at IS NULL AND hc.held_at IS NOT NULL
+                            AND NOT hc.link_only)
                  AND NOT EXISTS (SELECT 1 FROM provider_credentials ac
                                   WHERE ac.provider_id = p.id
                                     AND ac.organization_id = u.organization_id
                                     AND ac.revoked_at IS NULL AND ac.held_at IS NULL))
                     AS secrets_held,
+                p.needs_login_since, p.credential_kinds,
+                CASE WHEN p.pending_host_source = 'agent' THEN p.pending_host END AS pending_host,
+                (p.credential_mode = 'required'
+                 AND NOT EXISTS (SELECT 1 FROM provider_credentials lc
+                                  WHERE lc.provider_id = p.id AND lc.revoked_at IS NULL
+                                    AND lc.held_at IS NULL
+                                    AND lc.organization_id IS NOT DISTINCT FROM
+                                        CASE WHEN s.access_scope LIKE 'org:%'
+                                             THEN substr(s.access_scope, 5)::uuid END))
+                    AS login_missing,
                 ",
             $by,
             " AS requested_by

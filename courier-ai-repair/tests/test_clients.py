@@ -273,6 +273,8 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             task: Task,
             reason: str,
             *,
+            needs_login: object = None,
+            needs_host: object = None,
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
@@ -284,7 +286,7 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             return None
 
     class Stopped:
-        def process(self, task: Task, *, login: object = None) -> None:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> None:
             raise KeyboardInterrupt
 
     engine = Engine()
@@ -325,6 +327,8 @@ def test_a_refused_login_is_reported_as_such() -> None:
             task: Task,
             reason: str,
             *,
+            needs_login: object = None,
+            needs_host: object = None,
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
@@ -336,11 +340,11 @@ def test_a_refused_login_is_reported_as_such() -> None:
             return {"password": "pw"}
 
     class Refused:
-        def process(self, task: Task, *, login: object = None) -> None:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> None:
             raise TaskFailed("the courier refused the stored login: wrong password", login_refused=True)
 
     class NoLogin:
-        def process(self, task: Task, *, login: object = None) -> None:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> None:
             raise TaskFailed("the courier needs a login", login_missing=True)
 
     engine = Engine()
@@ -379,7 +383,7 @@ def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
                 raise EngineUnavailable("the Engine answered HTTP 502")
 
     class Done:
-        def process(self, task: Task, *, login: object = None) -> Published:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> Published:
             return Published("abc", "fixed", [], pushed=True, pull_request="https://github.com/o/r/pull/1")
 
     engine = Engine()
@@ -420,6 +424,8 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
             task: Task,
             reason: str,
             *,
+            needs_login: object = None,
+            needs_host: object = None,
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
@@ -433,7 +439,7 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
     class Pushed:
         pushed_task: str | None = None
 
-        def process(self, task: Task, *, login: object = None) -> None:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> None:
             self.pushed_task = task.id
             raise KeyboardInterrupt
 
@@ -462,6 +468,8 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
             task: Task,
             reason: str,
             *,
+            needs_login: object = None,
+            needs_host: object = None,
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,

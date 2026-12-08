@@ -52,6 +52,8 @@ fn golden_job_track() -> String {
         queue_wait_max_ms: 900_000,
         max_attempts: 3,
         requires_credential: false,
+        credential_mode: "optional".into(),
+        credential_kinds: Vec::new(),
         min_dispatch_interval_ms: 0,
         credential_id: None,
         credential_refused: false,
