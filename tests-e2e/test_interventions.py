@@ -2,7 +2,7 @@
 
 The demo courier website puts some shipments behind a one-time code (``DEMO-OTP-``) or a
 CAPTCHA (``DEMO-CAPTCHA-``). The worker stops, the Engine opens a challenge, an admin answers
-it through the API (or the human interface), and the same attempt continues. Organization
+it through the API, and the same attempt continues. Organization
 users track shipments but never see challenges.
 
 These tests need a Redis for the workers' sessions (``make up-deps``); without one they are
@@ -320,46 +320,6 @@ def test_only_the_worker_of_the_jobs_adapter_can_fetch_an_answer(stack: Stack, u
 
     assert answer(stack, challenge["id"], otp(tracking_number)).status_code == 202
     assert user.wait_for(request_id)["latest_job"]["status"] == "COMPLETED"
-
-
-def test_the_human_interface_lets_an_admin_sign_in_and_answer(stack: Stack, user: User) -> None:
-    stack.start_interface()
-    tracking_number = number("CAPTCHA", "DEMO")
-    request_id = user.submit(tracking_number, "demosite")
-    challenge = challenge_for(stack, tracking_number)
-
-    with httpx.Client(base_url=stack.interface_url, follow_redirects=True, timeout=15) as browser:
-        form = browser.get("/")
-        assert "Sign in" in form.text
-
-        def login_token(page: httpx.Response) -> str:
-            found = re.search(r'name="csrf" value="([^"]+)"', page.text)
-            assert found, "the sign-in form carries a token"
-            return found.group(1)
-
-        # Without the form's token a sign-in is refused before the Engine is asked.
-        refused = browser.post("/login", data={"api_key": "ctk_not_a_real_key"})
-        assert refused.status_code == 403
-        # The refusal shows a fresh form with a new token, as a browser would then use.
-        wrong = browser.post("/login", data={"api_key": "ctk_not_a_real_key", "csrf": login_token(refused)})
-        assert wrong.status_code == 401
-        listing = browser.post("/login", data={"api_key": stack.answerer().api_key, "csrf": login_token(wrong)})
-        assert f'href="/interventions/{challenge["id"]}"' in listing.text
-        assert stack.answerer().api_key not in "".join(f"{c.name}={c.value}" for c in browser.cookies.jar)
-
-        page = browser.get(f"/interventions/{challenge['id']}")
-        assert 'src="data:image/png;base64,' in page.text
-        assert "Type the 5 digits shown in the picture." in page.text
-        token = re.search(r'name="csrf" value="([^"]+)"', page.text)
-        assert token
-        sent = browser.post(
-            f"/interventions/{challenge['id']}",
-            data={"answer": site_answer("captcha", tracking_number, 5), "csrf": token.group(1)},
-        )
-        assert "Your answer was sent" in sent.text
-
-    assert user.wait_for(request_id)["latest_job"]["status"] == "COMPLETED"
-    assert stack.answerer().api_key not in stack.log_files()["human-interface.log"]
 
 
 # ----------------------------------------------------------------------------- review corrections

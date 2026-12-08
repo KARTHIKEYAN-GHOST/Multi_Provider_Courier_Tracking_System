@@ -1,5 +1,7 @@
 # Safety work and bug fixes after the first review (S1 to S4, B1 to B5)
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 The review of the build (`Review_1.html`, read only) found that code written by the AI could
 reach the deploy host and run there without anyone looking at it. This file describes the
 fixes, one step at a time.

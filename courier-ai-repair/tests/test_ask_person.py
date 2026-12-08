@@ -13,6 +13,7 @@ import pytest
 from ai_repair.agent import BadAction, Net, Toolbox, parse_action
 from ai_repair.agent.tools import MAX_QUESTIONS, QUESTION_POLL_S, QUESTION_WAIT_S
 from ai_repair.engine import EngineClient, EngineUnavailable, Question, QuestionRefused, Task, TaskQuestions
+from ai_repair.leaks import Leaks
 
 CODE = "735190"
 PASSWORD = "typed-pa55word-xyz"
@@ -28,6 +29,8 @@ def act(name: str, /, **arguments: object) -> str:
 class Folder:
     def __init__(self, repo: Path) -> None:
         self.repo = repo
+        self.scratch = repo / "scratch"
+        self.leaks = Leaks()
 
     def read(self, path: str) -> str | None:
         return None

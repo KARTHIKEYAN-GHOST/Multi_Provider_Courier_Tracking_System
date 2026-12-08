@@ -46,7 +46,7 @@ def M(name, need, how):  # one method
 # ---------------------------------------------------------------- cover
 S += [Spacer(1, 60 * mm), Paragraph("Courier Tracking System", title), Spacer(1, 6),
       Paragraph("Project guide: what has been built, how it works, and why", sub), Spacer(1, 14),
-      Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the human interface, the AI repair service and its agent, tests and containers", sub),
+      Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
       Spacer(1, 30 * mm), Paragraph("State of the repository on 30 November 2026", sub)]
 
 # ---------------------------------------------------------------- 1
@@ -113,7 +113,6 @@ T(["Path", "Contents"], [
   ["courier-contracts/", "JSON Schemas, example messages (fixtures), RabbitMQ topology. Shared by Rust and Python; the source of truth for the message format."],
   ["courier-engine/", "The Rust Engine: src/api (HTTP), src/db (queries), src/services (business logic), src/messaging (RabbitMQ), migrations/, tests/"],
   ["courier-adapters/", "courier_adapter_sdk/ (worker runtime and contracts), adapters/dummy/, tests/"],
-  ["courier-human-interface/", "Small FastAPI website where users answer one-time-code and CAPTCHA questions (Phase 8)"],
   ["courier-ai-repair/", "The AI repair service: asks a model to repair or write an adapter, checks and tests the result, opens a pull request on GitHub (Phase 9, S4)"],
   ["tests-e2e/", "End-to-end tests that run the real Engine and worker"],
   ["infrastructure/", "docker-compose.yml, PostgreSQL and RabbitMQ setup scripts, smoke.sh"],
@@ -378,7 +377,10 @@ T(["Command", "What it does"], [
   ["make test-adapters", "ruff, mypy (strict), 136 tests including real RabbitMQ."],
   ["make test-e2e", "26 end-to-end tests, about 80 seconds."],
   ["make test", "All of the above."],
-  ["make up / make smoke", "Builds and starts the full container stack; sends one tracking request through it."],
+  ["./install.sh", "Sets up a server, or brings it up to date: .env with random secrets (only if missing), the images CI published for this commit pulled (nothing built), data stores, migrations, worker accounts and tokens, the Engine and every courier's worker, and the first platform admin (key printed once). Run twice, it changes nothing (docs/install.md)."],
+  ["make deploy", "Pulls the published images of the commit checked out and restarts only the services whose image changed (COURIER_BUILD_LOCALLY=true builds them here instead)."],
+  ["make up", "Starts the container stack: data stores and the Engine, no demo or test courier; on a development machine it builds the images there."],
+  ["make up-test / make smoke", "Tests only: adds the demo website and the demo and dummy workers (Compose profile test); make smoke sends one tracking request through them."],
   ["make down / destroy", "Stops containers (destroy also deletes the data volumes)."]], [50, 116])
 H2("Trying it by hand")
 C("""
@@ -493,6 +495,7 @@ M("retention::archive_due / purge_due / clean_messages / run_maintenance (servic
 
 # ---------------------------------------------------------------- 13
 H1("13. Phase 8: one-time codes, CAPTCHAs and the human interface")
+P("<b>Since removed (2026-12-07):</b> the human interface is gone; the system is a server only, and challenges are listed and answered through the API (GET /v1/interventions, POST /v1/interventions/{id}/response).")
 P("Some courier websites show the tracking page only after a step that needs a person: a code texted to the consignee, or a CAPTCHA. "
   "Phase 8 lets a lookup stop at that step, ask the right user and continue with the answer. Full details are in docs/phase-8.md.")
 H2("The workflow in seven steps")
@@ -525,9 +528,9 @@ P("A small FastAPI website (courier-human-interface/, http://localhost:8088). Th
   "never show more than the signed-in user's key allows. The browser gets a random cookie, not the key; every form carries an "
   "anti-forgery token; the pages allow no scripts at all.")
 H2("Trying it with the demo site")
-B("Put CREDENTIAL_MASTER_KEY (make master-key), WORKER_SESSION_KEY (make session-key) and DEMOSITE_WORKER_TOKEN (admin create-worker-token --adapter demosite) into .env, then make up.",
+B("Start the test stack: make up-test (a new .env already has CREDENTIAL_MASTER_KEY; each worker's session key and token are made by make worker-accounts and make worker-tokens).",
   "Track DEMO-OTP-1 or DEMO-CAPTCHA-1 with provider demosite.",
-  "Open http://localhost:8088 and sign in. The code for the OTP is shown by the site's pretend phone: http://localhost:8090/inbox?number=DEMO-OTP-1. The CAPTCHA is read from the picture.",
+  "List the challenge with GET /v1/interventions and answer it with POST /v1/interventions/{id}/response. The code for the OTP is shown by the site's pretend phone: http://localhost:8090/inbox?number=DEMO-OTP-1. The CAPTCHA is read from the picture (GET /v1/interventions/{id}).",
   "After the answer the request completes with status IN_TRANSIT.")
 H2("Important functions")
 M("interventions::on_intervention_required (Engine, services/interventions.rs)",
@@ -567,7 +570,7 @@ B("job.resume is delivered to the adapter's normal jobs queue instead of a separ
 H1("14. Indian couriers")
 P("<b>Since removed:</b> these adapters were removed on 2026-11-30 (migration 0021). The shared helpers adapters/india.py and adapters/tables.py stay: every adapter the AI writes uses them. This chapter is the record of how the adapters were built.")
 P("Between Phase 8 and Phase 9 five adapters were added; SkyKing was removed again in Phase 11, so four remain. Each was written from what the courier publishes or from what its public tracking page does. "
-  "No consignment was looked up on any courier's system, so none has been tried against the real service. Full details are in docs/indian-couriers.md.")
+  "No consignment was looked up on any courier's system, so none has been tried against the real service. (Their document, docs/indian-couriers.md, has since been removed.)")
 T(["Courier", "How it is tracked", "Needs before use"], [
   ["Delhivery", "Official tracking API with an account token", "API token (stored as a credential)"],
   ["Safexpress", "Customer API: OAuth2 client credentials and an API key. The public website demands an OTP and a CAPTCHA.", "Client id, client secret, API key; endpoint address to be confirmed"],
@@ -1052,7 +1055,7 @@ P("Also on 2026-11-30, after the change that keeps a refused login, a wrong one-
 # ---------------------------------------------------------------- 20
 H1("20. Current state, open points and what comes next")
 H2("Verified")
-B("942 automated tests pass: 99 contract, 210 Engine, 389 adapter, 31 human-interface, 160 AI repair service, 53 end-to-end.",
+B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",
   "The whole system ran live with Claude five times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",
   "The real Engine binary and real worker process work together through real PostgreSQL and RabbitMQ, including crash, hang, restart and duplicate scenarios.",
   "The worker runs correctly with the restricted RabbitMQ account.")
@@ -1076,14 +1079,14 @@ H2("Roadmap")
 T(["Phase", "Deliverable"], [
   ["6 (done)", "Encrypted credential storage and an internal resolve API, the DHL adapter, a scraping adapter against a local demo site, per-provider rate limiting"],
   ["7 (done)", "Status-mapping management, automatic re-polling until a shipment is finished, archiving and retention"],
-  ["8 (done)", "Redis, sessions, OTP / CAPTCHA intervention workflow, minimal human interface"],
+  ["8 (done)", "Redis, sessions, OTP / CAPTCHA intervention workflow, minimal human interface (since removed)"],
   ["9 (done)", "AI repair service: repairs a broken adapter or writes one for a new courier, checks it in a sandbox and pushes it to GitHub"],
   ["10 (done)", "The agent: browser, HTTP client and code environment for the AI, with any model; staff answer CAPTCHAs and one-time codes; a courier is paused during its repair; container for the agent"],
   ["11 (done)", "Organizations with two roles (organization user, admin); test data straight into the database; Claude in the agent (setup token or API key); SkyKing removed"],
   ["12 (done)", "Anyone adds a courier; the AI builds its adapter by itself, may log in with the stored login through placeholders; requests wait; automatic deploy; per-organization logins; more repair triggers"],
   ["Clean-up (done)", "Only the test couriers ship (dummy, demo site); the hand-written courier adapters removed (migration 0021); the AI builds any courier's adapter when it is needed"],
   ["13", "Metrics, circuit breaker, dead-letter tooling, chaos tests"],
-  ["14", "Production images and deployment documentation"]], [16, 150])
+  ["14 (done)", "Production images: CI publishes them to GitHub's container registry; ./install.sh sets up a server without building anything; the automatic update pulls the images of each merged commit (docs/install.md)"]], [16, 150])
 H2("Glossary")
 T(["Term", "Meaning"], [
   ["Adapter", "Python class that talks to one courier."], ["Worker", "A process running one adapter for many jobs at once."],

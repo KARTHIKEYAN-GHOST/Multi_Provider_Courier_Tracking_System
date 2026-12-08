@@ -11,7 +11,16 @@ back). The adapter's login is made of placeholders, so its code never holds a se
 It uses only the standard library, httpx and the SDK, and prints nothing but its messages:
 anything else the adapter writes to stdout goes to stderr.
 
-Usage: python trial_harness.py <adapter key> <JSON: {"numbers": [...], "fields": [...]}>
+Usage: python trial_harness.py <adapter key> <JSON: {"numbers": [...], "fields": [...], "replay": bool}>
+
+With "replay", the service answers every request from a page kept on this machine, not from
+the courier (``Trial.replay``), and the stored login is given as placeholders of any field the
+adapter asks for: nothing is sent anywhere, so no field is missing.
+
+For events, the lookup also tells the shape of what the adapter read: which fields it filled,
+the status codes, and the strings the courier returned (places, descriptions, unmapped
+statuses). The service compares the shapes of a real page and its invented copy, and never
+lets those strings be committed.
 """
 
 from __future__ import annotations
@@ -30,6 +39,57 @@ from typing import Any
 
 #: One lookup may take this long; a courier slower than that is not the adapter's fault.
 LOOKUP_TIMEOUT_S = 60.0
+#: The codes adapters.india.status_code reduces wording to.
+STATUS_CODES = frozenset(
+    {"in-transit", "undelivered", "out-for-delivery", "delivered", "picked-up", "booked", "returned"}
+)
+
+
+def _status_like(text: str, code_of: Any) -> bool:
+    """Whether ``text`` is only wording of a status the codes know ("Delivered", "Out for
+    delivery"): such words must be in an invented copy too, so they are no real data."""
+    return (
+        code_of(text) in STATUS_CODES and len(text.split()) <= 4 and not any(char.isdigit() for char in text)
+    )
+
+
+def shape(result: Any, code_of: Any) -> dict[str, Any]:
+    """The shape of a result: filled fields, status codes ("other" when unmapped), and the
+    strings the courier returned, each at most 200 characters, at most 500 of them."""
+    fields: set[str] = set()
+    statuses: list[str] = []
+    strings: list[str] = []
+
+    def place(prefix: str, location: Any) -> None:
+        if location is None:
+            return
+        fields.add(prefix)
+        for name in ("city", "state", "country", "postal_code", "raw"):
+            value = getattr(location, name, None)
+            if value:
+                fields.add(f"{prefix}.{name}")
+                strings.append(str(value))
+
+    for event in result.events:
+        code = code_of(event.raw_status)
+        if code in STATUS_CODES:
+            statuses.append(code)
+        else:
+            statuses.append("other")
+            strings.append(str(event.raw_status))
+        if event.raw_description:
+            fields.add("raw_description")
+            if not _status_like(event.raw_description, code_of):
+                strings.append(str(event.raw_description))
+        place("location", event.location)
+    shipment = getattr(result, "shipment", None)
+    if shipment is not None:
+        for name in ("eta", "weight"):
+            if getattr(shipment, name, None) is not None:
+                fields.add(f"shipment.{name}")
+        place("shipment.origin", shipment.origin)
+        place("shipment.destination", shipment.destination)
+    return {"fields": sorted(fields), "statuses": statuses, "strings": [text[:200] for text in strings][:500]}
 
 
 def main() -> int:
@@ -50,6 +110,12 @@ def main() -> int:
 
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
     fields: list[str] = [str(f) for f in config.get("fields", [])]
+    replaying = config.get("replay") is True
+    code_of: Any = str  # an adapter tree without status_code: every status counts as unmapped
+    with contextlib.suppress(Exception):
+        from adapters.india import status_code
+
+        code_of = status_code
     #: Which number is being looked up: the service judges "the courier was unavailable" by
     #: the answers to that number's own requests (bug fixes 4b).
     current = [0]
@@ -152,9 +218,17 @@ def main() -> int:
             return super().http(**options)
 
         async def credentials(self) -> Secret:
+            if replaying:
+                return AnyField({})
             if not fields:
                 raise CredentialDenied("no login is stored for this courier")
             return Secret({name: "{{login." + name + "}}" for name in fields})
+
+    class AnyField(Secret):
+        """A replay's login: a placeholder for whatever field the adapter reads."""
+
+        def __getitem__(self, name: str) -> str:
+            return "{{login." + str(name)[:40] + "}}"
 
     def adapter_class() -> type[Adapter]:
         for name in (f"adapters.{key}", f"adapters.{key}.adapter"):
@@ -182,7 +256,7 @@ def main() -> int:
             result = await asyncio.wait_for(
                 adapter.track(TrackRequest(provider_code=key, tracking_number=number), ctx), LOOKUP_TIMEOUT_S
             )
-            return {"outcome": "events", "events": len(result.events)}
+            return {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}
         except ShipmentNotFound:
             return {"outcome": "not_found"}
         except NeedsHuman as asked:

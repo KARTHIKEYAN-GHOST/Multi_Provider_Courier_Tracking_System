@@ -35,7 +35,6 @@ from psycopg.rows import dict_row
 REPO = Path(__file__).resolve().parents[1]
 ENGINE_DIR = REPO / "courier-engine"
 ADAPTERS_DIR = REPO / "courier-adapters"
-INTERFACE_DIR = REPO / "courier-human-interface"
 E2E_DATABASE = "courier_e2e"
 
 # Timings of the dummy provider during the tests: short, so failures play out in seconds.
@@ -190,8 +189,6 @@ class Stack:
         self.log_dir = log_dir
         self.database_url = self._database_url(E2E_DATABASE)
         self.port, self.internal_port, self.site_port = free_port(), free_port(), free_port()
-        self.interface_port = free_port()
-        self.interface_url = f"http://127.0.0.1:{self.interface_port}"
         # Sessions of this run live under the run's own key prefix and are removed at the end.
         self.redis_url = find_redis(self.settings)
         self.session_prefix = f"{self.prefix}courier:session:"
@@ -281,19 +278,6 @@ class Stack:
             ADAPTERS_DIR,
             {**os.environ, "DEMO_SITE_PORT": str(self.site_port)},
             log_dir / "demo-site.log",
-            restart=False,
-        )
-        self.interface = Supervised(
-            "human-interface",
-            [str(INTERFACE_DIR / ".venv" / "bin" / "python"), "-m", "human_interface"],
-            INTERFACE_DIR,
-            {
-                **os.environ,
-                "HUMAN_INTERFACE_ENGINE_URL": self.base_url,
-                "HUMAN_INTERFACE_PORT": str(self.interface_port),
-                "HUMAN_INTERFACE_HOST": "127.0.0.1",
-            },
-            log_dir / "human-interface.log",
             restart=False,
         )
         self._management = httpx.Client(
@@ -394,10 +378,6 @@ class Stack:
     def start_site(self) -> None:
         self.site.start()
         wait_until(lambda: self._up(f"{self.site_url}/healthz"), 15, "the demo courier website")
-
-    def start_interface(self) -> None:
-        self.interface.start()
-        wait_until(lambda: self._up(f"{self.interface_url}/healthz"), 20, "the human interface")
 
     def session_keys(self) -> list[str]:
         """Names of the sessions this run's workers currently hold in Redis."""
@@ -551,7 +531,6 @@ class Stack:
         for worker in self.workers.values():
             worker.stop()
         self.site.stop()
-        self.interface.stop()
         self.engine.stop()
         self.drop_sessions()
         self._drop(self.resume_prefix)

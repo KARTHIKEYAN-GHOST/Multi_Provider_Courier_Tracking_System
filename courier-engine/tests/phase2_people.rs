@@ -800,7 +800,7 @@ fn platform_settings() -> DeliverySettings {
             url: webhooks::check_url("https://platform-hooks.example.com/in").unwrap(),
             secret: "p".repeat(40),
         }),
-        answer_link_base: Some("http://127.0.0.1:8088".into()),
+        public_url: Some("https://courier.example.com/api".into()),
     }
 }
 
@@ -852,7 +852,7 @@ async fn a_waiting_challenge_is_sent_signed_to_its_organizations_webhook(pool: P
     assert_eq!(message["courier"], "dummy");
     assert_eq!(
         message["answer_url"],
-        format!("http://127.0.0.1:8088/interventions/{id}")
+        format!("https://courier.example.com/api/v1/interventions/{id}")
     );
     let text = String::from_utf8(body.clone()).unwrap();
     assert!(!text.contains("DUMMY-OK-1") && !text.contains("Enter the code"));
@@ -934,7 +934,7 @@ async fn nothing_is_sent_for_a_challenge_that_no_longer_waits_or_without_a_webho
     hit_challenge(&pool, &second, "DUMMY-OK-2", json!({})).await;
     let none = DeliverySettings {
         platform: None,
-        answer_link_base: None,
+        public_url: None,
     };
     webhooks::deliver_due(&pool, Some(&master()), &none, &sender)
         .await
@@ -955,11 +955,11 @@ async fn nothing_is_sent_for_a_challenge_that_no_longer_waits_or_without_a_webho
 
 #[test]
 fn the_webhook_settings_are_checked_at_start() {
-    let with = |url: Option<&str>, secret: Option<&str>, base: Option<&str>| {
+    let with = |url: Option<&str>, secret: Option<&str>, public: Option<&str>| {
         let mut config = Config::for_tests();
         config.engine_webhook_url = url.map(str::to_owned);
         config.engine_webhook_secret = secret.map(str::to_owned);
-        config.engine_answer_link_base = base.map(str::to_owned);
+        config.engine_public_url = public.map(str::to_owned);
         config.webhook_settings()
     };
     let long = "s".repeat(32);
@@ -968,27 +968,34 @@ fn the_webhook_settings_are_checked_at_start() {
         with(
             Some("https://hooks.example.com/"),
             Some(&long),
-            Some("http://127.0.0.1:8088/")
+            Some("https://courier.example.com/")
         )
         .is_ok()
     );
     assert_eq!(
-        with(None, None, Some("http://127.0.0.1:8088/"))
+        with(None, None, Some("https://courier.example.com/api/"))
             .unwrap()
-            .answer_link_base
+            .public_url
             .as_deref(),
-        Some("http://127.0.0.1:8088")
+        Some("https://courier.example.com/api")
     );
-    for (url, secret, base) in [
+    assert!(with(None, None, None).unwrap().public_url.is_none());
+    for (url, secret, public) in [
         (Some("https://hooks.example.com/"), None, None),
         (None, Some(long.as_str()), None),
         (Some("https://hooks.example.com/"), Some("short"), None),
         (Some("http://hooks.example.com/"), Some(long.as_str()), None),
         (Some("https://192.168.1.10/"), Some(long.as_str()), None),
-        (None, None, Some("ftp://x.example/")),
-        (None, None, Some("https://x.example/?a=1")),
+        (None, None, Some("ftp://x.example.com/")),
+        (None, None, Some("http://courier.example.com/")),
+        (None, None, Some("https://127.0.0.1/")),
+        (None, None, Some("https://localhost/")),
+        (None, None, Some("https://engine.internal/")),
+        (None, None, Some("https://user@courier.example.com/")),
+        (None, None, Some("https://courier.example.com/?a=1")),
+        (None, None, Some("https://courier.example.com/#top")),
     ] {
-        assert!(with(url, secret, base).is_err(), "{url:?} {base:?}");
+        assert!(with(url, secret, public).is_err(), "{url:?} {public:?}");
     }
     // The secret never shows in the settings' debug form.
     let mut config = Config::for_tests();

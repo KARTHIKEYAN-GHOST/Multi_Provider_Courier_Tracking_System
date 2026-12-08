@@ -6,6 +6,7 @@ AI service. The browser is the real one, against the demo courier website starte
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -14,19 +15,19 @@ import subprocess
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
 
-from ai_repair import guard
 from ai_repair.agent import Agent, AgentGaveUp, BadAction, Net, Toolbox, parse_action
-from ai_repair.agent.browser import Browser, BrowserUnavailable
+from ai_repair.agent.browser import Browser, BrowserUnavailable, page_data, page_hidden
 from ai_repair.agent.loop import _shortened
 from ai_repair.agent.net import NetRefused, origins_in
 from ai_repair.config import Settings
 from ai_repair.engine import Task
 from ai_repair.guard import ADAPTERS, TESTS
+from ai_repair.leaks import Leaks
 from ai_repair.llm import ModelError
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.service import Repairer
@@ -36,6 +37,8 @@ from .test_service import (
     FIXTURE,
     ScriptedModel,
     repair_task,
+    repaired_adapter,
+    versions,
 )
 
 
@@ -181,6 +184,9 @@ def test_the_browser_shows_the_page_and_stays_inside_the_fence(site: str) -> Non
         assert "Delivered" in seen
         assert f"GET {site}/track?number=DEMO-OK-1 -> 200" in seen, "the request is noted for the agent"
         assert "<table" in browser.html()
+        # The page's data has each cell of its table on a line of its own.
+        cells = browser.page_text.splitlines()
+        assert {"Date", "Status", "Location", "Delivered"} <= set(cells), cells
         assert "Delivered" in browser.html("table")
         # Another local port is refused although the host is approved.
         with pytest.raises(NetRefused):
@@ -207,6 +213,8 @@ class Folder:
 
     def __init__(self, repo: Path) -> None:
         self.repo = repo
+        self.scratch = repo.parent / (repo.name + "-scratch")
+        self.leaks = Leaks()
 
     def read(self, path: str) -> str | None:
         file = self.repo / path
@@ -254,7 +262,14 @@ def test_files_are_written_only_where_the_adapter_lives(tmp_path: Path) -> None:
         run(tools, act("delete_everything"))
 
 
-def test_the_http_action_asks_approved_hosts_and_keeps_answers_as_scrubbed_fixtures(tmp_path: Path) -> None:
+def kept(tmp_path: Path, name: str) -> Path:
+    """The file of a page the agent kept, beside the folder that stands for the clone."""
+    return Folder(tmp_path).scratch / "pages" / name
+
+
+def test_the_http_action_asks_approved_hosts_and_keeps_answers_scrubbed_on_this_machine(
+    tmp_path: Path,
+) -> None:
     seen: list[httpx.Request] = []
 
     def server(request: httpx.Request) -> httpx.Response:
@@ -275,13 +290,17 @@ def test_the_http_action_asks_approved_hosts_and_keeps_answers_as_scrubbed_fixtu
     assert run(tools, act("http", url="https://elsewhere.example/")).startswith("Refused")
     assert len(seen) == 1
 
-    saved = run(tools, act("save_fixture", name="delivered", source="http", tracking_number="AB123456"))
-    assert f"{TESTS}/fixtures/acme/delivered.json" in saved
-    stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / "delivered.json").read_text())
+    saved = run(tools, act("save_page", name="delivered", source="http", tracking_number="AB123456"))
+    assert "kept as local:delivered" in saved
+    assert "never committed" in saved
+    stored = json.loads(kept(tmp_path, "delivered.json").read_text())
     assert stored == {"awb": "TRACKING0001", "status": "Delivered", "phone": "9000000000"}
-    assert tools.fixtures == {"delivered.json": f"{TESTS}/fixtures/acme/delivered.json"}
+    assert not (tmp_path / TESTS).exists(), "nothing of it is in the clone"
+    assert tools.fixtures == {}
+    assert tools.local["delivered"].number == "AB123456"
+    assert tools.local["delivered"].url_path == "/track"
     with pytest.raises(BadAction):
-        run(tools, act("save_fixture", name="../../x", source="http"))
+        run(tools, act("save_page", name="../../x", source="http"))
     assert run(tools, act("open_page", url="https://api.acme.example/")).startswith("Refused"), (
         "no browser here"
     )
@@ -301,11 +320,11 @@ def test_a_fixture_loses_the_tasks_numbers_even_when_the_model_names_none(tmp_pa
         transport=httpx.MockTransport(server), known_numbers=["TR4711001", "5544332211"],
     )  # fmt: skip
     run(tools, act("http", url="https://api.acme.example/track"))
-    run(tools, act("save_fixture", name="first", source="http", tracking_number="AG777001"))
-    saved = run(tools, act("save_fixture", name="second", source="http"))
+    run(tools, act("save_page", name="first", source="http", tracking_number="AG777001"))
+    saved = run(tools, act("save_page", name="second", source="http"))
     assert "TRACKING0001" in saved
     for name in ("first", "second"):
-        stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / f"{name}.json").read_text())
+        stored = json.loads(kept(tmp_path, f"{name}.json").read_text())
         assert stored == {"awb": "TRACKING0001", "other": "TRACKING0001", "ref": "TRACKING0001",
                           "text": "see TRACKING0001"}, name  # fmt: skip
 
@@ -316,9 +335,9 @@ def test_a_fixture_without_any_known_number_keeps_its_other_text(tmp_path: Path)
 
     tools = toolbox(tmp_path, server)
     run(tools, act("http", url="https://api.acme.example/track"))
-    saved = run(tools, act("save_fixture", name="plain", source="http"))
+    saved = run(tools, act("save_page", name="plain", source="http"))
     assert "TRACKING0001" not in saved
-    stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / "plain.json").read_text())
+    stored = json.loads(kept(tmp_path, "plain.json").read_text())
     assert stored == {"awb": "TR4711001", "status": "Delivered"}
 
 
@@ -347,16 +366,25 @@ def test_a_real_couriers_people_are_invented_in_every_fixture(tmp_path: Path) ->
               "note": "call 98765 43210", "who": "RAMESH  KUMAR", "first": "Ramesh"}  # fmt: skip
     tools = real_toolbox(tmp_path, answer)
     run(tools, act("http", url="https://api.acme.example/track"))
-    run(tools, act("save_fixture", name="before", source="http"))
+    run(tools, act("save_page", name="page", source="http"))
+    # The model copied the people into its fixture (as it must not). Before they are named, the
+    # answer's phone, however spaced, is refused as its data (Phase 1, 2026-12-08).
+    copied = json.dumps(
+        {**answer, "remarks": "Left with Ramesh Kumar at 12, Gandhi Road", "note": "call +91 98765 43210"}
+    )
+    assert run(
+        tools, act("write_fixture", name="before", ext="json", content=copied, imitates="page")
+    ).startswith("Not written: it holds data of answer 1")
     told = run(tools, act("finish", summary="done"))
     assert "Use hide_personal" in told, "not finished before the details are named"
     said = run(tools, act("hide_personal", values=["Ramesh", "Ramesh Kumar", "12, Gandhi Road", "98765 43210",
                                                    "ab", "12345", 7]))  # fmt: skip
     assert said.endswith("Not taken (too short or not a detail): ['ab', '12345', '7']")
-    run(tools, act("save_fixture", name="after", source="http"))
-    for name in ("before", "after"):
+    run(tools, act("write_fixture", name="after", ext="json", content=copied, imitates="page"))
+    assert not (tmp_path / TESTS / "fixtures" / "acme" / "before.json").exists()
+    for name in ("after",):
         stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / f"{name}.json").read_text())
-        invented = {"status": "Delivered", "remarks": "Handed to Person Name at 1 Example Street",
+        invented = {"status": "Delivered", "remarks": "Left with Person Name at 1 Example Street",
                     "note": "call 9000000000", "who": "Person Name", "first": "Person Name"}  # fmt: skip
         assert stored == invented, name
     test = f"{TESTS}/test_acme_adapter.py"
@@ -375,12 +403,23 @@ def test_a_detail_is_found_however_a_page_spaces_it_and_never_in_code(tmp_path: 
     answer = {"html": "<td>Ramesh&nbsp;Kumar</td><td>+91-98765-43210</td><td>SELF</td>"}
     tools = real_toolbox(tmp_path, answer)
     run(tools, act("http", url="https://api.acme.example/track"))
-    run(tools, act("save_fixture", name="page", source="http"))
+    run(tools, act("save_page", name="kept", source="http"))
+    # Before the details are named, the answer's phone is refused however it is spaced (Phase 1,
+    # 2026-12-08); once named, the same copy is written with every detail invented.
+    copied = {"html": "<td>Ramesh&nbsp;Kumar</td><td>+91 98765.43210</td><td>SELF</td>"}
+    said = run(
+        tools, act("write_fixture", name="page", ext="json", content=json.dumps(copied), imitates="kept")
+    )
+    assert said.startswith("Not written: it holds data of answer 1"), said
     code = f"{ADAPTERS}/acme/adapter.py"
     source = "class A:\n    def who(self) -> str:\n        return 'Self, Ramesh Kumar'\n"
     run(tools, act("write_file", path=code, content=source))
     said = run(tools, act("hide_personal", values=["Ramesh Kumar", "98765 43210", "SELF", "Name", "street"]))
     assert said.endswith("Not taken (too short or not a detail): ['Name', 'street']"), said
+    said = run(
+        tools, act("write_fixture", name="page", ext="json", content=json.dumps(copied), imitates="kept")
+    )
+    assert said.startswith("written"), said
     stored = json.loads((tmp_path / TESTS / "fixtures" / "acme" / "page.json").read_text())
     assert stored == {"html": "<td>Person Name</td><td>9000000000</td><td>Person Name</td>"}
     assert tools.invent("call +91 98765-432.10 or 9876543210") == "call 9000000000 or 9000000000"
@@ -514,14 +553,36 @@ AGENT_FIXTURES = Path(__file__).parent / "fixtures" / "demosite"
 
 def test_the_recorded_answer_is_no_tracking_page() -> None:
     with pytest.raises(SchemaDrift):
-        parse_tracking_page((AGENT_FIXTURES / "RECORDED").read_text())
+        parse_tracking_page((AGENT_FIXTURES / "unknown_consignment.html").read_text())
 
 
-def test_the_page_the_agent_saved_reads_as_a_delivered_shipment() -> None:
-    events = parse_tracking_page((AGENT_FIXTURES / "delivered_page.html").read_text())
+def test_the_page_the_agent_kept_reads_as_a_delivered_shipment() -> None:
+    events = parse_tracking_page((AGENT_FIXTURES / "invented_delivered.html").read_text())
     assert len(events) == 5
     assert events[-1].raw_status == "Delivered"
 """
+
+#: The agent's invented copy of the demo site's page about a delivered shipment: the same
+#: structure, statuses and number of events; other dates, places and details.
+INVENTED_DELIVERED = """<!doctype html>
+<html lang="en"><head><title>Tracking TRACKING0001 - Demo Courier</title></head><body>
+<main><section id="shipment" data-number="TRACKING0001">
+  <h2>Shipment <span class="number">TRACKING0001</span></h2>
+  <table id="history">
+    <thead><tr><th>Date</th><th>Status</th><th>Location</th><th>Details</th></tr></thead>
+    <tbody>
+      <tr><td class="when">03 Feb 2026, 08:00 IST</td><td class="status">Booked</td><td class="place">Salem, IN</td><td class="note">Order noted</td></tr>
+      <tr><td class="when">03 Feb 2026, 17:15 IST</td><td class="status">Picked up</td><td class="place">Salem, IN</td><td class="note">Taken from sender</td></tr>
+      <tr><td class="when">04 Feb 2026, 06:30 IST</td><td class="status">In transit</td><td class="place">Madurai, IN</td><td class="note">At the hub</td></tr>
+      <tr><td class="when">04 Feb 2026, 12:45 IST</td><td class="status">Out for delivery</td><td class="place">Trichy, IN</td><td class="note">On the way to you</td></tr>
+      <tr><td class="when">05 Feb 2026, 09:20 IST</td><td class="status">Delivered</td><td class="place">Trichy, IN</td><td class="note">Handed over</td></tr>
+    </tbody>
+  </table>
+</section></main></body></html>
+"""  # noqa: E501
+#: The agent's invented copy of the repair's recorded answer: no tracking page at all, but the
+#: words the repaired adapter reads as a consignment it does not know.
+INVENTED_UNKNOWN = "<html><body><p class='msg'>Parcel TRACKING0001 is not in our records.</p></body></html>"
 
 
 def repairs_file(existing: str | None) -> str:
@@ -530,15 +591,7 @@ def repairs_file(existing: str | None) -> str:
     anchor = "from __future__ import annotations\n"
     assert anchor in text
     head, rest = text.split(anchor, 1)
-    return (
-        head
-        + anchor
-        + "\n"
-        + REPAIRS_IMPORTS
-        + rest.rstrip("\n")
-        + "\n"
-        + REPAIRS_TESTS.replace("RECORDED", FIXTURE)
-    )
+    return head + anchor + "\n" + REPAIRS_IMPORTS + rest.rstrip("\n") + "\n" + REPAIRS_TESTS
 
 
 def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_saw(
@@ -561,12 +614,10 @@ def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_s
     (source / adapter).write_text(code)
     git(source, "commit", "--quiet", "-am", "demo site address of this test")
     git(source, "push", "--quiet", str(remote), "main")
-    # Whatever version the adapter has now (the AI may have raised it), the agent raises it by one.
-    current = guard.adapter_version(code) or ""
-    major, minor, patch = (int(part) for part in current.split("."))
-    bumped = f"{major}.{minor}.{patch + 1}"
-    newer = code.replace(f'version: ClassVar[str] = "{current}"', f'version: ClassVar[str] = "{bumped}"')
-    assert newer != code
+    # Whatever version the adapter has now (the AI may have raised it), the agent raises it by one,
+    # and repairs it: the recorded answer (the task's sample) must be read, not only its copy.
+    current, bumped = versions(source)
+    newer = repaired_adapter(source)
     repairs = f"{TESTS}/test_demosite_repairs.py"
     existing = source / repairs
     repairs_test = repairs_file(existing.read_text() if existing.exists() else None)
@@ -575,7 +626,21 @@ def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_s
         [
             act("open_page", url="http://127.0.0.1:8081/internal/v1/repairs/claim"),  # the Engine: refused
             act("open_page", url=f"{site}/track?number=DEMO-OK-4711"),
-            act("save_fixture", name="delivered_page", source="page", tracking_number="DEMO-OK-4711"),
+            act("save_page", name="delivered_page", source="page", tracking_number="DEMO-OK-4711"),
+            act(
+                "write_fixture",
+                name="invented_delivered",
+                ext="html",
+                content=INVENTED_DELIVERED,
+                imitates="delivered_page",
+            ),
+            act(
+                "write_fixture",
+                name="unknown_consignment",
+                ext="html",
+                content=INVENTED_UNKNOWN,
+                imitates=FIXTURE.removesuffix(".html"),
+            ),
             act("write_file", path=adapter, content=newer),
             f'{{"action": "write_file", "path": "{repairs}"}}\n```python\n{repairs_test}```',
             act("finish", summary="adds a test against a page read from the site"),
@@ -591,14 +656,25 @@ def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_s
     assert results[1].startswith("<<<UNTRUSTED DATA: the page>>>")
     assert "Delivered" in results[1]
     assert "TRACKING0001" in results[2]
-    fixture = f"{TESTS}/fixtures/demosite/delivered_page.html"
-    assert fixture in done.paths
+    assert "never committed" in results[2]
+    assert results[3].startswith("written"), results[3]
+    invented = [
+        f"{TESTS}/fixtures/demosite/{name}.html" for name in ("invented_delivered", "unknown_consignment")
+    ]
+    assert all(path in done.paths for path in invented)
     assert repairs in done.paths
+    assert not any("delivered_page" in path or FIXTURE in path for path in done.paths), "kept pages stay here"
     branch = str(pull_requests.opened[0]["head"])  # S4: the work waits in a pull request
-    saved = git(remote, "show", f"{branch}:{fixture}")
-    assert "TRACKING0001" in saved
-    assert "DEMO-OK-4711" not in saved, "the consignment number never reaches the repository"
+    files = git(remote, "show", "--name-only", "--format=", branch).splitlines()
+    assert sorted(files) == sorted([adapter, repairs, *invented])
+    for path in files:
+        assert "DEMO-OK-4711" not in git(remote, "show", f"{branch}:{path}"), (
+            "the number never reaches GitHub"
+        )
+    assert "TRACKING0001" in git(remote, "show", f"{branch}:{invented[0]}")
     assert f'"{bumped}"' in git(remote, "show", f"{branch}:{adapter}")
+    message = git(remote, "log", "-1", "--format=%B", branch)
+    assert "Invented fixtures compared with the real answers" in message
 
 
 # ----------------------------------------------------------------------------- the courier's login
@@ -657,9 +733,9 @@ def test_the_login_is_filled_into_requests_and_never_shown_back(tmp_path: Path) 
     )
     assert json.loads(seen[1].content) == {"pw": PASSWORD}
 
-    # A fixture goes into Git: the login is not in it.
-    run(tools, act("save_fixture", name="logged_in", source="http"))
-    stored = (tmp_path / TESTS / "fixtures" / "acme" / "logged_in.json").read_text()
+    # A kept page is read by the model again: the login is not in it.
+    run(tools, act("save_page", name="logged_in", source="http"))
+    stored = kept(tmp_path, "logged_in.json").read_text()
     assert PASSWORD not in stored
     assert EMAIL not in stored
     assert "{{login.password}}" in stored
@@ -982,3 +1058,432 @@ def test_who_signs_in_is_hidden_whole_but_its_pieces_stay_ordinary_words(tmp_pat
     # A field named like an identifier but holding a key is still hidden piece by piece.
     keyed = login_tools(tmp_path, {"user": "sk_live_0123456789abcdefghij"})
     assert "456789abcdef" not in keyed.hide("key: ...456789abcdef...")
+
+
+def test_an_address_longer_than_a_form_field_shows_is_hidden_where_the_field_cuts_it(tmp_path: Path) -> None:
+    # Review of c982ff9: who signs in is hidden whole, not piece by piece, but the browser shows
+    # only the first 60 characters of a field's value (40 of a link's text): the cut-off address
+    # reached the model, not hidden.
+    email = "operations.desk.for.the.northern.region@" + "warehouse-" * 4 + "acme.example.com"
+    tools = login_tools(tmp_path, {"email": email, "password": "s3cr3t-pass-word"})
+    field = f'    input type="email" name="email" value="{email[:60]}"'
+    link = f"Links: {email[:40]} -> /account"
+    for shown in (tools.hide(field), tools.hide(link)):
+        assert email[:12] not in shown, shown
+        assert "{{login.email}}" in shown
+    # Its pieces are still ordinary words elsewhere.
+    assert tools.hide("GET /northern/region/track") == "GET /northern/region/track"
+
+
+# ------------------------------------------------------------------ only code goes to GitHub
+
+
+def page_toolbox(tmp_path: Path, answer: str, **options: Any) -> Toolbox:
+    """A toolbox whose courier answers ``answer``; the folder stands for the clone."""
+    net = Net({"api.acme.example"}, pause_s=0)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=answer))
+    return Toolbox(Folder(tmp_path / "repo"), "acme", net, lambda saved: None, transport=transport, **options)
+
+
+REAL_PAGE = (
+    "<html><body><h1>Consignment status</h1><table><tr><td>AB12345678 booked at Tirupur hub 4 on "
+    "12-11-2026 at 10:41 by counter 3</td></tr></table></body></html>"
+)
+
+
+def test_kept_pages_are_read_back_only_by_name_never_as_files(tmp_path: Path) -> None:
+    tools = page_toolbox(tmp_path, REAL_PAGE, login={"password": "Zq9-very-secret"})
+    run(tools, act("http", url="https://api.acme.example/t?p={{login.password}}"))
+    assert run(
+        tools, act("save_page", name="booked", source="http", tracking_number="AB12345678")
+    ).startswith("kept as local:booked")
+    shown = run(tools, act("read_local", name="local:booked"))
+    assert shown.startswith("<<<UNTRUSTED DATA: kept page booked>>>")
+    assert "TRACKING0001 booked at Tirupur" in shown
+    assert "AB12345678" not in shown
+    assert "local:booked" in run(tools, act("list_files"))
+    for path in ("local:booked", "courier-adapters/../../repo-scratch/pages/booked.html",
+                 "../repo-scratch/pages/booked.html"):  # fmt: skip
+        with pytest.raises(BadAction):
+            run(tools, act("read_file", path=path))
+    with pytest.raises(BadAction, match="no kept page"):
+        run(tools, act("read_local", name="../booked"))
+    assert not (tmp_path / "repo").exists(), "nothing was written into the clone"
+
+
+def written(tools: Toolbox, **arguments: object) -> str:
+    return run(
+        tools, act("write_fixture", **{"name": "copy", "ext": "html", "imitates": "booked", **arguments})
+    )
+
+
+def test_an_invented_fixture_holding_real_data_is_not_written(tmp_path: Path) -> None:
+    secret = "Zq9-very-secret-token"
+    tools = page_toolbox(tmp_path, REAL_PAGE, login={"password": secret, "email": "ops@acme.example"})
+    run(tools, act("http", url="https://api.acme.example/t"))
+    run(tools, act("save_page", name="booked", source="http", tracking_number="AB12345678"))
+    fixture = tmp_path / "repo" / TESTS / "fixtures" / "acme" / "copy.html"
+    for content, kind in [
+        ("<td>AB 1234 5678</td>", "trial number 1"),
+        ("<td>87654321BA</td>", "trial number 1"),
+        (f"<td>key {secret[3:17]}</td>", "a piece of a login or answer value"),
+        ("<td>ops@acme.example</td>", "a login or answer value"),
+        # The kept page itself, its number already replaced: its data is real all the same.
+        (
+            "<td>TRACKING0001 booked at Tirupur hub 4 on 12-11-2026 at 10:41 by counter 3</td>",
+            "kept page booked",
+        ),
+    ]:
+        said = written(tools, content=content)
+        assert said.startswith("Not written"), (content, said)
+        assert kind in said, (content, said)
+        for value in ("1234", secret[3:], "Tirupur"):
+            assert value not in said, said
+        assert not fixture.exists()
+    said = written(tools, content="<td>x</td>", tracking_number="ab-12345678")
+    assert said.startswith("Not written: the tracking number is trial number 1"), said
+    said = written(tools, name="ab12345678", content="<td>x</td>")
+    assert said.startswith("Not written")
+    assert "trial number 1" in said
+    # Invented, it is written, and only then.
+    good = "<td>TRACKING0001 booked at Salem hub 9 on 01-02-2026 at 08:00 by desk 1</td>"
+    assert written(tools, content=good).startswith("written")
+    assert fixture.read_text() == good + "\n"
+    assert tools.fixtures == {"copy.html": f"{TESTS}/fixtures/acme/copy.html"}
+    assert tools.imitates == {"copy.html": "booked"}
+    assert tools.invented_numbers == {"copy.html": "TRACKING0001"}
+
+
+TABLE_PAGE = (
+    "<html><body><table><tr><th>Date</th><th>Place</th><th>Detail</th></tr>"
+    "<tr><td>12-11-2026 10:41</td><td>Tirupur</td><td>641604</td></tr>"
+    "<tr><td>13-11-2026 08:05</td><td>Salem</td><td>1.2 kg</td></tr></table></body></html>"
+)
+
+
+def test_an_answer_only_looked_at_and_the_number_asked_for_are_real_data_too(tmp_path: Path) -> None:
+    # A second consignment looked up by the model, never kept: no page to imitate is needed,
+    # and none of what it saw or sent may be written.
+    tools = page_toolbox(tmp_path, TABLE_PAGE)
+    run(tools, act("http", url="https://api.acme.example/v1/track/QX98765432"))
+    assert tools.local == {}
+    said = run(tools, act("write_fixture", name="copy", ext="html", content=TABLE_PAGE))
+    assert said.startswith("Not written"), said
+    assert "answer 1 you were shown" in said
+    said = run(
+        tools,
+        act("write_fixture", name="copy", ext="html", content="<td>x</td>", tracking_number="QX 9876 5432"),
+    )
+    assert said.startswith("Not written: the tracking number is trial number 1"), said
+    assert "9876" not in said
+    invented = TABLE_PAGE.replace("12-11-2026 10:41", "01-02-2030 09:00").replace(
+        "13-11-2026 08:05", "02-02-2030 10:00"
+    )
+    invented = invented.replace("641604", "600001").replace("1.2 kg", "3.4 kg")
+    assert run(tools, act("write_fixture", name="copy", ext="html", content=invented)).startswith("written")
+
+
+def test_a_page_kept_without_its_number_is_about_the_number_last_asked_for(tmp_path: Path) -> None:
+    tools = page_toolbox(tmp_path, "<p>Consignment qx98765432 is on its way</p>")
+    run(tools, act("http", url="https://api.acme.example/v1/track/qx98765432?lang=en"))
+    assert "TRACKING0001" in run(tools, act("save_page", name="moving", source="http"))
+    page = tools.local["moving"]
+    assert page.number == "qx98765432"
+    assert page.url_path == "/v1/track/TRACKING0001", "recorded as the replay asks for it"
+    assert "98765432" not in page.file.read_text()
+    assert tools.numbers == [], "a guess is not looked up again in the trial run"
+
+
+def test_an_invented_fixture_keeps_to_its_place_names_kinds_and_sizes(tmp_path: Path) -> None:
+    tools = page_toolbox(tmp_path, REAL_PAGE)
+    assert run(tools, act("write_fixture", name="free", ext="html", content="<p>x</p>")).startswith(
+        "written"
+    ), "without a kept page nothing is imitated"
+    run(tools, act("http", url="https://api.acme.example/t"))
+    run(tools, act("save_page", name="booked", source="http"))
+    for name in ("../../x", "Upper", "a/b", "x" * 41, ""):
+        with pytest.raises(BadAction):
+            written(tools, name=name, content="<p>x</p>")
+    with pytest.raises(BadAction, match='"ext"'):
+        written(tools, ext="py", content="x = 1")
+    with pytest.raises(BadAction, match="too long"):
+        written(tools, content="x" * 60_001)
+    assert "not valid JSON" in written(tools, ext="json", content="{nope")
+    assert "NUL" in written(tools, content="<p>\x00</p>")
+    assert "no kept page 'other'" in written(tools, imitates="other", content="<p>x</p>")
+    assert "say which kept page" in run(tools, act("write_fixture", name="c", ext="html", content="<p>x</p>"))
+    # A fixture someone wrote is never replaced.
+    people = tmp_path / "repo" / TESTS / "fixtures" / "acme" / "ok.html"
+    people.write_text("<p>by a person</p>")
+    assert "exists already" in written(tools, name="ok", content="<p>x</p>")
+    assert people.read_text() == "<p>by a person</p>"
+    for number in range(4):
+        assert written(tools, name=f"copy{number}", content="<p>x</p>").startswith("written")
+    assert "at most 5" in written(tools, name="sixth", content="<p>x</p>")
+    assert written(tools, name="copy0", content="<p>y</p>").startswith("written"), "its own may be rewritten"
+    # The Python test files are still the only files write_file writes.
+    assert run(tools, act("write_file", path=f"{TESTS}/fixtures/acme/z.html", content="x = 1")).startswith(
+        "Not written"
+    )
+
+
+def test_an_invented_fixture_is_never_written_through_a_link(tmp_path: Path) -> None:
+    from ai_repair.workspace import Workspace
+
+    ws = Workspace("file:///nowhere", "main", tmp_path / "work")
+    try:
+        (ws.repo / TESTS / "fixtures").mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (ws.repo / TESTS / "fixtures" / "acme").symlink_to(outside)
+        tools = Toolbox(ws, "acme", Net(set()), lambda saved: None)
+        said = run(tools, act("write_fixture", name="page", ext="html", content="<p>x</p>"))
+        assert said.startswith("Not written"), said
+        assert "refused" in said, said
+        assert list(outside.iterdir()) == []
+        assert tools.fixtures == {}
+    finally:
+        ws.remove()
+
+
+# ----------------------------------------------------------------------------- third review
+
+ASPNET_FIELD = "ctl00$ContentPlaceHolder1$ucTrack$txtConsignmentNo"
+ASPNET_BUTTON = "ctl00_ContentPlaceHolder1_ucTrack_btnTrackShipment"
+
+
+class AspNetPage:
+    """A browser on an ASP.NET tracking page: its fields' names and ids hold digits."""
+
+    page_text = (
+        "Track Shipment\nConsignment QX98765432 booked at Tirupur hub 4 on 12-11-2026 10:41 by counter 3"
+    )
+
+    def describe(self) -> str:
+        return (
+            "URL: https://api.acme.example/Track.aspx\nTitle: Track Shipment\n\nText on the page:\n"
+            f"{self.page_text.split(chr(10), 1)[1]}\n\n"
+            'Form 1: method=post action="./Track.aspx" id="form1"\n'
+            f'    input type="text" name="{ASPNET_FIELD}"'
+            ' id="ctl00_ContentPlaceHolder1_ucTrack_txtConsignmentNo"\n'
+            '    input type="submit" name="ctl00$ContentPlaceHolder1$ucTrack$btnTrackShipment"'
+            f' id="{ASPNET_BUTTON}" value="Track"\n'
+            '    input type="hidden" name="__VIEWSTATEGENERATOR" id="__VIEWSTATEGENERATOR" value="CA0B0334"'
+        )
+
+    def open(self, url: str) -> str:
+        return self.describe()
+
+    def click(self, selector: str) -> str:
+        return self.describe()
+
+    def type(self, selector: str, text: str) -> str:
+        return f"typed into {selector}"
+
+    def close(self) -> None:
+        pass
+
+
+def test_an_adapter_may_name_the_form_fields_and_buttons_the_page_showed(tmp_path: Path) -> None:
+    folder = Folder(tmp_path / "repo")
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(folder, "acme", net, lambda saved: None, browser=AspNetPage())  # type: ignore[arg-type]
+    run(tools, act("open_page", url="https://api.acme.example/Track.aspx"))
+    run(tools, act("type", selector=f"#{ASPNET_FIELD}", text="QX98765432"))
+    run(tools, act("click", selector=f"#{ASPNET_BUTTON}"))
+    run(tools, act("look"))
+    adapter = (
+        f'FORM = {{"{ASPNET_FIELD}": number, "__VIEWSTATEGENERATOR": generator}}\n'
+        f'page.click("#{ASPNET_BUTTON}")\n'
+    )
+    assert folder.leaks.find(adapter) is None
+    # The page's text, and the number typed into it, are still real data.
+    assert folder.leaks.find("# booked at Tirupur hub 4 on 12-11-2026 10:41 by counter 3") == (
+        "text of answer 1 you were shown"
+    )
+    assert folder.leaks.find("NUMBER = 'QX98765432'") == "trial number 1"
+
+
+def test_a_requests_constants_are_not_taken_for_tracking_numbers(tmp_path: Path) -> None:
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"next": "/v1/track/77001234", "status": "booked"})
+
+    folder = Folder(tmp_path / "repo")
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(folder, "acme", net, lambda saved: None, transport=httpx.MockTransport(server))
+    run(tools, act("http", url="https://api.acme.example/v1/config"))
+    run(tools, act(
+        "http", method="POST",
+        url="https://api.acme.example/v1/companies/20190001/tenants/77001234?api-version=2023-10-01&refId=20190001&awb=QX98765432",
+        json={"companyId": 20190001, "clientCode": "CL-4400123", "shipment": {"cnote": "QX55554444"}},
+    ))  # fmt: skip
+    run(tools, act(
+        "http", method="POST", url="https://api.acme.example/Track.aspx",
+        form={ASPNET_FIELD: "QX11112222", "hdnCompany": "20190001", "__VIEWSTATEGENERATOR": "CA0B0334"},
+    ))  # fmt: skip
+    adapter = (
+        'URL = "https://api.acme.example/v1/companies/20190001/tenants/{tenant}?api-version=2023-10-01&refId=20190001"\n'
+        'BODY = {"companyId": 20190001, "clientCode": "CL-4400123"}\nTENANT = "77001234"\n'
+    )
+    assert folder.leaks.find(adapter) is None
+    # What was looked up is real: the value of a number's parameter or field, whatever its name.
+    for number in ("QX98765432", "QX55554444", "QX11112222"):
+        assert folder.leaks.find(f"n = {number!r}") is not None, number
+    # The last part of an address is one unless the courier's answer showed it first.
+    run(tools, act("http", url="https://api.acme.example/v1/track/QX33332222"))
+    assert folder.leaks.find("n = 'QX33332222'") is not None
+    # Typed into the page it is one even when shown before.
+    tools2 = Toolbox(Folder(tmp_path / "two"), "acme", net, lambda saved: None, browser=AspNetPage())  # type: ignore[arg-type]
+    run(tools2, act("look"))
+    run(tools2, act("type", selector="#x", text="QX98765432"))
+    assert tools2._files.leaks.find("QX98765432") == "trial number 1"
+
+
+# ----------------------------------------------------------------------------- fourth review
+
+
+def test_a_number_the_courier_showed_and_the_agent_then_looks_up_is_real(tmp_path: Path) -> None:
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "awb": "QX98765432",
+                "child_awbs": ["QX98765433"],
+                "rto": "QX11110000",
+                "refId": "R2019001",
+            },
+        )
+
+    tools = toolbox(tmp_path, server)
+    run(tools, act("http", url="https://api.acme.example/v1/details?awb=QX98765432"))
+    # The result listed a child and a return AWB; the agent looks them up next.
+    run(tools, act("http", url="https://api.acme.example/v1/details?awb=QX98765433&refId=R2019001"))
+    run(tools, act("http", url="https://api.acme.example/v1/track/QX11110000"))
+    leaks = tools._files.leaks
+    for written in ("Shipment QX98765433 delivered", "QX9876 5433", "33456789XQ", "RTO = 'QX11110000'"):
+        assert leaks.find(written) is not None, written
+    # A constant the courier showed and the agent sent is still none, nor one of a generic name.
+    run(tools, act("http", url="https://api.acme.example/v1/details?ref=R7700123&clientNo=C4400123&q=x"))
+    for constant in ("PARAMS = {'refId': 'R2019001'}", "REF = 'R7700123'", "CLIENT_NO = 'C4400123'"):
+        assert leaks.find(constant) is None, constant
+    # Kept without a number: about the last number sent that it shows (not one sent after that
+    # it does not show), and scrubbed of every one.
+    run(tools, act("http", url="https://api.acme.example/v1/track/QX55556666"))
+    run(tools, act("save_page", name="family", source="http"))
+    page = tools.local["family"]
+    assert page.number == "QX11110000"
+    text = page.file.read_text()
+    for number in ("98765432", "98765433", "11110000"):
+        assert number not in text, text
+
+
+class ReadonlyPage(AspNetPage):
+    """An ASP.NET result page that shows its result in read-only textboxes."""
+
+    seen: ClassVar[dict[str, Any]] = {
+        "title": "Track Shipment",
+        "text": "Consignment status",
+        "forms": [{"fields": [
+            {"tag": "input", "type": "text", "name": "txtConsigneeName", "id": "txtConsigneeName",
+             "value": "Ravi Kumar 98765 43210", "text": ""},
+            {"tag": "input", "type": "text", "name": "txtDeliveredOn", "id": "txtDeliveredOn",
+             "value": "05/12/2026 14:30", "text": ""},
+            {"tag": "select", "type": "", "name": "ddlPiece", "id": "ddlPiece", "value": "P-1",
+             "text": "Piece 1 of 3 - 4.5 kg"},
+            {"tag": "input", "type": "hidden", "name": "hdnCompany", "id": "", "value": "20190001 77001234"},
+            {"tag": "input", "type": "password", "name": "pw", "id": "", "value": "(filled in)"},
+            {"tag": "button", "type": "submit", "name": ASPNET_BUTTON, "id": ASPNET_BUTTON, "value": "",
+             "text": "Track"},
+        ]}],
+        "loose": [{"tag": "textarea", "type": "", "name": "txtAddress", "id": "txtAddress",
+                   "value": "12 MG Road, Bengaluru 560001", "text": ""}],
+    }  # fmt: skip
+    page_text = page_data(seen)
+
+    def describe(self) -> str:
+        return "Text on the page:\n" + self.page_text
+
+
+def test_the_values_of_a_pages_fields_are_real_data_but_not_their_names(tmp_path: Path) -> None:
+    lines = ReadonlyPage.page_text.splitlines()
+    assert "Ravi Kumar 98765 43210" in lines
+    assert "Piece 1 of 3 - 4.5 kg" in lines
+    assert "12 MG Road, Bengaluru 560001" in lines
+    for hidden in ("20190001", "(filled in)", "txtConsigneeName", ASPNET_BUTTON):
+        assert hidden not in ReadonlyPage.page_text, hidden
+    folder = Folder(tmp_path / "repo")
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(folder, "acme", net, lambda saved: None, browser=ReadonlyPage())  # type: ignore[arg-type]
+    run(tools, act("look"))
+    assert folder.leaks.find('NAME = "Ravi Kumar 98765 43210"') == "data of answer 1 you were shown"
+    copied = 'on = "05/12/2026 14:30"; piece = "Piece 1 of 3 - 4.5 kg"; to = "12 MG Road, Bengaluru 560001"'
+    assert folder.leaks.find(copied) == "data of answer 1 you were shown"
+    adapter = (
+        'FORM = {"txtConsigneeName": "", "hdnCompany": "20190001 77001234", "ddlPiece": "P-1"}\n'
+        f'page.click("#{ASPNET_BUTTON}")\nname = page.input_value("#txtConsigneeName")\n'
+    )
+    assert folder.leaks.find(adapter) is None
+
+
+# ----------------------------------------------------------------------------- final check
+
+RESULT_JSON = '{"consignee":"Ravi Kumar","address":"MG Road, Bengaluru North","city":"Bengaluru"}'
+VIEWSTATE = base64.b64encode(
+    b"\xff\x01\x0f\x0f\x05\n-123456789\x0fd\x16\x02\x1e\x04Text\x05\x2b"
+    b"Consignee Ravi Kumar, 12 MG Road, Bengaluru"
+    b"dd"
+).decode()
+
+
+def hidden_field(name: str, value: str) -> dict[str, str]:
+    return {"tag": "input", "type": "hidden", "name": name, "id": name, "value": value[:60], "text": "",
+            "hidden": value}  # fmt: skip
+
+
+class TablePage(AspNetPage):
+    """A results table the agent only looked at, with a company list and hidden fields."""
+
+    seen: ClassVar[dict[str, Any]] = {
+        "title": "Track Shipment",
+        "text": "<< Back AWB Consignee Phone 1234567890 Ravi Kumar 98765 43210 Code Meaning STS_101 Booked",
+        "raw": "<< Back\nAWB\tConsignee\tPhone\n1234567890\tRavi Kumar\t98765 43210\n\nCode\tMeaning\n"
+               "STS_101\tBooked\nSTS_102\tIn transit\napi-version 2023-10-01\n",
+        "forms": [{"fields": [
+            {"tag": "select", "type": "", "name": "ddlCompany", "id": "ddlCompany", "value": "77001234",
+             "text": "Acme Logistics"},
+            {"tag": "input", "type": "submit", "name": "btnTrack", "id": "btnTrack", "value": "60012345",
+             "text": ""},
+            hidden_field("hdnCompany", "20190001"), hidden_field("hdnResult", RESULT_JSON),
+            hidden_field("__VIEWSTATE", VIEWSTATE), hidden_field("__VIEWSTATEGENERATOR", "CA0B0334"),
+        ]}],
+        "loose": [],
+    }  # fmt: skip
+    page_text = page_data(seen)
+    page_hidden = page_hidden(seen)
+
+    def describe(self) -> str:
+        return "Text on the page:\n" + str(self.seen["text"])
+
+
+def test_a_looked_at_tables_cells_and_long_hidden_values_are_data(tmp_path: Path) -> None:
+    for value in ("77001234", "60012345", "20190001", VIEWSTATE, RESULT_JSON):
+        assert value not in TablePage.page_text.splitlines(), value
+    assert {"1234567890", "Ravi Kumar", "98765 43210", "Acme Logistics"} <= set(
+        TablePage.page_text.splitlines()
+    )
+    folder = Folder(tmp_path / "repo")
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(folder, "acme", net, lambda saved: None, browser=TablePage())  # type: ignore[arg-type]
+    run(tools, act("look"))
+    leaks = folder.leaks
+    assert leaks.find('{"phone": "98765 43210"}') == "data of answer 1 you were shown"
+    assert leaks.find('{"awb": "1234567890"}') == "data of answer 1 you were shown"
+    assert leaks.find(f"RESULT = '{RESULT_JSON}'") == "text of answer 1 you were shown"
+    assert leaks.find(f'FORM = {{"__VIEWSTATE": "{VIEWSTATE}"}}') == "text of answer 1 you were shown"
+    adapter = (
+        'data = {"ddlCompany": "77001234", "btnTrack": "60012345", "hdnCompany": "20190001",\n'
+        '        "__VIEWSTATEGENERATOR": "CA0B0334", "__VIEWSTATE": state, "hdnResult": ""}\n'
+        'STATUSES = {"STS_101": BOOKED, "STS_102": IN_TRANSIT}\n'
+        'PARAMS = {"api-version": "2023-10-01"}\n'
+    )
+    assert leaks.find(adapter) is None

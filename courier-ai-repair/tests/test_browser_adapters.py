@@ -89,7 +89,7 @@ def test_its_worker_moves_to_the_browser_image_once(source: Path) -> None:
     start = moved.index("\n  adapter-scripted:\n")
     block = moved[start : moved.index("\n  # ", start + 1) if "\n  # " in moved[start + 1 :] else None]
     assert "    build: *browser-worker-build\n" in block
-    assert "    image: courier-adapter-browser-worker:local\n" in block
+    assert "    image: *browser-worker-image\n" in block
     assert "    <<: *browser-worker-hardening\n" in block
     # Only its three lines changed: every other worker keeps the small image.
     before, after = compose.splitlines(), moved.splitlines()
@@ -100,7 +100,7 @@ def test_its_worker_moves_to_the_browser_image_once(source: Path) -> None:
         use_browser_worker(compose, "nosuchcourier")
     # A worker set up by hand is left to people.
     hand_made = compose.replace(
-        "    build: *worker-build\n    image: courier-adapter-worker:local\n    <<: *worker-hardening\n"
+        "    build: *worker-build\n    image: *worker-image\n    <<: *worker-hardening\n"
         '    command: ["-m", "adapters.scripted"]',
         '    image: someone-elses:1\n    command: ["-m", "adapters.scripted"]',
     )

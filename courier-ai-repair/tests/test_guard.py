@@ -1047,3 +1047,54 @@ def test_whatever_the_first_lines_python_runs_what_the_guard_read(
         except SyntaxError:
             continue  # Python would not run it at all
         assert python_reads == ast.dump(ast.parse(data.decode())), repr(head)
+
+
+# ------------------------------------------- only code goes to GitHub: a repair's own test
+
+
+def check_new_test(test: str) -> None:
+    files = [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(TEST, test)]
+    check_proposal(
+        files,
+        KEY,
+        HOSTS,
+        before=BEFORE,
+        fixtures=["unreadable_1.json"],
+        new_test_fixtures=["unreadable_1.json"],
+    )
+
+
+def test_an_invented_copy_read_only_by_an_existing_test_is_rejected() -> None:
+    """An old test pointed at the new fixture proves nothing about the repair."""
+    with pytest.raises(Rejected, match=r"a new test must read the invented fixture unreadable_1\.json"):
+        check_new_test(GOOD_TEST)
+
+
+def test_a_new_test_reading_the_invented_copy_through_a_module_constant_passes() -> None:
+    check_new_test(GOOD_TEST + "\n\nasync def test_four() -> None:\n    assert PAGE.startswith('{')\n")
+
+
+def test_a_new_test_naming_the_invented_copy_itself_passes() -> None:
+    own = '\n\ndef test_four() -> None:\n    assert (Path(__file__).parent / "unreadable_1.json").name\n'
+    check_new_test(GOOD_TEST + own)
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        # Only in its docstring, or in a string standing alone.
+        '\n\ndef test_four() -> None:\n    """Reads unreadable_1.json."""\n'
+        "    assert httpx.Response(200).status_code\n",
+        '\n\ndef test_four() -> None:\n    "unreadable_1"\n    assert httpx.Response(200).status_code\n',
+        # In a function inside the test that is never the test itself.
+        "\n\ndef test_four() -> None:\n    def inner() -> str:\n        return 'unreadable_1.json'\n"
+        "    assert httpx.Response(200).status_code\n",
+        # A constant holding it only in a comment.
+        "\n\nOTHER = 'x'  # unreadable_1.json\n\n\ndef test_four() -> None:\n    assert OTHER\n",
+        # Its name without the ending, as a test of a status holds "delivered" for delivered.json.
+        '\n\ndef test_four() -> None:\n    assert "unreadable_1" != httpx.Response(200).text\n',
+    ],
+)
+def test_a_new_test_that_only_mentions_the_invented_copy_is_rejected(test: str) -> None:
+    with pytest.raises(Rejected, match="a new test must read"):
+        check_new_test(GOOD_TEST + test)

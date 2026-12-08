@@ -6,18 +6,43 @@ SHELL := /bin/bash
 
 # Override if your user cannot reach the Docker daemon directly: make up-deps DOCKER="sudo docker"
 DOCKER  ?= docker
-COMPOSE := $(DOCKER) compose --env-file .env -f infrastructure/docker-compose.yml -p courier
+# How the images reach this machine. make deploy (and ./install.sh) run the images CI published:
+# they pull them, record them in infrastructure/images.env (docs/install.md) and build nothing.
+# Every other target (make up, up-test, smoke, up-ai, check-ai) builds this working tree, even
+# where that file exists, so a test never runs old published code by mistake; USE_PUBLISHED=true
+# makes one run the recorded images instead. COURIER_BUILD_LOCALLY=true makes make deploy
+# build too (development, CI).
+IMAGES_ENV := infrastructure/images.env
+COURIER_BUILD_LOCALLY ?= false
+USE_PUBLISHED ?= false
+ifeq ($(USE_PUBLISHED),true)
+BUILD := --no-build
+IMAGES_FLAG := --env-file $(IMAGES_ENV)
+LOCAL_BUILD_NOTE := @:
+else
+BUILD := --build
+IMAGES_FLAG :=
+LOCAL_BUILD_NOTE := @if [ -f $(IMAGES_ENV) ]; then echo "note: building this working tree; $(IMAGES_ENV) (the published images) is used by make deploy, or with USE_PUBLISHED=true"; fi
+endif
+COMPOSE := $(DOCKER) compose --env-file .env $(IMAGES_FLAG) -f infrastructure/docker-compose.yml -p courier
 # For the targets that run the Engine on this machine: DATABASE_URL with the Engine's own
 # database account instead of the superuser (bug fixes M2). .env is read, never run (L49).
 ENGINE_DB := . infrastructure/lib/dotenv.sh && dotenv_load .env && DATABASE_URL=$$(dotenv_engine_url) && export DATABASE_URL
+# The demo courier website and the workers of the demo and dummy couriers: tests only (Compose
+# profile "test"), with the test couriers switched on. make up and make deploy never start them.
+TEST_COMPOSE := ENABLE_DUMMY_PROVIDER=true $(COMPOSE) --profile test
+TEST_SERVICES := demo-site adapter-dummy adapter-demosite adapter-demosecure adapter-democargo
 
-.PHONY: apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-couriers smoke test-e2e master-key run-demo-site maintenance unmapped session-key test-human-interface run-human-interface test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
+.PHONY: install deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-env: ## Create .env from .env.example if it does not exist, with random passwords (never printed)
-	@# Every password, not only Redis's (bug fixes M1); see infrastructure/make-env.sh.
+install: ## Set up this machine as a server, or bring it up to date: ./install.sh (docs/install.md; ARGS="--admin-email you@example.com")
+	./install.sh $(ARGS)
+
+env: ## Create .env from the committed .env.example if it does not exist, with random secrets (never printed)
+	@# Every secret, not only Redis's (bug fixes M1); see infrastructure/make-env.sh.
 	@infrastructure/make-env.sh
 
 rotate-passwords: ## Change the PostgreSQL and RabbitMQ passwords of the running setup and create the Engine's own database account; then run make up
@@ -30,7 +55,6 @@ setup: env ## Install project-local Python environments (uv-managed Python 3.13;
 	cd courier-contracts && uv sync
 	cd courier-adapters && uv sync
 	cd tests-e2e && uv sync
-	cd courier-human-interface && uv sync
 	cd courier-ai-repair && uv sync
 
 setup-browser: setup ## Additionally install the headless browser: the AI repair agent's, and the one the browser adapters' test uses (make check-update runs it on this machine)
@@ -47,23 +71,37 @@ up-deps: env ## Start PostgreSQL, RabbitMQ and Redis and wait until they are hea
 verify-deps: env ## Check databases, RabbitMQ vhost, users and permissions
 	bash infrastructure/verify-deps.sh "$(DOCKER)"
 
-up: env ## Build and start the stack: PostgreSQL, RabbitMQ, Redis, Engine, dummy + demo-site workers, demo courier website, human interface
+up: env ## Start the stack: PostgreSQL, RabbitMQ, Redis and the Engine (no demo or test courier); builds the images from this working tree (USE_PUBLISHED=true: the ones make deploy recorded)
+	$(LOCAL_BUILD_NOTE)
 	$(MAKE) up-deps
 	$(MAKE) worker-accounts
-	$(COMPOSE) up -d --build --wait
-	@# The demo-site worker's token comes from infrastructure/worker-tokens/ (L55), which the
+	$(COMPOSE) up -d $(BUILD) --wait
+
+up-test: env ## For tests only: the stack with the test couriers on, the demo courier website and the demo and dummy workers
+	$(LOCAL_BUILD_NOTE)
+	$(MAKE) up-deps
+	$(MAKE) worker-accounts
+	$(TEST_COMPOSE) up -d $(BUILD) --wait
+	@# The demo workers' tokens come from infrastructure/worker-tokens/ (L55), which the
 	@# running Engine makes; a worker whose token file changed is then started again with it.
 	$(MAKE) worker-tokens
-	$(COMPOSE) up -d --wait
+	$(TEST_COMPOSE) up -d --wait
+
+down-test: ## Stop and remove the demo website and the demo and dummy workers (e.g. left from before they became test-only)
+	$(COMPOSE) --profile test rm --stop --force $(TEST_SERVICES)
 
 up-ai: env ## Additionally start the AI repair service with its agent in a container (see docs/phase-10.md)
+	$(LOCAL_BUILD_NOTE)
 	$(MAKE) up-deps
 	$(MAKE) worker-accounts
-	$(COMPOSE) --profile ai up -d --build --wait
+	$(COMPOSE) --profile ai up -d $(BUILD) --wait
 	$(MAKE) worker-tokens
 	$(COMPOSE) --profile ai up -d --wait
 
-check-ai: ## Check the running AI repair container without any model: sandbox and browser (needs make up-ai)
+check-ai: ## Check the running AI repair container without any model: sandbox and browser (needs make up-ai; starts the demo site)
+	$(LOCAL_BUILD_NOTE)
+	@# The demo site is test-only (profile "test"): started here, alone, for the check.
+	$(COMPOSE) --profile test up -d $(BUILD) --wait demo-site
 	@# The demo site by its IP address: the agent reaches a private-network address only when
 	@# it is written as one (a name like demo-site could be registered by any user). Its
 	@# address on the network "ai", which the AI container shares with it (M3).
@@ -82,23 +120,8 @@ apparmor: ## Load the AI container's AppArmor profile into the kernel (needs sud
 	sudo apparmor_parser -r -W /etc/apparmor.d/courier-ai-repair
 	@echo "AppArmor profile courier-ai-repair loaded"
 
-up-couriers: env ## Additionally start the workers of the adapters the AI repair service wrote (Compose profile "couriers")
-	$(COMPOSE) --profile couriers up -d --build --wait
-
 master-key: ## Print a new random master key for CREDENTIAL_MASTER_KEY (shown once; nothing is stored)
 	@cd courier-engine && cargo run --quiet -- admin generate-master-key
-
-session-key: ## Print a new random key for WORKER_SESSION_KEY (shown once; nothing is stored)
-	@cd courier-adapters && uv run python -c "import secrets; print(secrets.token_hex(32))"
-
-run-human-interface: env ## Run the human interface on http://127.0.0.1:8088 (needs a running Engine)
-	cd courier-human-interface && uv run python -m human_interface
-
-test-human-interface: ## Human interface: ruff, mypy, pytest (needs nothing running)
-	cd courier-human-interface && uv run ruff format --check .
-	cd courier-human-interface && uv run ruff check .
-	cd courier-human-interface && uv run mypy
-	cd courier-human-interface && uv run pytest
 
 repair-token: ## Print a new random token for ENGINE_REPAIR_TOKEN (Engine and AI repair service share it)
 	@openssl rand -hex 32
@@ -127,7 +150,8 @@ unmapped: env ## List provider statuses that have no mapping yet
 run-demo-site: ## Run the demo courier website on http://127.0.0.1:8090 (target of the demo-site adapter)
 	cd courier-adapters && uv run python -m demo_site
 
-smoke: env ## Check the running full stack (make up) with one real tracking request
+smoke: env ## Start the test stack (make up-test) and check it with one dummy and one demo-site tracking request
+	$(MAKE) up-test
 	bash infrastructure/smoke.sh "$(DOCKER)"
 
 down: ## Stop containers (data volumes are kept)
@@ -181,10 +205,9 @@ run-worker: env ## Run the dummy adapter worker with its own accounts (needs mak
 test-e2e: env ## End-to-end: real Engine + worker processes on a private database and queues (needs make up-deps)
 	cd courier-engine && cargo build --quiet
 	cd courier-adapters && uv sync --quiet
-	cd courier-human-interface && uv sync --quiet
 	cd tests-e2e && uv run ruff format --check . && uv run ruff check . && uv run pytest
 
-test: test-contracts test-engine test-adapters test-human-interface test-ai-repair test-e2e ## Run every test suite
+test: test-contracts test-engine test-adapters test-ai-repair test-e2e ## Run every test suite
 
 worker-accounts: env ## Give every adapter worker its own RabbitMQ account (password in infrastructure/worker-accounts/, never printed); needs RabbitMQ running
 	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh
@@ -192,15 +215,25 @@ worker-accounts: env ## Give every adapter worker its own RabbitMQ account (pass
 worker-tokens: env ## Give the workers of AI-written adapters their tokens (in infrastructure/worker-tokens/, never printed)
 	COMPOSE="$(COMPOSE)" infrastructure/worker-tokens.sh
 
-deploy: env ## Put everything into service: the AI repair service when it runs, the stack, tokens for new workers, and every courier's worker (what the automatic update runs)
+deploy: env ## Put everything into service with the images CI published for this commit (COURIER_TAG=<commit> for another; COURIER_BUILD_LOCALLY=true builds them instead): the AI repair service when it runs, the stack, tokens for new workers, and every courier's worker (what the automatic update runs)
+ifneq ($(COURIER_BUILD_LOCALLY),true)
+	@# Pulled, never built here; a service whose image did not change is not restarted.
+	infrastructure/images.sh use $(or $(COURIER_TAG),$$(git rev-parse HEAD))
+	@# Again, so that the Compose command reads the images just recorded.
+	$(MAKE) deploy-services USE_PUBLISHED=true
+else
+	$(MAKE) deploy-services USE_PUBLISHED=false
+endif
+
+deploy-services: env
 	@# The AI repair service first, when it runs: a new Engine must never hand its tasks to an
 	@# old one (Review_1 part 1: an old service fails a discover task as an unknown kind).
 	@if [ -n "$$($(COMPOSE) --profile ai ps --status running -q ai-repair)" ]; then \
-		$(COMPOSE) --profile ai up -d --build --wait --no-deps ai-repair; \
+		$(COMPOSE) --profile ai up -d $(BUILD) --wait --no-deps ai-repair; \
 	fi
 	$(MAKE) up
 	$(MAKE) worker-tokens
-	$(COMPOSE) --profile couriers up -d --build --wait
+	$(COMPOSE) --profile couriers up -d $(BUILD) --wait
 	@# --wait calls a worker without a healthcheck ready once it started: look twice (bug fixes 4a).
 	DOCKER="$(DOCKER)" infrastructure/deployed-ok.sh courier $$($(COMPOSE) --profile couriers config --services)
 

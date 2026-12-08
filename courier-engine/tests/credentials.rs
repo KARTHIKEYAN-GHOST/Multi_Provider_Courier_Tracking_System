@@ -341,11 +341,18 @@ async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: Pg
             .await
             .unwrap();
     assert!(real.contains(&"keyed".to_string()));
-    let mut all = [
-        real.as_slice(),
-        &["demosite".to_string(), "dummy".to_string()],
-    ]
-    .concat();
+    // The test providers: dummy and demosite, and the demo couriers the AI built (0051).
+    let test: Vec<String> =
+        sqlx::query_scalar("SELECT code FROM providers WHERE is_test ORDER BY code")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        ["democargo", "demosecure", "demosite", "dummy"]
+            .iter()
+            .all(|code| test.contains(&code.to_string()))
+    );
+    let mut all = [real.as_slice(), test.as_slice()].concat();
     all.sort_unstable();
     assert_eq!(codes(&before), all);
 
@@ -353,7 +360,7 @@ async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: Pg
         db::providers::set_test_providers_enabled(&pool, false)
             .await
             .unwrap(),
-        2
+        test.len() as u64
     );
     let off = call(&app, Method::GET, "/v1/providers", Some(&key), None).await;
     assert_eq!(codes(&off), real);
@@ -382,7 +389,7 @@ async fn the_dummy_provider_switch_turns_only_test_providers_on_and_off(pool: Pg
         db::providers::set_test_providers_enabled(&pool, true)
             .await
             .unwrap(),
-        2
+        test.len() as u64
     );
     let accepted = call(
         &app,

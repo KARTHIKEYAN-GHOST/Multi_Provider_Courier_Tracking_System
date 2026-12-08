@@ -1,5 +1,7 @@
 # Review_1, part 2: people in the loop
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 Before this part, a courier could ask for a one-time code or a CAPTCHA, and only platform
 admins could answer. Now a courier can also ask for a login, a fresh login or a session; the
 organization whose login it is answers its own challenges; a webhook tells someone when one
@@ -64,10 +66,12 @@ The call carries identifiers only, never the prompt, the picture or a tracking n
 ```json
 {"event": "challenge.waiting", "challenge_id": "…", "kind": "otp", "purpose": "lookup",
  "courier": "acme", "expires_at": "2026-12-05T10:15:00Z",
- "answer_url": "http://127.0.0.1:8088/interventions/…"}
+ "answer_url": "https://courier.example.com/v1/interventions/…"}
 ```
 
-`answer_url` comes from `ENGINE_ANSWER_LINK_BASE` (the human interface's address; unset: null).
+`answer_url` is `{ENGINE_PUBLIC_URL}/v1/interventions/{id}`, the challenge in the Engine's API
+(`ENGINE_PUBLIC_URL`: an https address with a public name; unset: null). It replaced
+`ENGINE_ANSWER_LINK_BASE`, the human interface's address, when the interface was removed.
 Headers: `X-Courier-Delivery` (an id, the same on every try), `X-Courier-Timestamp` (Unix
 seconds) and `X-Courier-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<body>` with
 the secret. Check the signature, and refuse a timestamp more than a few minutes old.
@@ -127,7 +131,7 @@ Internal API (the AI repair service's token, and the claim token in `X-Claim-Tok
 | Setting | Where | What |
 |---|---|---|
 | `ENGINE_WEBHOOK_URL`, `ENGINE_WEBHOOK_SECRET` | `.env` | the platform's webhook (both or neither) |
-| `ENGINE_ANSWER_LINK_BASE` | `.env` | the link in webhook calls, e.g. `http://127.0.0.1:8088` |
+| `ENGINE_PUBLIC_URL` | `.env` | the Engine's public https address, for the link in webhook calls, e.g. `https://courier.example.com` |
 | `ENGINE_BUILD_JOBS` | `.env` | compile jobs of the Engine image (default 1; each takes about a gigabyte) |
 
 Every AI-written worker now gets the Engine's internal address and a worker token (also the four

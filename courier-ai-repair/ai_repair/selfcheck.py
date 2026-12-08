@@ -114,12 +114,21 @@ def main() -> int:
             path = "courier-adapters/adapters/demosite/push_check.txt"
             stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
             ws.write(path, f"Written by the AI repair service's self-check on {stamp}. Safe to delete.\n")
-            sha = ws.commit([path], "AI repair self-check: a test file (safe to delete)")
+            # What a finished repair does (S4): its own branch and a pull request into the base
+            # branch, both cleared with the commit. Both are removed again; nothing reaches the
+            # base branch.
+            branch = f"{settings.ai_repair_branch_prefix}selfcheck-{int(time.time())}"
+            title = "AI repair self-check (closed by itself)"
+            body = "Opened and closed by `make check-ai-push`. Nothing to review."
+            sha = ws.commit(
+                [path],
+                "AI repair self-check: a test file (safe to delete)",
+                branch=branch,
+                title=title,
+                body=body,
+            )
             report("git: a commit can be made in the clone", len(sha) == 40)
             if "--push" in sys.argv:
-                # What a finished repair does (S4): its own branch and a pull request into the
-                # base branch. Both are removed again; nothing reaches the base branch.
-                branch = f"{settings.ai_repair_branch_prefix}selfcheck-{int(time.time())}"
                 ws.push(branch)
                 report(f"github: commit {sha[:12]} was pushed to the branch {branch}", True)
                 github = GitHub(
@@ -129,10 +138,8 @@ def main() -> int:
                 )
                 try:
                     pull = github.open_pull_request(
-                        head=branch, base=settings.ai_repair_push_branch,
-                        title="AI repair self-check (closed by itself)",
-                        body="Opened and closed by `make check-ai-push`. Nothing to review.",
-                    )  # fmt: skip
+                        head=branch, base=settings.ai_repair_push_branch, title=title, body=body
+                    )
                     github.close_pull_request(pull.number)
                     report(f"github: a pull request can be opened ({pull.url}, closed again)", True)
                 except GitHubError as error:

@@ -4,13 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly: every test, then every image built again from fresh base images (job "images").
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its older run. On main every commit has a group of
+# its own: GitHub cancels a run still waiting in a group when a newer one joins it, which would
+# leave that commit without images and a server waiting for them.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   contracts:
@@ -51,11 +58,12 @@ jobs:
           fetch-depth: 0   # the migration check compares with the commit before this push
       # github.event.before is all zeros on the first push of a branch: the script then
       # compares with origin/main, fetched here, and fails if there is no base at all (L58).
+      # The weekly run has no push to compare: origin/main.
       - name: Fetch main for the migration check
         run: git fetch --no-tags origin main:refs/remotes/origin/main
       - name: Released migrations are never changed or removed
         env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'push' && github.event.before || 'origin/main' }}
         run: infrastructure/check-migrations.sh "$BASE"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc   # master, 2026-12-04
         with:
@@ -87,15 +95,6 @@ jobs:
       - name: Stop
         if: always()
         run: make destroy
-
-  human-interface:
-    name: Human interface
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
-      - name: Format, lint, type-check, test
-        run: make setup test-human-interface
 
   ai-repair:
     name: AI repair service
@@ -178,7 +177,9 @@ jobs:
       # As the automatic update deploys: the stack, the workers' tokens, every courier's
       # worker, and a second look that each container stays up (bug fixes 7a).
       - name: Build and start the Engine and every worker
-        run: make deploy
+        run: make deploy COURIER_BUILD_LOCALLY=true
+      # The demo website and the demo and dummy workers are test-only (Compose profile "test"):
+      # make smoke starts them (make up-test), then tracks through them.
       - name: One tracking request through the containers
         run: make smoke
       - name: Build the AI repair service's image
@@ -189,3 +190,49 @@ jobs:
       - name: Stop
         if: always()
         run: make destroy
+
+  # The images a server runs (./install.sh, make deploy, the automatic update: docs/install.md),
+  # published to GitHub's container registry as ghcr.io/<owner>/<repository>-<name>, tagged
+  # with the commit and "latest". Only for a commit on main, and only once every test above
+  # passed: a server never gets images of a commit whose tests failed. An image whose inputs
+  # did not change is tagged again, not rebuilt (infrastructure/publish-images.sh); the weekly
+  # run builds every one again from fresh base images.
+  #
+  # The push token is not the run's own: any run of this repository, a pull request's too, can
+  # ask for that one with "packages: write" in its own copy of this file. It is a secret of the
+  # Environment "images", which only main may use, and the repository's workflows may only read
+  # the packages (docs/install.md, "Once on GitHub").
+  images:
+    name: Publish the images
+    if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    needs: [contracts, infrastructure, engine, adapters, ai-repair, audit, e2e, containers]
+    runs-on: ubuntu-latest
+    environment: images
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          fetch-depth: 0   # to see what changed since each image was last built
+      - name: Log in to GitHub's container registry
+        env:
+          TOKEN: ${{ secrets.GHCR_PUSH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::GHCR_PUSH_TOKEN is not set in the Environment 'images' (docs/install.md, Once on GitHub)"
+            exit 1
+          fi
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_REPOSITORY_OWNER" --password-stdin
+      # A builder that can keep its cache in the registry (the default one cannot). Its image
+      # is pinned: it holds the push login and makes every image.
+      - name: Set up the image builder
+        run: >-
+          docker buildx create --use --driver docker-container
+          --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - name: Build and push the engine, adapters, browser adapters and AI repair images
+        env:
+          COURIER_REBUILD: ${{ github.event_name != 'push' }}
+        run: infrastructure/publish-images.sh "ghcr.io/${GITHUB_REPOSITORY,,}" "$GITHUB_SHA"
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io

@@ -1,5 +1,7 @@
 # Phase 11: organizations and roles, test data, Claude in the agent
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 The system now runs on one server for many organizations. This phase adds:
 
 1. **Organizations and two roles**: organization user and admin.

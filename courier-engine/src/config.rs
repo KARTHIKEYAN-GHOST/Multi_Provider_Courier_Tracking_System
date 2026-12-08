@@ -72,10 +72,11 @@ pub struct Config {
     /// Secret the platform's webhook calls are signed with (at least 32 characters). A secret.
     #[serde(default)]
     pub engine_webhook_secret: Option<String>,
-    /// Where people answer challenges (the human interface), for the link in webhook calls:
-    /// `{base}/interventions/{id}`. Unset: no link.
+    /// The Engine's public https address (a public host name), for the link in webhook calls:
+    /// `{url}/v1/interventions/{id}`, where the challenge is read and answered through the
+    /// API. Unset: the link is null.
     #[serde(default)]
-    pub engine_answer_link_base: Option<String>,
+    pub engine_public_url: Option<String>,
     /// Version number of the master key above; stored with every credential it encrypts.
     #[serde(default = "default_credential_key_version")]
     pub credential_key_version: i32,
@@ -234,7 +235,7 @@ impl std::fmt::Debug for Config {
                 "engine_webhook_secret",
                 &self.engine_webhook_secret.as_ref().map(|_| "[redacted]"),
             )
-            .field("engine_answer_link_base", &self.engine_answer_link_base)
+            .field("engine_public_url", &self.engine_public_url)
             .field("credential_key_version", &self.credential_key_version)
             .field("enable_dummy_provider", &self.enable_dummy_provider)
             .field("api_rate_limit_per_minute", &self.api_rate_limit_per_minute)
@@ -306,28 +307,22 @@ impl Config {
                 return Err("ENGINE_WEBHOOK_SECRET is set without ENGINE_WEBHOOK_URL".into());
             }
         };
-        let answer_link_base = match set(&self.engine_answer_link_base) {
+        // Checked as a webhook address is (https, a public host name, no user): the link goes
+        // to organizations, so it must never point at this machine or a private network.
+        let public_url = match set(&self.engine_public_url) {
             None => None,
-            Some(base) => {
-                let parsed = reqwest::Url::parse(&base)
-                    .map_err(|_| "ENGINE_ANSWER_LINK_BASE is not a valid address".to_string())?;
-                if !matches!(parsed.scheme(), "http" | "https")
-                    || parsed.query().is_some()
-                    || parsed.fragment().is_some()
-                    || !parsed.username().is_empty()
-                    || base.len() > 200
-                {
-                    return Err(
-                        "ENGINE_ANSWER_LINK_BASE must be a plain http(s) address, without query, user or #fragment"
-                            .into(),
-                    );
+            Some(url) => {
+                let parsed = crate::services::webhooks::check_url(&url)
+                    .map_err(|problem| format!("ENGINE_PUBLIC_URL: {problem}"))?;
+                if parsed.query().is_some() {
+                    return Err("ENGINE_PUBLIC_URL: the address must not have a ?query".into());
                 }
-                Some(base.trim_end_matches('/').to_owned())
+                Some(url.trim_end_matches('/').to_owned())
             }
         };
         Ok(crate::services::webhooks::DeliverySettings {
             platform,
-            answer_link_base,
+            public_url,
         })
     }
 
@@ -363,7 +358,7 @@ impl Config {
             credential_master_key: None,
             engine_webhook_url: None,
             engine_webhook_secret: None,
-            engine_answer_link_base: None,
+            engine_public_url: None,
             credential_key_version: default_credential_key_version(),
             // The tests use the test providers.
             enable_dummy_provider: true,

@@ -246,7 +246,7 @@ def _compose(text: str, spec: ProviderSpec) -> str:
   adapter-{spec.code}:
     profiles: ["couriers", "{spec.code}"]
     build: *worker-build
-    image: courier-adapter-worker:local
+    image: *worker-image
     <<: *worker-hardening
     command: ["-m", "adapters.{spec.code}"]
     restart: unless-stopped
@@ -275,15 +275,17 @@ def _compose(text: str, spec: ProviderSpec) -> str:
     return _insert_before(text, "\nvolumes:\n", block, COMPOSE)
 
 
-#: The lines of a worker's service that name its image, and those of a browser worker.
+#: The lines of a worker's service that name its image, and those of a browser worker. The
+#: image is the one every worker shares (the Compose file's x-worker-image), which CI publishes
+#: and a server pulls: a new courier needs no image of its own and nothing built on the server.
 _PLAIN_WORKER = (
     "    build: *worker-build\n",
-    "    image: courier-adapter-worker:local\n",
+    "    image: *worker-image\n",
     "    <<: *worker-hardening\n",
 )
 _BROWSER_WORKER = (
     "    build: *browser-worker-build\n",
-    "    image: courier-adapter-browser-worker:local\n",
+    "    image: *browser-worker-image\n",
     "    <<: *browser-worker-hardening\n",
 )
 

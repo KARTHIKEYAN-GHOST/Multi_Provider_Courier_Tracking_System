@@ -32,6 +32,7 @@ import sys
 import tokenize
 import types
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 ADAPTERS = "courier-adapters/adapters"
@@ -990,6 +991,42 @@ def test_names(source: str) -> set[str]:
     }
 
 
+def _used_by_new_test(after_tests: dict[str, str], before_names: set[str], name: str) -> bool:
+    """Whether a test function that is new (its name is in neither test file before) uses
+    the fixture ``name``: a string it uses itself holds the whole file name, with its ending,
+    or it reads a module-level name whose value does. Docstrings, strings standing alone and
+    functions inside the test do not count. Not the name without its ending: "delivered" or
+    "sample" is in any test of a status."""
+    for source in after_tests.values():
+        tree = ast.parse(source)
+        holding: set[str] = set()
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                value, targets = statement.value, statement.targets
+            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                value, targets = statement.value, [statement.target]
+            else:
+                continue
+            if any(name in str(node.value) for node in _used_strings(value)):
+                holding |= {target.id for target in targets if isinstance(target, ast.Name)}
+        for node in ast.walk(tree):
+            if (
+                not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                or not node.name.startswith("test")
+                or node.name in before_names
+            ):
+                continue
+            own = {id(part) for part in _own_body(node)}
+            if any(id(text) in own and name in str(text.value) for text in _used_strings(node)):
+                return True
+            if any(
+                isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id in holding
+                for part in _own_body(node)
+            ):
+                return True
+    return False
+
+
 def check_proposal(
     files: list[ProposedFile],
     key: str,
@@ -998,10 +1035,13 @@ def check_proposal(
     before: dict[str, str],
     fixtures: list[str],
     origins: set[tuple[str, int | None]] | None = None,
+    new_test_fixtures: Sequence[str] = (),
 ) -> None:
     """Checks a whole proposal. ``before`` holds the current content of the adapter's files
     (empty for a new adapter); ``fixtures`` are file names the test file must use; ``origins``
-    the (host, port) pairs approved besides those (a new courier's own address)."""
+    the (host, port) pairs approved besides those (a new courier's own address).
+    ``new_test_fixtures``: invented copies of a task's samples, each of which a new test must
+    read (a repair is proven by a test of its own, not by an old test pointed elsewhere)."""
     if not valid_key(key):
         raise Rejected("the adapter key is not valid")
     if not files:
@@ -1071,3 +1111,9 @@ def check_proposal(
         # By its name without the ending too: test files often have a helper that adds it.
         if not any(name.rsplit(".", 1)[0] in text for text in strings):
             raise Rejected(f"the tests must test the adapter against the fixture file {name}")
+    if new_test_fixtures:
+        tests_after = {path: after[path] for path in test_paths(key) if path in after}
+        names_before = set().union(*(test_names(before.get(path, "")) for path in test_paths(key)))
+        for name in new_test_fixtures:
+            if not _used_by_new_test(tests_after, names_before, name):
+                raise Rejected(f"a new test must read the invented fixture {name} (by its whole file name)")

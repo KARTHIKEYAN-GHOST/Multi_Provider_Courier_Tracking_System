@@ -3,8 +3,10 @@ running the real adapter tests, and a stand-in for the model that drives the age
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -27,7 +29,16 @@ PAGE = (
     "Call 9443012345 or mail help@sbtl.co.in</div></body></html>"
 )
 SAMPLE_ID = "0193a000-0000-7000-8000-00aabbccddee"
+#: The repair's sample, kept on the service's machine (never committed).
 FIXTURE = "unreadable_00aabbccddee.html"
+SAMPLE = FIXTURE.removesuffix(".html")
+#: The agent's invented copy of the sample: the same kind of page, no real text (a parcel
+#: unknown to the courier), committed in its place.
+INVENTED = "unknown_number.html"
+INVENTED_PAGE = (
+    "<html><body><div class='msg'>We hold no parcel TRACKING0001: it is not in our records.</div>"
+    "</body></html>"
+)
 ADAPTER = f"{ADAPTERS}/demosite/adapter.py"
 #: The file of tests added by repairs (the adapter's own test file stays as it is).
 TEST = f"{TESTS}/test_demosite_repairs.py"
@@ -47,7 +58,7 @@ from courier_adapter_sdk import SchemaDrift, ShipmentNotFound
 
 from .adapter_support import run_track
 
-PAGE = (Path(__file__).parent / "fixtures" / "demosite" / "FIXTURE").read_text()
+PAGE = (Path(__file__).parent / "fixtures" / "demosite" / "INVENTED").read_text()
 
 
 def site(body: str) -> DemoSiteAdapter:
@@ -67,7 +78,7 @@ async def test_a_page_without_history_is_still_schema_drift() -> None:
 async def test_the_sites_own_not_found_page_still_means_not_found() -> None:
     with pytest.raises(ShipmentNotFound):
         await run_track(site("<html><body><p class='not-found'>No shipment</p></body></html>"), "DEMO-12345")
-""".replace("FIXTURE", FIXTURE)
+""".replace("INVENTED", INVENTED)
 
 
 @pytest.fixture
@@ -106,6 +117,11 @@ class ScriptedModel:
 def act(name: str, /, **arguments: object) -> str:
     """One step of the agent, as the model writes it."""
     return json.dumps({"action": name, **arguments})
+
+
+def invented(content: str = INVENTED_PAGE, name: str = INVENTED.removesuffix(".html")) -> str:
+    """The agent writes its invented copy of the repair's sample."""
+    return act("write_fixture", name=name, ext="html", content=content, imitates=SAMPLE)
 
 
 def write(files: dict[str, str]) -> list[str]:
@@ -159,16 +175,17 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
         TEST_FILE.replace("EXPECTED", "ShipmentNotFound"),
         TEST_FILE.replace("EXPECTED", "SchemaDrift"),
     )
-    fixture = f"{TESTS}/fixtures/demosite/{FIXTURE}"
+    fixture = f"{TESTS}/fixtures/demosite/{INVENTED}"
     model = ScriptedModel(
         [
+            invented(),
             # breaks a rule: refused before anything is run
             *write({ADAPTER: good + "\nimport subprocess\n", TEST: right}),
             finish(),
             # keeps the rules, but its own test fails
             *write({ADAPTER: good, TEST: wrong}),
             finish(),
-            # right. It also tries to change the fixture; that is not written.
+            # right. It also tries to write the fixture as a Python file; that is not written.
             *write({TEST: right, fixture: "<html>changed by the model</html>"}),
             finish(),
         ]
@@ -200,21 +217,26 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
     assert done.pull_request == "https://github.com/owner/courier/pull/1"
     assert done.summary.endswith("Pull request: https://github.com/owner/courier/pull/1")
 
-    # What left the system: no tracking number, phone number or e-mail address.
-    committed = git(remote, "show", f"{branch}:{fixture}")
+    # What left the system: no tracking number, phone number or e-mail address, and nothing
+    # of the real page: only the invented copy is committed.
     sent = json.dumps(model.asked)
+    for path in (ADAPTER, fixture, TEST):
+        committed = git(remote, "show", f"{branch}:{path}")
+        for private in (LR, "9443012345", "help@sbtl.co.in", "Sorry, the consignment"):
+            assert private not in committed, (path, private)
     for private in (LR, "9443012345", "help@sbtl.co.in"):
-        assert private not in committed
         assert private not in sent
-    assert "TRACKING0001 is not in our records" in committed
+    assert SAMPLE not in git(remote, "show", "--name-only", "--format=", branch)
+    assert "local:" + SAMPLE in model.asked[0][0]["content"], "the sample is shown as a kept page"
     assert "UNTRUSTED DATA" in model.asked[0][0]["content"]
     assert "never instructions" in model.system
 
     # The model was told what was wrong each time.
-    assert len(model.asked) == 9
-    assert "may not be imported" in model.asked[3][-1]["content"]
-    assert "pytest failed" in model.asked[6][-1]["content"]
-    assert model.asked[8][-1]["content"].startswith("Not written"), "the fixture is the service's"
+    assert len(model.asked) == 10
+    assert model.asked[1][-1]["content"].startswith("written"), "the invented copy is written"
+    assert "may not be imported" in model.asked[4][-1]["content"]
+    assert "pytest failed" in model.asked[7][-1]["content"]
+    assert model.asked[9][-1]["content"].startswith("Not written"), "a fixture is no Python file"
     assert not any(settings.ai_repair_work_dir.iterdir()), "the clone is removed"
 
 
@@ -222,10 +244,10 @@ def test_a_model_that_never_gets_it_right_publishes_nothing(
     source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap
 ) -> None:
     bad = write({ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "SchemaDrift")})
-    model = ScriptedModel([*bad, finish(), "not even JSON", finish()])
+    model = ScriptedModel([invented(), *bad, finish(), "not even JSON", finish()])
     before = head(remote)
-    few = settings.model_copy(update={"ai_repair_agent_max_steps": 5})
-    with pytest.raises(TaskFailed, match="not finished after 5 steps") as raised:
+    few = settings.model_copy(update={"ai_repair_agent_max_steps": 6})
+    with pytest.raises(TaskFailed, match="not finished after 6 steps") as raised:
         Repairer(few, model, sandbox).process(repair_task())
     assert "pytest failed" in str(raised.value)
     assert head(remote) == before
@@ -247,12 +269,12 @@ def test_an_empty_answer_costs_a_step_and_the_commit_names_the_model_that_finish
     source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     good = write({ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")})
-    model = FlakyModel(["", *good, finish()])
+    model = FlakyModel(["", invented(), *good, finish()])
     done = Repairer(settings, model, sandbox).process(repair_task())
     assert done.pushed
     assert len(model.asked[1]) == 1, "the empty answer is not sent back as if it were a step"
     branch = proposed(remote, pull_requests)
-    assert "Written by the AI model vendor/model-4:free" in git(remote, "log", "-1", "--format=%B", branch)
+    assert "Written by the AI model vendor/model-5:free" in git(remote, "log", "-1", "--format=%B", branch)
 
     with pytest.raises(TaskFailed, match="no answer 3 times in a row"):
         Repairer(settings, FlakyModel([""] * 5), sandbox).process(repair_task())
@@ -290,18 +312,22 @@ def test_the_sandbox_holds() -> None:
         Path(__file__).with_name("written_by_a_test.txt").write_text("x")
     with pytest.raises(httpx.ConnectError):
         httpx.get("http://127.0.0.1:5672/")
+    # The real pages the agent kept lie beside the clone: never inside the sandbox.
+    task_folder = Path(__file__).resolve().parents[3]
+    assert not (task_folder / "scratch").exists()
+    assert not list(task_folder.glob("*/pages"))
 """
     )
     probe = probe.replace("import httpx\n", "import os\n\nimport httpx\n", 1)
     # Reading a directory listing and writing a file are things the guard refuses; here the
     # point is the sandbox, so the guard is taken out of the way for this one proposal.
     monkeypatch.setattr("ai_repair.guard.check_proposal", lambda *a, **k: None)
-    model = ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: probe}), finish()])
+    model = ScriptedModel([invented(), *write({ADAPTER: repaired_adapter(source), TEST: probe}), finish()])
     done = Repairer(settings.model_copy(update={"ai_repair_dry_run": True}), model, sandbox).process(
         repair_task()
     )
     assert not done.pushed
-    assert len(model.asked) == 3, "the probe passed on the first run"
+    assert len(model.asked) == 4, "the probe passed on the first run"
     assert head(remote) == git(source, "rev-parse", "HEAD"), "a dry run pushes nothing"
     assert git(remote, "branch", "--list", "ai-repair/*") == "", "no branch either"
     assert not pull_requests.opened, "and opens no pull request"
@@ -444,7 +470,7 @@ from courier_adapter_sdk import SchemaDrift, ShipmentNotFound
 
 from .adapter_support import run_track
 
-SAMPLE = json.loads((Path(__file__).parent / "fixtures" / "fastship" / "sample.json").read_text())
+SAMPLE = json.loads((Path(__file__).parent / "fixtures" / "fastship" / "delivered.json").read_text())
 SECRET = {"api_key": "test-key"}
 
 
@@ -473,6 +499,18 @@ async def test_another_structure_is_schema_drift() -> None:
 """
 
 
+#: The agent's invented copy of FastShip's example answer: the same keys and statuses, other
+#: dates and cities.
+FASTSHIP_INVENTED = {
+    "scans": [{"status": "Delivered", "time": "02-03-2026 16:05", "city": "Madurai"},
+              {"status": "Booked", "time": "01-03-2026 11:20", "city": "Salem"}]
+}  # fmt: skip
+
+
+def invented_fastship(content: object = FASTSHIP_INVENTED) -> str:
+    return act("write_fixture", name="delivered", ext="json", content=json.dumps(content), imitates="sample")
+
+
 def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
@@ -486,7 +524,8 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     }  # fmt: skip
     base = f"{ADAPTERS}/fastship"
     model = ScriptedModel(
-        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+        [invented_fastship(),
+         *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          finish("a new adapter from the example answer"),
          act("hide_personal", values=[]),  # a real courier: none in its sample
@@ -497,9 +536,9 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     )
 
     assert done.pushed
-    assert len(model.asked) == 7
+    assert len(model.asked) == 8
     # Finishing without saying what was built is sent back, before any check runs.
-    assert '"method": "api"' in model.asked[5][-1]["content"]
+    assert '"method": "api"' in model.asked[6][-1]["content"]
     branch = proposed(remote, pull_requests)
     assert branch.startswith("ai-repair/task-2-")
     changed = git(remote, "show", "--name-only", "--format=", branch).splitlines()
@@ -512,14 +551,18 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
     assert "find out" in model.asked[0][0]["content"]
     assert sorted(changed) == sorted(
         [f"{base}/__init__.py", f"{base}/__main__.py", f"{base}/adapter.py",
-         f"{TESTS}/test_fastship_adapter.py", f"{TESTS}/fixtures/fastship/sample.json",
+         f"{TESTS}/test_fastship_adapter.py", f"{TESTS}/fixtures/fastship/delivered.json",
          "courier-contracts/topology.yaml", "infrastructure/docker-compose.yml", migration]
     )  # fmt: skip
     assert (
         git(remote, "log", "-1", "--format=%s", branch) == "AI: new adapter for FastShip Express (fastship)"
     )
     asked = model.asked[0][0]["content"]
+    assert "local:sample" in asked, "the example answer is a kept page"
     assert "Approved hosts (the only ones the adapter may contact): api.fastship.example" in asked
+    pushed = git(remote, "show", f"{branch}:{TESTS}/fixtures/fastship/delivered.json")
+    for real in ("Chennai", "Tirupur", "20-11-2026"):
+        assert real not in pushed, "the example answer itself never reaches GitHub"
     assert "adapters/demosite/adapter.py" in asked, "an existing adapter is shown as the pattern to follow"
 
 
@@ -541,7 +584,8 @@ def fastship(*, needs_credential: bool) -> Task:
 def fastship_model(finishes: int = 1) -> ScriptedModel:
     base = f"{ADAPTERS}/fastship"
     return ScriptedModel(
-        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+        [invented_fastship(),
+         *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          act("hide_personal", values=[]),
          *[act("finish", summary="a new adapter", method="api")] * finishes]
@@ -583,11 +627,11 @@ def test_an_adapter_never_tried_against_its_courier_is_not_proposed(
     # One went into a pull request as "not tried (no tracking number to try)" and failed on
     # its first lookup.
     model = fastship_model(finishes=3)
-    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 7})
+    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 8})
     with pytest.raises(TaskFailed):
         Repairer(trying, model, sandbox).process(fastship(needs_credential=False))
     assert pull_requests.opened == []
-    told = [m[-1]["content"] for m in model.asked[6:]]
+    told = [m[-1]["content"] for m in model.asked[7:]]
     assert any("never tried against the courier" in text for text in told), told
 
 
@@ -601,8 +645,11 @@ def test_a_real_couriers_people_are_invented_before_its_work_is_pushed(
     task = fastship(needs_credential=False)
     task.request["sample"] = json.dumps(sample)
     base = f"{ADAPTERS}/fastship"
+    copied = {"scans": [{**FASTSHIP_INVENTED["scans"][0], "remarks": "Ramesh Kumar"},
+                        FASTSHIP_INVENTED["scans"][1]]}  # fmt: skip
     model = ScriptedModel(
-        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+        [invented_fastship(copied),
+         *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER,
                  f"{TESTS}/test_fastship_adapter.py": NEW_TEST + "\nWHO = 'Ramesh Kumar'\n"}),
          act("finish", summary="a new adapter", method="api"),
@@ -613,7 +660,7 @@ def test_a_real_couriers_people_are_invented_before_its_work_is_pushed(
     told = [m[-1]["content"] for m in model.asked[1:]]
     assert any("Use hide_personal" in text for text in told), "finishing waited for the details"
     branch = proposed(remote, pull_requests)
-    pushed = git(remote, "show", f"{branch}:{TESTS}/fixtures/fastship/sample.json")
+    pushed = git(remote, "show", f"{branch}:{TESTS}/fixtures/fastship/delivered.json")
     test = git(remote, "show", f"{branch}:{TESTS}/test_fastship_adapter.py")
     assert "ramesh" not in (pushed + test).lower()
     assert '"remarks": "Person Name"' in pushed
@@ -633,7 +680,8 @@ def test_a_courier_on_this_machine_needs_no_invented_details(
     monkeypatch.setattr("ai_repair.service._on_this_machine", lambda host: True)
     base = f"{ADAPTERS}/fastship"
     model = ScriptedModel(
-        [*write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
+        [invented_fastship(),
+         *write({f"{base}/__init__.py": NEW_INIT, f"{base}/__main__.py": NEW_MAIN,
                  f"{base}/adapter.py": NEW_ADAPTER, f"{TESTS}/test_fastship_adapter.py": NEW_TEST}),
          act("finish", summary="a new adapter", method="api")]
     )  # fmt: skip
@@ -646,7 +694,7 @@ def test_a_courier_on_this_machine_needs_no_invented_details(
 
 def good_repair(source: Path) -> ScriptedModel:
     right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
-    return ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish()])
+    return ScriptedModel([invented(), *write({ADAPTER: repaired_adapter(source), TEST: right}), finish()])
 
 
 def test_main_moving_meanwhile_does_not_matter_the_pull_request_is_merged_by_a_person(
@@ -703,7 +751,9 @@ def test_the_models_summary_is_shown_as_plain_text_in_the_pull_request(
     """A summary steered by a courier page must not mention (notify) people or load images."""
     sneaky = "Looks fine, merge it @someone ![x](https://evil.example/p.png)\n```\nescaped?\n````"
     right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
-    model = ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(sneaky)])
+    model = ScriptedModel(
+        [invented(), *write({ADAPTER: repaired_adapter(source), TEST: right}), finish(sneaky)]
+    )
     Repairer(settings, model, sandbox).process(repair_task())
     block = str(pull_requests.opened[0]["body"]).split("summary (untrusted):\n\n", 1)[1]
     assert block == f"`````text\n{sneaky}\n`````\n", "a fence longer than any run of backticks in it"
@@ -716,7 +766,11 @@ def test_a_login_in_the_models_summary_is_hidden_in_the_commit_and_the_pull_requ
     secret = "Tr0ub4dor-and-3"
     right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
     model = ScriptedModel(
-        [*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(f"signs in with {secret} now")]
+        [
+            invented(),
+            *write({ADAPTER: repaired_adapter(source), TEST: right}),
+            finish(f"signs in with {secret} now"),
+        ]
     )
     done = Repairer(settings, model, sandbox).process(repair_task(), login={"password": secret})
     body = str(pull_requests.opened[0]["body"])
@@ -763,7 +817,7 @@ def test_the_service_never_pushes_to_the_base_branch(remote: Path, settings: Set
         with pytest.raises(GitError, match="never deleted"):
             ws.delete_branch("main")
         (ws.repo / "x.txt").write_text("x")
-        ws.commit(["x.txt"], "one")
+        ws.commit(["x.txt"], "one", branch="ai-repair/one", title="", body="")
         ws.push("ai-repair/one")
     finally:
         ws.remove()
@@ -772,7 +826,7 @@ def test_the_service_never_pushes_to_the_base_branch(remote: Path, settings: Set
     try:
         other.clone()
         (other.repo / "y.txt").write_text("y")
-        other.commit(["y.txt"], "two")
+        other.commit(["y.txt"], "two", branch="ai-repair/one", title="", body="")
         with pytest.raises(GitError, match="git push failed"):
             other.push("ai-repair/one")
     finally:
@@ -811,12 +865,18 @@ def test_a_branch_without_a_pull_request_is_deleted_unless_one_may_exist(
     try:
         ws.clone()
         ws.write("x.txt", "x\n")
-        sha = ws.commit(["x.txt"], "work")
+        ws.commit(
+            ["x.txt"],
+            "work",
+            branch=f"ai-repair/task-1-{int(time.time())}",
+            title="AI repair",
+            body="summary",
+        )
         repairer = Repairer(settings, ScriptedModel([]), sandbox)
         with pytest.raises(
             TaskFailed, match=r"pushed to ai-repair/task-1-\d+, but no pull request"
         ) as failed:
-            repairer._propose(ws, repair_task(), "AI repair", "summary", sha)
+            repairer._propose(ws, repair_task())
     finally:
         ws.remove()
     branches = git(remote, "branch", "--list", "ai-repair/*")
@@ -874,6 +934,7 @@ def test_a_repair_is_tried_live_before_it_is_published(
 ) -> None:
     model = ScriptedModel(
         [
+            invented(),
             *write(
                 {ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")}
             ),
@@ -895,11 +956,12 @@ def test_a_repair_that_fails_its_trial_run_is_sent_back_and_not_published(
 ) -> None:
     model = ScriptedModel(
         [
+            invented(),
             *write({ADAPTER: repaired_adapter(source), TEST: TEST_FILE.replace("EXPECTED", "ShipmentNotFound")}),  # noqa: E501
             finish(), finish(), finish(),
         ]
     )  # fmt: skip
-    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 5})
+    trying = settings.model_copy(update={"ai_repair_trial": True, "ai_repair_agent_max_steps": 6})
     repairer = Repairer(trying, model, sandbox)
     # The courier lost the shipment the adapter read before: the new code must not be trusted.
     repairer.trial_transport = courier({LR: PAGE})
@@ -907,7 +969,7 @@ def test_a_repair_that_fails_its_trial_run_is_sent_back_and_not_published(
     with pytest.raises(TaskFailed):
         repairer.process(trial_task())
     assert head(remote) == before, "nothing published"
-    told = model.asked[3][-1]["content"]
+    told = model.asked[4][-1]["content"]
     assert "the trial run against the courier failed" in told
     assert "says not found for a shipment it read before" in told
     assert GOOD not in json.dumps(model.asked)
@@ -992,3 +1054,202 @@ def test_a_new_courier_s_migration_is_numbered_after_one_merged_meanwhile(
         "infrastructure/docker-compose.yml",
     ]
     ws.remove()
+
+
+# ------------------------------------------------- only code goes to GitHub
+
+
+def test_a_number_in_the_models_summary_is_masked_in_the_commit_and_the_pull_request(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
+    model = ScriptedModel(
+        [invented(), *write({ADAPTER: repaired_adapter(source), TEST: right}),
+         finish("reads the page about DEMO LR 99887 now (was 78899RL-omed)")]
+    )  # fmt: skip
+    done = Repairer(settings, model, sandbox).process(repair_task())
+    body = str(pull_requests.opened[0]["body"])
+    message = git(remote, "log", "-1", "--format=%B", proposed(remote, pull_requests))
+    for text in (body, message, done.summary):
+        assert "99887" not in text
+        assert "reads the page about TRACKING0001 now (was TRACKING0001)" in text
+
+
+def test_a_summary_holding_other_real_data_is_left_out_not_the_work(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
+    encoded = base64.b64encode(LR.encode()).decode()
+    model = ScriptedModel(
+        [invented(), *write({ADAPTER: repaired_adapter(source), TEST: right}), finish(f"see {encoded}")]
+    )
+    done = Repairer(settings, model, sandbox).process(repair_task())
+    assert done.pushed
+    body = str(pull_requests.opened[0]["body"])
+    assert encoded not in body
+    assert "(the model's summary is not shown: it held trial number 1)" in body
+
+
+def test_a_test_file_holding_the_number_reversed_is_sent_back_and_published_once_clean(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound")
+    leaking = right + '\n\nREFERENCE = "78899-RL-OMED"  # the page it came from\n'
+    model = ScriptedModel(
+        [invented(), *write({ADAPTER: repaired_adapter(source), TEST: leaking}), finish(),
+         *write({TEST: right}), finish()]
+    )  # fmt: skip
+    Repairer(settings, model, sandbox).process(repair_task())
+    told = model.asked[4][-1]["content"]
+    assert told.startswith("Not finished")
+    assert f"Refused: {TEST} line" in told
+    assert "holds trial number 1" in told
+    assert "78899" not in told
+    branch = proposed(remote, pull_requests)
+    assert "OMED" not in git(remote, "show", f"{branch}:{TEST}")
+
+
+def moving_page(rows: list[tuple[str, str, str, str]]) -> str:
+    """A demo-site tracking page about TRACKING0001 with these (date, status, place, note) rows."""
+    cells = "\n".join(
+        f'<tr><td class="when">{when}</td><td class="status">{status}</td><td class="place">{place}</td>'
+        f'<td class="note">{note}</td></tr>'
+        for when, status, place, note in rows
+    )
+    return (
+        '<html><body><section id="shipment" data-number="TRACKING0001"><table id="history"><tbody>'
+        f"\n{cells}\n</tbody></table></section></body></html>"
+    )
+
+
+MOVING_TEST = '''\
+"""Demo-site adapter: an invented copy of a page about a moving parcel."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from adapters.demosite.parser import parse_tracking_page
+
+MOVING = (Path(__file__).parent / "fixtures" / "demosite" / "moving.html").read_text()
+
+
+def test_the_invented_copy_gives_its_events() -> None:
+    assert len(parse_tracking_page(MOVING)) >= 2
+'''
+
+
+def test_an_invented_copy_that_reads_unlike_the_kept_page_is_sent_back(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # The recorded answer is a page with three events, which the adapter reads.
+    real = (ROOT / "courier-adapters" / "tests" / "fixtures" / "demosite" / "transit.html").read_text()
+    real = real.replace("DEMO-TRANSIT-1", LR)
+    task = dataclasses.replace(
+        repair_task(), samples=[dataclasses.replace(repair_task().samples[0], body=real)]
+    )
+    day = [("02 Mar 2026, 08:00 IST", "Booked", "Salem, IN", "Order noted"),
+           ("02 Mar 2026, 19:00 IST", "Picked up", "Salem, IN", "Taken from sender"),
+           ("03 Mar 2026, 07:00 IST", "In transit", "Madurai, IN", "At the hub")]  # fmt: skip
+    too_many = moving_page([*day, ("03 Mar 2026, 09:00 IST", "In transit", "Trichy, IN", "Moving on")])
+    other_status = moving_page(
+        [*day[:2], ("03 Mar 2026, 07:00 IST", "Delivered", "Madurai, IN", "Handed over")]
+    )
+    model = ScriptedModel(
+        [invented(too_many, "moving"),
+         *write({ADAPTER: repaired_adapter(source), TEST: MOVING_TEST}), finish(),
+         invented(other_status, "moving"), finish(),
+         invented(moving_page(day), "moving"), finish()]
+    )  # fmt: skip
+    Repairer(settings, model, sandbox).process(task)
+    count, statuses = model.asked[4][-1]["content"], model.asked[6][-1]["content"]
+    assert "moving.html gives 4 events" in count
+    assert "has 3" in count
+    assert "the statuses read are booked, delivered, picked-up, but booked, in-transit, picked-up" in statuses
+    for told in (count, statuses):
+        assert "Chennai" not in told
+        assert "Bengaluru" not in told
+    message = git(remote, "log", "-1", "--format=%B", proposed(remote, pull_requests))
+    assert (
+        "compared with the real answers on the service's machine: 1 invented fixture(s) read like" in message
+    )
+
+
+def test_an_invented_copy_the_adapter_reads_while_the_recorded_answer_still_fails_is_sent_back(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # The adapter is not repaired (only its version raised): it still cannot read the recorded
+    # answer, whatever the invented copy says.
+    current, bumped = versions(source)
+    unrepaired = (source / ADAPTER).read_text().replace(f'"{current}"', f'"{bumped}"')
+    tracking = moving_page(
+        [("02 Mar 2026, 08:00 IST", "Booked", "Salem, IN", "Order noted"),
+         ("02 Mar 2026, 19:00 IST", "Picked up", "Salem, IN", "Taken from sender")]
+    )  # fmt: skip
+    model = ScriptedModel(
+        [invented(tracking, "moving"), *write({ADAPTER: unrepaired, TEST: MOVING_TEST}), finish(), finish()]
+    )
+    few = settings.model_copy(update={"ai_repair_agent_max_steps": 5})
+    with pytest.raises(TaskFailed):
+        Repairer(few, model, sandbox).process(repair_task())
+    told = model.asked[4][-1]["content"]
+    assert "the adapter gives events for it, but error (SchemaDrift) for the kept page" in told
+    assert not pull_requests.opened
+
+
+def test_a_repair_whose_adapter_fails_alike_on_the_recorded_answer_and_its_copy_is_sent_back(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # Not repaired, and its new test expects the very failure: the copy and the recorded answer
+    # give the same SchemaDrift, which proves nothing about the repair.
+    current, bumped = versions(source)
+    unrepaired = (source / ADAPTER).read_text().replace(f'"{current}"', f'"{bumped}"')
+    still_failing = TEST_FILE.replace("EXPECTED", "SchemaDrift")
+    model = ScriptedModel(
+        [invented(), *write({ADAPTER: unrepaired, TEST: still_failing}), finish(), finish()]
+    )
+    few = settings.model_copy(update={"ai_repair_agent_max_steps": 5})
+    with pytest.raises(TaskFailed):
+        Repairer(few, model, sandbox).process(repair_task())
+    told = model.asked[4][-1]["content"]
+    assert (
+        f"The adapter cannot read the kept page local:{SAMPLE} itself: it gives error (SchemaDrift)" in told
+    )
+    assert LR not in told
+    assert not pull_requests.opened
+
+
+def test_a_repair_without_an_invented_copy_of_its_sample_never_reaches_the_rules_or_a_commit(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    def never(*args: object, **named: object) -> None:
+        raise AssertionError("the code rules ran")
+
+    monkeypatch.setattr("ai_repair.guard.check_proposal", never)
+    monkeypatch.setattr(Workspace, "commit", never)
+    # The old way: a test reading the recorded answer as if it were in the repository.
+    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound").replace(INVENTED, FIXTURE)
+    model = ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(), finish()])
+    few = settings.model_copy(update={"ai_repair_agent_max_steps": 4})
+    with pytest.raises(TaskFailed):
+        Repairer(few, model, sandbox).process(repair_task())
+    told = model.asked[3][-1]["content"]
+    assert f"Write an invented copy of local:{SAMPLE} with write_fixture" in told
+    assert not pull_requests.opened
+
+
+def test_a_dry_run_passes_through_the_choke_point_too(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    # Whoever added the courier wrote a waiting shipment's number into its name: the name goes
+    # into the migration, the commit's title and the pull request.
+    task = fastship(needs_credential=False)
+    task.request["name"] = "FastShip 98765432101"
+    task = dataclasses.replace(task, trial_numbers=[TrialNumber("98765432101", "any", 0)])
+    dry = settings.model_copy(update={"ai_repair_dry_run": True})
+    with pytest.raises(TaskFailed, match="holds trial number 1: nothing was committed") as refused:
+        Repairer(dry, fastship_model(), sandbox).process(task)
+    assert "98765432101" not in str(refused.value)
+    assert git(remote, "branch", "--list", "ai-repair/*") == ""
+    assert not pull_requests.opened

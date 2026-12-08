@@ -276,8 +276,8 @@ pub struct PlatformWebhook {
 #[derive(Clone)]
 pub struct DeliverySettings {
     pub platform: Option<PlatformWebhook>,
-    /// `{base}/interventions/{id}` is the link in the message (the human interface).
-    pub answer_link_base: Option<String>,
+    /// The Engine's public address: `{url}/v1/interventions/{id}` is the link in the message.
+    pub public_url: Option<String>,
 }
 
 /// One webhook call, ready to go.
@@ -382,10 +382,11 @@ pub fn message(
     purpose: &str,
     courier: Option<&str>,
     expires_at: Timestamp,
-    answer_link_base: Option<&str>,
+    public_url: Option<&str>,
 ) -> Value {
-    let answer_url = answer_link_base
-        .map(|base| format!("{}/interventions/{challenge}", base.trim_end_matches('/')));
+    // The key stays when there is no address (null): receivers keep the payload they know.
+    let answer_url =
+        public_url.map(|url| format!("{}/v1/interventions/{challenge}", url.trim_end_matches('/')));
     json!({
         "event": "challenge.waiting",
         "challenge_id": challenge,
@@ -520,7 +521,7 @@ pub async fn deliver_due(
                     &d.purpose,
                     d.courier.as_deref(),
                     d.expires_at,
-                    settings.answer_link_base.as_deref(),
+                    settings.public_url.as_deref(),
                 ))
                 .unwrap_or_default();
                 let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -731,7 +732,7 @@ mod tests {
             "lookup",
             Some("acme"),
             at,
-            Some("https://answer.example/"),
+            Some("https://courier.example.com/"),
         );
         let keys: Vec<&String> = m.as_object().unwrap().keys().collect();
         assert_eq!(
@@ -748,7 +749,10 @@ mod tests {
         );
         assert_eq!(
             m["answer_url"],
-            format!("https://answer.example/interventions/{id}")
+            format!("https://courier.example.com/v1/interventions/{id}")
         );
+        let without = message(id, "otp", "lookup", None, at, None);
+        assert!(without.as_object().unwrap().contains_key("answer_url"));
+        assert!(without["answer_url"].is_null());
     }
 }

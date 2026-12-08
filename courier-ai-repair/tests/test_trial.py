@@ -502,3 +502,125 @@ def test_only_a_filled_login_counts_as_the_login_sent(sandbox: Bubblewrap) -> No
     assert not checked._filled_now
     assert checked._fill("{{login.email}}") == "a@b.example"
     assert checked._filled_now
+
+
+# ----------------------------------------------------------------------------- only code goes to GitHub
+
+
+def test_a_trial_counts_events_and_keeps_what_the_courier_returned_out_of_its_lines(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "found", 5)], page("ok.html"))
+    assert report.counts == {NUMBER: 5}
+    assert {"Chennai", "Coimbatore, IN", "With delivery agent"} <= report.strings
+    assert "Shipment booked at origin" not in report.strings, "status wording is no real data"
+    for text in report.strings:
+        assert text not in report.note()
+        assert not any(text in problem for problem in report.problems)
+
+
+def replaying(sandbox: Bubblewrap) -> Trial:
+    def never(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a replay reached the network: {request.url}")
+
+    return trial(sandbox, never)
+
+
+def test_a_replay_reaches_no_network_and_gives_the_page_to_its_lookup(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    body = re.sub(r'data-number="[^"]*"', 'data-number="TRACKING0001"', (PAGES / "ok.html").read_text())
+    pages = [
+        trial_module.Replayed(body, "text/html", "TRACKING0001", "/track"),
+        trial_module.Replayed(body, "text/html", "TRACKING0001", "/elsewhere"),
+        trial_module.Replayed(body, "text/html", "TRACKING0001", None),
+    ]
+    at_path, elsewhere, anywhere = replaying(sandbox).replay(source, "demosite", pages, [])
+    assert at_path == anywhere
+    assert at_path.outcome == "events"
+    assert at_path.count == 5
+    assert at_path.statuses == {"booked", "picked-up", "in-transit", "out-for-delivery", "delivered"}
+    assert {
+        "raw_description",
+        "location",
+        "location.city",
+        "location.country",
+        "location.raw",
+    } == at_path.fields
+    assert "Bengaluru" in at_path.strings
+    assert elsewhere == at_path, "the lookup sends the number: it is the page's request wherever it goes"
+
+
+def replayed_body(answer: dict[str, object]) -> bytes:
+    return base64.b64decode(str(answer["body"]))
+
+
+def request(url: str, body: bytes = b"", case: int = 1) -> dict[str, object]:
+    return {"case": case, "method": "POST" if body else "GET", "url": url,
+            "body": base64.b64encode(body).decode()}  # fmt: skip
+
+
+def test_a_page_kept_from_an_address_holding_its_number_is_given_to_the_copys_own_number() -> None:
+    # Kept from https://api.courier.example/v1/track/<real number>: recorded with TRACKING0001.
+    real = trial_module.Replayed("<real/>", "text/html", "TRACKING0001", "/v1/track/TRACKING0001")
+    copy = trial_module.Replayed("<copy/>", "text/html", "INV-4711", "/v1/track/TRACKING0001")
+    pages = [real, copy]
+    url = "https://api.courier.example/v1/track/"
+    assert replayed_body(trial_module.replay_answer(pages, request(url + "TRACKING0001"))) == b"<real/>"
+    assert replayed_body(trial_module.replay_answer(pages, request(url + "inv-4711/", case=2))) == b"<copy/>"
+    # Not the other's number, and not another address that does not send it.
+    assert replayed_body(trial_module.replay_answer(pages, request(url + "OTHER-0815", case=2))) == b""
+    assert (
+        replayed_body(trial_module.replay_answer(pages, request("https://api.courier.example/v1/home")))
+        == b""
+    )
+
+
+def test_a_replay_gives_the_page_to_a_request_sending_its_number_and_nothing_to_a_sign_in() -> None:
+    pages = [trial_module.Replayed("<page/>", "text/html", "INV-4711", "/result")]
+    search, sign_in = (
+        request("https://courier.example/search", b"awb=INV%2D4711&go=1"),
+        request("https://courier.example/login", b"user={{login.user}}"),
+    )
+    assert replayed_body(trial_module.replay_answer(pages, search)) == b"<page/>"
+    assert replayed_body(trial_module.replay_answer(pages, sign_in)) == b""
+    assert trial_module.replay_answer(pages, request("https://courier.example/result", case=2)) == {
+        "refused": "not reached"
+    }
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"outcome": "events", "events": 2, "shape": {"fields": ["raw_description", "evil", 7, ["x"]],
+         "statuses": ["delivered", "pwned", None], "strings": ["short", "x" * 201, 5, "Chennai hub"]}},
+        {"outcome": "events", "events": "2", "shape": "not a shape"},
+        {"outcome": "events", "events": 3, "shape": {"fields": "raw_description", "strings": {"a": 1}}},
+        {"outcome": "events", "shape": {"strings": ["Chennai " + str(i) for i in range(5000)]}},
+        {"outcome": "rm -rf", "class": "x y"},
+        "not even an object",
+    ],
+)  # fmt: skip
+def test_a_shape_from_inside_the_sandbox_is_cut_to_what_is_allowed(outcome: object) -> None:
+    shape = trial_module.shape_of(outcome)
+    assert shape.outcome in {"events", "not_found", "person", "error", "crash"}
+    assert shape.fields <= trial_module.SHAPE_FIELDS
+    assert shape.statuses <= trial_module.STATUS_CODES
+    assert all(isinstance(text, str) and 6 <= len(text) <= 200 for text in shape.strings)
+    assert len(shape.strings) <= 500
+    assert all(char.isalnum() or char in "_?" for char in shape.error)
+
+
+def test_a_shape_keeps_only_known_fields_codes_and_strings_of_a_sensible_length() -> None:
+    shape = trial_module.shape_of(
+        {"outcome": "events", "events": 2, "shape": {"fields": ["raw_description", "evil", 7],
+         "statuses": ["delivered", "pwned", None], "strings": ["short", "x" * 201, 5, "Chennai hub"]}}
+    )  # fmt: skip
+    assert shape == trial_module.Shape(
+        "events",
+        "",
+        2,
+        frozenset({"raw_description"}),
+        frozenset({"delivered", "other"}),
+        frozenset({"Chennai hub"}),
+    )

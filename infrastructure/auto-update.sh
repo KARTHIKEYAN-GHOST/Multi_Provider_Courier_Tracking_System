@@ -29,8 +29,17 @@
 #      the tracked files only: no network, no .env, no worker tokens; then the SDK's host
 #      tests (broker, Redis, the contained browser: run make setup-browser once as this user).
 #
+# Nothing is built here: CI publishes the images of every commit on main whose tests passed
+# (.github/workflows/ci.yml, job "images"). After the checks, this waits until the images of the
+# new commit are published (infrastructure/images.sh), then the deploy pulls them with
+# COURIER_TAG=<commit> and restarts only the services whose image or settings changed. Images
+# that do not appear in time: nothing is deployed, what is running stays as it was, and every
+# later look checks once more whether they appeared (a newer merge brings images of its own).
+#
 # Settings (environment):
 #   AUTO_UPDATE_BRANCH      branch to follow                    (default: main)
+#                           (another one needs COURIER_BUILD_LOCALLY=true: CI publishes
+#                           images for main only)
 #   AUTO_UPDATE_INTERVAL_S  seconds between looks at GitHub     (default: 120)
 #   AUTO_UPDATE_FETCH_TIMEOUT_S  longest a look at GitHub may take (default: 120); a
 #                           connection that stalls is given up and tried again next time
@@ -46,6 +55,10 @@
 #   AUTO_UPDATE_DEPLOY      command that puts the new code into service
 #                           (default: make deploy: the stack, worker tokens for new adapters,
 #                           and every courier's worker, so an adapter the AI wrote starts by itself)
+#   AUTO_UPDATE_IMAGE_WAIT_S  longest wait for CI to publish a new commit's images (default: 1800,
+#                           looking every COURIER_IMAGE_POLL_S, default 30)
+#   COURIER_BUILD_LOCALLY   true = build the images on this device instead of pulling them, and
+#                           wait for nothing (development; make deploy reads it too)
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -54,6 +67,16 @@ INTERVAL=${AUTO_UPDATE_INTERVAL_S:-120}
 FETCH_TIMEOUT=${AUTO_UPDATE_FETCH_TIMEOUT_S:-120}
 CHECK=${AUTO_UPDATE_CHECK-make check-update}
 DEPLOY=${AUTO_UPDATE_DEPLOY-make deploy}
+IMAGE_WAIT=${AUTO_UPDATE_IMAGE_WAIT_S:-1800}
+[[ $IMAGE_WAIT =~ ^[0-9]{1,6}$ ]] || { echo "AUTO_UPDATE_IMAGE_WAIT_S must be a number of seconds" >&2; exit 2; }
+BUILD_LOCALLY=${COURIER_BUILD_LOCALLY:-false}
+# CI publishes images for commits on main only: following another branch, every deploy would
+# wait for images that never come. Said at the start instead of after a 30-minute wait.
+if [ "$BRANCH" != main ] && [ -n "$DEPLOY" ] && [ "$BUILD_LOCALLY" != true ]; then
+    echo "CI publishes images for main only: to follow '$BRANCH', build them here with" >&2
+    echo "COURIER_BUILD_LOCALLY=true (infrastructure/test-stack/stack.sh follow does)" >&2
+    exit 2
+fi
 
 # Set only by --approve below; one left in the environment (make exports its command-line
 # variables) must not turn every round into an approval.
@@ -68,7 +91,7 @@ LOCK="$(git rev-parse --git-dir)/courier-auto-update.lock"
 #: then run that adapter's checks only (deploy_gate.only_adapter; the owner's choice, 2026-12-06).
 DEPLOYED="$(git rev-parse --git-dir)/courier-auto-update-deployed"
 #: What goes into the images or decides how they are built and run.
-BUILT=(courier-engine courier-adapters courier-contracts courier-ai-repair courier-human-interface
+BUILT=(courier-engine courier-adapters courier-contracts courier-ai-repair
        infrastructure Makefile .dockerignore)
 
 say() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
@@ -98,6 +121,23 @@ local_changes() {
 gate() {
     (cd courier-ai-repair && AUTO_UPDATE_BRANCH=$BRANCH \
         uv run --quiet --frozen python -m ai_repair.deploy_gate gate .. "$1" "$2" 9>&-)
+}
+
+# Whether CI published the images of commit $1 (infrastructure/images.sh). The first time it
+# waits for them (AUTO_UPDATE_IMAGE_WAIT_S); after it gave up ($2 is "noimages:<commit>") every
+# later look asks once, quietly, so that the loop still sees newer commits.
+images_published() {
+    local sha=$1 state=$2
+    if [ "$state" = "noimages:$sha" ]; then
+        infrastructure/images.sh exists "$sha" >/dev/null 2>&1 9>&- && return 0
+        return 1
+    fi
+    COURIER_IMAGE_WAIT_S=$IMAGE_WAIT infrastructure/images.sh wait "$sha" 9>&- && return 0
+    say "NO IMAGES: CI did not publish the images of $(git rev-parse --short=12 "$sha") in time (did its"
+    say "tests fail? GitHub: Actions). Nothing was deployed; what is running stays as it was. Every"
+    say "later look checks again; a newer merge brings images of its own. To build them here"
+    say "instead: COURIER_BUILD_LOCALLY=true infrastructure/auto-update.sh --once"
+    return 1
 }
 
 update_once() {
@@ -173,13 +213,16 @@ update_once() {
     fi
     # Pulled but not in service yet: this pull, or an earlier one whose deployment failed.
     [ -f "$PENDING" ] || return 0
-    if [ "$(cat "$PENDING")" = "refused:$(git rev-parse HEAD)" ]; then
+    local head state
+    head=$(git rev-parse HEAD)
+    state=$(cat "$PENDING")
+    if [ "$state" = "refused:$head" ]; then
         return 1   # its checks failed; wait for a newer commit instead of running them again
     fi
     # The checks and the deploy do not get the lock's descriptor: a process they leave running
     # (a worker started in the background) would hold the lock, and every later round would
-    # find it busy (bug fixes 4a).
-    if [ -n "$CHECK" ]; then
+    # find it busy (bug fixes 4a). The checks passed already when only the images were missing.
+    if [ -n "$CHECK" ] && [ "$state" != "noimages:$head" ]; then
         say "checking: $CHECK"
         if ! DEPLOY_CHECK_SINCE=$(cat "$DEPLOYED" 2>/dev/null || true) bash -c "$CHECK" >"$LOG" 2>&1 9>&-; then
             say "CHECKS FAILED. The new code is in this folder but was NOT deployed; what is running"
@@ -189,9 +232,13 @@ update_once() {
             return 1
         fi
     fi
+    if [ -n "$DEPLOY" ] && [ "$BUILD_LOCALLY" != true ] && ! images_published "$head" "$state"; then
+        echo "noimages:$head" >"$PENDING"
+        return 1
+    fi
     if [ -n "$DEPLOY" ]; then
         say "deploying: $DEPLOY"
-        if ! bash -c "$DEPLOY" 9>&-; then
+        if ! COURIER_TAG=$head bash -c "$DEPLOY" 9>&-; then
             say "DEPLOYING FAILED: some of the new code may be running (a worker that does not stay"
             say "up, say; see above). Nothing is rolled back; it is tried again at the next look"
             return 1
@@ -263,8 +310,9 @@ if [ "${1:-}" = "--approve" ]; then
         say "usage: infrastructure/auto-update.sh --approve COMMIT   (the commit the refusal printed)"
         exit 2
     fi
-    # Waits for a round of the loop that is under way (a deploy takes minutes).
-    APPROVE=1 APPROVE_COMMIT=$2 locked 1800 update_once
+    # Waits for a round of the loop that is under way (a deploy takes minutes; a wait for the
+    # images of a new commit up to AUTO_UPDATE_IMAGE_WAIT_S).
+    APPROVE=1 APPROVE_COMMIT=$2 locked $((IMAGE_WAIT + 1800)) update_once
     exit $?
 fi
 if [ "${1:-}" = "--once" ]; then
