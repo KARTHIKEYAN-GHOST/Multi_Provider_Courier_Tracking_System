@@ -368,7 +368,7 @@ seconds; a skipped test counts as a failure). If they pass it runs
 - With `sudo docker`, `sudo` asks for the password again when its grace period is over,
   so an unattended device needs Docker usable without `sudo`.
 - The worker of a **new** provider is in the `couriers` profile and is not started by
-  `make up`; start it with `make up-couriers` once the provider may be used.
+  `make up`; `make deploy` starts it (the `make up-couriers` target has since been removed).
 
 By hand it is the same two steps:
 

@@ -64,6 +64,21 @@ _REDIRECTS = frozenset(range(300, 400))
 _NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
 _TEXT = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
 _MAX_BODY = 2_000_000
+#: The fields a result's shape may name (trial_harness.shape), and its status codes.
+SHAPE_FIELDS = frozenset(
+    {"raw_description", "location", "location.city", "location.state", "location.country",
+     "location.postal_code", "location.raw", "shipment.eta", "shipment.weight", "shipment.origin",
+     "shipment.origin.city", "shipment.origin.state", "shipment.origin.country",
+     "shipment.origin.postal_code", "shipment.origin.raw", "shipment.destination",
+     "shipment.destination.city", "shipment.destination.state", "shipment.destination.country",
+     "shipment.destination.postal_code", "shipment.destination.raw"}
+)  # fmt: skip
+STATUS_CODES = frozenset(
+    {"in-transit", "undelivered", "out-for-delivery", "delivered", "picked-up", "booked", "returned", "other"}
+)
+_OUTCOMES = frozenset({"events", "not_found", "person", "error", "crash"})
+#: Strings the courier returned, as the shape gives them: how short and long, how many.
+_MIN_STRING, _MAX_STRING, _MAX_STRINGS = 6, 200, 500
 
 
 @dataclass(frozen=True)
@@ -76,11 +91,123 @@ class Case:
     events: int = 0
 
 
+@dataclass(frozen=True)
+class Shape:
+    """What the adapter made of one answer, without its values: the outcome, the error's
+    class, the number of events, the fields filled and the status codes. ``strings``: the
+    places, descriptions and unmapped statuses it read (real data: never committed, never
+    shown)."""
+
+    outcome: str
+    error: str = ""
+    count: int = 0
+    fields: frozenset[str] = frozenset()
+    statuses: frozenset[str] = frozenset()
+    strings: frozenset[str] = frozenset()
+
+
+def shape_of(outcome: Any) -> Shape:
+    """The shape of one lookup's outcome from inside the sandbox, whatever it sent: only the
+    known fields and codes, only strings of a sensible length, at most ``_MAX_STRINGS``."""
+    if not isinstance(outcome, dict):
+        return Shape("crash", "?")
+    kind = outcome.get("outcome") if outcome.get("outcome") in _OUTCOMES else "crash"
+    error = _word(outcome.get("class", "")) if kind in ("error", "crash") else ""
+    if kind != "events":
+        return Shape(str(kind), error)
+    found = outcome.get("shape")
+    found = found if isinstance(found, dict) else {}
+    listed = {name: found.get(name) for name in ("fields", "statuses", "strings")}
+    items = {name: value[:2000] if isinstance(value, list) else [] for name, value in listed.items()}
+    strings = [
+        text for text in items["strings"] if isinstance(text, str) and _MIN_STRING <= len(text) <= _MAX_STRING
+    ][:_MAX_STRINGS]
+    return Shape(
+        "events", "", _count(outcome.get("events", 0)),
+        frozenset(name for name in items["fields"] if isinstance(name, str) and name in SHAPE_FIELDS),
+        frozenset(
+            code if isinstance(code, str) and code in STATUS_CODES else "other" for code in items["statuses"]
+        ),
+        frozenset(strings),
+    )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Replayed:
+    """A page kept on this machine, to be read by the adapter as if the courier sent it."""
+
+    body: str
+    content_type: str
+    #: The number the adapter looks up (the page's own, as it stands in the page).
+    number: str
+    #: Only a request for this address path gets the page (a page kept from the browser), with
+    #: TRACKING0001 where the number was; any request gets it when None (a task's sample).
+    url_path: str | None = None
+
+
+#: What stands for the looked-up number in a kept page's address path (scrub.TRACKING_PLACEHOLDER).
+_REPLAY_NUMBER = "TRACKING0001"
+
+
+def _carries(request: dict[str, Any], number: str) -> bool:
+    """Whether a request from inside the sandbox sends ``number`` (in its address or its
+    body): it is the lookup itself, whatever path it goes to."""
+    if not number:
+        return False
+    wanted = number.casefold()
+    url = urllib.parse.unquote_plus(str(request.get("url", ""))).casefold()
+    if wanted in url:
+        return True
+    try:
+        body = base64.b64decode(str(request.get("body", "")), validate=False)
+    except (binascii.Error, ValueError):
+        return False
+    return wanted in urllib.parse.unquote_plus(body.decode("utf-8", errors="replace")).casefold()
+
+
+def replay_answer(pages: list[Replayed], request: dict[str, Any]) -> dict[str, Any]:
+    """A replay's answer to one request from inside the sandbox (``Trial.replay``): the page
+    of the lookup it is for, when it is the page's request; otherwise an empty answer."""
+    case = request.get("case")
+    if not isinstance(case, int) or not 1 <= case <= len(pages):
+        return {"refused": "not reached"}
+    page = pages[case - 1]
+    try:
+        path = urllib.parse.urlsplit(str(request.get("url", ""))).path
+    except ValueError:
+        path = ""
+    given = (
+        page.url_path is None
+        or _replay_path(path, page.number) == _replay_path(page.url_path, "")
+        or _carries(request, page.number)
+    )
+    body = page.body.encode() if given else b""
+    return {
+        "status": 200,
+        "headers": [["content-type", page.content_type]],
+        "body": base64.b64encode(body).decode(),
+    }
+
+
+def _replay_path(path: str, number: str) -> str:
+    """An address path as the kept page's is recorded: the looked-up number (the invented
+    copy's own) written as TRACKING0001, no trailing slash."""
+    path = urllib.parse.unquote(path)
+    if number:
+        path = re.sub(re.escape(number), _REPLAY_NUMBER, path, flags=re.IGNORECASE)
+    return path.rstrip("/")
+
+
 @dataclass
 class Report:
     problems: list[str] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
     inconclusive: bool = False
+    #: Events per number that gave events. Real numbers: never put into lines or problems.
+    counts: dict[str, int] = field(default_factory=dict)
+    #: Places, descriptions and unmapped statuses the courier returned (real data: never
+    #: put into lines or problems; the service never lets them be committed).
+    strings: set[str] = field(default_factory=set)
 
     @property
     def ok(self) -> bool:
@@ -211,6 +338,10 @@ class Trial:
             # Only numbers and names (_word) from inside the sandbox: the line goes into the
             # commit message and the pull request.
             line, problem, inconclusive = _judge(case, outcome)
+            if outcome.get("outcome") == "events":
+                found = shape_of(outcome)
+                report.counts[case.number] = found.count
+                report.strings |= found.strings
             seen_data |= outcome.get("outcome") in ("events", "person")
             report.lines.append(f"trial number {i}: {line}")
             report.inconclusive |= inconclusive
@@ -232,6 +363,29 @@ class Trial:
                 "no trial number gave events, although numbers you saw found were among them"
             )
         return report
+
+    def replay(self, repo: Path, key: str, pages: list[Replayed], fields: list[str]) -> list[Shape]:
+        """What the adapter in ``repo`` makes of each kept page, without the network: every
+        request it makes is answered here from the page (``Replayed.url_path``: only a request
+        for that address path, with the looked-up number in place of TRACKING0001, or one that
+        sends the looked-up number; any other request gets an empty answer of the same type).
+        The login is given as placeholders and never filled in. One sandbox run for all pages."""
+        if not pages:
+            return []
+
+        def answer(request: dict[str, Any]) -> dict[str, Any]:
+            return replay_answer(pages, request)
+
+        config = json.dumps({"numbers": [page.number for page in pages], "fields": fields, "replay": True})
+        _, outcomes = self._sandbox.converse(
+            [self._python, "-c", HARNESS.read_text(), key, config],
+            repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
+            timeout_s=min(self._timeout_s, 60.0 * len(pages) + 60.0),
+            address_space=BROWSER_ADDRESS_SPACE_BYTES if self._browser else None,
+        )  # fmt: skip
+        if not isinstance(outcomes, list) or len(outcomes) != len(pages):
+            return [Shape("crash", "?") for _ in pages]
+        return [shape_of(outcome) for outcome in outcomes]
 
     # ------------------------------------------------------------------ one request
 

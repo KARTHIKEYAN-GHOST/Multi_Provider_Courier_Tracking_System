@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # A separate live stack for testing the whole system by hand (docs/manual-test.md).
 #
-# It runs the real Engine, workers, demo courier website, human interface and AI repair
-# service as processes on this machine, on its own database (courier_manual), its own queue
+# It runs the real Engine, workers, demo courier website and AI repair service as processes on this machine, on its own database (courier_manual), its own queue
 # prefix (manual.) and its own ports, so the development stack and its database are not
 # touched. PostgreSQL, RabbitMQ and Redis come from the Docker stack (make up-deps).
 #
-#   stack.sh start     demo site, Engine, workers, human interface (in the background)
+#   stack.sh start     demo site, Engine, workers (in the background)
 #   stack.sh users     the organization "Manual Traders", a user and an admin (keys in run/)
 #   stack.sh ai        the AI repair service, in this terminal (Ctrl+C stops it)
 #   stack.sh follow    the automatic update from GitHub, in this terminal (Ctrl+C stops it)
@@ -16,7 +15,7 @@
 #   stack.sh admin ... the Engine's admin commands against this stack's database
 #
 # TEST_STACK_NAME=other makes a second, independent stack (database courier_other, ...);
-# TEST_STACK_PORT_OFFSET=100 moves its ports (18180, 18181, 18188, 18190) so both can run.
+# TEST_STACK_PORT_OFFSET=100 moves its ports (18180, 18181, 18190) so both can run.
 # Every process it starts carries TEST_STACK=<name>-<part> in its environment; stop and
 # deploy only ever stop processes with that mark.
 set -euo pipefail
@@ -29,7 +28,7 @@ mkdir -p "$RUN" "$LOGS"
 chmod 700 "$HERE/run" "$RUN" "$HERE/logs" "$LOGS"   # keys, tokens and logs: yours alone
 OFFSET=${TEST_STACK_PORT_OFFSET:-0}
 ENGINE_PORT=$((18080 + OFFSET)) INTERNAL_PORT=$((18081 + OFFSET))
-SITE_PORT=$((18090 + OFFSET)) UI_PORT=$((18088 + OFFSET))
+SITE_PORT=$((18090 + OFFSET))
 SITE=http://127.0.0.1:$SITE_PORT
 
 # This stack's own secrets, made once and kept in run/<name>/secrets (never printed).
@@ -69,9 +68,11 @@ case ${1:-} in
             AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
             uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"
         exit ;;
+    # This stack runs processes built from the checkout, never images: the update must not wait
+    # for images, which CI publishes for commits on main only (live-test has none).
     follow)
         cd "$REPO"
-        exec env AUTO_UPDATE_INTERVAL_S="${AUTO_UPDATE_INTERVAL_S:-30}" \
+        exec env AUTO_UPDATE_INTERVAL_S="${AUTO_UPDATE_INTERVAL_S:-30}" COURIER_BUILD_LOCALLY=true \
             AUTO_UPDATE_DEPLOY="$HERE/stack.sh deploy" infrastructure/auto-update.sh "${@:2}" ;;
 esac
 
@@ -149,22 +150,13 @@ start_workers() {
     done
 }
 
-start_ui() {
-    [ -n "$(ours ui)" ] && return 0
-    launch "$REPO/courier-human-interface" ui "$LOGS/human-interface.log" \
-        HUMAN_INTERFACE_ENGINE_URL="http://127.0.0.1:$ENGINE_PORT" HUMAN_INTERFACE_HOST=127.0.0.1 \
-        HUMAN_INTERFACE_PORT=$UI_PORT .venv/bin/python -m human_interface
-    started "http://127.0.0.1:$UI_PORT/healthz" "human interface (http://127.0.0.1:$UI_PORT)"
-}
-
 case ${1:-} in
     start)
         pg "$DEV_DB" -qtA -v db="courier_$NAME" <<<"SELECT 1 FROM pg_database WHERE datname = :'db'" | grep -q 1 \
             || { pg "$DEV_DB" -q -v db="courier_$NAME" <<<'CREATE DATABASE :"db"' && echo "database courier_$NAME created"; }
         start_site
         [ -n "$(ours engine)" ] || start_engine
-        [ -n "$(ours worker)" ] || start_workers
-        start_ui ;;
+        [ -n "$(ours worker)" ] || start_workers ;;
     deploy)   # what the automatic update runs after a pull (the AI service keeps running)
         stop_part worker; stop_part engine
         start_engine; start_workers ;;
@@ -182,11 +174,13 @@ case ${1:-} in
         admin set-role --email user@manual.example --role org-admin --organization "Manual Traders" >/dev/null 2>&1 \
             || echo "making the user the organization's admin failed" ;;
     status)
-        for part in site engine worker ui ai; do
+        for part in site engine worker ai; do
             printf '%-8s %s\n' "$part" "$([ -n "$(ours $part)" ] && echo running || echo stopped)"
         done
         echo; admin list-providers 2>/dev/null | grep -v '^{' || true ;;
     stop)
+        # "ui": the human interface of earlier versions (since removed), still stopped if it
+        # was started before the update. Drop it from this list in the next release.
         for part in ai worker engine ui site; do stop_part $part; done
         echo "stopped; the database courier_$NAME is kept" ;;
     admin) shift; admin "$@" ;;

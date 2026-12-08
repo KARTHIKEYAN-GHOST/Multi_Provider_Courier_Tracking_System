@@ -2,6 +2,9 @@
 .env
 infrastructure/worker-tokens/
 infrastructure/worker-accounts/
+# Which published image each service runs (infrastructure/images.sh; not secret, per machine)
+infrastructure/images.env
+infrastructure/images.env.*
 .env.*
 !.env.example
 

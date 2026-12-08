@@ -19,8 +19,18 @@ from .agent.tools import untrusted
 _RULES = """Rules. Work that breaks one is rejected automatically.
 - Write only files under courier-adapters/adapters/<key>/ and the test files \
 courier-adapters/tests/test_<key>_adapter.py and test_<key>_repairs.py. write_file always takes \
-the whole file. Fixture files are written for you (by the task, or by save_fixture): read them in \
-your tests.
+the whole file.
+- The repository is public. Real pages and answers (the task's samples, what you keep with \
+save_page) stay on this machine as local:<name> and are never committed. The only fixtures \
+committed are the ones you write with write_fixture: the same structure as a kept page (its tags, \
+keys and fixed labels may stay, but a label holding a number other than a year is invented too), \
+every value invented: the tracking number (TRACKING0001 unless you invent another), dates, times, \
+places, names, phones, pincodes, weights, descriptions. Your tests read those.
+- The work is refused while any file, a fixture's name or your summary holds a real tracking \
+number (also spaced, split, reversed or encoded), a login or answer value, a detail named with \
+hide_personal, 40 characters of the data of a page or answer you were shown (kept or not), three \
+of its cells of data (a date, a phone, a pincode, a weight) or one long number of it, or a place, \
+description or status wording the courier returned. Invent them instead.
 - The adapter class has exactly these two lines: `key: ClassVar[str] = "<key>"` (the key given in \
 the task, in lowercase) and `version: ClassVar[str] = "<x.y.z>"`, and a third only for a browser \
 adapter (below): `uses_browser: ClassVar[bool] = True` (literally True; never set elsewhere).
@@ -82,14 +92,17 @@ test function (not only in a helper). No test may be skipped or marked xfail. Te
 pytest's own objects (pytestconfig, hooks, plugins, test items).
 - Set attributes only on self, and never set items in, or otherwise change, what you imported \
 (a table of ..india, a module, a class): build your own dict or list instead.
-- Tests: keep every existing test that is still right, and add tests that read the given fixture \
-files with pathlib (Path(__file__).parent / "fixtures" / "<key>" / "<name>") and check the events \
+- Tests: keep every existing test that is still right, and add tests that read your invented \
+fixtures with pathlib (Path(__file__).parent / "fixtures" / "<key>" / "<name>") and check the events \
 the adapter produces from them. Tests never use the network: use httpx.MockTransport.
+- Before your work is accepted, the adapter reads each invented fixture and the kept page it \
+imitates, here, without the network: both must give the same outcome, the same fields, the same \
+status codes and as many events.
 - Code must pass `ruff check`, and `mypy --strict`: annotate everything.
 
 Before your work is accepted it is also run once for real (the trial run): the adapter, as you \
 wrote it, looks up a few real tracking numbers at the courier (shipments it read before, the \
-ones users wait for, and the numbers you saved fixtures from), with the stored login if there is \
+ones users wait for, and the numbers of the pages you kept), with the stored login if there is \
 one. If it crashes, cannot read an answer, or says "not found" for a shipment it read before, you \
 get the reason (numbers shown as "trial number 1", ...) and must fix the work. A courier that is \
 down or slows you down does not count against you.
@@ -129,7 +142,7 @@ def repair(
     failures: list[tuple[str, str, str, str]],
     hosts: set[str],
 ) -> str:
-    """``failures``: (fixture file name, error class, error message, scrubbed answer)."""
+    """``failures``: (kept page's local name, error class, error message, scrubbed answer)."""
     parts = [
         f'Task: repair the adapter "{key}". Lookups fail: the adapter can no longer read the '
         "provider's answer (PARSE_ERROR, SCHEMA_DRIFT), its code crashes while reading it "
@@ -142,8 +155,9 @@ def repair(
         "Write only the files you change: usually the parser, and adapter.py for the higher version. "
         f"Leave the existing test file alone unless one of its tests must change. Put your new tests "
         f"into courier-adapters/tests/test_{key}_repairs.py (if that file is shown above, write it "
-        "whole with your tests added). It must contain at least one test that reads each recorded "
-        "answer below from its fixture file and checks what the adapter makes of it. "
+        "whole with your tests added). It must contain at least one NEW test for each recorded answer "
+        'below that reads an invented copy of it (write_fixture with "imitates": its local name) '
+        "and checks what the adapter makes of it. "
         "Exception: if an existing test expects the very failure you are repairing (for example it "
         "asserts that this new format raises SchemaDrift), that test is now wrong. Then write the "
         "existing test file too, complete, with only that test corrected to expect the new "
@@ -155,8 +169,8 @@ def repair(
         # Outside the untrusted block: only a name the Engine and the SDK use (bug fixes 9, L41).
         error_class = error_class if error_class in ERROR_CLASSES else "UNKNOWN"
         parts.append(
-            f"Recorded answer, saved for your tests as courier-adapters/tests/fixtures/{key}/{name} "
-            f"(the consignment number in it was replaced by TRACKING0001). "
+            f"Recorded answer, kept on this machine as local:{name} (never committed: the repository "
+            f"is public; its consignment number is shown as TRACKING0001). "
             f"The adapter failed on it with {error_class}.\n"
             + _block("the adapter's error text", message[:500])
             + "\n"
@@ -254,7 +268,8 @@ def new_provider(
     ]
     if sample:
         parts.append(
-            f"An example answer, saved for your tests as courier-adapters/tests/fixtures/{key}/{sample[0]}:\n"
+            f"An example answer, kept on this machine as local:{sample[0]} (never committed: the "
+            "repository is public; write an invented copy of it with write_fixture for your tests):\n"
             + _block(f"example answer {sample[0]}", sample[1])
         )
     else:
@@ -284,7 +299,8 @@ How to work:
 - Find out first, then write. Look at the courier's page, see which request brings the tracking \
 answer (the browser lists the requests it made, with what was sent), and write the adapter so that \
 it makes that same request with httpx. The adapter never uses a browser.
-- Keep one real answer as a fixture with save_fixture and test the adapter against it.
+- Keep one real answer on this machine with save_page, then write an invented copy of it with \
+write_fixture and test the adapter against that.
 - Be sparing with the courier's site: a few page views, at most two tracking lookups. Use only a \
 consignment number given in the task; if none is given, make one lookup with an invented number to \
 see the "not found" answer and do not guess further numbers.

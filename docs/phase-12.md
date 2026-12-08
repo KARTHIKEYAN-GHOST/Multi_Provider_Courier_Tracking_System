@@ -1,5 +1,7 @@
 # Phase 12: couriers without an adapter; the AI builds the adapter by itself
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 Until now a courier was usable only if somebody had written its adapter, and a new adapter
 was asked for with an admin command. Now:
 

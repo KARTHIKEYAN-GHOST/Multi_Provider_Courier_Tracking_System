@@ -42,6 +42,9 @@ _DESCRIBE = """() => {
     // A password field never shows what is in it, typed by the agent or filled by the site.
     value: e.type === 'password' ? (e.value ? '(filled in)' : '') : cut(e.value, 60),
     text: cut(e.innerText, 40),
+    // A hidden field's whole value, for the list of real data only (a result as JSON, a
+    // __VIEWSTATE): never shown to the agent.
+    hidden: e.type === 'hidden' ? (e.value || '').slice(0, 50000) : '',
   });
   const forms = [...document.forms].slice(0, 8).map((f) => ({
     action: f.getAttribute('action') || '', method: (f.getAttribute('method') || 'get').toLowerCase(),
@@ -54,7 +57,10 @@ _DESCRIBE = """() => {
     .filter((a) => a.text);
   const pictures = [...document.querySelectorAll('img')].slice(0, 10)
     .map((i) => ({ alt: cut(i.alt, 40), src: cut(i.getAttribute('src'), 120), id: i.id || '' }));
-  return { title: document.title, text: cut(document.body ? document.body.innerText : '', 3000),
+  const body = document.body ? document.body.innerText : '';
+  // raw: the text uncollapsed, for the list of real data only: a table's cells on lines and
+  // between tabs of their own (more of it than of text, which its whitespace makes longer).
+  return { title: document.title, text: cut(body, 3000), raw: body.slice(0, 12000),
            forms, loose, links, pictures };
 }"""
 
@@ -62,6 +68,16 @@ _DESCRIBE = """() => {
 #: The largest element a CAPTCHA picture may be taken of, in CSS pixels.
 MAX_PICTURE_WIDTH = 600
 MAX_PICTURE_HEIGHT = 300
+
+
+#: The kind of ``page_data`` for the list of real data (``leaks``): a node per line.
+PAGE_LINES = "text/x-page-lines"
+#: A field's ``value`` that is form machinery the adapter posts, like a field's name: a
+#: hidden field's, a password's, a box's, a button's. A list's option's too (only its text
+#: is shown).
+_MACHINERY_TYPES = frozenset(
+    {"hidden", "password", "checkbox", "radio", "submit", "button", "image", "reset"}
+)
 
 
 class BrowserUnavailable(Exception):
@@ -74,6 +90,34 @@ def _field_line(field: dict[str, str]) -> str:
         if field.get(name):
             parts.append(f'{name}="{field[name]}"')
     return "    " + " ".join(parts)
+
+
+def _fields(seen: dict[str, Any]) -> list[dict[str, Any]]:
+    fields = [field for form in seen.get("forms") or () for field in form.get("fields") or ()]
+    return [*fields, *(seen.get("loose") or ())]
+
+
+def page_data(seen: dict[str, Any]) -> str:
+    """The data a described page showed (``Browser.page_text``, read as ``PAGE_LINES``): its
+    title and text, the text again split at its lines and tabs (each cell of a table on a line
+    of its own), and each field's value and option or button text on lines of their own (a
+    read-only textbox showing the consignee's name and phone). Not the fields' names, ids and
+    types, which the adapter must name, nor the values that are form machinery
+    (``_MACHINERY_TYPES``, a list's)."""
+    lines = [str(seen.get("title") or ""), str(seen.get("text") or "")]
+    lines += str(seen.get("raw") or "").replace("\t", "\n").splitlines()
+    for field in _fields(seen):
+        kind = str(field.get("type") or "").casefold()
+        if field.get("tag") not in ("select", "button") and kind not in _MACHINERY_TYPES:
+            lines.append(str(field.get("value") or ""))
+        lines.append(str(field.get("text") or ""))
+    return "\n".join(line.strip() for line in lines if line.strip())
+
+
+def page_hidden(seen: dict[str, Any]) -> list[str]:
+    """The described page's hidden fields' whole values (``Browser.page_hidden``): the list
+    of real data takes those long enough to be data (``leaks.hidden_runs``)."""
+    return [str(field.get("hidden") or "") for field in _fields(seen) if field.get("hidden")]
 
 
 def _headless_shell() -> Path:
@@ -161,6 +205,12 @@ class Browser:
         self._page: Any = None
         self._requests: list[str] = []
         self._refused: list[str] = []
+        #: What the page showed as the last ``describe`` read it (``page_data``): its text and
+        #: its fields' values, without their names and ids or the requests (the page's data,
+        #: ``leaks``; an adapter must name its fields and buttons).
+        self.page_text = ""
+        #: Its hidden fields' whole values (``page_hidden``), never shown.
+        self.page_hidden: list[str] = []
         self._proxy: FenceProxy | None = None
         self._work: Path | None = None
 
@@ -337,8 +387,12 @@ class Browser:
         return None
 
     def content(self) -> str:
-        """The whole page, uncut (for saving as a fixture)."""
+        """The whole page, uncut (for keeping it on this machine: ``save_page``)."""
         return str(self._require_page().content())
+
+    def address(self) -> str:
+        """The open page's address (a kept page's replay answers only requests for its path)."""
+        return str(self._require_page().url)
 
     def describe(self) -> str:
         """What a person would see and could use on the page, and the requests made so far."""
@@ -348,7 +402,9 @@ class Browser:
         try:
             seen: dict[str, Any] = page.evaluate(_DESCRIBE)
         except Error as error:
+            self.page_text, self.page_hidden = "", []
             return f"The page could not be read: {str(error).splitlines()[0][:300]}"
+        self.page_text, self.page_hidden = page_data(seen), page_hidden(seen)
         lines = [f"URL: {page.url}", f"Title: {seen['title']}", "", "Text on the page:", seen["text"], ""]
         for number, form in enumerate(seen["forms"], 1):
             lines.append(

@@ -61,7 +61,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .github import GitHub, GitHubError, repo_of
-from .guard import ADAPTERS, PROTECTED, TESTS, encoding_problem, kind_of, valid_key
+from .guard import ADAPTERS, PROTECTED, TESTS, encoding_problem, kind_of, uses_browser, valid_key
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
 from .scaffold import valid_name
 
@@ -196,6 +196,48 @@ def _spec(templates: types.ModuleType, key: str, name: str, method: str, login: 
     )
 
 
+#: The image line of a worker the AI wrote, by this checkout's rules whatever the templates
+#: before it wrote: the image every worker shares (the Compose file's x-worker-image, or
+#: x-browser-worker-image for an adapter with ``uses_browser = True``), which CI publishes and
+#: the server pulls. A worker with an image of its own would be built on the server, or fail
+#: to start there (a pull request begun before the images were published wrote one).
+_WORKER_IMAGE = {False: "    image: *worker-image\n", True: "    image: *browser-worker-image\n"}
+
+
+def _in_browser(repo: Path, commit: str, key: str) -> bool:
+    return uses_browser(_show(repo, commit, f"{ADAPTERS}/{key}/adapter.py") or "")
+
+
+def _on_browser_image(templates: types.ModuleType, text: str, key: str) -> str:
+    """``text`` with the worker of ``key`` moved to the browser image, as the AI repair service
+    does for an adapter that uses a browser (service._browser_worker), by the templates before."""
+    move = getattr(templates, "use_browser_worker", None)
+    if move is None:
+        raise Refused(f"{COMPOSE}: the templates before it cannot move a worker to the browser image")
+    try:
+        moved = move(text, key)
+    except Exception as error:
+        raise Refused(
+            f"{COMPOSE}: the templates refuse to move '{key}' to the browser image: {error}"
+        ) from None
+    return text if moved is None else str(moved)
+
+
+def _check_worker_image(text: str, key: str, in_browser: bool) -> None:
+    start = text.find(f"\n  adapter-{key}:\n")
+    if start < 0:
+        raise Refused(f"{COMPOSE}: no worker service for '{key}'")
+    following = re.search(r"\n  [a-z#]|\n\S", text[start + 1 :])
+    block = text[start : start + 1 + following.start() if following else len(text)]
+    images = [line + "\n" for line in block.splitlines() if line.lstrip().startswith("image:")]
+    if images != [_WORKER_IMAGE[in_browser]]:
+        wanted = _WORKER_IMAGE[in_browser].strip()
+        raise Refused(
+            f"{COMPOSE}: the worker of '{key}' must use the shared image ({wanted}); "
+            "a pull request from before the published images: let the AI build it again"
+        )
+
+
 def _check_scaffold(
     repo: Path, parent: str, commit: str, key: str, scaffolded: dict[str, Change], workdir: Path
 ) -> None:
@@ -233,14 +275,21 @@ def _check_scaffold(
         raise Refused(f"{COMPOSE}: the name of '{key}' has characters a courier's name may not have")
     # Compose and migration must both come from the same one of the three (bug fixes 9, M11):
     # a login only some organizations have shares its worker service with a required one.
+    # An adapter that uses a browser has its worker on the browser image (Review_1 part 3d):
+    # the service moves it there after the scaffold, and so does this comparison.
+    in_browser = _in_browser(repo, commit, key)
     compose_matched = False
     for login in _LOGINS:
         try:
             spec = _spec(templates, key, name, method, login)
         except Exception as error:
             raise Refused(f"the templates refuse the courier '{key}': {type(error).__name__}") from None
-        if templates._compose(before[COMPOSE], spec) != after[COMPOSE]:
+        written = templates._compose(before[COMPOSE], spec)
+        if in_browser:
+            written = _on_browser_image(templates, written, key)
+        if written != after[COMPOSE]:
             continue
+        _check_worker_image(after[COMPOSE], key, in_browser)
         compose_matched = True
         written = _UUID.sub("<id>", templates._migration(spec))
         if _UUID.sub("<id>", after[migration]) == written:
@@ -248,6 +297,18 @@ def _check_scaffold(
     if compose_matched:
         raise Refused(f"{migration}: not what the template writes for '{key}'")
     raise Refused(f"{COMPOSE}: not what the template writes for '{key}'")
+
+
+def _check_browser_move(repo: Path, parent: str, commit: str, key: str, workdir: Path) -> None:
+    """A repair's change to the Compose file: only its worker moved to the browser image, as
+    the templates before it move it, and only when the adapter now uses a browser."""
+    if not _in_browser(repo, commit, key):
+        raise Refused(f"{COMPOSE}: not a file the AI may change for '{key}'")
+    templates = _templates(repo, parent, workdir)
+    after = _show(repo, commit, COMPOSE) or ""
+    if _on_browser_image(templates, _show(repo, parent, COMPOSE) or "", key) != after:
+        raise Refused(f"{COMPOSE}: more than moving the worker of '{key}' to the browser image")
+    _check_worker_image(after, key, True)
 
 
 def check_commit(repo: Path, commit: str, workdir: Path) -> None:
@@ -276,6 +337,7 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         raise Refused(f"the '{key}' adapter is maintained by people; the AI may not change it")
     new = _show(repo, parent, f"{ADAPTERS}/{key}/__init__.py") is None
     scaffolded: dict[str, Change] = {}
+    moved = False
     for change in found:
         if change.status not in "AMD":
             raise Refused(f"{change.path}: unexpected kind of change {change.status}")
@@ -298,7 +360,14 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         ):
             scaffolded[change.path] = change
             continue
+        if not new and change.path == COMPOSE and change.status == "M":
+            # A repair whose adapter now uses a browser moves its worker to the browser image
+            # (service._browser_worker): checked below, nothing else in the file may change.
+            moved = True
+            continue
         raise Refused(f"{change.path}: not a file the AI may change for '{key}'")
+    if moved:
+        _check_browser_move(repo, parent, commit, key, workdir)
     if scaffolded or new:
         if not new:
             raise Refused("only a new courier comes with queues, a worker service and a migration")

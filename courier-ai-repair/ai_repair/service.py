@@ -9,7 +9,10 @@ The order matters and is the safety design:
  4. ``guard`` checks what it wrote, and the adapter's tests, the linter and the type checker
     run in the sandbox (no network, no secrets). The agent can ask for this as often as
     its steps allow; it cannot skip it;
- 5. only what passed is committed, and only the files that belong to the task;
+ 5. only what passed is committed, and only the files that belong to the task. Real pages
+    and answers stay on this machine; the fixtures committed are invented copies, compared
+    with the real pages here (the shape check). One choke point (``Workspace.commit``)
+    refuses any file, message, title, body or branch name that holds real data (``leaks``);
  6. the commit is pushed to a branch of its own and a pull request is opened (S4); the
     Engine is told the outcome. Nothing reaches the base branch until a person merges it:
     the model read untrusted courier pages, so what it wrote is reviewed first.
@@ -23,6 +26,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -31,10 +35,10 @@ import httpx
 import structlog
 
 from . import guard, prompts
-from .agent import Agent, AgentGaveUp, Net, Toolbox
+from .agent import Agent, AgentGaveUp, BadAction, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import origins_in
-from .agent.tools import ASK_NOTE, LOGIN_NOTE, REAL_COURIER_NOTE, Asker
+from .agent.tools import ASK_NOTE, LOGIN_NOTE, REAL_COURIER_NOTE, Asker, LocalPage
 from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
 from .github import GitHub, GitHubError, PullRequest
@@ -50,9 +54,9 @@ from .scaffold import (
     use_browser_worker,
     write_migration,
 )
-from .scrub import scrub, scrub_all
-from .trial import Case, Trial
-from .workspace import GitError, Workspace
+from .scrub import TRACKING_PLACEHOLDER, scrub, scrub_all
+from .trial import Case, Replayed, Shape, Trial
+from .workspace import COMMIT_SLOT, GitError, Workspace
 
 log = structlog.get_logger()
 
@@ -125,12 +129,9 @@ def _adapter_files(ws: Workspace, key: str) -> dict[str, str]:
     return found
 
 
-def _fixture(key: str, name: str, body: Any) -> tuple[str, str]:
-    """Path and text of a fixture file for an answer."""
-    if isinstance(body, str):
-        suffix = "html" if "<" in body[:2000] else "txt"
-        return f"{TESTS}/fixtures/{key}/{name}.{suffix}", body if body.endswith("\n") else body + "\n"
-    return f"{TESTS}/fixtures/{key}/{name}.json", json.dumps(body, indent=2, ensure_ascii=False) + "\n"
+#: A task's sample, kept on this machine for the agent: (name, scrubbed answer, content
+#: type, its real tracking number or None).
+Sample = tuple[str, Any, str, str | None]
 
 
 def _browser_worker(ws: Workspace, key: str) -> list[str]:
@@ -146,6 +147,35 @@ def _browser_worker(ws: Workspace, key: str) -> list[str]:
         return []
     ws.write(COMPOSE, changed)
     return [COMPOSE]
+
+
+#: Errors of a replay that stopped at the courier's sign-in: the replay gives no real login and
+#: answers a sign-in request with the kept page, so an adapter that signs in first cannot get
+#: past it. Such a page is checked live by the trial run (its number is one of the trial's).
+_SIGN_IN_ERRORS = frozenset({"AuthInvalid", "AuthExpired", "SavedSessionLost", "CredentialDenied"})
+
+
+def _shape_differs(real: Shape, invented: Shape) -> str | None:
+    """What differs between what the adapter made of a kept page and of its invented copy:
+    outcomes, error classes, fields and status codes. Counts are ``_count_check``'s."""
+    if (real.outcome, real.error) != (invented.outcome, invented.error):
+        said = [shape.outcome + (f" ({shape.error})" if shape.error else "") for shape in (real, invented)]
+        return f"the adapter gives {said[1]} for it, but {said[0]} for the kept page"
+    if real.outcome != "events":
+        return None
+    if real.fields != invented.fields:
+        missing, extra = sorted(real.fields - invented.fields), sorted(invented.fields - real.fields)
+        parts = [
+            f"missing {', '.join(missing)}" if missing else "",
+            f"extra {', '.join(extra)}" if extra else "",
+        ]
+        return "the events have other fields filled: " + "; ".join(part for part in parts if part)
+    if real.statuses != invented.statuses:
+        return (
+            f"the statuses read are {', '.join(sorted(invented.statuses))}, but "
+            f"{', '.join(sorted(real.statuses))} for the kept page"
+        )
+    return None
 
 
 class Repairer:
@@ -167,6 +197,12 @@ class Repairer:
         self._used = model.name
         #: What the last trial run found, for the commit message.
         self._trial_note = "not tried"
+        #: What the last trial run counted per real number (events), for the shape check.
+        self._trial_counts: dict[str, int] = {}
+        #: What the shape check found, for the commit message.
+        self._shape_note = "no invented fixture"
+        #: The last shape check: each invented fixture, its kept page and both their shapes.
+        self._shapes: list[tuple[str, LocalPage, Shape, Shape]] = []
         #: The task's courier is a real one, not on this machine (its answers reach fixtures).
         self._real_courier = False
         #: A new courier that needs its login: its trial must see the adapter send it.
@@ -226,6 +262,94 @@ class Repairer:
                 return f"{name} failed:\n{output[-5000:]}"
         return None
 
+    def _leak_check(self, ws: Workspace, paths: list[str]) -> str | None:
+        """The choke point's check of the work so far, told to the agent: which file and line
+        holds which kind of real data, never the value."""
+        for path in sorted(set(paths)):
+            problem = ws.leak_in(path)
+            if problem is not None:
+                return (
+                    f"Refused: {problem}. The repository is public: invent it (never copy a real "
+                    "tracking number, login, person, place, description or text of a kept page)."
+                )
+        return None
+
+    def _shape_check(self, ws: Workspace, key: str, tools: Toolbox) -> str | None:
+        """Each invented fixture read by the adapter as the kept page it imitates is, both
+        replayed in the sandbox without the network: the same outcome, the same fields filled
+        and the same status codes, and as many events as the page (as the trial counted for
+        its number, once it did). Says what differs in counts, field names and codes only."""
+        pairs = [
+            (file, tools.local[page]) for file, page in sorted(tools.imitates.items()) if page in tools.local
+        ]
+        if not pairs:
+            self._shape_note = "no invented fixture"
+            self._shapes = []
+            return None
+        python, _ = self._python(ws)
+        pages: list[Replayed] = []
+        for file, page in pairs:
+            invented = ws.read(tools.fixtures[file]) or ""
+            ext = file.rsplit(".", 1)[-1]
+            invented_kind = {"json": "application/json", "html": "text/html", "xml": "application/xml"}.get(
+                ext, "text/plain"
+            )
+            real = page.file.read_text(encoding="utf-8")
+            pages += [
+                Replayed(real, page.kind, TRACKING_PLACEHOLDER, page.url_path),
+                Replayed(invented, invented_kind, tools.invented_numbers.get(file, TRACKING_PLACEHOLDER),
+                         page.url_path),
+            ]  # fmt: skip
+        in_browser = guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "")
+        trial = Trial(
+            self._sandbox, python, lambda: Net(set()), holds=lambda text: False,
+            timeout_s=self._settings.ai_repair_sandbox_timeout_s, browser=in_browser,
+        )  # fmt: skip
+        shapes = trial.replay(ws.repo, key, pages, tools.login_fields)
+        self._shapes = [
+            (file, page, shapes[2 * i], shapes[2 * i + 1]) for i, (file, page) in enumerate(pairs)
+        ]
+        for _, _, kept, _ in self._shapes:
+            ws.leaks.add_result_strings(kept.strings)
+        notes: list[str] = []
+        for file, page, kept, copy in self._shapes:
+            problem = _shape_differs(kept, copy)
+            if problem is not None:
+                return (
+                    f"The invented fixture {file} is not read like the kept page local:{page.name} it "
+                    f"imitates: {problem}. Keep the page's structure and give it as many events, with "
+                    "the same statuses and fields, all values invented."
+                )
+            if kept.outcome in ("error", "crash") and kept.error not in _SIGN_IN_ERRORS:
+                # Both fail alike: the copy proves nothing, and the repaired adapter has not
+                # shown that it reads the recorded answer (a sample is no longer committed).
+                return (
+                    f"The adapter cannot read the kept page local:{page.name} itself: it gives "
+                    f"{kept.outcome} ({kept.error or '?'}) for it, and the same for {file}. Fix the "
+                    "adapter so that it reads the kept page (its events, or that the shipment is not "
+                    "found), then keep the invented copy's structure like it."
+                )
+            if kept.outcome != "events":
+                notes.append(f"{file}: shape not compared, both {kept.error or kept.outcome}")
+        self._shape_note = (
+            "; ".join(notes) or f"{len(self._shapes)} invented fixture(s) read like the kept pages"
+        )
+        return self._count_check()
+
+    def _count_check(self) -> str | None:
+        """As many events in each invented fixture as the trial counted for its page's number."""
+        for file, page, real, invented in self._shapes:
+            if real.outcome != "events":
+                continue
+            expected = self._trial_counts.get(page.number or "", real.count)
+            if invented.count != expected:
+                return (
+                    f"The invented fixture {file} gives {invented.count} events; the kept page "
+                    f"local:{page.name} it imitates has {expected} (as the courier answers now). "
+                    "Give it as many events, all values invented."
+                )
+        return None
+
     def _agent_until_accepted(
         self,
         ws: Workspace,
@@ -233,14 +357,17 @@ class Repairer:
         first_message: str,
         hosts: set[str],
         before: dict[str, str],
-        fixtures: list[str],
+        samples: list[Sample],
         login: dict[str, str] | None = None,
         origins: set[tuple[str, int | None]] | None = None,
         cases: list[Case] | None = None,
         *,
         ask_method: bool = False,
     ) -> tuple[str, list[str]]:
-        """The agent works in steps until its work passes the checks. Summary and written paths."""
+        """The agent works in steps until its work passes the checks. Summary and written paths.
+
+        ``samples`` are kept on this machine for the agent (never committed); it must write
+        an invented copy of each (``write_fixture``) that a new test reads."""
         settings = self._settings
         # The address the trial and the workers use may be set by the operator (below).
         operator = os.environ.get(f"{key.upper()}_BASE_URL") or settings.ai_repair_trial_base_url
@@ -252,25 +379,57 @@ class Repairer:
             hosts, origins_in(code) | (origins or set()), max_requests=settings.ai_repair_agent_max_requests
         )
         accepted: list[str] = []
+        self._trial_counts, self._shapes = {}, []
+        ws.leaks.add_numbers(case.number for case in cases or [])
+        # The key and the hosts are in every path and address of the work: no leak in them.
+        ws.leaks.add_hosts({key} | reached | {host for host, _ in origins or set()})
 
         def verify(saved: list[str]) -> str | None:
-            """The gate: the code rules first, then the sandboxed checks."""
+            """The gate: an invented copy of every kept page, the code rules, the sandboxed
+            checks, the shape check, the leak check and the trial run."""
             paths = [path for path in ws.changed() if guard.kind_of(path, key)]
             if not paths:
                 return "Nothing was written yet."
-            required = [*fixtures, *saved]
+            imitated = set(tools.imitates.values())
+            missing = [
+                name for name in sorted(tools.local) if tools.local[name].sample and name not in imitated
+            ]
+            if missing or (tools.local and not tools.fixtures):
+                name = (missing or sorted(tools.local))[0]
+                return (
+                    f'Write an invented copy of local:{name} with write_fixture ("imitates": "{name}"), '
+                    "and test the adapter against it: the kept page itself is never committed (the "
+                    "repository is public)."
+                )
+            new_tests = [file for file, page in tools.imitates.items() if tools.local[page].sample]
             try:
                 files = [ProposedFile(path, ws.read(path) or "") for path in paths]
-                guard.check_proposal(files, key, hosts, before=before, fixtures=required, origins=origins)
+                guard.check_proposal(
+                    files, key, hosts, before=before, fixtures=saved, origins=origins,
+                    new_test_fixtures=new_tests,
+                )  # fmt: skip
                 failed = self._checks(ws, key, paths)
                 if failed is None:
                     # The formatter rewrote the files: what is committed is checked once more.
                     final = [ProposedFile(path, ws.read(path) or "") for path in paths]
-                    guard.check_proposal(final, key, hosts, before=before, fixtures=required, origins=origins)
+                    guard.check_proposal(
+                        final, key, hosts, before=before, fixtures=saved, origins=origins,
+                        new_test_fixtures=new_tests,
+                    )  # fmt: skip
             except Rejected as error:
                 return f"rejected by the code rules: {error}"
-            if failed is None:
-                failed = try_live()
+            work = [*paths, *tools.fixtures.values()]
+            steps: list[Callable[[], str | None]] = [
+                lambda: self._shape_check(ws, key, tools),
+                lambda: self._leak_check(ws, work),
+                try_live,
+                self._count_check,
+                # The trial read more of the courier: its places and statuses count too.
+                lambda: self._leak_check(ws, work),
+            ]
+            for step in steps:
+                if failed is None:
+                    failed = step()
             if failed is None:
                 accepted[:] = paths
             return failed
@@ -314,9 +473,12 @@ class Repairer:
                 transport=self.trial_transport, env={variable: base} if base else None,
                 browser=in_browser,
             )  # fmt: skip
+            ws.leaks.add_numbers(case.number for case in tried[:4])
             report = trial.run(
                 ws.repo, key, tried[:4], tools.login_fields, new=not before, login_needed=self._login_needed
             )
+            ws.leaks.add_result_strings(report.strings)
+            self._trial_counts = dict(report.counts)
             self._trial_note = report.note() + (
                 " (the courier could not always be asked)" if report.inconclusive else ""
             )
@@ -336,6 +498,12 @@ class Repairer:
             known_numbers=[case.number for case in cases or []],
             asker=self._asker, deadline=self._deadline, real=self._real_courier,
         )  # fmt: skip
+        try:
+            for name, body, kind, number in samples:
+                tools.keep_local(name, body, kind, number=number, url_path=None, sample=True)
+        except BadAction as error:
+            tools.close()
+            raise TaskFailed(f"the task's sample could not be kept: {error}") from None
         model = self.metered if self.metered is not None else self._model
         agent = Agent(model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
@@ -360,8 +528,16 @@ class Repairer:
             )
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
         # The model's words go into the commit message and the pull request: a login it read
-        # (or was steered into writing) is hidden there too (bug fixes 6a).
-        return tools.hide(tools.invent(summary)), [*accepted, *tools.fixtures.values()]
+        # (or was steered into writing) is hidden there too (bug fixes 6a), a number masked,
+        # and a summary holding other real data is not used at all (the choke point would
+        # refuse the whole work for it).
+        # A NUL would end the commit message early (or the Git call itself), and stands for the
+        # commit's id in the pull request's body (COMMIT_SLOT).
+        summary = ws.leaks.mask(tools.hide(tools.invent(summary))).replace("\x00", "")
+        held = ws.leaks.find(summary)
+        if held is not None:
+            summary = f"(the model's summary is not shown: it held {held})"
+        return summary, [*accepted, *tools.fixtures.values()]
 
     # ------------------------------------------------------------------ the two kinds of task
 
@@ -377,16 +553,14 @@ class Repairer:
         hosts = set().union(
             *(guard.hosts_in(text) for path, text in before.items() if path.startswith(ADAPTERS))
         )
-        failures, fixture_paths, fixture_names = [], [], []
+        failures, samples = [], list[Sample]()
         for sample in task.samples:
-            scrubbed = scrub(sample.body, sample.tracking_number)
-            path, text = _fixture(key, f"unreadable_{sample.id[-12:]}", scrubbed)
-            ws.write(path, text)
-            fixture_paths.append(path)
-            fixture_names.append(Path(path).name)
+            # Kept on this machine for the agent, never committed (the repository is public).
+            name, scrubbed = f"unreadable_{sample.id[-12:]}", scrub(sample.body, sample.tracking_number)
+            samples.append((name, scrubbed, sample.content_type, sample.tracking_number))
             failures.append(
-                (Path(path).name, sample.error_class, scrub(sample.error_message, sample.tracking_number),
-                 prompts.as_text(text))
+                (name, sample.error_class, scrub(sample.error_message, sample.tracking_number),
+                 prompts.as_text(scrubbed))
             )  # fmt: skip
         # Tests of this adapter kept in a shared file are shown, so they are not lost from view.
         context = {}
@@ -400,11 +574,11 @@ class Repairer:
             if all(case.number != sample.tracking_number for case in cases):
                 cases.append(Case(sample.tracking_number, "any"))
         summary, paths = self._agent_until_accepted(
-            ws, key, message, hosts, before, fixture_names, login, cases=cases
+            ws, key, message, hosts, before, samples, login, cases=cases
         )
         version = guard.adapter_version(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "") or "?"
         moved = _browser_worker(ws, key)
-        return summary, [*paths, *fixture_paths, *moved], f"AI repair: {key} adapter {version}"
+        return summary, [*paths, *moved], f"AI repair: {key} adapter {version}"
 
     def _new_provider(
         self, ws: Workspace, task: Task, login: dict[str, str] | None = None
@@ -422,20 +596,20 @@ class Repairer:
             # one, every step would be spent in vain (bug fixes 2026-12-06: 40 steps).
             raise TaskFailed(LOGIN_MISSING, login_missing=True)
         key = spec.code
-        sample, fixture_paths, fixture_names = None, [], []
+        sample: tuple[str, str] | None = None
+        samples: list[Sample] = []
         if spec.sample:
             try:
                 body: Any = json.loads(spec.sample)
+                kind = "application/json"
             except ValueError:
-                body = spec.sample
+                body, kind = spec.sample, "text/html" if "<" in spec.sample[:2000] else "text/plain"
             # The trial numbers are the ones the person who added the courier knows: the sample
-            # is likely the answer for one of them (bug fixes 9, M13).
-            path, text = _fixture(
-                key, "sample", scrub_all(body, (n.tracking_number for n in task.trial_numbers))
-            )
-            ws.write(path, text)
-            fixture_paths, fixture_names = [path], [Path(path).name]
-            sample = (Path(path).name, prompts.as_text(text))
+            # is likely the answer for one of them (bug fixes 9, M13). Kept on this machine for
+            # the agent, never committed.
+            scrubbed = scrub_all(body, (n.tracking_number for n in task.trial_numbers))
+            samples = [("sample", scrubbed, kind, None)]
+            sample = ("sample", prompts.as_text(scrubbed))
         reference = {**_adapter_files(ws, _REFERENCE)}
         for path in _SHARED:
             reference[path] = ws.read(path) or ""
@@ -452,7 +626,7 @@ class Repairer:
         origins = {origin} if origin is not None else set()
         cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
         summary, paths = self._agent_until_accepted(
-            ws, key, message, set(spec.hosts), {}, fixture_names, login, origins, cases, ask_method=True
+            ws, key, message, set(spec.hosts), {}, samples, login, origins, cases, ask_method=True
         )
         # How the courier is tracked is what the adapter does, whatever was said when it was
         # added (usually nothing): the migration records it.
@@ -463,7 +637,7 @@ class Repairer:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
         self._built_method = method
         _browser_worker(ws, key)
-        return summary, [*paths, *fixture_paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
+        return summary, [*paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
     # ------------------------------------------------------------------ entry
 
@@ -477,33 +651,40 @@ class Repairer:
             )
         return self._github
 
-    def _propose(self, ws: Workspace, task: Task, title: str, summary: str, sha: str) -> str:
-        """Pushes the commit to a branch of its own and opens a pull request for it. Returns
-        the pull request's address."""
-        settings = self._settings
-        branch = f"{settings.ai_repair_branch_prefix}{task.id}-{int(time.time())}"
-        # From here a pull request may exist: a stop must not report the task failed, or the
-        # pull request is never reported. Left claimed, the next claim finds it (bug fixes 4b).
-        self.pushed_task = task.id
-        ws.push(branch)
+    def _pull_request_body(self, task: Task, summary: str) -> str:
+        """The pull request's text, with ``COMMIT_SLOT`` where the commit's id goes: it is
+        checked at the choke point before the commit exists."""
         # The model's words are shown as plain text: in a code block GitHub renders no
         # mention (which would notify someone), link or image (which would load from outside).
         fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", summary)), default=0))
         quoted = f"{fence}text\n{summary}\n{fence}"
-        body = (
+        return (
             "**Written by an AI model; review the diff before merging.**\n\n"
             "The model read courier web pages and API answers while it worked. Those are not "
             "trusted, so anything below may have been steered by them: judge the code, not the "
             "description. Nothing reaches this device until this pull request is merged; then "
             "the automatic update checks it again (deploy gate, the adapter's tests in a sandbox) "
-            "before deploying.\n\n"
+            "before deploying. The fixtures are invented copies of the real answers, which never "
+            "left the service's machine.\n\n"
             f"- task: `{task.id}` ({task.kind}, adapter `{task.adapter_key}`)\n"
-            f"- commit: `{sha}`\n"
+            f"- commit: `{COMMIT_SLOT}`\n"
             f"- model: {self._used}\n"
             f"- tried live before proposing: {self._trial_note}\n\n"
             "The model's own summary (untrusted):\n\n"
             f"{quoted}\n"
         )
+
+    def _propose(self, ws: Workspace, task: Task) -> str:
+        """Pushes the commit to the branch it was cleared for and opens a pull request for it,
+        with the title and body cleared with it (checked once more first). Returns the pull
+        request's address."""
+        settings = self._settings
+        cleared = ws.check_cleared()
+        branch, title, body = cleared.branch, cleared.title, cleared.body
+        # From here a pull request may exist: a stop must not report the task failed, or the
+        # pull request is never reported. Left claimed, the next claim finds it (bug fixes 4b).
+        self.pushed_task = task.id
+        ws.push(branch)
         try:
             pull = self._open_pull_request(branch, settings.ai_repair_push_branch, title, body)
         except GitHubError as error:
@@ -607,6 +788,7 @@ class Repairer:
         try:
             base = ws.clone()
             self._trial_note, self._built_method, self._real_courier = "not tried", None, False
+            self._shape_note, self._shapes = "no invented fixture", []
             self._login_needed = False
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
@@ -623,18 +805,23 @@ class Repairer:
                     if task.kind == "new_provider" and self._built_method
                     else ""
                 )
-                + f"Tried live before publishing: {self._trial_note}\n\n"
+                + f"Tried live before publishing: {self._trial_note}\n"
+                f"Invented fixtures compared with the real answers on the service's machine: "
+                f"{self._shape_note}\n\n"
                 f"Written by the AI model {self._used} and proposed by the repair service in a "
                 f"pull request, after its automatic checks passed "
                 f"(code rules, ruff, mypy, the adapter's tests in a sandbox).\n\nRepair-Task: {task.id}"
             )
             if task.kind == "new_provider":
                 paths = _migration_numbered_after_base(ws, task, paths, settings.ai_repair_branch_prefix)
-            sha = ws.commit(sorted(set(paths)), message)
+            # Made before the commit, so the choke point checks them with it; a dry run too.
+            branch = f"{settings.ai_repair_branch_prefix}{task.id}-{int(time.time())}"
+            body = self._pull_request_body(task, summary)
+            sha = ws.commit(sorted(set(paths)), message, branch=branch, title=title, body=body)
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
                 return Published(sha, summary, sorted(set(paths)), pushed=False)
-            url = self._propose(ws, task, title, summary, sha)
+            url = self._propose(ws, task)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
             summary = f"{summary}\n\nPull request: {url}"
             return Published(sha, summary, sorted(set(paths)), pushed=True, pull_request=url)

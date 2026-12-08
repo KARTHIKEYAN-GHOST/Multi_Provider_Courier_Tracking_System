@@ -1,5 +1,7 @@
 # Phase 10: the agent
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 Phase 9 asked a model one question and got whole files back. That cannot find out anything:
 the model never sees the courier's website, only what a person saved for it. From this phase
 the model is used **only inside an agent**: it works in steps, with a browser, an HTTP client

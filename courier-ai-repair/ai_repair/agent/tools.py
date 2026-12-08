@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import html
 import html.entities
 import io
@@ -18,9 +19,11 @@ import re
 import time
 import tokenize
 import unicodedata
+import urllib.parse
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 import structlog
@@ -30,11 +33,43 @@ from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
 from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
-from .browser import Browser, BrowserUnavailable
+from .browser import PAGE_LINES, Browser, BrowserUnavailable
 from .net import Net, NetRefused, checked_transport
 
+if TYPE_CHECKING:
+    from ..leaks import Leaks
+
 _FIXTURE_NAME = re.compile(r"[a-z0-9][a-z0-9_]{0,39}")
-_MAX_FIXTURES, _MAX_FIXTURE_CHARS, _MAX_FILE_CHARS = 5, 400_000, 60_000
+_MAX_FILE_CHARS = 60_000
+#: Kinds of fixture file (the deploy gate allows the same: deploy_gate._FIXTURE).
+_LOCAL_EXTS = ("html", "json", "txt", "xml")
+#: Real pages kept on this machine (``save_page``): how many, and how large each.
+_MAX_LOCAL, _MAX_LOCAL_CHARS = 10, 400_000
+#: Invented fixtures (``write_fixture``), the only ones committed: how many, and how large each.
+_MAX_INVENTED, _MAX_INVENTED_CHARS = 5, 60_000
+#: The number an invented fixture is about, unless the agent invents another one.
+INVENTED_NUMBER = "TRACKING0001"
+#: What may be a consignment number in a request the agent sends (what it types, the value of
+#: a field or parameter named like one, an address's last part): a run of letters, digits and
+#: dashes with at least six digits.
+_SENT_TOKEN = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z0-9][A-Za-z0-9-]{6,38}[A-Za-z0-9](?![A-Za-z0-9-])")
+_MIN_SENT_DIGITS = 6
+#: How many such numbers of one task are remembered.
+_MAX_SENT = 40
+#: How many such runs of the courier's answers are remembered (``_shown_tokens``).
+_MAX_SHOWN_TOKENS = 20_000
+#: The words of a field's or parameter's name ("txtConsignmentNo": txt, Consignment, No).
+_NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+#: A name holding a word that starts so is a consignment number's: its value is one. Not
+#: generic words ("number", "ref", "search", "query"): a "refId" or a "searchType" is as often
+#: one of the courier's constants (an api-version, a company id, a page size).
+_NUMBER_NAME_STEMS = (
+    "track", "trk", "consign", "awb", "cnote", "docket", "waybill", "shipment", "parcel", "airway",
+    "hawb", "barcode",
+)  # fmt: skip
+#: ... or that is one of these, unless another word names a constant ("clientNo", "versionNo").
+_NUMBER_NAME_WORDS = frozenset({"no", "nos", "num", "nr", "lr", "lrno", "cn", "cnno", "q"})
+_CONSTANT_NAME_WORDS = frozenset({"id", "ids", "version", "ver", "company", "client"})
 _READABLE = ("courier-adapters/adapters/", "courier-adapters/tests/", "courier-adapters/courier_adapter_sdk/")
 _SENT_HEADERS = frozenset({"accept", "content-type", "x-requested-with", "referer", "origin"})
 #: Sent only when the value is made from the stored login's placeholders, never with a key
@@ -50,6 +85,11 @@ _MIN_HIDDEN = 4
 #: no longer matches the whole value.
 _PIECE = 6
 _IDENTIFIER_VALUE = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}|[0-9+()\s.-]{4,32}")
+#: Where the browser cuts what it shows of a page (browser._DESCRIBE): a form field's value at
+#: 60 characters, a link's or a label's text at 40. Who signs in is hidden whole, not piece by
+#: piece, so its beginning up to each cut is hidden too: an email address longer than that,
+#: typed into a field, reached the model cut short and not hidden (review of c982ff9).
+_SHOWN_CUTS = (40, 60)
 #: Login fields that say who signs in, not a secret: hidden whole, never piece by piece, when
 #: the value looks like one too (an email address, a phone or account number); a field named
 #: "user" that holds an API key keeps being hidden piece by piece.
@@ -81,10 +121,15 @@ look         {}                                   describe the open page again, 
 page_html    {"selector": "..."}                  HTML of the open page (selector optional)
 http         {"method": "GET|POST", "url": "...", "form": {...}, "json": {...}, "headers": {...}}
                                                   one request without the browser (form/json/headers optional)
-save_fixture {"name": "result_page", "source": "page|http", "tracking_number": "..."}
-                                                  keep the open page, or the last http answer, as a test
-                                                  fixture; give the consignment number you used, it is removed
-list_files   {}                                   the adapter's files and fixtures
+save_page    {"name": "result_page", "source": "page|http", "tracking_number": "..."}
+                                                  keep the open page, or the last http answer, on this machine
+                                                  (never committed); give the consignment number you used
+read_local   {"name": "result_page"}              read a kept page again
+write_fixture {"name": "delivered", "ext": "html|json|txt|xml", "content": "...", "imitates": "<kept page>",
+              "tracking_number": "<invented, default TRACKING0001>"}
+                                                  write a test fixture: the same structure as the kept page,
+                                                  every value invented; the only fixtures that are committed
+list_files   {}                                   the adapter's files, invented fixtures, kept pages
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
@@ -121,12 +166,14 @@ broken page, or a login you only typed wrong yourself (check the placeholders fi
 REAL_COURIER_NOTE = """\
 This is a real courier, and the repository your work goes into is public: whatever its answers
 show of a real person (the receiver's or sender's name, their address, a phone number, a
-signature name) must not be in it. Fixtures are scrubbed of what is labelled, but not of a name
-standing alone. Before finishing, use hide_personal with every such detail you saw in the
-fixtures (an empty list if there was none): each is replaced by an invented value (a name by
-"Person Name", an address by "1 Example Street", a phone by "9000000000") in the fixtures, and in
-everything you write after. Write your tests against the invented values. finish is refused
-until hide_personal was used, and while a detail you named is still in one of your files."""
+signature name) must not be in it. The pages you keep (save_page) never leave this machine; the
+fixtures that are committed are the ones you invent (write_fixture). Before finishing, use
+hide_personal with every such detail you saw in the kept pages (an empty list if there was
+none): each is replaced by an invented value (a name by "Person Name", an address by "1 Example
+Street", a phone by "9000000000") in your fixtures, and in everything you write after, and the
+work is refused while any file or your summary holds one. Write your tests against invented
+values. finish is refused until hide_personal was used, and while a detail you named is still
+in one of your files."""
 
 
 ASK_NOTE = """\
@@ -152,6 +199,10 @@ class Files(Protocol):
     """The part of the workspace the tools use."""
 
     repo: Path
+    #: Beside the clone, never committed: the real pages the agent keeps.
+    scratch: Path
+    #: The task's real data, which nothing committed may hold.
+    leaks: Leaks
 
     def read(self, path: str) -> str | None: ...
     def write(self, path: str, content: str) -> None: ...
@@ -265,6 +316,38 @@ def _pattern_of(value: str) -> re.Pattern[str]:
     return re.compile(r"(?<!\w)" + _GAP.join(words) + r"(?!\w)", re.IGNORECASE)
 
 
+def _names_a_number(name: str) -> bool:
+    """Whether a field's or parameter's name says its value is a consignment number
+    ("txtConsignmentNo", "awb", "tracking_id", "q"), not a constant of the courier's."""
+    words = [word.casefold() for word in _NAME_PART.findall(name)]
+    if any(word.startswith(_NUMBER_NAME_STEMS) for word in words):
+        return True
+    return any(word in _NUMBER_NAME_WORDS for word in words) and not any(
+        word in _CONSTANT_NAME_WORDS for word in words
+    )
+
+
+@dataclass
+class LocalPage:
+    """A real page or answer kept on this machine (``save_page``, or a task's sample). It is
+    never committed: the agent writes an invented copy of it (``write_fixture``)."""
+
+    name: str
+    file: Path
+    #: Its content type ("text/html", "application/json" ...).
+    kind: str
+    #: The real number it is about (only in memory: on disk it is TRACKING0001), or None.
+    number: str | None
+    #: The address path it came from, for a replay that answers only that request.
+    url_path: str | None
+    #: A sample of the task (the answer a repair starts from, a new courier's example).
+    sample: bool
+
+
+def _kind_of_ext(ext: str) -> str:
+    return {"json": "application/json", "html": "text/html", "xml": "application/xml"}.get(ext, "text/plain")
+
+
 class NotRewritten(Exception):
     """A Python file whose strings could not be rewritten safely."""
 
@@ -357,6 +440,7 @@ class Toolbox:
         #: The task's own consignment numbers (trial numbers, the samples' numbers): removed
         #: from every fixture even when the model does not name the one it used (bug fixes 9).
         self._known_numbers = [str(n).strip()[:60] for n in known_numbers if str(n).strip()]
+        files.leaks.add_numbers(self._known_numbers)
         #: A new courier: finish must say whether the adapter uses an API or the website.
         self._ask_method = ask_method
         #: "api" or "scrape", as the agent said when its work was accepted.
@@ -380,9 +464,21 @@ class Toolbox:
             transport=transport or checked_transport(net),
             trust_env=False,
         )
-        self._last_http: tuple[str, str] | None = None  # content type, body
-        #: Fixtures saved by the agent: file name -> path. They are part of the work.
+        self._last_http: tuple[str, str, str] | None = None  # content type, body, address
+        #: Numbers the agent sent to the courier (``_sent``): real or not, nothing committed
+        #: may hold them, and the last one is what a page kept without a number is about.
+        self._sent: list[str] = []
+        #: Runs that look like numbers in the courier's answers shown so far (``_note_shown``).
+        self._shown_tokens: set[str] = set()
+        #: Invented fixtures the agent wrote (``write_fixture``): file name -> path. They are
+        #: part of the work; nothing else of a fixture is.
         self.fixtures: dict[str, str] = {}
+        #: Each invented fixture's kept page (file name -> page name), and the invented number
+        #: it is about.
+        self.imitates: dict[str, str] = {}
+        self.invented_numbers: dict[str, str] = {}
+        #: Real pages kept on this machine, by name: never committed.
+        self.local: dict[str, LocalPage] = {}
         self.summary = ""
         #: Consignment numbers the agent used for its fixtures: tried again in the trial run.
         self.numbers: list[str] = []
@@ -421,23 +517,34 @@ class Toolbox:
     def login_fields(self) -> list[str]:
         return sorted(self._login)
 
-    def _secret_values(self) -> list[tuple[str, str]]:
-        """Each value to hide, with the placeholder shown instead."""
-        found = [(f"{{{{login.{name}}}}}", value) for name, value in self._login.items()]
-        return found + list(self._answered)
-
-    def _rebuild(self) -> None:
-        """Makes the finders of ``hide`` for the values known now."""
-        self._hidden = self._variants()
-        self._pieces: dict[str, str] = {}
-        # Placeholders of fields that say who signs in, judged by name and by the stored value
-        # itself (its encoded forms below would not look like one).
-        who = {
+    def _who(self) -> set[str]:
+        """Placeholders of fields that say who signs in, judged by name and by the stored value
+        itself (its encoded forms would not look like one)."""
+        return {
             placeholder
             for name, stored in self._login.items()
             if _IDENTIFIER.fullmatch(placeholder := f"{{{{login.{name}}}}}")
             and _IDENTIFIER_VALUE.fullmatch(stored)
         }
+
+    def _secret_values(self) -> list[tuple[str, str]]:
+        """Each value to hide, with the placeholder shown instead. Who signs in also as its
+        beginning up to each place the browser cuts what it shows (``_SHOWN_CUTS``)."""
+        found = [(f"{{{{login.{name}}}}}", value) for name, value in self._login.items()]
+        who = self._who()
+        found += [
+            (shown, value[:cut]) for shown, value in list(found) if shown in who for cut in _SHOWN_CUTS
+            if len(value) > cut
+        ]  # fmt: skip
+        return found + list(self._answered)
+
+    def _rebuild(self) -> None:
+        """Makes the finders of ``hide`` for the values known now, and tells the workspace's
+        list of real data (``leaks``) about them."""
+        self._hidden = self._variants()
+        self._pieces: dict[str, str] = {}
+        who = self._who()
+        self._files.leaks.add_values((value, shown in who) for shown, value in self._secret_values())
         for value, shown in self._hidden:
             if shown in who:
                 # Who signs in (an email, a user name) is hidden whole, but not piece by piece:
@@ -555,10 +662,99 @@ class Toolbox:
                 return placeholder
         return next(iter(self._shown.values()))
 
-    def _untrusted(self, title: str, text: str) -> str:
+    def _untrusted(
+        self,
+        title: str,
+        text: str,
+        *,
+        seen: str | None = None,
+        data: str | None = None,
+        machinery: Sequence[str] = (),
+    ) -> str:
         """``untrusted`` of the hidden text: hidden first, as the markers' brackets are
-        replaced inside the block, which could change a value next to them (bug fixes 4b)."""
-        return untrusted(self.hide(title), self.hide(text))
+        replaced inside the block, which could change a value next to them (bug fixes 4b).
+        ``seen``: the content type of a courier's answer shown in it, which the list of real
+        data then holds (``leaks``), kept or not: ``data`` of it when given (a page's text,
+        not its fields' names and ids, which the adapter must name), and the long ones of
+        ``machinery``, its hidden fields' values."""
+        hidden = self.hide(text)
+        if seen is not None:
+            self._note_shown(hidden)
+            self._files.leaks.add_seen_page(
+                hidden if data is None else self.hide(data), seen, [self.hide(value) for value in machinery]
+            )
+        return untrusted(self.hide(title), hidden)
+
+    def _page_shown(self, title: str, described: str) -> str:
+        """What the browser described, shown: its page's data (``page_data``, a node per
+        line) is the real data of it, with its hidden fields' long values."""
+        data = getattr(self._browser, "page_text", None)
+        if not isinstance(data, str):
+            return self._untrusted(title, described, seen="text/plain")
+        values = getattr(self._browser, "page_hidden", None)
+        machinery = [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
+        return self._untrusted(title, described, seen=PAGE_LINES, data=data, machinery=machinery)
+
+    def _note_shown(self, text: str) -> None:
+        """Remembers the runs a courier's answer held that look like numbers: one the agent
+        sends after it was shown one is the courier's constant (an id, a date), not a
+        consignment number it looks up."""
+        for token in _SENT_TOKEN.findall(text):
+            if len(self._shown_tokens) >= _MAX_SHOWN_TOKENS:
+                return
+            if sum(char.isdigit() for char in token) >= _MIN_SENT_DIGITS:
+                self._shown_tokens.add(token.casefold())
+
+    def _note_sent(self, *, url: str | None = None, fields: Any = None, typed: str | None = None) -> None:
+        """Remembers what may be a consignment number in what the agent sends to the courier
+        (before the login is filled in): a number it looked up is real data whether or not it
+        keeps the answer, and the courier's answer echoes it. Only what it types, the values of
+        fields, parameters and address parts named like a number's (``_names_a_number``), and
+        an address's last part: the rest of a request (an api-version, a company id) is the
+        courier's, written in the adapter. All of them whether or not the courier showed them
+        before (a child or return AWB the result listed is looked up next), except the last
+        part, which is only a guess: not what the courier's answers showed (``_note_shown``)."""
+        texts: list[str] = []
+        if typed:
+            self._remember_sent(typed, guess=False)
+        if url:
+            with contextlib.suppress(ValueError):
+                parts = urllib.parse.urlsplit(url[:2000])
+                segments = [urllib.parse.unquote(part) for part in parts.path.split("/") if part]
+                for at, segment in enumerate(segments):
+                    if at and _names_a_number(segments[at - 1]):
+                        texts.append(segment)
+                    elif at == len(segments) - 1:
+                        self._remember_sent(segment, guess=True)
+                for query in (parts.query, parts.fragment):
+                    pairs = urllib.parse.parse_qsl(query, keep_blank_values=False)
+                    texts += [value for name, value in pairs if _names_a_number(name)]
+        pending: list[tuple[Any, bool]] = [(fields, False)]
+        while pending:
+            value, named = pending.pop()
+            if isinstance(value, dict):
+                pending += [(item, named or _names_a_number(str(key))) for key, item in value.items()]
+            elif isinstance(value, list):
+                pending += [(item, named) for item in value]
+            elif isinstance(value, str) and not named and "=" in value:
+                pending.append((dict(urllib.parse.parse_qsl(value[:2000])), False))
+            elif named and isinstance(value, (str, int)) and not isinstance(value, bool):
+                texts.append(str(value)[:2000])
+        for text in texts:
+            self._remember_sent(text, guess=False)
+
+    def _remember_sent(self, text: str, *, guess: bool) -> None:
+        """``guess``: an address's last part, named by nothing; not a run the courier's answers
+        showed before (an id, a date of the courier's in a path)."""
+        for token in _SENT_TOKEN.findall(text):
+            if sum(char.isdigit() for char in token) < _MIN_SENT_DIGITS or len(self._sent) >= _MAX_SENT:
+                continue
+            if token in self._sent:
+                self._sent.remove(token)
+            elif guess and token.casefold() in self._shown_tokens:
+                continue
+            self._sent.append(token)
+            self._files.leaks.add_numbers([token])
 
     def fill(self, text: str) -> str:
         """``text`` with each placeholder replaced by the login value (for the trial run)."""
@@ -599,16 +795,19 @@ class Toolbox:
         return self._browser
 
     def _do_open_page(self, action: Action) -> str:
-        return self._untrusted("the page", self._need_browser().open(self._fill(action.text("url"))))
+        url = action.text("url")
+        self._note_sent(url=url)
+        return self._page_shown("the page", self._need_browser().open(self._fill(url)))
 
     def _do_click(self, action: Action) -> str:
-        return self._untrusted(
+        return self._page_shown(
             "the page after the click", self._need_browser().click(action.text("selector", limit=300))
         )
 
     def _do_type(self, action: Action) -> str:
-        text = self._fill(action.text("text", default="", limit=200))
-        return self._need_browser().type(action.text("selector", limit=300), text)
+        typed = action.text("text", default="", limit=200)
+        self._note_sent(typed=typed)
+        return self._need_browser().type(action.text("selector", limit=300), self._fill(typed))
 
     def _do_select(self, action: Action) -> str:
         return self._need_browser().select(
@@ -616,12 +815,12 @@ class Toolbox:
         )
 
     def _do_look(self, action: Action) -> str:
-        return self._untrusted("the page", self._need_browser().describe())
+        return self._page_shown("the page", self._need_browser().describe())
 
     def _do_page_html(self, action: Action) -> str:
         selector = action.args.get("selector")
         html = self._need_browser().html(selector if isinstance(selector, str) and selector.strip() else None)
-        return self._untrusted("HTML of the page", html)
+        return self._untrusted("HTML of the page", html, seen="text/html")
 
     # ------------------------------------------------------------------ plain HTTP
 
@@ -629,10 +828,12 @@ class Toolbox:
         method = action.text("method", default="GET", limit=10).upper()
         if method not in ("GET", "POST"):
             raise BadAction("the http action supports GET and POST")
-        url = self._fill(action.text("url"))
+        url = action.text("url")
         form, body, headers = (action.args.get(k) for k in ("form", "json", "headers"))
         if form is not None and not isinstance(form, dict):
             raise BadAction('"form" must be an object of field names and values')
+        self._note_sent(url=url, fields=[form, body])
+        url = self._fill(url)
         sent = {
             str(name): self._fill(str(value)[:500])
             for name, value in (headers.items() if isinstance(headers, dict) else [])
@@ -652,63 +853,179 @@ class Toolbox:
             # ValueError: each ended the whole task (bug fixes 4b).
             return f"The request failed: {type(error).__name__}"
         text = response.text
-        self._last_http = (response.headers.get("content-type", ""), text)
+        self._last_http = (response.headers.get("content-type", ""), text, str(response.request.url))
         lines = [f"HTTP {response.status_code}", f"content-type: {response.headers.get('content-type', '')}"]
         if "location" in response.headers:
             lines.append(f"location: {response.headers['location'][:300]} (redirects are not followed)")
         if "set-cookie" in response.headers:
             lines.append("the answer sets cookies: " + ", ".join(sorted(response.cookies.keys()))[:300])
         shown = text if len(text) <= 15_000 else text[:15_000] + "\n[... cut ...]"
+        hidden = self.hide(text)
+        self._note_shown(hidden)
+        self._files.leaks.add_seen_page(hidden, response.headers.get("content-type", ""))
         return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown)
 
-    # ------------------------------------------------------------------ fixtures
+    # ------------------------------------------------------------------ kept pages and fixtures
 
-    def _do_save_fixture(self, action: Action) -> str:
+    def _known(self, *more: str | None) -> list[str]:
+        """Every number the task knows: the trial's, the samples', those the agent used and
+        those it sent to the courier (a kept page showing several of them is scrubbed of all)."""
+        return [n for n in (*more, *self.numbers, *self._known_numbers, *self._sent) if n]
+
+    def keep_local(
+        self, name: str, body: Any, kind: str, *, number: str | None, url_path: str | None, sample: bool
+    ) -> LocalPage:
+        """Keeps a real page on this machine, beside the clone (never committed): scrubbed of
+        every known number and of the login, as the model may read it again. Its data is
+        added to the list of what nothing committed may hold (``leaks``)."""
+        if not _FIXTURE_NAME.fullmatch(name):
+            raise BadAction("a page name is lowercase letters, digits and underscores")
+        if name not in self.local and len(self.local) >= _MAX_LOCAL:
+            raise BadAction(f"at most {_MAX_LOCAL} pages are kept per task")
+        known = self._known(number)
+        if isinstance(body, str):
+            try:
+                parsed: Any = json.loads(body) if "json" in kind else None
+            except ValueError:
+                parsed = None
+        else:
+            parsed = body
+        if parsed is not None:
+            ext, text = "json", json.dumps(scrub_all(parsed, known), indent=2, ensure_ascii=False) + "\n"
+        else:
+            text = str(scrub_all(str(body), known)).rstrip("\n") + "\n"
+            ext = "html" if "<" in text[:2000] else "xml" if "xml" in kind else "txt"
+        text = self.hide(text)
+        if len(text) > _MAX_LOCAL_CHARS:
+            raise BadAction("the answer is too large to keep")
+        folder = self._files.scratch / "pages"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for old in folder.glob(f"{name}.*"):
+            old.unlink()
+        file = folder / f"{name}.{ext}"
+        file.write_text(text, encoding="utf-8")
+        if url_path is not None:
+            # As the page is kept: a replay compares it with a path that holds the number it
+            # looks up in the same place (an API that has the number in its path).
+            url_path = urllib.parse.unquote(url_path)
+            for known_number in sorted(known, key=len, reverse=True):
+                url_path = re.sub(re.escape(known_number), INVENTED_NUMBER, url_path, flags=re.IGNORECASE)
+        page = LocalPage(name, file, _kind_of_ext(ext), number, url_path, sample)
+        self.local[name] = page
+        self._files.leaks.add_numbers([number])
+        self._files.leaks.add_real_page(name, text, page.kind)
+        return page
+
+    def _do_save_page(self, action: Action) -> str:
         name = action.text("name", limit=40)
         if not _FIXTURE_NAME.fullmatch(name):
-            raise BadAction("a fixture name is lowercase letters, digits and underscores")
+            raise BadAction("a page name is lowercase letters, digits and underscores")
+        if name in self.local and self.local[name].sample:
+            raise BadAction(f"{name} is the task's own sample; choose another name")
         source = action.text("source", default="page", limit=10)
         number = action.args.get("tracking_number")
-        number = number if isinstance(number, str) and number.strip() else None
+        number = number.strip()[:60] if isinstance(number, str) and number.strip() else None
         if source == "http":
             if self._last_http is None:
                 raise BadAction("there is no http answer to save yet")
-            kind, body = self._last_http
+            kind, body, address = self._last_http
         elif source == "page":
-            kind, body = "text/html", self._need_browser().content()
+            browser = self._need_browser()
+            kind, body, address = "text/html", browser.content(), browser.address()
         else:
             raise BadAction('"source" is "page" or "http"')
-        if len(body) > _MAX_FIXTURE_CHARS:
-            raise BadAction("the answer is too large to keep as a fixture")
-        if number and number.strip() not in self.numbers:
-            self.numbers.append(number.strip()[:60])
-        # A fixture goes into Git: the login never does.
-        body = self.hide(body)
-        try:
-            parsed: Any = json.loads(body) if "json" in kind else None
-        except ValueError:
-            parsed = None
-        # Every number the task knows, not only the one the model named: it may name none, or
-        # another (bug fixes 9, M13).
-        known = [n for n in (number and number.strip(), *self.numbers, *self._known_numbers) if n]
-        if parsed is not None:
-            file, text = (
-                f"{name}.json",
-                json.dumps(scrub_all(parsed, known), indent=2, ensure_ascii=False) + "\n",
+        if len(body) > _MAX_LOCAL_CHARS:
+            raise BadAction("the answer is too large to keep")
+        # Not named: the page is about the number the agent sent last of those it shows (a
+        # result listing a child AWB, a dashboard of shipments), or else the one sent last.
+        # Every number sent is scrubbed from it all the same (``_known``).
+        guessed = number is None and bool(self._sent)
+        if number is None and self._sent:
+            folded = body.casefold()
+            number = next(
+                (sent for sent in reversed(self._sent) if sent.casefold() in folded), self._sent[-1]
             )
-        else:
-            suffix = "html" if "<" in body[:2000] else "txt"
-            file, text = f"{name}.{suffix}", str(scrub_all(body, known)).rstrip("\n") + "\n"
-        text = self._invent(text)
-        if file not in self.fixtures and len(self.fixtures) >= _MAX_FIXTURES:
-            raise BadAction(f"at most {_MAX_FIXTURES} fixtures per task")
-        path = f"{TESTS}/fixtures/{self._key}/{file}"
-        self._files.write(path, text)
-        self.fixtures[file] = path
-        note = " The consignment number in it is now TRACKING0001." if known else ""
+        if number and not guessed and number not in self.numbers:
+            self.numbers.append(number)
+        path = urllib.parse.urlsplit(address).path if address else ""
+        page = self.keep_local(name, body, kind, number=number, url_path=path or None, sample=False)
+        note = " The consignment number in it is shown as TRACKING0001." if self._known(number) else ""
         return (
-            f"saved as {path} ({len(text)} characters).{note} Read it in your tests with "
-            f'Path(__file__).parent / "fixtures" / "{self._key}" / "{file}".'
+            f"kept as local:{name} on this machine ({page.file.stat().st_size} bytes); it is never "
+            f"committed: the repository is public.{note} Read it with read_local. For your tests, "
+            f'write an invented copy with write_fixture ("imitates": "{name}"): the same structure, '
+            "every value made up (number, dates, places, names, descriptions)."
+        )
+
+    def _do_read_local(self, action: Action) -> str:
+        name = action.text("name", limit=60).strip().removeprefix("local:")
+        page = self.local.get(name)
+        if page is None:
+            known = ", ".join(sorted(self.local)) or "none yet: save_page first"
+            raise BadAction(f"there is no kept page {name!r} (kept: {known})")
+        text = page.file.read_text(encoding="utf-8")
+        shown = text if len(text) <= 30_000 else text[:30_000] + "\n[... cut ...]"
+        return self._untrusted(f"kept page {name}", shown)
+
+    def _do_write_fixture(self, action: Action) -> str:
+        name = action.text("name", limit=40).strip()
+        ext = action.text("ext", default="html", limit=10).strip().lower()
+        if not _FIXTURE_NAME.fullmatch(name):
+            raise BadAction("a fixture name is lowercase letters, digits and underscores")
+        if ext not in _LOCAL_EXTS:
+            raise BadAction(f'"ext" is one of {", ".join(_LOCAL_EXTS)}')
+        content = action.text("content", default="", limit=_MAX_INVENTED_CHARS)
+        if not content.strip() or "\x00" in content:
+            return "Not written: the content is empty or holds a NUL character"
+        if ext == "json":
+            try:
+                json.loads(content)
+            except ValueError as error:
+                return f"Not written: the content is not valid JSON ({str(error)[:100]})"
+        file = f"{name}.{ext}"
+        if file not in self.fixtures and len(self.fixtures) >= _MAX_INVENTED:
+            return f"Not written: at most {_MAX_INVENTED} invented fixtures per task"
+        path = f"{TESTS}/fixtures/{self._key}/{file}"
+        if file not in self.fixtures and self._files.read(path) is not None:
+            return f"Not written: {path} exists already and was written by someone else; choose another name"
+        imitates = action.args.get("imitates")
+        imitates = imitates.strip().removeprefix("local:") if isinstance(imitates, str) else ""
+        if imitates and imitates not in self.local:
+            known = ", ".join(sorted(self.local)) or "none"
+            return f"Not written: there is no kept page {imitates!r} to imitate (kept: {known})"
+        if not imitates and self.local:
+            return (
+                'Not written: say which kept page it imitates ("imitates": one of '
+                f"{', '.join(sorted(self.local))})"
+            )
+        invented = action.args.get("tracking_number")
+        invented = (
+            invented.strip()[:60] if isinstance(invented, str) and invented.strip() else INVENTED_NUMBER
+        )
+        if (kind := self._files.leaks.find(invented)) is not None:
+            return (
+                f"Not written: the tracking number is {kind}; invent one (or leave it out for TRACKING0001)"
+            )
+        content = self._invent(content)
+        kind = self._files.leaks.find(f"{name}\n{content}")
+        if kind is not None or self.hide(content) != content:
+            return (
+                f"Not written: it holds {kind or 'a login value'}. Invent every value (number, dates, "
+                "places, names, descriptions); keep only the structure and the fixed labels."
+            )
+        from ..workspace import GitError  # here: the workspace module imports this one's
+
+        try:
+            self._files.write(path, content if content.endswith("\n") else content + "\n")
+        except GitError as error:  # a symbolic link on the way, or a path outside the clone
+            return f"Not written: {error}"
+        self.fixtures[file] = path
+        if imitates:
+            self.imitates[file] = imitates
+        self.invented_numbers[file] = invented
+        return (
+            f"written: {path} (invented; it is committed). Read it in your tests with "
+            f'Path(__file__).parent / "fixtures" / "{self._key}" / "{file}"; its number is {invented}.'
         )
 
     # ------------------------------------------------------------------ files
@@ -722,7 +1039,12 @@ class Toolbox:
 
     def _do_list_files(self, action: Action) -> str:
         own = self._own()
-        return "The adapter's files:\n" + "\n".join(own) if own else "The adapter has no files yet."
+        text = "The adapter's files:\n" + "\n".join(own) if own else "The adapter has no files yet."
+        if self.local:
+            text += "\nKept pages (on this machine only, never committed; read_local):\n" + "\n".join(
+                f"local:{name}" for name in sorted(self.local)
+            )
+        return text
 
     def _do_read_file(self, action: Action) -> str:
         path = action.text("path", limit=300).strip().lstrip("/")
@@ -934,6 +1256,7 @@ class Toolbox:
                 continue
             self._personal[value] = _invented_for(value)
             named.append(f"{value!r} -> {self._personal[value]!r}")
+        self._files.leaks.add_personal(self._personal)
         changed, failed = [], []
         for path in self._own():
             text = self._files.read(path)

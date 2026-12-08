@@ -1,5 +1,7 @@
 # Whole-system test (live, with Claude)
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 The whole system was run from top to bottom five times (2026-11-27, twice, and 2026-11-30, three times) on this machine: the real Engine,
 real workers, PostgreSQL, RabbitMQ, Redis, the demo courier website, the AI repair service
 with Claude (`claude-code`, `claude-opus-5-5`) pushing to GitHub, and the automatic update

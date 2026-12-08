@@ -1,5 +1,7 @@
 # Milestone 1 — Final Implementation Plan
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 Rust Engine ↔ Python dummy adapter through RabbitMQ and PostgreSQL.
 
 ## Context

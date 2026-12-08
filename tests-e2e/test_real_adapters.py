@@ -115,8 +115,11 @@ def test_with_the_switch_off_the_test_providers_are_not_offered(stack: Stack, us
 
     # Real couriers stay listed whatever the switch says. (The list grows with new adapters.)
     real = [row["code"] for row in stack.query("SELECT code FROM providers WHERE NOT is_test ORDER BY code")]
+    # The test couriers: dummy, demosite and the demo couriers the AI built (migration 0051).
+    test = [row["code"] for row in stack.query("SELECT code FROM providers WHERE is_test ORDER BY code")]
+    assert {"democargo", "demosecure", "demosite", "dummy"} <= set(test)
 
-    assert offered() == sorted([*real, "demosite", "dummy"])
+    assert offered() == sorted([*real, *test])
     stack.engine.stop()
     stack.engine.start(ENABLE_DUMMY_PROVIDER="false")
     wait_until(stack._ready, 30, "the Engine to become ready")
@@ -127,5 +130,5 @@ def test_with_the_switch_off_the_test_providers_are_not_offered(stack: Stack, us
         stack.engine.stop()
         stack.engine.start(ENABLE_DUMMY_PROVIDER="true")
         wait_until(stack._ready, 30, "the Engine to become ready")
-    assert offered() == sorted([*real, "demosite", "dummy"])
+    assert offered() == sorted([*real, *test])
     assert user.wait_for(user.submit(number("OK")))["latest_job"]["status"] == "COMPLETED"

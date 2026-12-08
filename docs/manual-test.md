@@ -1,6 +1,6 @@
 # Testing the whole system by hand
 
-This runs the real Engine, the workers, the demo courier website, the human interface, the
+This runs the real Engine, the workers, the demo courier website, the
 AI repair service (with Claude) and the automatic update from GitHub on this machine, on a
 separate database (`courier_<name>`), queue prefix (`<name>.`) and ports, so the development
 stack and its database are not touched. `infrastructure/test-stack/stack.sh` starts and stops
@@ -11,7 +11,6 @@ step below was run on 2026-12-06 (live test of Review_1 part 3) unless it says o
 |---|---|
 | http://127.0.0.1:18080 | the Engine's API (internal API on 18081) |
 | http://127.0.0.1:18090 | the demo courier website (`/track`, `/inbox`, `/secure/login`) |
-| http://127.0.0.1:18088 | the human interface (one-time codes, CAPTCHAs, sign-ins) |
 
 The couriers on `main` are demo couriers on this machine: `dummy` and `demosite` (written by
 people), and two the AI built in earlier tests: `democargo` (broken and repaired in test 8)
@@ -26,8 +25,8 @@ test couriers into `main` is how `demonova` and `demoshield` got there on 2026-1
 
 ## Part A: before every test run
 
-1. Nothing else may use the ports 18080, 18081, 18088 and 18090 (`ss -ltn | grep -E
-   ':180(80|81|88|90)'` prints nothing). An earlier test stack: `TEST_STACK_NAME=<its name>
+1. Nothing else may use the ports 18080, 18081 and 18090 (`ss -ltn | grep -E
+   ':180(80|81|90)'` prints nothing). An earlier test stack: `TEST_STACK_NAME=<its name>
    infrastructure/test-stack/stack.sh stop`.
 2. A temporary branch from an up-to-date `main`, on GitHub too; the checkout stays on it
    during the run (the automatic update follows the branch the checkout is on):
@@ -45,7 +44,7 @@ test couriers into `main` is how `demonova` and `demoshield` got there on 2026-1
 5. Do not run `make auto-update`, `make up` or the Docker AI service at the same time.
 6. Use a new `TEST_STACK_NAME` for every run: a database of an earlier run may hold
    migrations that no longer exist. Another stack can run beside this one with
-   `export TEST_STACK_PORT_OFFSET=100` (ports 18180, 18181, 18188, 18190; use 18190 in the
+   `export TEST_STACK_PORT_OFFSET=100` (ports 18180, 18181, 18190; use 18190 in the
    courier addresses below).
 
 ## Part B: four terminals
@@ -61,9 +60,9 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 
 | Terminal | Command | What you see |
 |---|---|---|
-| T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine, every courier's worker and the human interface "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
+| T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine and every courier's worker "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
 | T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line) | `repair_service_started … supplier=claude-code`, then the agent's steps |
-| T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy |
+| T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy (built from the checkout: CI publishes images for main only) |
 | T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
 
 `stack.sh status` lists the processes and the couriers (all `live`). Then paste into T4 once:
@@ -108,29 +107,37 @@ each place split into city and country.
 O=$(track demosite DEMO-OTP-1 | id_of)
 K=$(track demosite DEMO-CAPTCHA-1 | id_of)
 sleep 8; show $O; show $K                          # WAITING_FOR_OTP / WAITING_FOR_CAPTCHA
-cat infrastructure/test-stack/run/$TEST_STACK_NAME/admin.key
+challenges                                         # both, each with its id; the CAPTCHA has a picture
+picture <captcha id>                               # saves the picture under run/; open it
+answer <otp id> <code>
+answer <captcha id> <5 digits>
 ```
 
-Sign in at http://127.0.0.1:18088 with the admin key. The code is at
+There is no web page any more: the challenges are answered through the API. The code is at
 http://127.0.0.1:18090/inbox?number=DEMO-OTP-1 (the courier's pretend phone); the CAPTCHA's 5
-digits are in its picture. Answer each once: `show $O; show $K` are `COMPLETED`.
+digits are in its picture. Each answer says `HTTP 202`; `show $O; show $K` are `COMPLETED`.
 
 ### 3. A person signs in for a lookup
 
 ```bash
-G=$(track dummy DUMMY-LOGIN-1 | id_of); sleep 6; show $G   # waiting: a login challenge in the UI
+G=$(track dummy DUMMY-LOGIN-1 | id_of); sleep 6; show $G   # waiting
+challenges                                                  # a "login" challenge: username, password
+answer <id> username=demo password=wrong                    # HTTP 202; then a new challenge asks again
+challenges
+answer <new id> username=demo password=demo-pass
 ```
 
 The lookup shows `WAITING_FOR_OTP`: a sign-in waits in the same state as a one-time code
-(anything a person types). In the human interface, answer with `demo` and a wrong password: a
-new challenge asks again.
-Then `demo` / `demo-pass`: `show $G` is `COMPLETED`. The courier ending a session:
+(anything a person types). After the right password `show $G` is `COMPLETED`. The courier
+ending a session:
 
 ```bash
-R=$(track dummy DUMMY-RELOGIN-1 | id_of); sleep 6; show $R  # a "relogin" challenge in the UI
+R=$(track dummy DUMMY-RELOGIN-1 | id_of); sleep 6; show $R
+challenges                                                  # a "relogin" challenge
+answer <id> username=demo password=demo-pass
 ```
 
-Answer `demo` / `demo-pass`: `COMPLETED`.
+`show $R` is `COMPLETED`.
 
 ### 4. An unknown status: the AI proposes a meaning, an admin decides
 

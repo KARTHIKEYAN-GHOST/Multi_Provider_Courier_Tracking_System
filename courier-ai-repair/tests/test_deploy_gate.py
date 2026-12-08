@@ -147,6 +147,112 @@ def test_a_worker_service_the_templates_did_not_write_is_refused(repo: Path) -> 
     assert "docker-compose.yml" in reason
 
 
+BROWSER_ADAPTER = "class A:\n    uses_browser = True\n"
+COMPOSE = "infrastructure/docker-compose.yml"
+
+
+def move_to_browser(repo: Path, key: str = "gatetest") -> None:
+    """What the repair service does for an adapter that uses a browser (service._browser_worker)."""
+    from ai_repair.scaffold import use_browser_worker
+
+    (repo / "courier-adapters" / "adapters" / key / "adapter.py").write_text(BROWSER_ADAPTER)
+    compose = repo / COMPOSE
+    moved = use_browser_worker(compose.read_text(), key)
+    assert moved is not None
+    compose.write_text(moved)
+    git(repo, "add", "-A")
+
+
+def test_a_new_courier_gets_the_image_every_worker_shares(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo)
+    block = (repo / COMPOSE).read_text().split("  adapter-gatetest:\n")[1].split("\n\n")[0]
+    assert "    image: *worker-image\n" in block
+    ai_commit(repo, "AI: new adapter")
+    assert run_gate(repo, start) == []
+
+
+def test_a_new_courier_that_uses_a_browser_passes_on_the_browser_image(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo)
+    move_to_browser(repo)
+    ai_commit(repo, "AI: new adapter")
+    assert run_gate(repo, start) == []
+
+
+def test_a_new_courier_on_the_browser_image_without_a_browser_adapter_is_refused(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    new_courier(repo)
+    move_to_browser(repo)
+    (repo / "courier-adapters" / "adapters" / "gatetest" / "adapter.py").write_text(ADAPTER)
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "docker-compose.yml" in reason
+
+
+def test_a_repair_that_moves_its_worker_to_the_browser_image_passes(repo: Path) -> None:
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    move_to_browser(repo)
+    ai_commit(repo, "AI: repair gatetest")
+    assert run_gate(repo, start) == []
+
+
+@pytest.mark.parametrize("browser", [False, True])
+def test_a_repair_that_changes_more_of_the_compose_file_is_refused(repo: Path, browser: bool) -> None:
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    if browser:
+        move_to_browser(repo)
+    else:
+        (repo / "courier-adapters" / "adapters" / "gatetest" / "adapter.py").write_text(BROWSER_ADAPTER)
+    compose = repo / COMPOSE
+    compose.write_text(
+        compose.read_text().replace("  adapter-gatetest:\n", "  adapter-gatetest:\n    privileged: true\n")
+    )
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    [reason] = run_gate(repo, start)
+    assert "docker-compose.yml" in reason
+
+
+def test_a_repair_may_not_move_a_worker_whose_adapter_uses_no_browser(repo: Path) -> None:
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    move_to_browser(repo)
+    (repo / "courier-adapters" / "adapters" / "gatetest" / "adapter.py").write_text(ADAPTER)
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    [reason] = run_gate(repo, start)
+    assert "not a file the AI may change" in reason
+
+
+@pytest.mark.parametrize(
+    "image", ["image: courier-adapter-worker:local", "image: ghcr.io/someone/else-adapters:latest"]
+)
+def test_a_worker_with_an_image_of_its_own_is_refused_even_by_older_templates(repo: Path, image: str) -> None:
+    # A pull request begun before the images were published: the templates before it wrote
+    # an image of the worker's own, which the server would build, or fail to find.
+    templates = repo / "courier-ai-repair" / "ai_repair" / "scaffold.py"
+    text = templates.read_text()
+    assert text.count("image: *worker-image") == 2  # its block, and the plain worker's lines
+    templates.write_text(text.replace("image: *worker-image", image))
+    git(repo, "add", "-A")
+    start = human_commit(repo, "older templates")
+    new_courier(repo)
+    # What those templates write (the scaffold imported here is this checkout's).
+    compose = repo / COMPOSE
+    head, block = compose.read_text().split("  adapter-gatetest:\n")
+    compose.write_text(
+        head + "  adapter-gatetest:\n" + block.replace("    image: *worker-image\n", f"    {image}\n", 1)
+    )
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter")
+    [reason] = run_gate(repo, start)
+    assert "shared image" in reason
+
+
 def test_a_migration_the_templates_did_not_write_is_refused(repo: Path) -> None:
     start = git(repo, "rev-parse", "HEAD")
     new_courier(repo)

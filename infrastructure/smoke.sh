@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Checks the containerized stack started by `make up`: creates a user, tracks one dummy
-# shipment and one demo-site (scraped) shipment through the real Engine and worker containers,
-# and expects both to be delivered. Needs ENABLE_DUMMY_PROVIDER=true.
+# Checks the containerized test stack started by `make up-test` (make smoke starts it): creates
+# a user, tracks one dummy shipment and one demo-site (scraped) shipment through the real Engine
+# and worker containers, and expects both to be delivered. make up-test switches the test
+# couriers on (ENABLE_DUMMY_PROVIDER=true); a production stack has neither them nor their workers.
 # The user and shipments it creates stay in the development database.
 set -euo pipefail
 

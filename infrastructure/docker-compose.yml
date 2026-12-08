@@ -1,10 +1,14 @@
-# Local stack: PostgreSQL, RabbitMQ, Redis, the Engine, the dummy and demo-site adapter
-# workers, the demo courier website and the human interface. Workers of adapters the AI
-# repair service writes are added below by its scaffold (profile "couriers").
+# The stack: PostgreSQL, RabbitMQ, Redis and the Engine (its HTTP API is the only way in).
+# Workers of adapters the AI repair service writes are added below by its scaffold (profile
+# "couriers"). The demo courier website and the demo and dummy adapters' workers are for tests
+# only (profile "test"): a production server never starts them.
 #
-# Run through the Makefile, which supplies --env-file .env and the project name:
+# A server is set up with ./install.sh, which pulls the images CI published (docs/install.md).
+# Run through the Makefile, which supplies --env-file .env (and infrastructure/images.env when
+# this machine runs the published images) and the project name:
 #   make up-deps   PostgreSQL + RabbitMQ + Redis only (for development and the test suites)
-#   make up        everything above
+#   make up        the data stores and the Engine
+#   make up-test   additionally the demo website and the demo and dummy workers (tests only)
 #   make up-ai     additionally the AI repair service
 #
 # Networks (bug fixes M3): each service is on the networks of what it talks to, and no more.
@@ -13,7 +17,6 @@
 #            reach the broker, their session store, the Engine's internal API (their tokens;
 #            the network cannot tell its ports apart) and the couriers on the internet, never
 #            PostgreSQL. A worker the AI repair service adds lands here by itself.
-#   edge     the Engine and the human interface, which uses the Engine's public API
 #   ai       the AI repair service, the Engine (internal API) and the demo site (trial runs);
 #            it reaches the internet (GitHub, the model's API), never PostgreSQL, RabbitMQ or Redis
 #   db-host  PostgreSQL alone: only so its port can be published to this machine (Docker
@@ -22,7 +25,7 @@
 
 name: courier
 
-# Hardening of the Engine, the workers, the demo site and the human interface (bug fixes L51):
+# Hardening of the Engine, the workers and the demo site (bug fixes L51):
 # no Linux capability (they run as unprivileged users and listen above port 1024), no gaining
 # privileges through setuid programs, and limits on memory and processes. The data stores keep
 # their images' defaults: their entrypoints change users and file owners, which needs some.
@@ -34,6 +37,23 @@ x-worker-hardening: &worker-hardening
   <<: *hardening
   mem_limit: ${WORKER_MEM_LIMIT:-256m}
   pids_limit: 128
+# The images. CI publishes them to GitHub's container registry for every commit on main
+# (.github/workflows/ci.yml, job "images"); a server pulls them and never builds (./install.sh,
+# make deploy, docs/install.md). infrastructure/images.env (written by infrastructure/images.sh,
+# not in Git) says which commit's image each one is: a service whose image did not change keeps
+# it, so an update restarts only what changed. Without that file, :latest. COURIER_IMAGES
+# names another registry or fork. `build:` stays for development: make up builds the images
+# on this machine under the same names. One adapters image serves every ordinary worker
+# (python -m adapters.<key>), one browser image every browser worker.
+x-engine-image: &engine-image ${COURIER_IMAGES:-ghcr.io/karthikeyan-ghost/multi_provider_courier_tracking_system}-engine:${COURIER_ENGINE_TAG:-${COURIER_TAG:-latest}}
+x-worker-image: &worker-image ${COURIER_IMAGES:-ghcr.io/karthikeyan-ghost/multi_provider_courier_tracking_system}-adapters:${COURIER_ADAPTERS_TAG:-${COURIER_TAG:-latest}}
+x-browser-worker-image: &browser-worker-image ${COURIER_IMAGES:-ghcr.io/karthikeyan-ghost/multi_provider_courier_tracking_system}-browser-adapters:${COURIER_BROWSER_ADAPTERS_TAG:-${COURIER_TAG:-latest}}
+x-ai-repair-image: &ai-repair-image ${COURIER_IMAGES:-ghcr.io/karthikeyan-ghost/multi_provider_courier_tracking_system}-ai-repair:${COURIER_AI_REPAIR_TAG:-${COURIER_TAG:-latest}}
+# How the worker image is built (and the demo site's, which is in it). A top-level anchor, so
+# a worker block can use it whichever service comes first or is left out by a profile.
+x-worker-build: &worker-build
+  context: ..
+  dockerfile: courier-adapters/Dockerfile
 # A worker whose adapter reads its courier in a real browser (Review_1 part 3d; the adapter
 # says uses_browser = True and the AI repair service's scaffold picks these). Its Chromium runs
 # inside bubblewrap, as the AI repair service's does, so it needs the same profiles (see the
@@ -143,7 +163,7 @@ services:
       args:
         # Parallel compile jobs (memory: about a gigabyte each; see courier-engine/Dockerfile).
         ENGINE_BUILD_JOBS: ${ENGINE_BUILD_JOBS:-1}
-    image: courier-engine:local
+    image: *engine-image
     command: ["migrate"]
     restart: "no"
     <<: *hardening
@@ -179,8 +199,9 @@ services:
       # the calls are signed with. Both empty = none. Organizations set their own with the API.
       ENGINE_WEBHOOK_URL: ${ENGINE_WEBHOOK_URL:-}
       ENGINE_WEBHOOK_SECRET: ${ENGINE_WEBHOOK_SECRET:-}
-      # Where people answer challenges (the human interface), for the link in webhook calls.
-      ENGINE_ANSWER_LINK_BASE: ${ENGINE_ANSWER_LINK_BASE:-}
+      # The Engine's public https address, for the link in webhook calls
+      # ({ENGINE_PUBLIC_URL}/v1/interventions/{id}, answered through the API). Empty = no link.
+      ENGINE_PUBLIC_URL: ${ENGINE_PUBLIC_URL:-}
       LOG_FORMAT: json
     depends_on:
       postgres:
@@ -188,13 +209,13 @@ services:
 
   engine:
     build: *engine-build
-    image: courier-engine:local
+    image: *engine-image
     restart: unless-stopped
     environment: *engine-environment
     <<: *hardening
     mem_limit: ${ENGINE_MEM_LIMIT:-512m}
     pids_limit: 256
-    networks: [data, default, edge, ai]
+    networks: [data, default, ai]
     ports:
       - "127.0.0.1:${ENGINE_HOST_PORT:-8080}:8080"
       # For the AI repair service, which runs on this machine outside Compose.
@@ -215,11 +236,11 @@ services:
 
   # Each worker has a RabbitMQ account of its own (infrastructure/worker-accounts.sh): it reads
   # only its adapter's queues and may report only on its adapter's jobs. No database access.
+  # The test courier "dummy": tests only.
   adapter-dummy:
-    build: &worker-build
-      context: ..
-      dockerfile: courier-adapters/Dockerfile
-    image: courier-adapter-worker:local
+    profiles: ["test"]
+    build: *worker-build
+    image: *worker-image
     <<: *worker-hardening
     command: ["-m", "adapters.dummy"]
     restart: unless-stopped   # a crashed worker comes back and RabbitMQ redelivers its jobs
@@ -237,10 +258,12 @@ services:
       redis:
         condition: service_healthy
 
-  # A small local courier website: the practice target of the scraping adapter. Not a real courier.
+  # A small local courier website: the practice target of the scraping adapter. Not a real
+  # courier: tests only.
   demo-site:
+    profiles: ["test"]
     build: *worker-build
-    image: courier-adapter-worker:local
+    image: *worker-image
     command: ["-m", "demo_site"]
     restart: unless-stopped
     <<: *hardening
@@ -265,10 +288,11 @@ services:
       retries: 20
       start_period: 3s
 
-  # Scraping adapter. It contacts only the demo site above.
+  # Scraping adapter. It contacts only the demo site above: tests only.
   adapter-demosite:
+    profiles: ["test"]
     build: *worker-build
-    image: courier-adapter-worker:local
+    image: *worker-image
     <<: *worker-hardening
     command: ["-m", "adapters.demosite"]
     restart: unless-stopped
@@ -297,33 +321,6 @@ services:
       redis:
         condition: service_healthy
 
-  # The page where a user answers one-time codes and CAPTCHAs. A thin client of the Engine's
-  # public API: no database, RabbitMQ or Redis access, and no secrets of its own.
-  human-interface:
-    build:
-      context: ..
-      dockerfile: courier-human-interface/Dockerfile
-    image: courier-human-interface:local
-    restart: unless-stopped
-    <<: *hardening
-    mem_limit: 192m
-    pids_limit: 64
-    networks: [edge]
-    environment:
-      HUMAN_INTERFACE_ENGINE_URL: http://engine:8080
-      HUMAN_INTERFACE_COOKIE_SECURE: ${HUMAN_INTERFACE_COOKIE_SECURE:-false}
-    ports:
-      - "127.0.0.1:${HUMAN_INTERFACE_HOST_PORT:-8088}:8088"
-    depends_on:
-      engine:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "/app/courier-human-interface/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/healthz', timeout=2)"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-      start_period: 3s
-
   # AI repair service with its agent (browser, HTTP client, sandboxed checks). Started only
   # with the "ai" profile: make up-ai. It gets exactly the settings listed here and nothing
   # else from .env: no database, broker or Redis password and no master key.
@@ -332,7 +329,7 @@ services:
     build:
       context: ..
       dockerfile: courier-ai-repair/Dockerfile
-    image: courier-ai-repair:local
+    image: *ai-repair-image
     restart: unless-stopped
     environment:
       AI_REPAIR_ENGINE_URL: http://engine:8081
@@ -392,11 +389,12 @@ services:
       engine:
         condition: service_healthy
 
-  # Demo Secure Logistics (adapter written by the AI repair service). Started only on request.
+  # Demo Secure Logistics (adapter written by the AI repair service). A demo courier of the
+  # demo site: tests only, never with the real couriers.
   adapter-demosecure:
-    profiles: ["couriers", "demosecure"]
+    profiles: ["test", "demosecure"]
     build: *worker-build
-    image: courier-adapter-worker:local
+    image: *worker-image
     <<: *worker-hardening
     command: ["-m", "adapters.demosecure"]
     restart: unless-stopped
@@ -417,11 +415,12 @@ services:
       redis:
         condition: service_healthy
 
-  # Demo Cargo (adapter written by the AI repair service). Started only on request.
+  # Demo Cargo (adapter written by the AI repair service). A demo courier of the demo site:
+  # tests only, never with the real couriers.
   adapter-democargo:
-    profiles: ["couriers", "democargo"]
+    profiles: ["test", "democargo"]
     build: *worker-build
-    image: courier-adapter-worker:local
+    image: *worker-image
     <<: *worker-hardening
     command: ["-m", "adapters.democargo"]
     restart: unless-stopped
@@ -451,6 +450,5 @@ networks:
   data:
     internal: true
   default: {}
-  edge: {}
   ai: {}
   db-host: {}

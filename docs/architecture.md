@@ -10,7 +10,7 @@ Track shipments across many courier providers that expose different mechanisms (
 - **Adapters (Python):** one per courier; talk to the provider and nothing else.
 - **RabbitMQ:** the only channel between them, plus a narrow Engine internal HTTP API for secrets.
 - **AI service (Python, OpenRouter):** diagnosis and adapter repair, advisory only.
-- **Human interface (FastAPI):** minimal OTP/CAPTCHA entry.
+- **No web application:** the system is a server. People answer one-time codes, CAPTCHAs and sign-ins through the Engine's public API (`/v1/interventions`); the minimal human interface of Phase 8 has since been removed.
 
 ## 2. Gaps found in the original specification and how they are resolved
 
@@ -73,7 +73,7 @@ Rules:
 - Only the Engine reads or writes PostgreSQL.
 - Workers reach the Engine only through RabbitMQ and the narrow internal API.
 - The AI service is stateless, holds no database or broker credentials, and receives only redacted input.
-- The human interface is a thin client of the Engine public API.
+- Every client (scripts, a command-line client later) uses the Engine public API; there is no web front end.
 
 ### 4.1 Engine modules
 
@@ -253,7 +253,7 @@ Repair:
 
 ## 12. Infrastructure and testing
 
-Docker Compose for local development; no Kubernetes. Services by phase: `postgres`, `rabbitmq` (Phase 1); `engine`, `adapter-dummy` (Phase 5); one service per real adapter (Phase 6); `redis`, `human-interface` (Phase 8); `ai-service` (Phase 9); `repair-orchestrator` and an on-demand network-less sandbox (Phase 10).
+Docker Compose for local development; no Kubernetes. The demo courier website and the demo and dummy adapters' workers are test-only (Compose profile `test`, `make up-test`): a production server never starts them. Services by phase: `postgres`, `rabbitmq` (Phase 1); `engine`, `adapter-dummy` (Phase 5); one service per real adapter (Phase 6); `redis`, `human-interface` (Phase 8; since removed); `ai-service` (Phase 9); `repair-orchestrator` and an on-demand network-less sandbox (Phase 10).
 
 | Component | Tests |
 |---|---|
@@ -261,7 +261,6 @@ Docker Compose for local development; no Kubernetes. Services by phase: `postgre
 | Engine | Unit tests for state machines, backoff, normalization; integration tests against real PostgreSQL and RabbitMQ; API tests; concurrency tests |
 | Adapter SDK | Error mapping, concurrency, timeout and cleanup; worker integration against RabbitMQ |
 | Adapters | Parser tests against saved fixtures; mocked HTTP; opt-in live smoke tests |
-| Human interface | Route tests with a mocked Engine; one browser flow |
 | AI service | Mocked OpenRouter; redaction; injection cases |
 | End-to-end | Compose stack driven by pytest, including crash and restart scenarios |
 
@@ -272,10 +271,16 @@ Docker Compose for local development; no Kubernetes. Services by phase: `postgre
 | 1–5 | **Milestone 1** — see `milestone-1.md` |
 | 6 | Credential storage and resolve API; one official-API adapter; one authorized scraping adapter; provider rate limiting |
 | 7 | Mapping management, event history, polling scheduler, archiving and retention |
-| 8 | Redis, sessions, intervention workflow, minimal human interface |
+| 8 | Redis, sessions, intervention workflow, minimal human interface (since removed) |
 | 9 | AI service: diagnosis, status interpretation, page-change analysis |
 | 10 | Sandboxed adapter repair ending in a pull request |
 | 11 | Metrics, circuit-breaker tuning, DLQ tooling, chaos tests |
 | 12 | Production images, deployment documentation, independent deployment of Engine and workers |
 
 Work proceeds one phase at a time, with a review after each.
+
+**Deployment.** CI publishes the images (Engine, adapters, browser adapters, AI repair) to
+GitHub's container registry for every commit on main whose tests passed; a server is set up
+with `./install.sh` and pulls them, never building anything, and the automatic update pulls
+the images of each merged commit and restarts only what changed ([install.md](install.md)).
+Only a token of the GitHub Environment `images`, which main alone may use, can push them.

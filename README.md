@@ -17,20 +17,20 @@ In the owner's words:
 The supporting pieces:
 
 - **RabbitMQ** carries the jobs from the Engine to the adapters and their results back; each adapter's worker has an account of its own that reads only its own queue.
-- **The human interface** is the page where an admin answers a one-time code or a CAPTCHA that a courier asks for in the middle of a lookup; the same lookup then continues.
+- **The HTTP API** is the only way in: there is no web application. A one-time code, a CAPTCHA or a sign-in that a courier asks for in the middle of a lookup is listed at `GET /v1/interventions` and answered with `POST /v1/interventions/{id}/response`; the same lookup then continues (a command-line client is planned).
 - **The automatic update** follows GitHub and deploys an adapter fix or a new adapter once a person has merged the agent's pull request.
 
 More in [docs/architecture.md](docs/architecture.md).
 
 ## Documents
 
+- [docs/install.md](docs/install.md) — installing a server (`./install.sh`) and how updates arrive
 - [docs/architecture.md](docs/architecture.md) — system-wide architecture
 - [docs/contracts.md](docs/contracts.md) — the messages between Engine and workers
 - [docs/milestone-1.md](docs/milestone-1.md) — Milestone 1 plan and acceptance criteria
 - [docs/phase-6.md](docs/phase-6.md) — credentials, the DHL and demo-site adapters, rate limiting (the DHL adapter has since been removed)
 - [docs/phase-7.md](docs/phase-7.md) — automatic re-polling, status-mapping management, archiving and retention
-- [docs/phase-8.md](docs/phase-8.md) — one-time codes and CAPTCHAs: sessions in Redis, the intervention workflow, the human interface
-- [docs/indian-couriers.md](docs/indian-couriers.md) — Delhivery, Safexpress, ABT and Balaji Roadlines as they were built (removed since; the AI builds an adapter when one is needed)
+- [docs/phase-8.md](docs/phase-8.md) — one-time codes and CAPTCHAs: sessions in Redis, the intervention workflow (its human interface has since been removed)
 - [docs/phase-10.md](docs/phase-10.md) — The agent: the AI works in steps with a browser, an HTTP client and the adapter's files, with any chat model
 - [docs/phase-9.md](docs/phase-9.md) — AI repair service: repairs a broken adapter or writes one for a new courier, checks it, and opens a pull request for it on GitHub
 - [docs/phase-11.md](docs/phase-11.md) — organizations and the two roles (organization user, admin), testing with data put straight into the database, Claude as the agent's model
@@ -63,7 +63,7 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | 5 — First end-to-end integration (containers, end-to-end suite) | done |
 | 6 — Encrypted credentials and resolve API, DHL adapter, scraping adapter (demo site), provider rate limiting | done |
 | 7 — Automatic re-polling, status-mapping management, archiving and retention | done |
-| 8 — Redis sessions, OTP / CAPTCHA intervention workflow, minimal human interface | done |
+| 8 — Redis sessions, OTP / CAPTCHA intervention workflow, minimal human interface (the interface since removed: the system is a server, answered through the API) | done |
 | 9 — AI repair service: repairs a broken adapter or writes a new one, checks it in a sandbox, pushes it | done |
 | 10 — The agent: browser, HTTP client and the adapter's files, with any chat model | done |
 | 11 — Organizations and roles, Claude as the agent's model, automatic update from GitHub | done |
@@ -81,14 +81,26 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 |---|---|
 | `courier-engine/` | Rust Engine: HTTP API, database migrations, business logic |
 | `courier-contracts/` | JSON Schemas, fixtures and RabbitMQ topology shared by Rust and Python |
-| `courier-adapters/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website |
-| `courier-human-interface/` | Small FastAPI site where a user answers one-time-code and CAPTCHA challenges (thin client of the Engine API) |
+| `courier-adapters/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website (the demo website and the demo and dummy adapters are for tests only) |
 | `courier-ai-repair/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, opens a pull request on GitHub (Phase 9, S4) |
+| `install.sh` | Sets up a server, or brings it up to date, with the images CI published ([docs/install.md](docs/install.md)) |
 | `infrastructure/` | Docker Compose, PostgreSQL, RabbitMQ and Redis configuration |
 | `tests-e2e/` | End-to-end tests: real Engine and worker processes on a private database and queues |
 | `docs/` | Architecture, contracts and plans |
 
-## Requirements
+## Installing a server
+
+```
+git clone https://github.com/KARTHIKEYAN-GHOST/Multi_Provider_Courier_Tracking_System.git
+cd Multi_Provider_Courier_Tracking_System
+./install.sh --admin-email you@example.com
+```
+
+That is the whole install: nothing is built on the server. It needs Docker with Compose 2.24
+or newer, git and openssl, pulls the images CI published for that commit, and prints the first
+admin's API key once. What to do once on GitHub, and how updates arrive: [docs/install.md](docs/install.md).
+
+## Requirements (development)
 
 - Docker with the Compose plugin, and permission to use the Docker daemon
 - [uv](https://docs.astral.sh/uv/) — it downloads its own Python 3.13; the system Python is not used or changed
@@ -105,9 +117,10 @@ make migrate          # apply database migrations
 make test-engine      # Engine: fmt, clippy, unit + integration tests
 make test-adapters    # Adapter SDK + adapters: ruff, mypy, pytest
 make test-e2e         # Engine + workers end to end (about 3 min)
-make up               # full stack in containers: + Engine, dummy and demo-site workers, demo website, human interface
-make master-key       # a new CREDENTIAL_MASTER_KEY (needed to store couriers' logins; see docs/phase-6.md)
-make smoke            # one tracking request through the containers
+make up               # the stack in containers: + Engine (no demo or test courier); builds the images here (a server pulls them: ./install.sh)
+make master-key       # a new CREDENTIAL_MASTER_KEY (make env already puts one in a new .env; see docs/phase-6.md)
+make up-test          # tests only: + demo website, demo and dummy workers, test couriers switched on (make down-test removes them)
+make smoke            # make up-test, then one tracking request through the containers
 make update-contract-fixtures   # only after intentionally changing a message the Engine sends
 make down             # stop (data kept); make destroy also deletes the volumes
 ```
@@ -134,7 +147,7 @@ make run-worker       # the dummy worker with those accounts; WORKER_CONCURRENCY
 
 The tracking-number prefix selects the dummy adapter's behaviour: `DUMMY-OK-`, `DUMMY-TRANSIT-`, `DUMMY-ODD-`, `DUMMY-NOTFOUND-`, `DUMMY-FAIL-`, `DUMMY-FATAL-`, `DUMMY-FLAKY-`, `DUMMY-SLOW-`, `DUMMY-DELAY-<ms>-`. The fault prefixes `DUMMY-HANG-`, `DUMMY-CRASHONCE-`, `DUMMY-CRASH-` and `DUMMY-DUP-` only act when the worker runs with `WORKER_ALLOW_FAULT_INJECTION=true`; otherwise they are reported as an `INTERNAL` failure. Without a running worker a job stays `QUEUED` until its queue-wait deadline (15 minutes), is retried, and finally ends `FAILED` with `QUEUE_WAIT_EXCEEDED`.
 
-`make help` lists every target. Configuration lives in `.env`, created from `.env.example` on first use, with random passwords (never printed). A setup whose `.env` still has the passwords of `.env.example`, or that was made before the Engine had a database account of its own, needs `make rotate-passwords` once, then `make up`.
+`make help` lists every target. Configuration lives in `.env`, created on first use from `.env.example` as committed (never from the working-tree copy), with every secret made random (never printed) and the file readable by you alone; an existing `.env` is never overwritten. Back it up: without its `CREDENTIAL_MASTER_KEY` the stored courier logins cannot be read. A setup whose `.env` still has the passwords of `.env.example`, or that was made before the Engine had a database account of its own, needs `make rotate-passwords` once, then `make up`.
 
 The AI repair container (`make up-ai`) runs under its own AppArmor profile: load it once with `sudo make apparmor` before the first `make up-ai`, or the container does not start (`AI_REPAIR_APPARMOR` in `.env` names another profile).
 

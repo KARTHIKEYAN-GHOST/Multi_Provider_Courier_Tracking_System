@@ -8,11 +8,16 @@
 #   refresh ID               look the shipment up again
 #   stored NUMBER            what the database holds for a number: raw answers and events
 #   tasks                    the AI's tasks (new adapters, repairs)
+#   challenges               the challenges waiting for a person (codes, CAPTCHAs, sign-ins)
+#   picture ID               saves a challenge's picture (a CAPTCHA) to run/<name>/ and names it
+#   answer ID VALUE          answers a one-time code or CAPTCHA through the API
+#   answer ID NAME=VALUE...  answers a sign-in (each field the challenge asks for) through the API
 #   sql "SELECT ..."         a query against this stack's database
 #   secure_login right|wrong stores the organization's Demo Secure login through the API
 #
 # Keys and secrets are read from run/<name>/ and never printed. TEST_STACK_NAME and
-# TEST_STACK_PORT_OFFSET choose the stack, as for stack.sh.
+# TEST_STACK_PORT_OFFSET choose the stack, as for stack.sh. Requests go as the organization
+# user (who is also its admin); TS_AS=admin sends them with the platform admin's key.
 
 _TS_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 _TS_RUN=$_TS_HERE/run/${TEST_STACK_NAME:-manual}
@@ -32,7 +37,7 @@ _ts_key() { cat "$_TS_RUN/$1.key"; }
 _ts_auth() {
     local file
     file=$(umask 077 && mktemp)
-    printf 'Authorization: Bearer %s\n' "$(_ts_key user)" >"$file"
+    printf 'Authorization: Bearer %s\n' "$(_ts_key "${TS_AS:-user}")" >"$file"
     printf '%s' "$file"
 }
 _ts_curl() {  # curl arguments..., with the user's key
@@ -97,6 +102,55 @@ tasks() {
     sql "SELECT kind, adapter_key, status, attempts, left(commit_sha, 7) AS commit,
                 to_char(created_at, 'HH24:MI:SS') AS opened, left(coalesce(summary, failure_reason), 90) AS result
            FROM repair_tasks ORDER BY created_at"
+}
+
+challenges() {
+    _ts_curl -s "$E/interventions" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+if "items" not in d:
+    print(json.dumps(d, indent=2)); sys.exit()
+for c in d["items"]:
+    fields = ", ".join(f["name"] for f in c.get("fields") or []) or "one value"
+    print(c["id"], "|", c["kind"], "|", c.get("provider_code"), c.get("tracking_number"),
+          "| answer:", fields, "| picture" if c.get("has_image") else "")
+    print("   ", c.get("prompt"))
+if not d["items"]:
+    print("no challenge is waiting")'
+}
+
+picture() {
+    _ts_curl -s "$E/interventions/$1" | python3 -I -c '
+import base64, json, sys
+d = json.load(sys.stdin)
+image = d.get("image")
+if not image:
+    sys.exit("this challenge has no picture")
+ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}.get(image["content_type"], "img")
+cid = d["id"]
+path = f"{sys.argv[1]}/challenge-{cid}.{ext}"
+with open(path, "wb") as out:
+    out.write(base64.b64decode(image["data"]))
+print(path)' "$_TS_RUN"
+}
+
+# The values go to Python on its standard input (printf is a shell builtin), never on a
+# command line, where every user of this machine could read a password (bug fixes L50).
+answer() {  # id, then one value or NAME=VALUE pairs
+    local id=$1 body; shift
+    [ "$#" -gt 0 ] || { echo "usage: answer ID VALUE | answer ID NAME=VALUE..." >&2; return 2; }
+    body=$(printf '%s\0' "$@" | python3 -I -c '
+import json, sys
+values = sys.stdin.buffer.read().decode().split("\0")[:-1]
+if len(values) == 1 and "=" not in values[0]:
+    body = {"response": values[0]}
+else:
+    if not all("=" in v for v in values):
+        sys.exit("give one value, or every field as NAME=VALUE")
+    body = {"answer": dict(v.split("=", 1) for v in values)}
+sys.stdout.write(json.dumps(body))') || return 1
+    printf '%s' "$body" | _ts_curl -s -w "\nanswer: HTTP %{http_code}\n" -X POST "$E/interventions/$id/response" \
+        -H 'Content-Type: application/json' --data-binary @-
 }
 
 # The demo site's account is ops@demo-secure.example with the password in run/<name>/secrets.

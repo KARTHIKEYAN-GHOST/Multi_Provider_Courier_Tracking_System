@@ -1,5 +1,7 @@
 # Phase 8 — Redis, sessions, the OTP / CAPTCHA workflow and the human interface
 
+> Since removed (2026-12-07): the human interface (the web page at port 8088) is gone; the system is a server only, and challenges are listed and answered through the API (`GET /v1/interventions`, `POST /v1/interventions/{id}/response`).
+
 Some couriers put the tracking page behind a step only a person can pass: a one-time code
 texted to the consignee, or a CAPTCHA. Phase 8 lets a lookup stop at that step, ask the right
 user, and continue with their answer — without a worker ever waiting, and without the answer
@@ -254,7 +256,7 @@ lookups report `SESSION_LOST`, restart, and ask again.
 Every worker of one adapter must share the same `WORKER_SESSION_KEY`. Changing the key makes
 stored sessions unreadable, which is handled the same way as losing them. Since the bug fixes
 (B5, docs/safety.md) each adapter has its own key and its own Redis account, made by
-`make worker-accounts`; `make session-key` is only for running a worker on the host.
+`make worker-accounts` (the `make session-key` target has since been removed).
 
 ## Deviations from the architecture document
 
