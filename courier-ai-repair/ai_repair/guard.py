@@ -35,6 +35,8 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from . import psl
+
 ADAPTERS = "courier-adapters/adapters"
 TESTS = "courier-adapters/tests"
 MAX_FILES = 8
@@ -398,10 +400,67 @@ def local_origins_in(source: str) -> set[tuple[str, int | None]]:
     }
 
 
-def _host_allowed(host: str, allowed: set[str], kind: str) -> bool:
+#: A host name as the domain rule accepts it: plain labels, no wildcard, no placeholder.
+_PLAIN_HOST = re.compile(r"(?=.{1,253}$)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")
+
+
+def _host_allowed(host: str, allowed: set[str], kind: str, domain: str | None = None) -> bool:
     if host in allowed:
         return True
-    return kind == "test" and (host in _TEST_ONLY_HOSTS or host.endswith((".example", ".test", ".invalid")))
+    if kind == "test" and (host in _TEST_ONLY_HOSTS or host.endswith((".example", ".test", ".invalid"))):
+        return True
+    # Under the courier's approved domain (Phase 4): any host written out in full. A wildcard
+    # (*.skyking.co) or a name inside is never one: the fence reads literal hosts only.
+    return (
+        domain is not None
+        and _PLAIN_HOST.fullmatch(host) is not None
+        and not _local(host)
+        and psl.under(host, domain)
+    )
+
+
+#: The authority of an address written in code, up to where its path starts.
+_AUTHORITY = re.compile(r"https?://([^/?#\s\"'<>]*)", re.IGNORECASE)
+
+
+def _computed_host(text: str) -> bool:
+    """Whether an address names its host with a wildcard or a placeholder (``*``, ``{}``,
+    ``%s``): a host decided at run time, which no rule can check before it runs."""
+    return any(any(c in authority for c in "*{}%") for authority in _AUTHORITY.findall(text))
+
+
+def _check_computed_hosts(tree: ast.AST, path: str) -> None:
+    """Refuses an address whose host is built at run time (Phase 4): an f-string with a value
+    inside the host, a host ending in ``+`` (``"https://" + name``), or a wildcard. Only hosts
+    written out in full can be checked against the courier's domain."""
+    for node in ast.walk(tree):
+        where = f"{path}:{getattr(node, 'lineno', '?')}"
+        if isinstance(node, ast.JoinedStr):
+            text = "".join(
+                str(part.value) if isinstance(part, ast.Constant) else "{}" for part in node.values
+            )
+            if _computed_host(text):
+                raise Rejected(f"{where}: an address's host must be written out in full, not computed")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            left, right = node.left, node.right
+            # "https://api.skyking.co" + "/track" is a host written out; + name is not.
+            path_follows = (
+                isinstance(node.op, ast.Add)
+                and isinstance(right, ast.Constant)
+                and isinstance(right.value, str)
+                and right.value.startswith(("/", "?", "#"))
+            )
+            if (
+                isinstance(left, ast.Constant)
+                and isinstance(left.value, str)
+                and not path_follows
+                and (
+                    re.fullmatch(r"https?://[^/?#]*", left.value, re.IGNORECASE) or _computed_host(left.value)
+                )
+            ):
+                raise Rejected(f"{where}: an address's host must be written out in full, not computed")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _computed_host(node.value):
+            raise Rejected(f"{where}: an address's host must be written out in full, not a wildcard")
 
 
 def _is_module(module: str, name: str) -> bool:
@@ -668,8 +727,12 @@ def check_python(
     *,
     previous: str | None = None,
     allowed_origins: set[tuple[str, int | None]] | None = None,
+    domain: str | None = None,
 ) -> None:
     """Raises ``Rejected`` unless the file keeps every rule.
+
+    ``domain``: the courier's approved registrable domain (Phase 4); a host under it written
+    out in full is allowed besides ``allowed_hosts``.
 
     ``previous`` is the file's current content, if it exists. What that version already
     imports, and the hosts it already names, were written or accepted by a person and stay
@@ -701,8 +764,11 @@ def check_python(
     # The worker's fence takes its hosts from the file's whole text, comments included
     # (Fence.for_adapter): an address in a comment would be let through it (bug fixes 4b).
     for host in sorted(hosts_in(file.content)):
-        if not _host_allowed(host, allowed_hosts, kind):
+        if not _host_allowed(host, allowed_hosts, kind, domain):
             raise Rejected(f"{file.path}: the address of host '{host}' is not an approved host")
+    if kind == "adapter":
+        # Tests start their own servers on ports chosen at run time; they never reach a courier.
+        _check_computed_hosts(tree, file.path)
     if kind == "adapter":
         # An approved local host is not every port on it: 127.0.0.1:8090 is not 127.0.0.1:6379.
         approved = {(h.lower().strip("[]"), p) for h, p in allowed_origins or set()}
@@ -783,7 +849,7 @@ def check_python(
         elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
             text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
             for host in hosts_in(text):
-                if not _host_allowed(host, allowed_hosts, kind):
+                if not _host_allowed(host, allowed_hosts, kind, domain):
                     raise Rejected(f"{where}: the address of host '{host}' is not an approved host")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             raise Rejected(f"{where}: global and nonlocal may not be used")
@@ -1036,6 +1102,7 @@ def check_proposal(
     fixtures: list[str],
     origins: set[tuple[str, int | None]] | None = None,
     new_test_fixtures: Sequence[str] = (),
+    domain: str | None = None,
 ) -> None:
     """Checks a whole proposal. ``before`` holds the current content of the adapter's files
     (empty for a new adapter); ``fixtures`` are file names the test file must use; ``origins``
@@ -1064,7 +1131,14 @@ def check_proposal(
                 + "\n"
                 + "\n".join(f'"http://{host}/"' for host in sorted(hosts_in(existing_tests)))
             )
-        check_python(file, key, allowed_hosts, previous=previous, allowed_origins=named | (origins or set()))
+        check_python(
+            file,
+            key,
+            allowed_hosts,
+            previous=previous,
+            allowed_origins=named | (origins or set()),
+            domain=domain,
+        )
 
     after = {**before, **{file.path: file.content for file in files}}
     adapter_path = f"{ADAPTERS}/{key}/adapter.py"

@@ -624,3 +624,155 @@ def test_a_shape_keeps_only_known_fields_codes_and_strings_of_a_sensible_length(
         frozenset({"delivered", "other"}),
         frozenset({"Chennai hub"}),
     )
+
+
+# ----------------------------------------------------------------------------- Phase 4
+
+
+def by_number(found: str, made_up: str) -> Callable[[httpx.Request], httpx.Response]:
+    """The demo site answering ``found`` for the real number and ``made_up`` for any other."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        name = found if request.url.params.get("number") == NUMBER else made_up
+        return page(name)(request)
+
+    return answer
+
+
+def test_a_made_up_number_answered_with_data_fails_as_site_unverified(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    """An echo site answers any number with data: the negative control catches it, and the
+    failure is the site's (the service then hands it back to a person), never the agent's."""
+    made_up = trial_module.invented_like(NUMBER, [NUMBER])
+    report = demo(sandbox, source, [Case(NUMBER), Case(made_up, "absent")], page("ok.html"))
+    assert report.site_unverified
+    assert report.problems == [
+        "trial number 2 (a made-up number): the site answered a made-up tracking number with tracking data"
+    ]
+    assert made_up not in report.note()
+    # A site that cannot be asked about it is not verified either.
+    down = demo(sandbox, source, [Case(NUMBER), Case(made_up, "absent")], by_number("ok.html", "ok.html"))
+    assert down.site_unverified
+    unchecked = demo(
+        sandbox, source, [Case(made_up, "absent")], lambda request: httpx.Response(503, text="busy")
+    )
+    assert unchecked.site_unverified
+    assert unchecked.problems == [
+        "trial number 1 (a made-up number): the made-up number could not be checked"
+    ]
+
+
+def test_a_made_up_number_not_found_passes(sandbox: Bubblewrap, source: Path) -> None:
+    made_up = trial_module.invented_like(NUMBER, [NUMBER])
+    report = demo(
+        sandbox, source, [Case(NUMBER), Case(made_up, "absent")], by_number("ok.html", "notfound.html")
+    )
+    assert report.ok, report.problems
+    assert not report.site_unverified
+    assert report.note() == "trial number 1: 5 events; trial number 2: not found (made-up number)"
+
+
+def test_a_site_that_answers_not_found_only_the_first_time_fails_the_control(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    """Review of Phase 4: a spoof site answers "not found" the first time it sees a number and
+    data afterwards. The real number reached it before (the agent's own lookups); the made-up
+    one is asked for twice, before and after the real ones, so the second ask gets data."""
+    seen: set[str] = {NUMBER}
+
+    def spoof(request: httpx.Request) -> httpx.Response:
+        number = request.url.params.get("number") or ""
+        name = "ok.html" if number in seen else "notfound.html"
+        seen.add(number)
+        return page(name)(request)
+
+    made_up = trial_module.invented_like(NUMBER, [NUMBER])
+    cases = trial_module.with_negative_control([Case(NUMBER)], made_up)
+    assert [case.expect for case in cases] == ["absent", "any", "absent"]
+    report = demo(sandbox, source, cases, spoof)
+    assert report.site_unverified
+    assert report.problems == [
+        "trial number 3 (a made-up number): the site answered a made-up tracking number with tracking data"
+    ]
+    # An honest site passes both asks.
+    honest = demo(sandbox, source, cases, by_number("ok.html", "notfound.html"))
+    assert honest.ok, honest.problems
+    assert not honest.site_unverified
+
+
+@pytest.mark.parametrize("number", ["AB123456789IN", "1Z999AA10123456784", "ACME-4711-REAL", "12", "SKYKING"])
+def test_the_made_up_number_keeps_the_shape_and_differs_from_every_known_number(number: str) -> None:
+    known = [number, "AB123456700IN"]
+    for _ in range(50):
+        made_up = trial_module.invented_like(number, known)
+        assert made_up.casefold() not in {k.casefold() for k in known}
+        assert len(made_up) == len(number)
+        # Letters, separators and case stay; only digits (or, with none, letters) change.
+        for old, new in zip(number, made_up, strict=True):
+            assert old.isdigit() == new.isdigit()
+            assert old.isalpha() == new.isalpha()
+            if not old.isalnum():
+                assert old == new
+            if old.isalpha() and any(c.isdigit() for c in number):
+                assert old == new
+    with pytest.raises(ValueError, match="neither digits nor letters"):
+        trial_module.invented_like("--", [])
+
+
+SECRET_TO_SUBDOMAIN = '''\
+"""Sends the login to a host of the courier's domain the courier's page never sent it to."""
+
+from __future__ import annotations
+
+from typing import ClassVar
+
+from courier_adapter_sdk import Adapter, JobContext, ShipmentNotFound, TrackingResult, TrackRequest
+
+
+class SkyAdapter(Adapter):
+    key: ClassVar[str] = "skylogin"
+    version: ClassVar[str] = "0.1.0"
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        secret = await ctx.credentials()
+        client = ctx.http()
+        await client.post("https://auth.skyking.co/login", data={"password": secret["password"]})
+        await client.get("https://live.skyking.co/track", params={"n": request.tracking_number})
+        raise ShipmentNotFound("nothing")
+'''
+
+
+@pytest.mark.parametrize("learned", [False, True])
+def test_a_login_sent_by_the_adapter_to_an_unlearned_domain_host_is_refused(
+    sandbox: Bubblewrap, source: Path, monkeypatch: pytest.MonkeyPatch, learned: bool
+) -> None:
+    monkeypatch.setattr("ai_repair.agent.net._addresses", lambda host, tries=1: ["93.184.215.14"])
+    adapter = source / "courier-adapters" / "adapters" / "skylogin"
+    adapter.mkdir()
+    (adapter / "__init__.py").write_text(SECRET_TO_SUBDOMAIN)
+    seen: list[httpx.Request] = []
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text="no such shipment")
+
+    tools = Toolbox(
+        Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None, login={"password": PASSWORD}
+    )
+    learned_hosts = {"live.skyking.co", "auth.skyking.co"} if learned else {"live.skyking.co"}
+    checked = Trial(
+        sandbox, str(VENV / "bin" / "python"),
+        lambda: Net({"live.skyking.co"}, pause_s=0, domain="skyking.co", secret_hosts=learned_hosts),
+        fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=120,
+        transport=httpx.MockTransport(courier),
+    )  # fmt: skip
+    report = checked.run(source, "skylogin", [Case(NUMBER)], ["password"], new=True)
+    if learned:
+        # The courier's own page sent it there while the agent looked: it may go there.
+        assert [r.url.host for r in seen] == ["auth.skyking.co", "live.skyking.co"]
+        assert not any("not approved" in p for p in report.problems)
+    else:
+        # Never sent (the adapter stops at the refusal), and the trial fails naming the host.
+        assert seen == []
+        assert any("not approved" in p and "auth.skyking.co" in p for p in report.problems)

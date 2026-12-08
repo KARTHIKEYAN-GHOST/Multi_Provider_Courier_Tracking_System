@@ -99,10 +99,6 @@ impl From<OnboardError> for ApiError {
                 code: "provider_exists",
                 message: "a courier with this code exists already",
             },
-            OnboardError::TooMany => ApiError::Conflict {
-                code: "too_many_new_providers",
-                message: "your organization has added the most couriers allowed for one day",
-            },
             OnboardError::NoMasterKey => ApiError::Unavailable("credential store"),
             OnboardError::Credential(error) => error.into(),
             OnboardError::Database(error) => error.into(),
@@ -153,6 +149,7 @@ pub async fn add(
             needs_login: body.needs_login,
             login: body.login,
             sample: body.sample,
+            site_link: None,
         },
     )
     .await?;
@@ -272,7 +269,7 @@ pub async fn revoke_login(
     }
 }
 
-fn platform_admin_only(caller: &Caller) -> Result<(), ApiError> {
+pub(crate) fn platform_admin_only(caller: &Caller) -> Result<(), ApiError> {
     if caller.is_admin() {
         Ok(())
     } else {
@@ -295,6 +292,11 @@ impl From<DiscoveryError> for ApiError {
                 message: "this courier is not waiting for its site to be approved",
             },
             DiscoveryError::NoTask => ApiError::NotFound("repair task"),
+            DiscoveryError::NothingToConfirm => ApiError::Conflict {
+                code: "nothing_to_confirm",
+                message: "this courier has no site in use to confirm; approve its waiting site \
+                          instead",
+            },
             DiscoveryError::Database(error) => error.into(),
         }
     }
@@ -343,7 +345,7 @@ pub async fn discovery_approve(
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty());
-    let host = discovery::approve(
+    let approved = discovery::approve(
         &state.pool,
         &code,
         Decider {
@@ -352,9 +354,12 @@ pub async fn discovery_approve(
         own,
     )
     .await?;
-    Ok(Json(
-        json!({ "code": code, "status": "building", "discovery": "approved", "host": host }),
-    ))
+    let mut answer = json!({ "code": code, "status": "building", "discovery": "approved",
+                             "host": approved.host, "domain": approved.domain });
+    if approved.domain.is_none() {
+        answer["note"] = json!(discovery::EXACT_HOST_ONLY);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -393,4 +398,41 @@ pub async fn discovery_reject(
             json!({ "code": code, "status": "failed", "build_failure": discovery::REJECTED_FAILURE })
         }
     }))
+}
+
+/// GET /v1/discoveries: every courier whose site is searched for or waits for a platform
+/// admin, and those whose held secrets wait for a confirmation (platform admins; the
+/// `courier approve` command reads it). Evidence is untrusted text, shown as data.
+pub async fn discoveries(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    let items = discovery::pending(&state.pool).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+/// POST /v1/providers/{code}/discovery/confirm: a platform admin confirms the site a courier
+/// is reached at (its adder's address, or one approved automatically), which releases the
+/// secrets requesters gave for it (Phase 3).
+pub async fn discovery_confirm(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let released = discovery::confirm(
+        &state.pool,
+        &code,
+        Decider {
+            user_id: Some(caller.user_id),
+        },
+    )
+    .await?;
+    Ok(Json(
+        json!({ "code": code, "site_approved_by": "admin", "held_secrets_released": released }),
+    ))
 }

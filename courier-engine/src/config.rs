@@ -90,8 +90,9 @@ pub struct Config {
     /// Requests a minute one address may make whose key is missing or refused; 0: no limit.
     #[serde(default = "default_api_refused_limit_per_minute")]
     pub api_refused_limit_per_minute: u32,
-    /// Tasks (repairs and new couriers) handed to the AI repair service in 24 hours (bug
-    /// fixes 8c); 0: no limit. Each is a run of the AI model, paid for or rate limited.
+    /// Repairs handed to the AI repair service in 24 hours (bug fixes 8c); 0: no limit. Each
+    /// is a run of the AI model, paid for or rate limited. New couriers are not counted (the
+    /// owner's decision: no daily limit on starting them); the token caps bound them.
     #[serde(default = "default_ai_tasks_per_day")]
     pub ai_tasks_per_day: u32,
     /// Tokens all AI tasks may use in 24 hours (Review_1 part 3b); 0: no cap. Beyond it, tasks

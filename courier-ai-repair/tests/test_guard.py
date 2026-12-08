@@ -1098,3 +1098,50 @@ def test_a_new_test_naming_the_invented_copy_itself_passes() -> None:
 def test_a_new_test_that_only_mentions_the_invented_copy_is_rejected(test: str) -> None:
     with pytest.raises(Rejected, match="a new test must read"):
         check_new_test(GOOD_TEST + test)
+
+
+# ----------------------------------------------------------------------------- Phase 4: the domain
+
+
+def with_line(line: str) -> str:
+    """The good adapter with one more line of code after its address."""
+    return GOOD_ADAPTER.replace(
+        'URL = "https://api.acme.example/track"\n', f'URL = "https://api.acme.example/track"\n{line}\n'
+    )
+
+
+def check_domain(adapter: str, domain: str | None) -> None:
+    files = [ProposedFile(ADAPTER, adapter), ProposedFile(TEST, GOOD_TEST)]
+    check_proposal(files, KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"], domain=domain)
+
+
+def test_a_literal_host_under_the_couriers_domain_passes() -> None:
+    adapter = with_line('STATUS = "https://status.acme.example/x"\nROOT = "https://acme.example/"')
+    check_domain(adapter, "acme.example")
+    # Without a domain, as before: only the approved hosts.
+    with pytest.raises(Rejected, match="is not an approved host"):
+        check_domain(adapter, None)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'EVIL = "https://acme.example.evil.com/x"',  # the courier's name on another domain
+        'EVIL = "https://evilacme.example/x"',  # ends with the same letters
+        'EVIL = "https://10.0.0.1/x"',  # an address, never under a domain
+        'WILD = "https://*.acme.example/x"',  # a wildcard
+        'BUILT = f"https://{URL}.acme.example/x"',  # a host computed at run time
+        'BUILT = f"https://api{URL}/x"',
+        'BUILT = "https://" + URL',
+        'BUILT = "https://%s.acme.example/" % URL',
+    ],
+)
+def test_a_host_outside_the_domain_or_computed_is_refused(line: str) -> None:
+    with pytest.raises(Rejected):
+        check_domain(with_line(line), "acme.example")
+
+
+def test_a_path_or_query_built_at_run_time_is_still_allowed() -> None:
+    check_domain(with_line('PAGE = f"https://status.acme.example/track/{URL}?n={URL}"'), "acme.example")
+    check_domain(with_line('PAGE = "https://status.acme.example/track/" + URL'), "acme.example")
+    check_domain(with_line('PAGE = "https://status.acme.example" + "/track"'), "acme.example")

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import yaml
 
+from . import psl
 from .guard import valid_key
 
 TOPOLOGY = "courier-contracts/topology.yaml"
@@ -77,6 +78,12 @@ class ProviderSpec:
     #: A login was given, but nobody said every lookup needs one: an organization's own login
     #: is its own, and other organizations look the courier up without one (bug fixes 4c1).
     login_optional: bool = False
+    #: The registrable domain of the approved site (Phase 4): requests without secrets may go
+    #: to any host under it written literally in the code. None: the exact hosts only.
+    domain: str | None = None
+    #: The site was approved automatically: the trial also tries a made-up number, which the
+    #: site must answer with "not found" (the negative control).
+    verify_site: bool = False
 
     @classmethod
     def from_request(cls, request: dict[str, object]) -> ProviderSpec:
@@ -93,6 +100,15 @@ class ProviderSpec:
             raise ScaffoldError("the method must be api or scrape, or not given")
         if not 1 <= len(hosts) <= 5 or not all(_HOST.match(h) for h in hosts):
             raise ScaffoldError("hosts must be one to five host names")
+        domain_value = request.get("domain")
+        domain = str(domain_value) if domain_value else None
+        # Checked here again: the domain opens every host under it to the AI and the adapter.
+        if domain is not None and (
+            psl.registrable(hosts[0]) != domain
+            or not psl.acceptable_domain(domain)
+            or not all(psl.under(h, domain) for h in hosts)
+        ):
+            raise ScaffoldError("the domain must be the registrable domain of every host")
         return cls(
             code=code,
             name=name.strip(),
@@ -105,6 +121,8 @@ class ProviderSpec:
             sample=sample.replace("\x00", "")[:100_000] if isinstance(sample, str) and sample else None,
             tracking_url=_tracking_url(request.get("tracking_url"), hosts),
             login_optional=bool(request.get("login")) and not bool(request.get("needs_credential")),
+            domain=domain,
+            verify_site=request.get("verify_site") is True,
         )
 
 
@@ -140,13 +158,19 @@ def _insert_before(text: str, anchor: str, block: str, path: str) -> str:
     return text.replace(anchor, block + anchor)
 
 
-def _topology(text: str, code: str) -> str:
+def _topology(text: str, code: str, domain: str | None = None) -> str:
+    """The topology with the courier's queues. Its job queue names the courier's ``domain``
+    when it has one (Phase 4): the deploy gate checks every host of the adapter against it. The
+    loaders (the Engine's and the SDK's) ignore the key."""
     if f"adapter.{code}.jobs" in text:
         raise ScaffoldError(f"the topology already has queues for '{code}'")
+    if domain is not None and not psl.acceptable_domain(domain):
+        raise ScaffoldError("the domain is not a registrable domain of its own")
+    domain_line = f"    domain: {domain}\n" if domain else ""
     job = f"""  - name: adapter.{code}.jobs
     durable: true
     consumer: adapter-worker
-    arguments:
+{domain_line}    arguments:
       x-queue-type: quorum
       x-delivery-limit: 3
       x-dead-letter-exchange: courier.dlx
@@ -321,7 +345,7 @@ def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
         raise ScaffoldError("the Engine's migrations were not found")
     migration = f"{MIGRATIONS}/{max(numbers) + 1:04d}_provider_{spec.code}.sql"
 
-    topology = _topology((repo / TOPOLOGY).read_text(), spec.code)
+    topology = _topology((repo / TOPOLOGY).read_text(), spec.code, spec.domain)
     compose = _compose((repo / COMPOSE).read_text(), spec)
     (repo / TOPOLOGY).write_text(topology)
     (repo / COMPOSE).write_text(compose)

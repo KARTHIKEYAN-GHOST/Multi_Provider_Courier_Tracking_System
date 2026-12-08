@@ -11,7 +11,7 @@ macro_rules! repair_logins {
            JOIN providers p ON p.id = COALESCE((SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
                                                (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
            JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
-                                       AND c.refused_at IS NULL
+                                       AND c.refused_at IS NULL AND c.held_at IS NULL
           WHERE t.id = $1
             AND (c.organization_id IS NULL
                  OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
@@ -46,11 +46,13 @@ pub mod discovery;
 pub mod dispatch;
 pub mod events;
 pub mod health;
+pub mod intake;
 pub mod interventions;
 pub mod mapping_proposals;
 pub mod mappings;
 pub mod onboarding;
 pub mod polling;
+pub mod psl;
 pub mod reaper;
 pub mod repairs;
 pub mod retention;

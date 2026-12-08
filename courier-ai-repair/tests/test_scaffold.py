@@ -346,3 +346,52 @@ def test_a_new_worker_moves_to_the_shared_browser_image_once(source: Path) -> No
     block = moved.split("  adapter-fastship:\n")[1].split("\n\n")[0]
     assert "    image: *browser-worker-image\n" in block
     assert use_browser_worker(moved, "fastship") is None, "on it already"
+
+
+# ----------------------------------------------------------------------------- Phase 4
+
+
+def test_the_topology_entry_names_the_domain_and_still_loads(source: Path) -> None:
+    import subprocess
+
+    request = {**REQUEST, "hosts": ["live.fastship.co"], "domain": "fastship.co", "verify_site": True}
+    spec = ProviderSpec.from_request(request)
+    assert (spec.domain, spec.verify_site) == ("fastship.co", True)
+    paths = scaffold(source, spec)
+    text = (source / paths[0]).read_text()
+    queues = {q["name"]: q for q in yaml.safe_load(text)["queues"]}
+    assert queues["adapter.fastship.jobs"]["domain"] == "fastship.co"
+    assert "domain" not in queues["adapter.fastship.jobs.dlq"]
+    assert "domain" not in queues["adapter.demosite.jobs"]
+    # The workers' own loader ignores the key and still finds the courier's queues.
+    venv = Path(__file__).resolve().parents[2] / "courier-adapters" / ".venv" / "bin" / "python"
+    if not venv.exists():
+        pytest.skip("courier-adapters/.venv is missing")
+    loaded = subprocess.run(
+        [str(venv), "-c",
+         "import sys; from pathlib import Path; from courier_adapter_sdk.topology import routes_for; "
+         "print(routes_for('fastship', Path(sys.argv[1])).job_queue)", str(source / paths[0])],
+        capture_output=True, text=True, check=False, cwd=source / "courier-adapters",
+    )  # fmt: skip
+    assert loaded.returncode == 0, loaded.stderr
+    assert "adapter.fastship.jobs" in loaded.stdout
+    # Without a domain, the entry is exactly as before.
+    plain = ProviderSpec.from_request(REQUEST)
+    assert plain.domain is None
+    assert not plain.verify_site
+
+
+@pytest.mark.parametrize(
+    ("hosts", "domain"),
+    [
+        (["live.fastship.co"], "other.co"),  # not the first host's own domain
+        (["live.fastship.co"], "live.fastship.co"),  # a host, not the registrable domain
+        (["fastship.vercel.app"], "fastship.vercel.app"),  # shared hosting
+        (["fastship.co.in"], "co.in"),  # a public suffix
+        (["live.fastship.co", "api.other.co"], "fastship.co"),  # a host outside it
+        (["xn--fstshp-9za.co"], "xn--fstshp-9za.co"),  # punycode
+    ],
+)
+def test_a_domain_not_matching_the_first_host_is_refused(hosts: list[str], domain: str) -> None:
+    with pytest.raises(ScaffoldError, match="domain"):
+        ProviderSpec.from_request({**REQUEST, "hosts": hosts, "domain": domain})

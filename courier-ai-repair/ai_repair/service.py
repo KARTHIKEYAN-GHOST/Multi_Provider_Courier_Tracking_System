@@ -34,7 +34,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import guard, prompts
+from . import guard, prompts, psl
 from .agent import Agent, AgentGaveUp, BadAction, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import origins_in
@@ -55,7 +55,7 @@ from .scaffold import (
     write_migration,
 )
 from .scrub import TRACKING_PLACEHOLDER, scrub, scrub_all
-from .trial import Case, Replayed, Shape, Trial
+from .trial import Case, Replayed, Shape, Trial, invented_like, with_negative_control
 from .workspace import COMMIT_SLOT, GitError, Workspace
 
 log = structlog.get_logger()
@@ -96,12 +96,22 @@ class TaskFailed(Exception):
     refused and, for a new courier, waits for a new login instead of trying again.
     ``login_missing``: a new courier needs a login and none this build may use is stored. The
     Engine lets the courier wait for one (storing it starts the build again) instead of spending
-    its tries: without a stored login the trial run can never pass (bug fixes 2026-12-06)."""
+    its tries: without a stored login the trial run can never pass (bug fixes 2026-12-06).
+    ``site_unverified``: the negative control of an automatically approved site failed (Phase
+    4): the site goes back to a platform admin, and no pull request is opened."""
 
-    def __init__(self, reason: str, *, login_refused: bool = False, login_missing: bool = False) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        login_refused: bool = False,
+        login_missing: bool = False,
+        site_unverified: bool = False,
+    ) -> None:
         super().__init__(reason)
         self.login_refused = login_refused
         self.login_missing = login_missing
+        self.site_unverified = site_unverified
 
 
 @dataclass(frozen=True)
@@ -363,11 +373,18 @@ class Repairer:
         cases: list[Case] | None = None,
         *,
         ask_method: bool = False,
+        domain: str | None = None,
+        verify_site: bool = False,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths.
 
         ``samples`` are kept on this machine for the agent (never committed); it must write
-        an invented copy of each (``write_fixture``) that a new test reads."""
+        an invented copy of each (``write_fixture``) that a new test reads.
+
+        ``domain`` (Phase 4): the courier's approved registrable domain; the agent and the trial
+        may reach any host under it without secrets, and the code may name such hosts.
+        ``verify_site``: the site was approved automatically; the trial adds a made-up number
+        that must be answered "not found" (the negative control)."""
         settings = self._settings
         # The address the trial and the workers use may be set by the operator (below).
         operator = os.environ.get(f"{key.upper()}_BASE_URL") or settings.ai_repair_trial_base_url
@@ -376,7 +393,10 @@ class Repairer:
         self._real_courier = not reached or any(not _on_this_machine(host) for host in reached)
         code = "\n".join(text for path, text in before.items() if path.startswith(ADAPTERS))
         net = Net(
-            hosts, origins_in(code) | (origins or set()), max_requests=settings.ai_repair_agent_max_requests
+            hosts,
+            origins_in(code) | (origins or set()),
+            max_requests=settings.ai_repair_agent_max_requests,
+            domain=domain,
         )
         accepted: list[str] = []
         self._trial_counts, self._shapes = {}, []
@@ -406,7 +426,7 @@ class Repairer:
                 files = [ProposedFile(path, ws.read(path) or "") for path in paths]
                 guard.check_proposal(
                     files, key, hosts, before=before, fixtures=saved, origins=origins,
-                    new_test_fixtures=new_tests,
+                    new_test_fixtures=new_tests, domain=domain,
                 )  # fmt: skip
                 failed = self._checks(ws, key, paths)
                 if failed is None:
@@ -414,7 +434,7 @@ class Repairer:
                     final = [ProposedFile(path, ws.read(path) or "") for path in paths]
                     guard.check_proposal(
                         final, key, hosts, before=before, fixtures=saved, origins=origins,
-                        new_test_fixtures=new_tests,
+                        new_test_fixtures=new_tests, domain=domain,
                     )  # fmt: skip
             except Rejected as error:
                 return f"rejected by the code rules: {error}"
@@ -465,18 +485,40 @@ class Repairer:
             # A browser adapter's page asks for its scripts and data too (Review_1 part 3d).
             in_browser = guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "")
             allowance = settings.ai_repair_trial_max_requests * (4 if in_browser else 1)
+            tried = tried[:4]
+            if verify_site:
+                # The negative control: a number of the same shape nobody sent, which the site
+                # must answer "not found" (an echo site answers anything with data).
+                invented = invented_like(tried[0].number, [case.number for case in tried])
+                ws.leaks.add_numbers([invented])
+                tried = with_negative_control(tried, invented)
+            # Secrets go where the agent saw the courier's own page send them (``secret_hosts``,
+            # learned in the browser), and to the approved hosts; the domain's other hosts get
+            # requests without them.
             trial = Trial(
                 self._sandbox, python,
-                lambda: Net(reach, reach_origins, max_requests=min(allowance, 200)),
+                lambda: Net(
+                    reach, reach_origins, max_requests=min(allowance, 200), domain=domain,
+                    secret_hosts=reach | net.secret_hosts,
+                ),
                 fill=tools.fill, hide=tools.hide, holds=tools.holds_login,
                 timeout_s=settings.ai_repair_sandbox_timeout_s,
                 transport=self.trial_transport, env={variable: base} if base else None,
                 browser=in_browser,
             )  # fmt: skip
-            ws.leaks.add_numbers(case.number for case in tried[:4])
+            ws.leaks.add_numbers(case.number for case in tried)
             report = trial.run(
-                ws.repo, key, tried[:4], tools.login_fields, new=not before, login_needed=self._login_needed
+                ws.repo, key, tried, tools.login_fields, new=not before, login_needed=self._login_needed
             )
+            if report.site_unverified:
+                # Not the agent's to fix: the site itself is in doubt. No pull request; a
+                # platform admin looks at the site again.
+                log.warning("site_unverified", adapter=key, result=report.note()[:300])
+                raise TaskFailed(
+                    "the automatically approved site failed its check with a made-up tracking "
+                    "number: " + "; ".join(p for p in report.problems if "made-up" in p)[:500],
+                    site_unverified=True,
+                )
             ws.leaks.add_result_strings(report.strings)
             self._trial_counts = dict(report.counts)
             self._trial_note = report.note() + (
@@ -506,7 +548,7 @@ class Repairer:
             raise TaskFailed(f"the task's sample could not be kept: {error}") from None
         model = self.metered if self.metered is not None else self._model
         agent = Agent(model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
-        task_text = prompts.agent_task(first_message, hosts, browser=browser is not None)
+        task_text = prompts.agent_task(first_message, hosts, browser=browser is not None, domain=domain)
         if tools.login_fields:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
         if self._asker is not None:
@@ -568,13 +610,21 @@ class Repairer:
             content = ws.read(f"{TESTS}/{file.name}") or ""
             if f"adapters.{key}" in content and f"{TESTS}/{file.name}" not in before:
                 context[f"{TESTS}/{file.name}"] = content
-        message = prompts.repair(key, before, context, failures, hosts)
+        # The courier's domain as a platform admin approved it (the Engine reads it from its row):
+        # only when it is a company's own and the code's hosts are under it.
+        domain_value = task.request.get("domain")
+        domain = (
+            domain_value if isinstance(domain_value, str) and psl.acceptable_domain(domain_value) else None
+        )
+        if domain is not None and not any(psl.under(host, domain) for host in hosts):
+            domain = None
+        message = prompts.repair(key, before, context, failures, hosts, domain=domain)
         cases = [Case(n.tracking_number, n.expect, n.events) for n in task.trial_numbers]
         for sample in task.samples:
             if all(case.number != sample.tracking_number for case in cases):
                 cases.append(Case(sample.tracking_number, "any"))
         summary, paths = self._agent_until_accepted(
-            ws, key, message, hosts, before, samples, login, cases=cases
+            ws, key, message, hosts, before, samples, login, cases=cases, domain=domain
         )
         version = guard.adapter_version(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "") or "?"
         moved = _browser_worker(ws, key)
@@ -615,7 +665,7 @@ class Repairer:
             reference[path] = ws.read(path) or ""
         message = prompts.new_provider(
             key, spec.name, spec.method, spec.hosts, spec.needs_credential, spec.notes, sample, reference,
-            tracking_url=spec.tracking_url, login_optional=spec.login_optional,
+            tracking_url=spec.tracking_url, login_optional=spec.login_optional, domain=spec.domain,
         )  # fmt: skip
         # The exact tracking address (host and port) is reachable even on this machine, but
         # only when written as a local address (IP, localhost): the Engine's API refuses those,
@@ -626,7 +676,18 @@ class Repairer:
         origins = {origin} if origin is not None else set()
         cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
         summary, paths = self._agent_until_accepted(
-            ws, key, message, set(spec.hosts), {}, samples, login, origins, cases, ask_method=True
+            ws,
+            key,
+            message,
+            set(spec.hosts),
+            {},
+            samples,
+            login,
+            origins,
+            cases,
+            ask_method=True,
+            domain=spec.domain,
+            verify_site=spec.verify_site,
         )
         # How the courier is tracked is what the adapter does, whatever was said when it was
         # added (usually nothing): the migration records it.

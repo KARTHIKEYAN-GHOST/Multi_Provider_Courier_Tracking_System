@@ -276,6 +276,7 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
+            site_unverified: bool = False,
         ) -> None:
             self.reported.append((task.id, reason))
 
@@ -327,6 +328,7 @@ def test_a_refused_login_is_reported_as_such() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
+            site_unverified: bool = False,
         ) -> None:
             self.reported.append((reason, login_refused, login_missing))
 
@@ -421,6 +423,7 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
+            site_unverified: bool = False,
         ) -> None:
             self.reported.append(reason)
 
@@ -462,6 +465,7 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
+            site_unverified: bool = False,
         ) -> None:
             self.reported.append(reason)
 

@@ -38,8 +38,26 @@ async fn new_couriers(pool: &PgPool, count: usize) {
             sample: None,
             tracking_url: None,
             login: false,
+            domain: None,
+            verify_site: false,
         };
         repairs::request_new_provider(pool, &spec).await.unwrap();
+    }
+}
+
+/// `count` repairs of different adapters, waiting for the AI. Only repairs count toward
+/// `AI_TASKS_PER_DAY` (review of Phase 4).
+async fn repairs_waiting(pool: &PgPool, count: usize) {
+    for i in 0..count {
+        sqlx::query(
+            "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, status)
+             VALUES ($1, 'repair', $2, '0.1.0', 'pending')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("broken{i}"))
+        .execute(pool)
+        .await
+        .unwrap();
     }
 }
 
@@ -53,7 +71,7 @@ async fn audited(pool: &PgPool, action: &str) -> i64 {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_ai_gets_at_most_the_days_tasks_and_the_rest_wait(pool: PgPool) {
-    new_couriers(&pool, 4).await;
+    repairs_waiting(&pool, 4).await;
     assert!(repairs::claim_limited(&pool, 2).await.unwrap().is_some());
     assert!(repairs::claim_limited(&pool, 2).await.unwrap().is_some());
     assert!(
@@ -77,8 +95,34 @@ async fn the_ai_gets_at_most_the_days_tasks_and_the_rest_wait(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn new_couriers_are_never_held_back_by_the_days_task_count(pool: PgPool) {
+    // The owner's decision (review of Phase 4): no daily limit on starting unknown couriers.
+    // The day's one repair is used up, yet every new courier is handed out; the token caps
+    // still bound them.
+    repairs_waiting(&pool, 2).await;
+    assert_eq!(
+        repairs::claim_limited(&pool, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        "repair"
+    );
+    new_couriers(&pool, 3).await;
+    for _ in 0..3 {
+        let task = repairs::claim_limited(&pool, 1)
+            .await
+            .unwrap()
+            .expect("a new courier");
+        assert_eq!(task.kind, "new_provider");
+    }
+    // The second repair waits for the next day.
+    assert!(repairs::claim_limited(&pool, 1).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn nothing_is_recorded_when_nothing_waits(pool: PgPool) {
-    new_couriers(&pool, 1).await;
+    repairs_waiting(&pool, 1).await;
     assert!(repairs::claim_limited(&pool, 1).await.unwrap().is_some());
     assert!(repairs::claim_limited(&pool, 1).await.unwrap().is_none());
     assert_eq!(audited(&pool, "repair.cap_reached").await, 0);
@@ -86,7 +130,7 @@ async fn nothing_is_recorded_when_nothing_waits(pool: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn two_claims_at_once_cannot_both_take_the_last_task_of_the_day(pool: PgPool) {
-    new_couriers(&pool, 12).await;
+    repairs_waiting(&pool, 12).await;
     let claims: Vec<_> = (0..12)
         .map(|_| {
             let pool = pool.clone();
@@ -191,7 +235,7 @@ async fn an_adapter_with_repairs_left_needs_no_person(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_repair_service_is_held_to_the_configured_cap(pool: PgPool) {
     const TOKEN: &str = "repair-token-0123456789-0123456789-abcdef";
-    new_couriers(&pool, 2).await;
+    repairs_waiting(&pool, 2).await;
     let mut config = Config::for_tests();
     config.engine_repair_token = Some(TOKEN.into());
     config.ai_tasks_per_day = 1;

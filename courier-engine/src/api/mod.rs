@@ -56,6 +56,11 @@ pub fn router(state: AppState) -> Router {
             post(providers::discovery_reject),
         )
         .route(
+            "/providers/{code}/discovery/confirm",
+            post(providers::discovery_confirm),
+        )
+        .route("/discoveries", get(providers::discoveries))
+        .route(
             "/tracking-requests",
             post(tracking_requests::create).get(tracking_requests::list),
         )
@@ -247,6 +252,99 @@ where
         }
         serde_json::from_value::<T>(value)
             .map(ApiJson)
-            .map_err(|e| ApiError::validation("body", e.to_string()))
+            .map_err(|e| ApiError::validation("body", value_free(&e)))
+    }
+}
+
+/// serde's message without the value that was sent. serde quotes it (`invalid type: string
+/// "sk-live-…", expected a boolean`), and the value can be a tracking number or a secret the
+/// caller put in the wrong place: it must not come back in the answer, or reach a log that
+/// records answers (Phase 3).
+pub(crate) fn value_free(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    let named = |prefix: &str| {
+        let name = message
+            .strip_prefix(prefix)?
+            .strip_prefix('`')?
+            .split('`')
+            .next()?;
+        let plain = !name.is_empty()
+            && name.len() <= 40
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        Some(plain.then(|| name.to_string()))
+    };
+    if ["invalid type", "invalid value", "invalid length"]
+        .iter()
+        .any(|p| message.starts_with(p))
+    {
+        // "expected …" is written by the API's own types, never by the caller.
+        return match message.find("expected ") {
+            Some(at) => strip_position(&message[at..]).to_string(),
+            None => "the body is not in the expected form".into(),
+        };
+    }
+    if let Some(name) = named("unknown field ") {
+        return match name {
+            Some(name) => format!("unknown field `{name}`"),
+            None => "an unknown field".into(),
+        };
+    }
+    if let Some(Some(name)) = named("missing field ") {
+        return format!("missing field `{name}`");
+    }
+    if message.starts_with("must be text") {
+        return "a secret must be text".into();
+    }
+    "the body is not in the expected form".into()
+}
+
+/// serde_json appends where in the text the error was; a parsed value has no position.
+fn strip_position(message: &str) -> &str {
+    match message.rfind(" at line ") {
+        Some(at) => &message[..at],
+        None => message,
+    }
+}
+
+#[cfg(test)]
+mod value_free_tests {
+    use super::value_free;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Body {
+        number: String,
+        flag: Option<bool>,
+        list: Option<Vec<String>>,
+    }
+
+    fn error(body: serde_json::Value) -> String {
+        value_free(&serde_json::from_value::<Body>(body).unwrap_err())
+    }
+
+    #[test]
+    fn a_mistyped_value_is_never_repeated_in_the_answer() {
+        let answer = error(serde_json::json!({ "number": "X", "flag": "sk-live-SECRETVALUE" }));
+        assert!(!answer.contains("SECRETVALUE"), "{answer}");
+        assert!(answer.starts_with("expected"), "{answer}");
+        let answer = error(serde_json::json!({ "number": ["SECRETVALUE"] }));
+        assert!(!answer.contains("SECRETVALUE"), "{answer}");
+        let answer = error(serde_json::json!({ "number": "X", "list": "SECRETVALUE" }));
+        assert!(!answer.contains("SECRETVALUE"), "{answer}");
+    }
+
+    #[test]
+    fn an_unknown_field_is_named_only_when_its_name_is_plain() {
+        assert_eq!(
+            error(serde_json::json!({ "number": "X", "refrence": "a" })),
+            "unknown field `refrence`"
+        );
+        assert_eq!(
+            error(serde_json::json!({ "number": "X", "sk-SECRETVALUE": "a" })),
+            "an unknown field"
+        );
+        assert_eq!(error(serde_json::json!({})), "missing field `number`");
     }
 }

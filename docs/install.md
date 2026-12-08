@@ -42,6 +42,14 @@ calls carry a link to the waiting challenge.
 The demo courier website and the demo and dummy workers are for tests only: a server never
 starts them (`make up-test` does, on a development machine or in CI).
 
+Users work with the `courier` command-line tool at the top of the checkout (one Python file,
+3.10 or newer, nothing to install): `./courier login` asks for their API key (hidden) and keeps
+it in `~/.config/courier/key`, readable by them only; then `./courier track "Sky King"
+AB123456789`. Copy it anywhere with `sudo install -m 755 courier /usr/local/bin/courier`. From
+another machine set `COURIER_URL` to the server's https address: plain http to another machine
+is refused, as the key would travel readable. Platform admins approve the website found for a
+new courier with `./courier approve <courier>`. Everything else: [courier-cli.md](courier-cli.md).
+
 ## Once on GitHub
 
 - **Let the server read the images.** CI publishes four packages on the first push to main

@@ -424,11 +424,13 @@ pub async fn claim_limited(
     .await
 }
 
-/// `claim`, handing out at most `per_day` tasks in 24 hours (bug fixes 8c; 0: no limit). Each
-/// task is a run of the AI model: a flood of broken adapters or new couriers must not become
-/// a flood of paid or rate-limited runs. When the day's tasks are used up, the tasks wait;
-/// that a person is needed is audited once a day (`repair.cap_reached`). A search for a
-/// courier's site (kind `discover`) runs no model: it is not counted and does not wait.
+/// `claim`, handing out at most `per_day` repairs in 24 hours (bug fixes 8c; 0: no limit). Each
+/// repair is a run of the AI model: a flood of broken adapters must not become a flood of paid
+/// or rate-limited runs. When the day's repairs are used up, they wait; that a person is
+/// needed is audited once a day (`repair.cap_reached`). A search for a courier's site (kind
+/// `discover`) runs no model, and building a new courier is never capped by a count (the
+/// owner's decision, review of Phase 4: no daily limit on starting unknown couriers): neither
+/// is counted nor waits. The token caps below bound every model run, new couriers included.
 ///
 /// And only while the day's tokens allow it (Review_1 part 3b, `spend`): a task whose caps are
 /// used up waits, marked so, and a person is told. The task is given what is left as its
@@ -468,9 +470,9 @@ pub async fn claim_within(
         )
         .await?;
     }
-    // A search for a courier's site uses no model: it neither counts toward the day's tasks
-    // nor waits for them (Phase 1).
-    let only_discovery = per_day > 0 && day_used_up(&mut tx, per_day).await?;
+    // Only repairs count toward the day's tasks and wait for them: a site search uses no
+    // model (Phase 1), and new couriers are never capped by a count (review of Phase 4).
+    let repairs_used_up = per_day > 0 && day_used_up(&mut tx, per_day).await?;
     super::spend::mark_held(&mut tx, limits).await?;
     let row: Option<ClaimRow> = sqlx::query_as(concat!(
         "UPDATE repair_tasks t SET status = 'running', claimed_at = now(), updated_at = now(),
@@ -480,7 +482,7 @@ pub async fn claim_within(
                        WHERE (t.status = 'pending'
                               OR (t.status = 'running'
                                   AND t.claimed_at < now() - make_interval(hours => $1)))
-                         AND (NOT $2 OR t.kind = 'discover')
+                         AND (NOT $2 OR t.kind <> 'repair')
                          -- Tokens left for it (a site search uses none).
                          AND (t.kind = 'discover' OR coalesce(",
         super::spend::tokens_left!("$3", "$4"),
@@ -493,7 +495,7 @@ pub async fn claim_within(
         " END"
     ))
     .bind(CLAIM_TIMEOUT_HOURS)
-    .bind(only_discovery)
+    .bind(repairs_used_up)
     .bind(limits.tokens_per_day)
     .bind(limits.tokens_per_organization_per_day)
     .fetch_optional(&mut *tx)
@@ -505,13 +507,29 @@ pub async fn claim_within(
         adapter_key,
         adapter_version,
         attempts,
-        request,
+        mut request,
         token_budget,
     )) = row
     else {
         tx.commit().await?;
         return Ok(None);
     };
+    if kind == "repair" {
+        // The courier's domain as a platform admin approved it (Phase 4), read now from its
+        // row, never from the adapter's code: the repair may reach hosts under it.
+        let domain: Option<String> = sqlx::query_scalar(
+            "SELECT p.domain FROM adapters a JOIN providers p ON p.id = a.provider_id
+              WHERE a.key = $1",
+        )
+        .bind(&adapter_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        if !request.is_object() {
+            request = json!({});
+        }
+        request["domain"] = json!(domain.filter(|d| super::psl::acceptable_domain(d)));
+    }
     // Whose login this claim is given, chosen once (bug fixes 6a): the samples and trial numbers
     // below are then only shared shipments and that owner's. Before, they came from every
     // organization: another organization's private page went to the AI (and into the
@@ -650,8 +668,18 @@ pub enum Finish {
         /// nothing (audit M16: shown as a dry run, not as a failed repair).
         #[serde(default)]
         dry_run: bool,
+        /// The negative control of a build failed (Phase 4): the automatically approved site
+        /// answered a made-up tracking number with data, or the number could not be checked.
+        /// The site goes back to a platform admin; ignored unless it was approved
+        /// automatically.
+        #[serde(default)]
+        site_unverified: bool,
     },
 }
+
+/// Why an automatically approved site went back to a platform admin.
+pub const SITE_UNVERIFIED: &str =
+    "the site answered a made-up tracking number with data, or could not be checked";
 
 /// What a courier whose build stopped on a refused login shows to its users.
 pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; an \
@@ -730,7 +758,7 @@ pub async fn finish(
                 -- an ordinary failed try instead of waiting for a login nobody will store.
                 AND NOT EXISTS (SELECT 1 FROM provider_credentials c
                                  WHERE c.provider_id = providers.id AND c.revoked_at IS NULL
-                                   AND c.refused_at IS NULL
+                                   AND c.refused_at IS NULL AND c.held_at IS NULL
                                    AND (c.organization_id IS NULL
                                         OR c.organization_id = providers.added_by_organization))",
         )
@@ -742,6 +770,36 @@ pub async fn finish(
         if waiting > 0 {
             tracing::warn!(task_id = %id, adapter = %adapter_key,
                 "the courier needs a login the build may use; waiting for one");
+        }
+    }
+    if let Finish::Failed {
+        site_unverified: true,
+        ..
+    } = outcome
+        && kind == "new_provider"
+    {
+        // Only an automatically approved site goes back: a person approved any other, and a
+        // made-up number answered there is the adapter's problem, not the site's. The try is
+        // not counted (a new build round starts when it is approved again), and the update of
+        // `discovery` raises the `domain_waiting` alert.
+        let back = sqlx::query(
+            "UPDATE providers
+                SET discovery = 'waiting', discovered_url = tracking_url, tracking_url = NULL,
+                    hosts = '{}', domain = NULL, site_approved_by = NULL,
+                    discovery_evidence = COALESCE(discovery_evidence, '{}'::jsonb)
+                                         || jsonb_build_object('auto_approval', $2::text),
+                    build_started_at = now(), updated_at = now()
+              WHERE code = $1 AND status = 'building' AND site_approved_by = 'auto'
+                AND tracking_url IS NOT NULL",
+        )
+        .bind(&adapter_key)
+        .bind(SITE_UNVERIFIED)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if back > 0 {
+            tracing::warn!(task_id = %id, adapter = %adapter_key,
+                "the automatically approved site failed its check; it waits for a platform admin");
         }
     }
     audit(
@@ -846,7 +904,7 @@ async fn day_used_up(conn: &mut PgConnection, per_day: u32) -> Result<bool, sqlx
         .await?;
     let handed_out: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM repair_tasks
-          WHERE claimed_at > now() - interval '24 hours' AND kind <> 'discover'",
+          WHERE claimed_at > now() - interval '24 hours' AND kind = 'repair'",
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -854,7 +912,7 @@ async fn day_used_up(conn: &mut PgConnection, per_day: u32) -> Result<bool, sqlx
         return Ok(false);
     }
     let waiting: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM repair_tasks WHERE kind <> 'discover' AND (status = 'pending'
+        "SELECT count(*) FROM repair_tasks WHERE kind = 'repair' AND (status = 'pending'
             OR (status = 'running' AND claimed_at < now() - make_interval(hours => $1)))",
     )
     .bind(CLAIM_TIMEOUT_HOURS)
@@ -1081,7 +1139,7 @@ async fn login_refused_by_courier(
     let marked = sqlx::query(
         "UPDATE provider_credentials SET refused_at = now(),
                 refused_reason = 'refused while the AI was building or repairing the adapter'
-          WHERE id = $1 AND revoked_at IS NULL AND refused_at IS NULL",
+          WHERE id = $1 AND revoked_at IS NULL AND refused_at IS NULL AND held_at IS NULL",
     )
     .bind(credential_id)
     .execute(&mut *conn)
@@ -1166,6 +1224,14 @@ pub struct NewProvider {
     /// A login is stored for it: the AI may log in while it works (see the internal API).
     #[serde(default)]
     pub login: bool,
+    /// The registrable domain of its approved site (Phase 4): the AI may reach any host under
+    /// it, written literally in the code, for requests without secrets. None: exact hosts.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The site was approved automatically: the build tries a made-up tracking number too,
+    /// and the site goes back to a person if it answers it with data.
+    #[serde(default)]
+    pub verify_site: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1291,6 +1357,17 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
         .is_some_and(|s| s.chars().count() > MAX_SAMPLE)
     {
         return Err(RequestError::Invalid("sample: at most 100000 characters"));
+    }
+    // A domain opens every host under it: only the first host's own registrable domain, and
+    // never a public suffix or shared hosting.
+    if let Some(domain) = &spec.domain
+        && (!super::psl::acceptable_domain(domain)
+            || super::psl::registrable(&spec.hosts[0]).as_deref() != Some(domain.as_str())
+            || !spec.hosts.iter().all(|h| super::psl::under(h, domain)))
+    {
+        return Err(RequestError::Invalid(
+            "domain: the registrable domain of every host, not a public suffix or shared hosting",
+        ));
     }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM adapters WHERE key = $1)

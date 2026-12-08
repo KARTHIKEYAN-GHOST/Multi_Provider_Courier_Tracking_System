@@ -33,6 +33,9 @@ RUN uv sync --frozen --no-dev \
     && .venv/bin/playwright install --with-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/*
 COPY courier-ai-repair/ai_repair ai_repair
+# The public suffix list and the hosting denylist (ai_repair/psl.py reads them two directories
+# up, as in the repository): a courier's registrable domain is computed from them.
+COPY courier-contracts/public_suffix_list.dat courier-contracts/hosting_denylist.txt /app/courier-contracts/
 
 RUN useradd --system --uid 10003 --create-home agent
 USER agent

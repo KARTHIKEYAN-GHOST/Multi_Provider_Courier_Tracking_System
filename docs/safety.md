@@ -2254,8 +2254,11 @@ or couriers added by many organizations (5 a day each), each became a run of the
 for or rate limited.
 
 - **`AI_TASKS_PER_DAY`** (default 20; 0: no limit): the Engine hands the AI repair service at
-  most that many tasks, repairs and new couriers together, in 24 hours
-  (`repairs::claim_limited`, called by `POST /internal/v1/repairs/claim`). The others wait,
+  most that many repairs in 24 hours (`repairs::claim_limited`, called by
+  `POST /internal/v1/repairs/claim`). Since the review of Phase 4, new couriers are not counted
+  and never wait for it: the owner wants no daily limit on starting unknown couriers, and the
+  optional token caps (`AI_TOKENS_PER_DAY`, `AI_TOKENS_PER_ORGANIZATION_PER_DAY`) bound their
+  cost instead. The other repairs wait,
   pending, and are handed out as the day's count falls. Claims are counted one at a time (an
   advisory lock), so several at once cannot together pass the cap. A task handed out again
   after its service went silent counts once against the cap, though it is another run of the
@@ -2263,7 +2266,7 @@ for or rate limited.
   or not.
 - **A person is needed** and this is recorded, once a day, in the audit log (with a warning in
   the Engine's log):
-  - `repair.cap_reached`: the day's tasks are used up and tasks are waiting;
+  - `repair.cap_reached`: the day's repairs are used up and repairs are waiting;
   - `repair.needs_person`: an adapter keeps failing (the threshold reached again) after its
     three repairs of the day; no fourth opens. Not recorded: one waiting out the six-hour
     pause after a failed repair, with repairs left; one whose third repair is still under way
@@ -2272,8 +2275,9 @@ for or rate limited.
 
   The alerts (a later step) are to send these to someone; until then they are found with
   `SELECT * FROM audit_log WHERE action IN ('repair.cap_reached', 'repair.needs_person')`.
-- The limit on couriers an organization adds (5 a day) existed already
-  (`onboarding::MAX_PER_ORGANIZATION_PER_DAY`).
+- The limit on couriers an organization adds (5 a day) existed then; it was removed in Phase 3
+  of the intake (the owner wants no daily limit on new couriers): the optional token caps bound
+  the cost.
 
 Left as they are: repairs and new couriers wait in one queue, oldest first, so many new
 couriers can delay a repair (putting repairs first could instead starve new couriers); while
@@ -2469,3 +2473,26 @@ were mutation-checked (the fix removed, a test failed, restored). An independent
 changes found 2 medium problems per part; they are fixed above (scrubbing order, throttle
 race, 404s hidden, spacing after job.started, switched-off couriers' held lookups, the manual
 test stack's user).
+
+## Intake Phase 4: a courier's domain, secrets pinned to hosts, automatic approval
+
+- **What opens.** An approved site opens its registrable domain (public suffix list snapshot in
+  `courier-contracts/`), never a public suffix or shared hosting (denylist). Requests without
+  secrets may reach any host under it written out in full; a login or an answer goes only to the
+  approved host and to hosts the courier's own page sent it to (critique H1). The agent's HTTP
+  client, its browser's page gate, the trial run, the guard and the deploy gate all apply this.
+- **Look-alikes.** Hosts are compared by whole labels after the public suffix list: a punycode
+  label, an IP address, a trailing dot, a user part or `skyking.co.evil.com` is never under
+  `skyking.co`. Names resolving inside are refused when connecting, as before (DNS rebinding,
+  NAT64, 6to4, Teredo).
+- **Automatic approval** needs Wikidata's official website on the same registrable domain, no
+  requester secrets ever, no near-miss of a live courier's domain, and a passing negative control
+  (a made-up number answered "not found"); otherwise a platform admin decides.
+- **Left for the owner.** The workers' SDK fence still trusts every literal host in the adapter's
+  files, so in production an adapter could send a login to any host under the domain written in
+  its code; the trial's secret pinning, the pull-request review and the deploy gate bound this.
+  The deploy gate cannot see which domain the Engine approved: it checks the hosts against the
+  `domain:` line of the commit itself (written by the templates; a changed line is refused).
+  The domain's age (RDAP, critique H2) is not checked; the negative control and the review stand
+  in for it. The public suffix list snapshot must be refreshed now and then (a contracts test
+  warns after 180 days).

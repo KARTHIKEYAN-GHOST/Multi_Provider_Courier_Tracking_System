@@ -122,6 +122,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_queue_naming_its_couriers_domain_still_loads() {
+        // Phase 4: the AI's templates write `domain:` under a new courier's job queue for the
+        // deploy gate; the Engine ignores it.
+        let yaml = "exchanges: []\nqueues:\n  - name: adapter.sky.jobs\n    durable: true\n    \
+                    consumer: adapter-worker\n    domain: skyking.co\n    arguments:\n      \
+                    x-queue-type: quorum\n";
+        let topology: Topology = serde_norway::from_str(yaml).unwrap();
+        assert_eq!(topology.queues[0].name, "adapter.sky.jobs");
+    }
+
+    #[test]
     fn the_shared_topology_file_loads_and_names_the_engine_queues() {
         let topology = Topology::load().unwrap();
         assert_eq!(topology.exchanges.len(), 3);

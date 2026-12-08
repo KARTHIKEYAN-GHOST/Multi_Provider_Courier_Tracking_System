@@ -10,26 +10,57 @@ use uuid::Uuid;
 
 use crate::db::tracking::{EventRow, JobRow, RequestRow};
 use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger, ShipmentStatus};
+use crate::secret::Secret;
 
 /// A misspelt field (`refrence`) is refused, not silently dropped (audit 2026-12-04 L3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTrackingRequest {
-    pub provider_code: String,
-    pub tracking_number: String,
-    pub reference: Option<String>,
-    /// For a courier the system does not know yet: its name, as shown to users (Phase 1).
-    /// When an organization's admin or a platform admin asks for an unknown courier, it is
-    /// added by this name (the code's own when left out) and its site searched for. Ignored
-    /// for a known courier.
+    /// The courier's code, when the caller knows it. Wins over `provider_name`.
+    #[serde(default)]
+    pub provider_code: Option<String>,
+    /// The courier's name as the user knows it, in any spelling (Phase 3): matched against the
+    /// couriers the caller sees, and the courier is started when none matches. With
+    /// `provider_code` for an unknown courier (an admin's), the name it is added by.
     #[serde(default)]
     pub provider_name: Option<String>,
+    pub tracking_number: String,
+    pub reference: Option<String>,
+    /// Whatever else the courier gave the user. Every value but the extra numbers is a secret.
+    #[serde(default)]
+    pub extras: Option<Extras>,
+    /// The caller saw `did_you_mean` and says the courier is another one.
+    #[serde(default)]
+    pub new_courier: bool,
+}
+
+/// The fixed slots of what a courier gave a user (Phase 3). Each value is a [`Secret`]: it is
+/// never printed, logged or echoed in an error, and is stored only encrypted and held.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extras {
+    pub api_key: Option<Secret>,
+    pub token: Option<Secret>,
+    pub username: Option<Secret>,
+    pub password: Option<Secret>,
+    pub client_id: Option<Secret>,
+    pub client_secret: Option<Secret>,
+    /// Account or customer codes are secrets (the owner's rule).
+    pub account_code: Option<Secret>,
+    /// A secret until it has been split: only its scheme, host and path may become readable.
+    pub link: Option<Secret>,
+    #[serde(default)]
+    pub extra_tracking_numbers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ListParams {
     pub limit: Option<String>,
     pub cursor: Option<String>,
+    /// `mine` (the default) or `organization` (an organization's admin: every request of the
+    /// organization's users). Only the tracking requests' list reads it.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 impl ListParams {
@@ -130,6 +161,15 @@ impl From<JobRow> for JobView {
 pub struct TrackingRequestView {
     pub id: Uuid,
     pub provider_code: String,
+    pub provider_name: String,
+    /// Where the request stands, as a word a program can test (`searching_site`, `tracked`,
+    /// ...; see [`stage`]).
+    pub stage: &'static str,
+    /// The same, as a plain sentence for a person. Never the build's failure text or the AI's.
+    pub message: String,
+    /// The user who asked: only in an organization admin's view of the organization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
     /// `live`; `building` while the courier's adapter is being written (the lookup starts by
     /// itself once it is ready); `failed` when no adapter could be built.
     pub provider_status: String,
@@ -232,9 +272,14 @@ impl From<RequestRow> for TrackingRequestView {
             }),
             _ => None,
         };
+        let (stage, message) = stage(&r, latest_job.as_ref());
         TrackingRequestView {
             id: r.id,
             provider_code: r.provider_code,
+            provider_name: r.provider_name,
+            stage,
+            message,
+            requested_by: r.requested_by,
             provider_status: r.provider_status,
             tracking_number: r.tracking_number,
             reference: r.reference,
@@ -251,6 +296,92 @@ impl From<RequestRow> for TrackingRequestView {
                 _ => None,
             },
             latest_job,
+        }
+    }
+}
+
+/// Where a request stands: a stage word and a plain sentence (Phase 3). The first rule that
+/// holds wins. The sentence names the courier and says what happens next; it never carries
+/// `build_failure` or anything the AI wrote, which can hold a stranger's page text.
+pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, String) {
+    let name = r.provider_name.as_str();
+    let status = r.provider_status.as_str();
+    let failure = r.build_failure.as_deref().unwrap_or_default();
+    let published = r.task_status.as_deref() == Some("published");
+    match status {
+        "building" if r.discovery.as_deref() == Some("searching") && !r.secrets_held => {
+            ("searching_site", format!("Looking for {name}'s website."))
+        }
+        _ if (status == "building" && r.discovery.as_deref() == Some("waiting"))
+            || r.secrets_held =>
+        {
+            (
+                "waiting_site_approval",
+                format!(
+                    "Waiting for an administrator to confirm {name}'s website. Your key or \
+                     password is stored encrypted and is not sent anywhere until then."
+                ),
+            )
+        }
+        "building" if published && r.task_merged_at.is_none() => (
+            "waiting_review",
+            format!("The new {name} reader is waiting for the owner's review."),
+        ),
+        "building" if published => (
+            "deploying",
+            format!("The new {name} reader is being installed."),
+        ),
+        "building" => (
+            "building",
+            format!("Teaching the system to read {name}'s tracking. Your lookup starts by itself."),
+        ),
+        "failed" if failure == crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE => (
+            "needs_login",
+            format!("{name} needs a login. Ask your organization's admin to store it."),
+        ),
+        "failed" if r.waiting_for_login => (
+            "login_refused",
+            format!(
+                "{name} refused the stored login. Your organization's admin must store a new one."
+            ),
+        ),
+        "failed"
+            if failure == crate::services::discovery::REJECTED_FAILURE
+                || failure.contains("could not be found") =>
+        {
+            (
+                "site_not_found",
+                format!(
+                    "{name}'s website could not be found. Try again with its link \
+                     (courier track --extra)."
+                ),
+            )
+        }
+        "failed" => (
+            "failed",
+            format!("The system could not learn to read {name}. An administrator can try again."),
+        ),
+        _ if r.under_repair => (
+            "under_repair",
+            format!("{name}'s reader is being repaired. Lookups resume by themselves."),
+        ),
+        _ if r.needs_person => (
+            "needs_person",
+            format!("{name} asks for a code or a picture check. Run: courier challenges"),
+        ),
+        _ if latest_job.is_some_and(|j| !j.status.is_terminal()) => {
+            ("looking_up", "Looking the parcel up.".to_string())
+        }
+        _ => {
+            let status = serde_json::to_value(r.shipment_status)
+                .ok()
+                .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().replace('_', " ")))
+                .unwrap_or_else(|| "unknown".into());
+            let message = match r.last_event_at {
+                Some(at) => format!("Status: {status} (last update {at})."),
+                None => format!("Status: {status}."),
+            };
+            ("tracked", message)
         }
     }
 }
@@ -275,6 +406,182 @@ impl From<EventRow> for EventView {
             normalized_status: e.normalized_status,
             occurred_at: e.occurred_at,
             location: LocationView::from_stored(e.location.as_ref()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-FAILURE-TEXT from a stranger's page";
+
+    fn row() -> RequestRow {
+        RequestRow {
+            id: Uuid::now_v7(),
+            provider_code: "skyking".into(),
+            provider_name: "Sky King".into(),
+            provider_status: "building".into(),
+            tracking_number: "SK1".into(),
+            reference: None,
+            shipment_status: ShipmentStatus::Unknown,
+            last_event_at: None,
+            next_poll_at: None,
+            archived_at: None,
+            created_at: Timestamp::now(),
+            eta: None,
+            origin: None,
+            destination: None,
+            weight_value: None,
+            weight_unit: None,
+            job_id: None,
+            job_status: None,
+            job_attempt: None,
+            job_max_attempts: None,
+            job_trigger: None,
+            job_outcome: None,
+            job_last_error_class: None,
+            job_execution_count: None,
+            job_created_at: None,
+            job_completed_at: None,
+            discovery: None,
+            waiting_for_login: false,
+            build_failure: Some(SENTINEL.into()),
+            task_status: None,
+            task_merged_at: None,
+            needs_person: false,
+            under_repair: false,
+            secrets_held: false,
+            requested_by: None,
+        }
+    }
+
+    fn running_job() -> JobView {
+        JobView {
+            id: Uuid::now_v7(),
+            status: ExecutionStatus::Processing,
+            attempt: 1,
+            max_attempts: 3,
+            trigger: JobTrigger::Initial,
+            outcome: None,
+            last_error_class: None,
+            execution_count: 1,
+            created_at: Timestamp::now(),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn every_stage_has_a_plain_message_and_never_the_failure_text() {
+        let live = |mut r: RequestRow| {
+            r.provider_status = "live".into();
+            r
+        };
+        let failed = |mut r: RequestRow| {
+            r.provider_status = "failed".into();
+            r
+        };
+        let cases: Vec<(&str, RequestRow, Option<JobView>)> = vec![
+            (
+                "searching_site",
+                RequestRow {
+                    discovery: Some("searching".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "waiting_site_approval",
+                RequestRow {
+                    discovery: Some("waiting".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "waiting_site_approval",
+                RequestRow {
+                    secrets_held: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            ("building", row(), None),
+            (
+                "waiting_review",
+                RequestRow {
+                    task_status: Some("published".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "deploying",
+                RequestRow {
+                    task_status: Some("published".into()),
+                    task_merged_at: Some(Timestamp::now()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "needs_login",
+                RequestRow {
+                    build_failure: Some(
+                        crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE.into(),
+                    ),
+                    waiting_for_login: true,
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "login_refused",
+                RequestRow {
+                    waiting_for_login: true,
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "site_not_found",
+                RequestRow {
+                    build_failure: Some(format!(
+                        "the courier's site could not be found ({SENTINEL})"
+                    )),
+                    ..failed(row())
+                },
+                None,
+            ),
+            ("failed", failed(row()), None),
+            (
+                "under_repair",
+                RequestRow {
+                    under_repair: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "needs_person",
+                RequestRow {
+                    needs_person: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            ("looking_up", live(row()), Some(running_job())),
+            ("tracked", live(row()), None),
+        ];
+        for (expected, row, job) in cases {
+            let (stage, message) = stage(&row, job.as_ref());
+            assert_eq!(stage, expected, "{message}");
+            assert!(!message.contains("SENTINEL"), "{stage}: {message}");
+            assert!(!message.trim().is_empty());
+            assert!(
+                message.ends_with('.') || message.ends_with("challenges"),
+                "{message}"
+            );
         }
     }
 }

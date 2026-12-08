@@ -172,6 +172,12 @@ enum AdminCommand {
         #[arg(long)]
         tracking_url: Option<String>,
     },
+    /// Confirm the site a courier is reached at (its adder's address, or one approved by
+    /// itself) as your own approval: the secrets requesters gave for it are released (Phase 3)
+    ConfirmSite {
+        #[arg(long)]
+        code: String,
+    },
     /// Reject the site found for a courier: its host is never proposed again and the search
     /// starts over (after three rejections the courier is marked failed)
     RejectSite {
@@ -626,6 +632,9 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     (None, Some(at)) => {
                         format!("REFUSED by the courier {} (store a new login)", at.minute())
                     }
+                    (None, None) if c.held => {
+                        "HELD (a requester's; released when the site is approved)".to_string()
+                    }
                     (None, None) => "in use".to_string(),
                 };
                 println!(
@@ -700,6 +709,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     needs_login,
                     login,
                     sample,
+                    site_link: None,
                 },
             )
             .await
@@ -724,8 +734,21 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 println!("no courier is searched for or waits for approval");
             }
             for d in pending {
-                let state = d.discovery.as_deref().unwrap_or("?");
+                let state = d.discovery.as_deref().unwrap_or("in use");
                 println!("{:16} {:9} {}", d.code, state, shown(&d.name));
+                if d.confirm_needed {
+                    // Requesters' secrets wait for a platform admin's word on the site.
+                    println!(
+                        "{:16} held secrets wait: admin {} --code {}",
+                        "",
+                        if d.discovery.as_deref() == Some("waiting") {
+                            "approve-site"
+                        } else {
+                            "confirm-site"
+                        },
+                        d.code
+                    );
+                }
                 if let Some(url) = &d.discovered_url {
                     println!("{:16} found:    {}", "", shown(url));
                 }
@@ -752,7 +775,7 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 .as_deref()
                 .map(str::trim)
                 .filter(|u| !u.is_empty());
-            let host = crate::services::discovery::approve(
+            let approved = crate::services::discovery::approve(
                 pool,
                 &code,
                 crate::services::discovery::Decider { user_id: None },
@@ -760,7 +783,27 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("{code}: {host} approved; its adapter is built now");
+            match &approved.domain {
+                Some(domain) => println!(
+                    "{code}: {} approved (domain {domain}); its adapter is built now",
+                    approved.host
+                ),
+                None => println!(
+                    "{code}: {} approved ({}); its adapter is built now",
+                    approved.host,
+                    crate::services::discovery::EXACT_HOST_ONLY
+                ),
+            }
+        }
+        AdminCommand::ConfirmSite { code } => {
+            let released = crate::services::discovery::confirm(
+                pool,
+                &code,
+                crate::services::discovery::Decider { user_id: None },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{code}: site confirmed; {released} held secret(s) released");
         }
         AdminCommand::RejectSite { code, reason } => {
             let outcome = crate::services::discovery::reject(

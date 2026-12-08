@@ -19,7 +19,7 @@ use super::worker_tokens::WorkerIdentity;
 /// A secret is a small JSON object of named text values, e.g. `{"api_key": "..."}`.
 pub type SecretFields = Map<String, Value>;
 
-const MAX_SECRET_BYTES: usize = 8192;
+pub const MAX_SECRET_BYTES: usize = 8192;
 const MAX_SECRET_FIELDS: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +42,11 @@ pub enum CredentialError {
 /// secrets manager (for example Vault) can replace it by implementing this trait.
 pub trait SecretStore: Send + Sync {
     /// Stores a secret under the given credential ID: an organization's own login when
-    /// `organization` is set, the platform's otherwise.
+    /// `organization` is set, the platform's otherwise. `held`: what a requester typed with a
+    /// tracking request (Phase 3). It is stored held from the first moment (`origin =
+    /// 'requester'`, `held_at` set) in the same statement, so no reader can ever see it usable
+    /// before a platform admin approves the courier's site (`release_held`).
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         conn: &mut PgConnection,
@@ -51,9 +55,10 @@ pub trait SecretStore: Send + Sync {
         organization: Option<Uuid>,
         label: &str,
         secret: &SecretFields,
+        held: bool,
     ) -> impl Future<Output = Result<(), CredentialError>> + Send;
 
-    /// Reads a secret back. `None` if the credential does not exist or is revoked.
+    /// Reads a secret back. `None` if the credential does not exist, is revoked or is held.
     fn get(
         &self,
         conn: &mut PgConnection,
@@ -102,6 +107,7 @@ impl SecretStore for PgSecretStore {
         organization: Option<Uuid>,
         label: &str,
         secret: &SecretFields,
+        held: bool,
     ) -> Result<(), CredentialError> {
         let plaintext = serde_json::to_vec(secret).expect("a JSON map always serializes");
         let sealed = self
@@ -110,8 +116,10 @@ impl SecretStore for PgSecretStore {
         sqlx::query(
             "INSERT INTO provider_credentials
                  (id, provider_id, label, key_version, wrapped_key, key_nonce, ciphertext, nonce,
-                  organization_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                  organization_id, origin, held_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                     CASE WHEN $10 THEN 'requester' ELSE 'admin' END,
+                     CASE WHEN $10 THEN now() END)",
         )
         .bind(credential_id)
         .bind(provider_id)
@@ -122,6 +130,7 @@ impl SecretStore for PgSecretStore {
         .bind(&sealed.ciphertext)
         .bind(sealed.nonce.as_slice())
         .bind(organization)
+        .bind(held)
         .execute(conn)
         .await?;
         Ok(())
@@ -134,7 +143,7 @@ impl SecretStore for PgSecretStore {
     ) -> Result<Option<SecretFields>, CredentialError> {
         let Some(row) = sqlx::query_as::<_, StoredSecret>(
             "SELECT provider_id, key_version, wrapped_key, key_nonce, ciphertext, nonce
-             FROM provider_credentials WHERE id = $1 AND revoked_at IS NULL",
+             FROM provider_credentials WHERE id = $1 AND revoked_at IS NULL AND held_at IS NULL",
         )
         .bind(credential_id)
         .fetch_optional(conn)
@@ -350,7 +359,8 @@ pub(crate) async fn set_credential_in(
             .ok_or(CredentialError::UnknownProvider)?;
     sqlx::query(
         "UPDATE provider_credentials SET revoked_at = now()
-          WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NOT DISTINCT FROM $2",
+          WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NULL
+            AND organization_id IS NOT DISTINCT FROM $2",
     )
     .bind(provider_id)
     .bind(organization)
@@ -365,6 +375,7 @@ pub(crate) async fn set_credential_in(
             organization,
             label,
             secret,
+            false,
         )
         .await?;
     audit(
@@ -387,7 +398,180 @@ pub(crate) async fn set_credential_in(
     .await?;
     let resumed =
         super::onboarding::resume_after_login(&mut *tx, provider_id, organization).await?;
+    // The organization now has its own login: its users' requests still waiting on a shared
+    // shipment move to the organization's own (gap 6, without touching anyone else's).
+    if let Some(organization) = organization {
+        move_waiting_requests(&mut *tx, provider_id, organization).await?;
+    }
     Ok((credential_id, resumed))
+}
+
+/// Stores what a requester typed with a tracking request (Phase 3): encrypted at once, but
+/// held. No lookup, build or worker reads a held row; it is released only when a platform admin
+/// approves or confirms the courier's site, and only where the organization has no login of
+/// its own (`release_held`). It replaces the organization's earlier held secret for the
+/// courier, never its login in use. Audited with the field names only.
+pub(crate) async fn hold_in(
+    tx: &mut PgConnection,
+    store: &impl SecretStore,
+    provider_id: Uuid,
+    organization: Option<Uuid>,
+    user: Uuid,
+    secret: &SecretFields,
+) -> Result<Uuid, CredentialError> {
+    validate_secret(secret)?;
+    sqlx::query(
+        "UPDATE provider_credentials SET revoked_at = now()
+          WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NOT NULL
+            AND organization_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(provider_id)
+    .bind(organization)
+    .execute(&mut *tx)
+    .await?;
+    let credential_id = Uuid::now_v7();
+    store
+        .put(
+            &mut *tx,
+            credential_id,
+            provider_id,
+            organization,
+            "requester",
+            secret,
+            true,
+        )
+        .await?;
+    audit(
+        &mut *tx,
+        Audit {
+            actor_type: "user",
+            actor_id: Some(user.to_string()),
+            action: "credential.held",
+            provider_id: Some(provider_id),
+            credential_id: Some(credential_id),
+            details: Some(json!({ "fields": secret.keys().collect::<Vec<_>>(),
+                                  "organization_id": organization })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    Ok(credential_id)
+}
+
+/// Releases the held secrets of a courier whose site a platform admin has just approved or
+/// confirmed, in the caller's transaction. A held secret is released only where its
+/// organization has no login in use: one user's typed password never replaces the login the
+/// organization's admin stored (the owner's decision; the admin stores a new one with PUT
+/// login). Released, it is the organization's login; its users' waiting requests move to the
+/// organization's own shipments. Returns how many were released.
+pub(crate) async fn release_held(
+    tx: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<u32, sqlx::Error> {
+    release_held_of(tx, provider_id, None).await
+}
+
+/// `release_held`, for one owner only when `only` is set (`Some(None)`: the platform's).
+pub(crate) async fn release_held_of(
+    tx: &mut PgConnection,
+    provider_id: Uuid,
+    only: Option<Option<Uuid>>,
+) -> Result<u32, sqlx::Error> {
+    let released: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "UPDATE provider_credentials h SET held_at = NULL
+          WHERE h.provider_id = $1 AND h.revoked_at IS NULL AND h.held_at IS NOT NULL
+            AND ($2 OR h.organization_id IS NOT DISTINCT FROM $3)
+            AND NOT EXISTS (SELECT 1 FROM provider_credentials a
+                             WHERE a.provider_id = h.provider_id AND a.revoked_at IS NULL
+                               AND a.held_at IS NULL
+                               AND a.organization_id IS NOT DISTINCT FROM h.organization_id)
+         RETURNING h.id, h.organization_id",
+    )
+    .bind(provider_id)
+    .bind(only.is_none())
+    .bind(only.flatten())
+    .fetch_all(&mut *tx)
+    .await?;
+    for (credential_id, organization) in &released {
+        audit(
+            &mut *tx,
+            Audit {
+                actor_type: "engine",
+                action: "credential.released",
+                provider_id: Some(provider_id),
+                credential_id: Some(*credential_id),
+                details: Some(json!({ "organization_id": organization })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+        super::onboarding::resume_after_login(&mut *tx, provider_id, *organization).await?;
+        if let Some(organization) = organization {
+            move_waiting_requests(&mut *tx, provider_id, *organization).await?;
+        }
+    }
+    Ok(released.len() as u32)
+}
+
+/// Moves the waiting requests of `organization`'s users from a shared (`public`) shipment of
+/// the courier to the organization's own (`org:<id>`), once the organization has a login: its
+/// lookups are then made with it and shared only inside it. Only a lookup that has not started
+/// moves (no events, the courier still being built, or failed waiting for a login). The shared
+/// shipment's scope is never changed: other organizations' users stay on it, and never see the
+/// organization's login's results (critique H3).
+pub(crate) async fn move_waiting_requests(
+    tx: &mut PgConnection,
+    provider_id: Uuid,
+    organization: Uuid,
+) -> Result<u32, sqlx::Error> {
+    let waiting: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.user_id, s.tracking_number
+           FROM tracking_requests r
+           JOIN users u ON u.id = r.user_id
+           JOIN shipments s ON s.id = r.shipment_id
+           JOIN providers p ON p.id = s.provider_id
+          WHERE p.id = $1 AND u.organization_id = $2 AND r.status = 'active'
+            AND s.access_scope = 'public' AND s.archived_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
+            AND (p.status = 'building' OR (p.status = 'failed' AND p.waiting_for_login))
+          ORDER BY r.id
+          FOR UPDATE OF r",
+    )
+    .bind(provider_id)
+    .bind(organization)
+    .fetch_all(&mut *tx)
+    .await?;
+    let scope = format!("org:{organization}");
+    let mut moved = 0;
+    for (request_id, user_id, number) in waiting {
+        let shipment =
+            crate::db::tracking::upsert_active_shipment(&mut *tx, provider_id, &number, &scope)
+                .await?;
+        let already =
+            crate::db::tracking::find_active_request_id(&mut *tx, user_id, shipment.id).await?;
+        if already.is_some() {
+            // The user asks for it on the organization's shipment already: this one goes.
+            sqlx::query(
+                "UPDATE tracking_requests SET status = 'cancelled', cancelled_at = now(),
+                                              updated_at = now()
+                  WHERE id = $1",
+            )
+            .bind(request_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE tracking_requests SET shipment_id = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(request_id)
+            .bind(shipment.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        super::polling::defer_for_build(&mut *tx, shipment.id).await?;
+        moved += 1;
+    }
+    Ok(moved)
 }
 
 /// Revokes the platform's credential in use for the provider. Returns whether there was one.
@@ -421,7 +605,8 @@ pub async fn revoke_credential_for(
     .ok_or(CredentialError::UnknownProvider)?;
     let revoked = sqlx::query_scalar::<_, Uuid>(
         "UPDATE provider_credentials SET revoked_at = now()
-         WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NOT DISTINCT FROM $2
+         WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NULL
+           AND organization_id IS NOT DISTINCT FROM $2
          RETURNING id",
     )
     .bind(provider_id)
@@ -470,7 +655,7 @@ pub async fn mark_refused(
            JOIN shipments s ON s.id = j.shipment_id
            JOIN job_attempts a ON a.job_id = j.id AND a.attempt = $2
           WHERE j.id = $1 AND c.id = a.credential_id AND c.provider_id = s.provider_id
-            AND c.revoked_at IS NULL AND c.refused_at IS NULL
+            AND c.revoked_at IS NULL AND c.refused_at IS NULL AND c.held_at IS NULL
          RETURNING c.id, c.provider_id",
     )
     .bind(job_id)
@@ -519,7 +704,7 @@ async fn close_lookups_with(
            FROM provider_credentials c
            JOIN shipments s ON s.provider_id = c.provider_id
            JOIN tracking_jobs j ON j.shipment_id = s.id
-          WHERE c.id = $1 AND j.status IN ('QUEUED', 'PROCESSING')
+          WHERE c.id = $1 AND c.held_at IS NULL AND j.status IN ('QUEUED', 'PROCESSING')
             AND s.access_scope = COALESCE('org:' || c.organization_id::text, 'public')
           ORDER BY j.id
           FOR UPDATE OF j SKIP LOCKED",
@@ -628,12 +813,14 @@ pub struct CredentialSummary {
     pub revoked_at: Option<Timestamp>,
     /// The courier refused this login (wrong or changed password).
     pub refused_at: Option<Timestamp>,
+    /// A requester's secret, waiting for the courier's site to be approved (Phase 3).
+    pub held: bool,
 }
 
 pub async fn list_credentials(pool: &PgPool) -> Result<Vec<CredentialSummary>, sqlx::Error> {
     sqlx::query_as::<_, CredentialSummary>(
         "SELECT c.id, p.code AS provider_code, c.label, c.key_version, c.created_at, c.revoked_at,
-                c.refused_at
+                c.refused_at, c.held_at IS NOT NULL AS held
          FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
          ORDER BY p.code, c.created_at DESC",
     )
@@ -709,7 +896,8 @@ pub async fn resolve(
             break 'decide Err("attempt_not_in_flight");
         }
         let reference_is_valid = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM provider_credentials WHERE id = $1 AND provider_id = $2)",
+            "SELECT EXISTS (SELECT 1 FROM provider_credentials
+                             WHERE id = $1 AND provider_id = $2 AND held_at IS NULL)",
         )
         .bind(request.credential_ref)
         .bind(job.provider_id)
@@ -721,7 +909,8 @@ pub async fn resolve(
         // The login of the shipment's organization for its own lookups, the platform's otherwise.
         let active = sqlx::query_as::<_, (Uuid, bool)>(
             "SELECT id, refused_at IS NOT NULL FROM provider_credentials
-              WHERE provider_id = $1 AND revoked_at IS NULL AND organization_id IS NOT DISTINCT FROM $2",
+              WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NULL
+                AND organization_id IS NOT DISTINCT FROM $2",
         )
         .bind(job.provider_id)
         .bind(crate::db::providers::scope_organization(&job.access_scope))

@@ -998,7 +998,7 @@ M("infrastructure/apparmor/courier-ai-repair; make apparmor", "The AI container 
 H2("Bug fixes 8: repair reliability")
 M("worker.crashed_on_answer; repairs::record_failure", "An adapter whose own code crashed on a changed page (INTERNAL) was retried and never repaired.", "The page goes with such a crash (not with the SDK's, the courier's or the machine's errors) and counts toward a repair.")
 M("repairs::merged; repairs::look_up_again", "The lookups whose failures opened a repair waited for their next poll, or for ever on a courier that is not polled.", "Once the fix is merged, they are polled again 15 minutes later, under polling's usual rules.")
-M("repairs::claim_limited; repairs::needs_person", "Nothing capped how often the AI ran; nobody learned when a repair was no longer possible.", "At most AI_TASKS_PER_DAY tasks (20) a day; repair.cap_reached and repair.needs_person are audited once a day.")
+M("repairs::claim_limited; repairs::needs_person", "Nothing capped how often the AI ran; nobody learned when a repair was no longer possible.", "At most AI_TASKS_PER_DAY repairs (20) a day (new couriers are not counted since Phase 4); repair.cap_reached and repair.needs_person are audited once a day.")
 H2("Bug fixes 9: status mappings and alerts")
 M("api::status_mappings", "Only the command line could list the wordings no mapping covers and map them.", "Platform admins list, set and remove mappings over /v1/status-mappings; audited with the admin.")
 M("migration 0038; services::alerts", "Nothing told anyone when something needed a person.", "Four alerts, raised once each by triggers, without courier text: an adapter keeps failing, its repair was merged, a build failed, a challenge waits. GET /v1/alerts lists them to platform admins.")

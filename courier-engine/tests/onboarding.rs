@@ -279,18 +279,16 @@ async fn bad_input_is_refused(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn an_organization_adds_at_most_five_couriers_a_day_admins_any_number(pool: PgPool) {
+async fn an_organization_adds_any_number_of_couriers_a_day(pool: PgPool) {
+    // No daily limit (the owner's decision, Phase 3): the cost is bounded by the AI token caps.
     let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let (_, admin) = common::admin(&pool, "ops@example.com").await;
     let app = app(&pool);
-    for i in 0..onboarding::MAX_PER_ORGANIZATION_PER_DAY {
+    for i in 0..7 {
         let reply = add(&app, &key, courier(&format!("Courier {i}"))).await;
         assert_eq!(reply.status, 202, "{:?}", reply.body);
     }
-    let reply = add(&app, &key, courier("Courier Six")).await;
-    assert_eq!(reply.status, 409);
-    assert_eq!(reply.body["error"]["code"], "too_many_new_providers");
-    for i in 0..6 {
+    for i in 0..7 {
         assert_eq!(
             add(&app, &admin, courier(&format!("Admin {i}")))
                 .await

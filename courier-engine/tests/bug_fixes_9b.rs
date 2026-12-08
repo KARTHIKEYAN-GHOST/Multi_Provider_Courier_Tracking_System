@@ -152,6 +152,8 @@ async fn a_new_couriers_build_task_is_no_failing_adapter(pool: PgPool) {
             sample: None,
             tracking_url: None,
             login: false,
+            domain: None,
+            verify_site: false,
         },
     )
     .await

@@ -128,7 +128,9 @@ impl DispatchTarget {
 
 /// The access scope of a lookup made by a user of `organization`: `org:<id>` when the
 /// organization has its own login for the provider, otherwise `public` (shared by everyone,
-/// with the platform's login if the provider needs one).
+/// with the platform's login if the provider needs one). A secret a requester of the
+/// organization gave, still held, makes it `org:<id>` too: the lookup will use it once
+/// released, and must never have shared a shipment with other organizations (critique H3).
 pub async fn scope_for(
     conn: &mut PgConnection,
     provider_id: Uuid,
@@ -139,7 +141,9 @@ pub async fn scope_for(
     };
     let own: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM provider_credentials
-                         WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL)",
+                         WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL
+                           -- In use, or a requester's held one (see above).
+                           AND (held_at IS NULL OR origin = 'requester'))",
     )
     .bind(provider_id)
     .bind(organization)
@@ -174,7 +178,8 @@ pub async fn scoped(
     if let Some(organization) = scope_organization(&scope) {
         let own: Option<(Uuid, bool)> = sqlx::query_as(
             "SELECT id, refused_at IS NOT NULL FROM provider_credentials
-              WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL",
+              WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL
+                AND held_at IS NULL",
         )
         .bind(target.provider_id)
         .bind(organization)
@@ -256,7 +261,7 @@ macro_rules! dispatch_target_select {
          FROM providers p
          JOIN adapters a ON a.provider_id = p.id
          LEFT JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
-                                           AND c.organization_id IS NULL"
+                                           AND c.held_at IS NULL AND c.organization_id IS NULL"
     };
 }
 

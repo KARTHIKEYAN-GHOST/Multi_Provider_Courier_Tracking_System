@@ -28,6 +28,7 @@ import base64
 import binascii
 import json
 import re
+import secrets
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -84,7 +85,8 @@ _MIN_STRING, _MAX_STRING, _MAX_STRINGS = 6, 200, 500
 @dataclass(frozen=True)
 class Case:
     """One tracking number to look up. ``expect``: "found" (the adapter read it before),
-    "agent" (the agent looked it up while working) or "any" (a user waits for it)."""
+    "agent" (the agent looked it up while working), "any" (a user waits for it) or "absent"
+    (a made-up number the site must answer "not found": the negative control, Phase 4)."""
 
     number: str
     expect: str = "any"
@@ -208,6 +210,9 @@ class Report:
     #: Places, descriptions and unmapped statuses the courier returned (real data: never
     #: put into lines or problems; the service never lets them be committed).
     strings: set[str] = field(default_factory=set)
+    #: The negative control failed: the site answered a made-up number with data, or the
+    #: number could not be checked (Phase 4). The site itself is in doubt, not the adapter.
+    site_unverified: bool = False
 
     @property
     def ok(self) -> bool:
@@ -242,11 +247,15 @@ class Trial:
             out = fill(text)
             if out != text and "{{login." in text:  # a one-time code is not the login
                 self._filled_now = True
+            if out != text:  # a login or an answer: only to the hosts secrets may go to
+                self._secret_now = True
             return out
 
         #: Fills placeholders, noting that it did, for the login check of ``run``.
         self._fill = filled
         self._filled_now = False
+        #: Whether the request being forwarded carries a login or answer value (Phase 4).
+        self._secret_now = False
         # Whether an answer that is not text holds a login (Toolbox.holds_login): required, so
         # a trial without it cannot pass such answers on unchecked (bug fixes 6a).
         self._holds = holds
@@ -338,6 +347,13 @@ class Trial:
             # Only numbers and names (_word) from inside the sandbox: the line goes into the
             # commit message and the pull request.
             line, problem, inconclusive = _judge(case, outcome)
+            if case.expect == "absent":
+                # Never the agent's to fix (Phase 4): reported, and the site goes back to a person.
+                report.lines.append(f"trial number {i}: {line}")
+                if problem:
+                    report.site_unverified = True
+                    report.problems.append(f"trial number {i} (a made-up number): {problem}")
+                continue
             if outcome.get("outcome") == "events":
                 found = shape_of(outcome)
                 report.counts[case.number] = found.count
@@ -392,14 +408,9 @@ class Trial:
     def _forward(
         self, client: httpx.Client, net: Net, request: dict[str, Any], refused: list[str]
     ) -> dict[str, Any]:
-        self._filled_now = False
+        self._filled_now = self._secret_now = False
         try:
             url = self._fill_url(str(request["url"]))
-            net.spend(url)
-        except NetRefused as error:
-            if "allowance" not in str(error):
-                refused.append(urllib.parse.urlsplit(str(request.get("url", "")))._replace(query="").geturl())
-            return {"refused": "not reached"}
         except Exception:
             return {"refused": "not reached"}
         headers: list[tuple[str, str]] = []
@@ -429,6 +440,16 @@ class Trial:
         try:
             body = self._fill_body(base64.b64decode(str(request.get("body", ""))), kind)
         except (binascii.Error, ValueError):
+            return {"refused": "not reached"}
+        # Filled first, then checked: a request that carries a login or answer goes only to the
+        # hosts secrets may go to; the rest of the courier's domain gets the others (Phase 4).
+        try:
+            net.spend(url, secret=self._secret_now)
+        except NetRefused as error:
+            if "allowance" not in str(error):
+                refused.append(urllib.parse.urlsplit(str(request.get("url", "")))._replace(query="").geturl())
+            return {"refused": "not reached"}
+        except Exception:
             return {"refused": "not reached"}
         try:
             response = client.request(str(request["method"]), url, headers=headers, content=body or None)
@@ -515,7 +536,44 @@ def _fill_json(value: Any, fill: Callable[[str], str]) -> Any:
     return value
 
 
+def invented_like(number: str, known: list[str]) -> str:
+    """A made-up tracking number of the same shape as ``number`` (Phase 4, the negative
+    control): the same length, letters and separators, its last four digits (all of them when
+    it has fewer) drawn at random; without digits, its last four letters. Never one of the
+    ``known`` numbers."""
+    rng = secrets.SystemRandom()
+    known_folded = {n.casefold() for n in known} | {number.casefold()}
+    digits = [i for i, c in enumerate(number) if c.isdigit()]
+    letters = [i for i, c in enumerate(number) if c.isascii() and c.isalpha()]
+    places = digits[-4:] if digits else letters[-4:]
+    if not places:
+        raise ValueError("the number has neither digits nor letters to vary")
+    for _ in range(1000):
+        chars = list(number)
+        for i in places:
+            if chars[i].isdigit():
+                chars[i] = rng.choice("0123456789")
+            else:
+                letter = rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                chars[i] = letter if chars[i].isupper() else letter.lower()
+        made = "".join(chars)
+        if made.casefold() not in known_folded:
+            return made
+    raise ValueError("no made-up number differs from every known one")
+
+
+def with_negative_control(tried: list[Case], invented: str) -> list[Case]:
+    """The trial's cases with the made-up number asked for twice: first, before any real
+    number, and last, after them (review of Phase 4). A spoof site that answers "not found"
+    only the first time it sees a number (the real numbers reach it several times, from the
+    agent and then the trial) answers the second ask with data and fails the control."""
+    control = Case(invented, "absent")
+    return [control, *tried[:3], control]
+
+
 def _expected(case: Case) -> str:
+    if case.expect == "absent":
+        return "a made-up number that must not be found"
     if case.expect == "found":
         return f"read before, {case.events} events stored"
     if case.expect == "agent":
@@ -538,6 +596,23 @@ def _count(value: Any) -> int:
 def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
     """(what happened, the problem if it failed, whether it was inconclusive)."""
     kind = outcome.get("outcome")
+    if case.expect == "absent":
+        # The negative control (Phase 4): only "not found" proves the site looks numbers up.
+        if kind == "not_found":
+            return "not found (made-up number)", None, False
+        if kind == "events":
+            return (
+                "data for a made-up number",
+                "the site answered a made-up tracking number with tracking data",
+                False,
+            )
+        if kind == "crash":
+            return (
+                f"crash ({_word(outcome.get('class', '?'))})",
+                "the made-up number could not be checked",
+                False,
+            )
+        return "not checked", "the made-up number could not be checked", False
     if kind == "events":
         count = _count(outcome.get("events", 0))
         if case.expect == "found" and count == 0:

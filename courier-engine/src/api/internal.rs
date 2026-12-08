@@ -226,7 +226,7 @@ async fn require_repair_token(
 /// POST /internal/v1/repairs/claim
 ///
 /// The next task with the answers the adapter could not read, or 204 when there is none or
-/// the day's tasks are used up (`AI_TASKS_PER_DAY`, bug fixes 8c).
+/// only repairs wait and the day's repairs are used up (`AI_TASKS_PER_DAY`, bug fixes 8c).
 async fn claim_repair(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(
         match repairs::claim_within(&state.pool, state.config.ai_limits()).await? {
@@ -459,13 +459,17 @@ async fn site_found(
 ) -> Result<Response, ApiError> {
     let token = claim_token(&headers)?;
     match discovery::found(&state.pool, id, token, &body.url, &body.evidence).await {
-        Ok(Found::Waiting | Found::NoLongerSearching) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(Found::Waiting | Found::AutoApproved | Found::NoLongerSearching) => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         Err(DiscoveryError::NoTask) => Err(ApiError::NotFound("repair task")),
         Err(DiscoveryError::Invalid(problem)) => {
             let field = problem.split(':').next().unwrap_or("body");
             Err(ApiError::validation(field, problem))
         }
-        Err(DiscoveryError::NotWaiting) => Err(ApiError::NotFound("repair task")),
+        Err(DiscoveryError::NotWaiting | DiscoveryError::NothingToConfirm) => {
+            Err(ApiError::NotFound("repair task"))
+        }
         Err(DiscoveryError::Database(error)) => Err(error.into()),
     }
 }

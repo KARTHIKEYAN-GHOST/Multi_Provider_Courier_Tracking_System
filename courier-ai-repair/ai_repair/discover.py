@@ -33,6 +33,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 import structlog
 
+from . import psl
 from .agent.net import Net, NetRefused, checked_transport
 from .engine import Task
 
@@ -92,10 +93,6 @@ NOT_A_COURIER = frozenset(
     }
 )  # fmt: skip
 
-#: Second-level labels under which a domain is registered one level deeper (acme.co.in).
-_SECOND_LEVEL = frozenset(
-    {"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go", "gen", "firm", "ind"}
-)
 _WORD = re.compile(r"[a-z0-9]+")
 #: Bounded so a hostile page cannot make them scan quadratically.
 _TAG = re.compile(rb"<[^<>]{0,2000}>")
@@ -131,14 +128,11 @@ class _Candidate:
     reasons: list[str] = field(default_factory=list)
 
 
-def registrable(host: str) -> str:
-    """The domain a host is registered under: track.acme.com -> acme.com, www.acme.co.in ->
-    acme.co.in. A fixed rule rather than the public suffix list: good enough to group a
-    courier's hosts and to keep redirects within one owner; a person approves the result."""
-    labels = host.lower().strip(".").split(".")
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
-        return ".".join(labels[-3:])
-    return ".".join(labels[-2:])
+def _domain(host: str) -> str:
+    """The domain a host is registered under, from the public suffix list (``psl.py``):
+    track.acme.com -> acme.com, www.acme.co.in -> acme.co.in. A host with none (a public
+    suffix itself, punycode) stands for itself; ``site_problem`` refuses such a host anyway."""
+    return psl.registrable(host) or host
 
 
 def _ascii_words(text: str) -> list[str]:
@@ -364,7 +358,7 @@ class Finder:
                 if checked is None:
                     continue
                 url, host = checked
-                domain = registrable(host)
+                domain = _domain(host)
                 if site_problem(host, name, rejected) is not None:
                     continue
                 # Only its own domain makes a site the courier's: portals and news pages name
@@ -393,7 +387,7 @@ class Finder:
             if time.monotonic() >= self._deadline:
                 return None
             checked = _https_public(url)
-            if checked is None or registrable(checked[1]) != candidate.domain:
+            if checked is None or _domain(checked[1]) != candidate.domain:
                 return None
             url, host = checked
             net = Net({host}, max_requests=1, pause_s=0)
@@ -447,7 +441,7 @@ class Finder:
                 tried.append({"host": "wikidata", "outcome": "its website is no plain public address"})
                 continue
             host = checked[1]
-            domain = registrable(host)
+            domain = _domain(host)
             problem = site_problem(host, name, rejected)
             if problem is not None:
                 # A social network page, a portal: a small company's "website" can be one.
@@ -592,13 +586,17 @@ def _compacts(name: str) -> tuple[str, str]:
 def site_problem(host: str, name: str, rejected: set[str]) -> str | None:
     """Why a site cannot be the courier's own, or None. The same rules for a Wikidata website
     and a search result."""
-    domain = registrable(host)
+    domain = _domain(host)
     if "xn--" in host:
         return "a punycode (look-alike) name"
-    if host in rejected or domain in {registrable(h) for h in rejected}:
+    if host in rejected or domain in {_domain(h) for h in rejected}:
         return "rejected by an admin before"
     if domain in NOT_A_COURIER:
         return "not a courier's own site"
+    if not psl.acceptable_domain(domain):
+        # vercel.app, wixsite.com, a public suffix: strangers register there, so the site is
+        # never taken for a courier's own domain (and its whole domain would open to the AI).
+        return "shared hosting or a public suffix, not a courier's own domain"
     compact, full = _compacts(name)
     bare = domain.split(".")[0].replace("-", "")
     named = len(compact) >= 3 and compact in bare

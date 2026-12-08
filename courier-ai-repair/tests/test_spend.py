@@ -133,6 +133,7 @@ class Engine:
         login_refused: bool = False,
         login_missing: bool = False,
         dry_run: bool = False,
+        site_unverified: bool = False,
     ) -> None:
         self.calls.append(("failed", reason))
 

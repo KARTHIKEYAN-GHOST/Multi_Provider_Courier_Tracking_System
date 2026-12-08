@@ -38,6 +38,7 @@ pub struct MaintenanceReport {
     pub outbox_rows_deleted: u64,
     pub inbox_rows_deleted: u64,
     pub dead_letters_deleted: u64,
+    pub held_credentials_revoked: u64,
 }
 
 impl MaintenanceReport {
@@ -200,6 +201,33 @@ pub async fn purge_dead_letters(
     .rows_affected())
 }
 
+/// Days a requester's held secret waits for its courier's site to be approved (Phase 3).
+pub const HELD_SECRET_DAYS: i32 = 30;
+/// Days a held secret is kept after its courier failed: nobody will approve its site.
+pub const HELD_SECRET_FAILED_DAYS: i32 = 7;
+
+/// Revokes held secrets nobody released: older than `HELD_SECRET_DAYS`, or of a courier that
+/// has been failed for `HELD_SECRET_FAILED_DAYS`. A secret a user typed is not kept for ever
+/// on the chance of an approval.
+pub async fn revoke_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE provider_credentials SET revoked_at = clock_timestamp()
+          WHERE id IN (
+             SELECT c.id FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
+              WHERE c.revoked_at IS NULL AND c.held_at IS NOT NULL
+                AND (c.held_at < clock_timestamp() - $1 * interval '1 day'
+                     OR (p.status = 'failed'
+                         AND p.updated_at < clock_timestamp() - $2 * interval '1 day'))
+              LIMIT $3 FOR UPDATE OF c SKIP LOCKED)",
+    )
+    .bind(HELD_SECRET_DAYS)
+    .bind(HELD_SECRET_FAILED_DAYS)
+    .bind(batch)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 /// One complete maintenance pass: repeats every step until nothing is left to do.
 pub async fn run_maintenance(
     pool: &PgPool,
@@ -235,6 +263,13 @@ pub async fn run_maintenance(
         let deleted = purge_dead_letters(pool, settings).await?;
         report.dead_letters_deleted += deleted;
         if (deleted as i64) < settings.batch {
+            break;
+        }
+    }
+    loop {
+        let revoked = revoke_stale_held(pool, settings.batch).await?;
+        report.held_credentials_revoked += revoked;
+        if (revoked as i64) < settings.batch {
             break;
         }
     }

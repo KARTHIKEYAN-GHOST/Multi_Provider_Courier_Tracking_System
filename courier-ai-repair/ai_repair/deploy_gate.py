@@ -60,8 +60,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
+import yaml
+
+from . import psl
 from .github import GitHub, GitHubError, repo_of
-from .guard import ADAPTERS, PROTECTED, TESTS, encoding_problem, kind_of, uses_browser, valid_key
+from .guard import (
+    ADAPTERS,
+    PROTECTED,
+    TESTS,
+    encoding_problem,
+    hosts_in,
+    kind_of,
+    local_origins_in,
+    uses_browser,
+    valid_key,
+)
+from .guard import _local as _local_host
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
 from .scaffold import valid_name
 
@@ -158,8 +172,9 @@ def _key_of(path: str) -> str | None:
 def _templates(repo: Path, commit: str, workdir: Path) -> types.ModuleType:
     """The scaffold module as it was at ``commit``, loaded under a name of its own."""
     folder = workdir / commit
+    # The contracts too: the templates read the public suffix list beside them (psl.py).
     archive = subprocess.run(
-        ["git", "archive", "--format=tar", commit, "courier-ai-repair/ai_repair"],
+        ["git", "archive", "--format=tar", commit, "courier-ai-repair/ai_repair", "courier-contracts"],
         cwd=repo, capture_output=True, check=False,
     )  # fmt: skip
     if archive.returncode != 0:
@@ -238,6 +253,18 @@ def _check_worker_image(text: str, key: str, in_browser: bool) -> None:
         )
 
 
+def _topology_of(templates: types.ModuleType, text: str, key: str, domain: str | None) -> str:
+    """What the templates before the commit write into the topology. Templates from before
+    Phase 4 take no domain: a commit naming one is then compared with what they cannot write,
+    and refused."""
+    if domain is None:
+        return str(templates._topology(text, key))
+    try:
+        return str(templates._topology(text, key, domain))
+    except TypeError:
+        raise Refused(f"{TOPOLOGY}: the templates before it cannot write a domain for '{key}'") from None
+
+
 def _check_scaffold(
     repo: Path, parent: str, commit: str, key: str, scaffolded: dict[str, Change], workdir: Path
 ) -> None:
@@ -261,7 +288,12 @@ def _check_scaffold(
     before = {path: _show(repo, parent, path) or "" for path in (TOPOLOGY, COMPOSE)}
     after = {path: _show(repo, commit, path) or "" for path in (TOPOLOGY, COMPOSE, migration)}
 
-    if after[TOPOLOGY] != templates._topology(before[TOPOLOGY], key):
+    _, domain = _domain_of(repo, commit, key)
+    if domain is not None and not psl.acceptable_domain(domain):
+        raise Refused(
+            f"{TOPOLOGY}: '{domain}' is a public suffix or shared hosting, not a courier's own domain"
+        )
+    if after[TOPOLOGY] != _topology_of(templates, before[TOPOLOGY], key, domain):
         raise Refused(f"{TOPOLOGY}: not what the template writes for '{key}'")
 
     named = re.search(_SERVICE_NAME + rf"  adapter-{key}:\n", after[COMPOSE])
@@ -309,6 +341,54 @@ def _check_browser_move(repo: Path, parent: str, commit: str, key: str, workdir:
     if _on_browser_image(templates, _show(repo, parent, COMPOSE) or "", key) != after:
         raise Refused(f"{COMPOSE}: more than moving the worker of '{key}' to the browser image")
     _check_worker_image(after, key, True)
+
+
+def _domain_of(repo: Path, commit: str, key: str) -> tuple[bool, str | None]:
+    """(whether the topology at ``commit`` has the courier's job queue, the ``domain:`` it names).
+    A topology that cannot be read, or a domain that is not text, is refused."""
+    text = _show(repo, commit, TOPOLOGY)
+    if text is None:
+        return False, None
+    try:
+        queues = yaml.safe_load(text).get("queues") or []
+    except (yaml.YAMLError, AttributeError):
+        raise Refused(f"{TOPOLOGY}: cannot be read") from None
+    for queue in queues:
+        if isinstance(queue, dict) and queue.get("name") == f"adapter.{key}.jobs":
+            domain = queue.get("domain")
+            if domain is not None and not isinstance(domain, str):
+                raise Refused(f"{TOPOLOGY}: the domain of '{key}' is not a domain name")
+            return True, domain
+    return False, None
+
+
+def _check_hosts(repo: Path, parent: str, commit: str, key: str) -> None:
+    """Every host the adapter's files name is under the courier's domain (Phase 4), as its
+    topology entry names it; a domain that changed, or is a public suffix or shared hosting, is
+    refused. The guard checked this when the AI wrote the code; this checks what is merged,
+    whatever happened in between. Without a ``domain:`` line, nothing changes (the exact hosts
+    of an older courier are checked by the guard and the fence only)."""
+    had, before = _domain_of(repo, parent, key)
+    _, domain = _domain_of(repo, commit, key)
+    if had and before != domain:
+        raise Refused(f"{TOPOLOGY}: the domain of '{key}' may not change ({before} -> {domain})")
+    if domain is None:
+        return
+    if not psl.acceptable_domain(domain):
+        raise Refused(
+            f"{TOPOLOGY}: '{domain}' is a public suffix or shared hosting, not a courier's own domain"
+        )
+    listed = _git(repo, "ls-tree", "-r", "--name-only", commit, f"{ADAPTERS}/{key}/").split()
+    for path in listed:
+        if not path.endswith(".py"):
+            continue
+        text = _show(repo, commit, path) or ""
+        # A host inside (a test courier on this machine) only with the port it is named with.
+        local = {host for host, port in local_origins_in(text) if port is not None}
+        for host in sorted(hosts_in(text)):
+            if psl.under(host, domain) or (_local_host(host) and host in local):
+                continue
+            raise Refused(f"{path}: the host '{host}' is outside the courier's domain {domain}")
 
 
 def check_commit(repo: Path, commit: str, workdir: Path) -> None:
@@ -372,6 +452,8 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         if not new:
             raise Refused("only a new courier comes with queues, a worker service and a migration")
         _check_scaffold(repo, parent, commit, key, scaffolded, workdir)
+    # New courier or repair: the hosts its code names stay within its domain.
+    _check_hosts(repo, parent, commit, key)
 
 
 def duplicate_migrations(repo: Path, commit: str) -> list[str]:

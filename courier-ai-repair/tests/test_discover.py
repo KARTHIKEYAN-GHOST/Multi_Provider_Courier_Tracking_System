@@ -5,6 +5,7 @@ Engine. No test reaches the network: both APIs and every page are stand-ins."""
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -14,7 +15,7 @@ import pytest
 import ai_repair.__main__ as main
 import ai_repair.discover as discover
 from ai_repair.agent.net import NetRefused
-from ai_repair.discover import DiscoveryFailed, Finder, name_words, registrable, reportable
+from ai_repair.discover import DiscoveryFailed, Finder, name_words, reportable, site_problem
 from ai_repair.engine import EngineClient, Task
 
 KEY = "tvly-test-key-0123456789"
@@ -258,9 +259,9 @@ def test_a_refused_connection_says_why_without_the_address(refusal: str, said: s
 
 
 def test_domains_and_name_words() -> None:
-    assert registrable("track.acme.com") == "acme.com"
-    assert registrable("www.acme.co.in") == "acme.co.in"
-    assert registrable("acme.in") == "acme.in"
+    assert discover._domain("track.acme.com") == "acme.com"
+    assert discover._domain("www.acme.co.in") == "acme.co.in"
+    assert discover._domain("acme.in") == "acme.in"
     assert name_words("Blue Dart Express Pvt. Ltd.") == ["blue", "dart"]
     assert name_words("Express") == ["express"]
     assert name_words("Délhivery") == ["delhivery"]
@@ -760,3 +761,53 @@ def test_when_the_search_fails_the_reason_still_says_what_wikidata_gave() -> Non
         found.find(task(name="Blue Dart"))
     assert "could not be reached (ReadTimeout)" in str(failed.value)
     assert "www.bluedart.example: unreachable" in str(failed.value)
+
+
+# ----------------------------------------------------------------------------- Phase 4
+
+
+def test_a_hosting_site_is_never_proposed() -> None:
+    """A site on shared hosting or a public suffix is never a courier's own domain (critique M1),
+    from Wikidata or from a search: anyone can register acmeship.vercel.app."""
+    items = [wikidata_item("Q7", "Acme Ship", "courier company in India", "https://acmeship.vercel.app/")]
+    results = [
+        {"url": "https://acmeship.wixsite.com/track", "title": "Acme Ship tracking"},
+        {"url": "https://acmeship.github.io/", "title": "Acme Ship"},
+        {"url": "https://acmeship.co.in.example/", "title": "Acme Ship"},
+    ]
+    site = {
+        "https://acmeship.vercel.app/": page("Acme Ship"),
+        "https://acmeship.wixsite.com/track": page("Acme Ship"),
+        "https://acmeship.github.io/": page("Acme Ship"),
+    }
+    with pytest.raises(DiscoveryFailed):
+        finder(results, site, wikidata=items).find(task())
+    for host in ("acmeship.vercel.app", "acmeship.wixsite.com", "acmeship.github.io", "co.in"):
+        assert site_problem(host, "Acme Ship", set()) is not None
+    assert site_problem("acmeship.vercel.app", "Acme Ship", set()) == (
+        "shared hosting or a public suffix, not a courier's own domain"
+    )
+
+
+def test_search_and_wikidata_never_receive_a_tracking_number() -> None:
+    """A discover task carries the courier's name only; a tracking number given anywhere near it
+    (a fixture's, or a negative control's made-up one) never reaches Wikidata or the search."""
+    seen: list[httpx.Request] = []
+    numbers = ["AB123456789IN", "9400111899223197428490", "1Z999AA10123456784"]
+    sent = task("Acme Ship")
+    sent.request["trial_numbers"] = []  # a discover task never has any (repairs.rs)
+    items = [wikidata_item("Q7", "Acme Ship", "courier company in India", "https://acmeship.example/")]
+    with pytest.raises(DiscoveryFailed):
+        finder([], {}, seen=seen, wikidata=items).find(sent)
+    finder(
+        [{"url": "https://acmeship.example/", "title": "Acme Ship"}],
+        {"https://acmeship.example/": page("Acme Ship")},
+        seen=seen,
+    ).find(sent)
+    assert seen, "the APIs were asked"
+    for request in seen:
+        text = str(request.url) + request.content.decode("utf-8", "replace")
+        for number in numbers:
+            assert number not in text
+        # No run of five digits or more: the name has none, so none can be a number.
+        assert not re.search(r"\d{5,}", text)

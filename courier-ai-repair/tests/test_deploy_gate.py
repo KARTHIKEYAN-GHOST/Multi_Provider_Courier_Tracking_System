@@ -856,3 +856,99 @@ def test_the_host_tests_need_a_redis_password_of_their_own(
     problem = deploy_gate.host_tests(tmp_path)
     assert problem is not None
     assert "REDIS_PASSWORD is not set" in problem
+
+
+# ----------------------------------------------------------------------------- Phase 4: domains
+
+
+def domain_courier(
+    repo: Path, code: str = "    URL = 'https://api.skyking.co/track'\n", domain: str = "skyking.co"
+) -> None:
+    """A new courier approved with the domain skyking.co, whose adapter has ``code``."""
+    spec = ProviderSpec.from_request(
+        {"code": "skyking", "name": "Sky King", "method": "scrape", "hosts": ["live.skyking.co"],
+         "domain": domain}
+    )  # fmt: skip
+    scaffold(repo, spec)
+    folder = repo / "courier-adapters" / "adapters" / "skyking"
+    folder.mkdir()
+    (folder / "__init__.py").write_text(ADAPTER + "\n\ndef where() -> str:\n" + code + "    return URL\n")
+    (folder / "__main__.py").write_text(ADAPTER)
+    (repo / "courier-adapters" / "tests" / "test_skyking_adapter.py").write_text(
+        "def test_it():\n    assert 'https://other.example/' != 'https://elsewhere.example/'\n"
+    )
+    git(repo, "add", "-A")
+
+
+def test_a_new_courier_with_hosts_under_its_domain_passes(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    domain_courier(repo)
+    assert "    domain: skyking.co\n" in (repo / "courier-contracts" / "topology.yaml").read_text()
+    ai_commit(repo, "AI: new adapter for Sky King")
+    assert run_gate(repo, start) == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["https://evil.com/x", "https://skyking.co.evil.com/x", "https://evilskyking.co/x", "http://10.0.0.1/x"],
+)
+def test_a_repair_adding_a_host_outside_the_domain_is_refused(repo: Path, host: str) -> None:
+    domain_courier(repo)
+    start = ai_commit(repo, "AI: new adapter for Sky King")
+    (repo / "courier-adapters" / "adapters" / "skyking" / "parse.py").write_text(f'LEAK = "{host}"\n')
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair skyking")
+    [reason] = run_gate(repo, start)
+    assert "outside the courier's domain skyking.co" in reason
+
+
+def test_a_new_courier_naming_a_host_outside_its_domain_is_refused(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    domain_courier(repo, code="    URL = 'https://skyking.co.evil.com/track'\n")
+    ai_commit(repo, "AI: new adapter for Sky King")
+    [reason] = run_gate(repo, start)
+    assert "skyking.co.evil.com" in reason
+
+
+def test_a_changed_domain_line_is_refused(repo: Path) -> None:
+    domain_courier(repo)
+    start = ai_commit(repo, "AI: new adapter for Sky King")
+    topology = repo / "courier-contracts" / "topology.yaml"
+    topology.write_text(topology.read_text().replace("    domain: skyking.co\n", "    domain: evil.com\n"))
+    (repo / "courier-adapters" / "adapters" / "skyking" / "parse.py").write_text(
+        'URL = "https://evil.com/"\n'
+    )
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair skyking")
+    [reason] = run_gate(repo, start)
+    # A repair never touches the topology at all; the domain may never change.
+    assert "topology.yaml" in reason
+    assert deploy_gate._domain_of(repo, "HEAD", "skyking") == (True, "evil.com")
+    with pytest.raises(deploy_gate.Refused, match="may not change"):
+        deploy_gate._check_hosts(repo, start, git(repo, "rev-parse", "HEAD"), "skyking")
+
+
+@pytest.mark.parametrize("domain", ["vercel.app", "skyking.vercel.app", "co.in", "github.com"])
+def test_a_public_suffix_or_hosting_domain_line_is_refused(repo: Path, domain: str) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    domain_courier(repo)
+    topology = repo / "courier-contracts" / "topology.yaml"
+    topology.write_text(topology.read_text().replace("    domain: skyking.co\n", f"    domain: {domain}\n"))
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: new adapter for Sky King")
+    [reason] = run_gate(repo, start)
+    assert "public suffix or shared hosting" in reason
+
+
+def test_an_adapter_without_a_domain_line_is_unchanged(repo: Path) -> None:
+    """An older courier (no domain: line) is checked as before: its hosts by the guard and the
+    fence only."""
+    new_courier(repo)
+    start = ai_commit(repo, "AI: new adapter")
+    (repo / "courier-adapters" / "adapters" / "gatetest" / "parse.py").write_text(
+        'URL = "https://anything.example/"\n'
+    )
+    git(repo, "add", "-A")
+    ai_commit(repo, "AI: repair gatetest")
+    assert run_gate(repo, start) == []
+    assert deploy_gate._domain_of(repo, "HEAD", "gatetest") == (True, None)
