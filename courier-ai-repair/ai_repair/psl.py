@@ -44,6 +44,17 @@ class _Rules:
     #: ``!city.kawasaki.jp`` is kept as ``city.kawasaki.jp``: not a suffix after all.
     exception: frozenset[str]
     denylist: tuple[str, ...]
+    #: Paste sites and file-sharing hosts (Phase 6): never a courier's page.
+    paste: tuple[str, ...] = ()
+
+
+def _suffixes(path: Path) -> tuple[str, ...]:
+    entries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        entry = line.split("#")[0].strip().lower()
+        if entry:
+            entries.append(entry)
+    return tuple(entries)
 
 
 @functools.cache
@@ -64,12 +75,14 @@ def _rules() -> _Rules:
             wildcard.add(rule[2:])
         else:
             normal.add(rule)
-    denylist = []
-    for line in (directory / "hosting_denylist.txt").read_text(encoding="utf-8").splitlines():
-        entry = line.split("#")[0].strip().lower()
-        if entry:
-            denylist.append(entry)
-    return _Rules(frozenset(normal), frozenset(wildcard), frozenset(exception), tuple(denylist))
+    return _Rules(
+        frozenset(normal),
+        frozenset(wildcard),
+        frozenset(exception),
+        _suffixes(directory / "hosting_denylist.txt"),
+        # A missing list is an error, never an empty one: the check must not open silently.
+        _suffixes(directory / "paste_denylist.txt"),
+    )
 
 
 def _is_ip(host: str) -> bool:
@@ -141,6 +154,17 @@ def registrable(host: str) -> str | None:
 def on_denylist(domain: str) -> bool:
     """Whether a domain is shared hosting, a CDN or a big platform: never a courier's own."""
     return any(domain == entry or domain.endswith("." + entry) for entry in _rules().denylist)
+
+
+def paste_or_file_host(host: str) -> bool:
+    """The Engine's ``psl::paste_or_file_host``: a paste site or file-sharing host, or a host
+    under one. Anyone can put anything there, instructions written for the AI too. A host that
+    is no usable name counts as one (fails closed)."""
+    labels = _labels(host)
+    if labels is None:
+        return True
+    name = ".".join(labels)
+    return any(name == entry or name.endswith("." + entry) for entry in _rules().paste)
 
 
 def _names_an_address(host: str) -> bool:

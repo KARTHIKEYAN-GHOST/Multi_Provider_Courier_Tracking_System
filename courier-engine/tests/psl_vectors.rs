@@ -17,9 +17,12 @@ fn every_shared_vector_gets_the_same_answer_as_in_python() {
         let registrable = vector["registrable"].as_str().map(str::to_owned);
         let suffix = vector["public_suffix"].as_str().map(str::to_owned);
         let acceptable = vector["acceptable"].as_bool().expect("acceptable");
+        // Phase 6: the paste list, where a vector names it.
+        let paste = vector["paste"].as_bool();
         if psl::registrable(host) != registrable
             || psl::public_suffix(host) != suffix
             || psl::acceptable_domain(host) != acceptable
+            || paste.is_some_and(|p| psl::paste_or_file_host(host) != p)
         {
             wrong.push(format!(
                 "{host}: registrable {:?}, suffix {:?}, acceptable {}",
@@ -48,4 +51,17 @@ fn a_look_alike_or_suffix_never_gets_a_domain_of_its_own() {
         psl::domain_for_host("live.skyking.co").as_deref(),
         Some("skyking.co")
     );
+}
+
+#[test]
+fn a_paste_or_file_host_is_matched_by_whole_labels_and_fails_closed() {
+    assert!(psl::paste_or_file_host("pastebin.com"));
+    assert!(psl::paste_or_file_host("A.PASTEBIN.COM"));
+    assert!(psl::paste_or_file_host("raw.githubusercontent.com"));
+    assert!(!psl::paste_or_file_host("notpastebin.com"));
+    assert!(!psl::paste_or_file_host("pastebin.com.evil.com"));
+    assert!(!psl::paste_or_file_host("track.skyking.co"));
+    for hostile in ["", "127.0.0.1", "xn--pastebn-9ya.com", "pastebin.local"] {
+        assert!(psl::paste_or_file_host(hostile), "{hostile}");
+    }
 }

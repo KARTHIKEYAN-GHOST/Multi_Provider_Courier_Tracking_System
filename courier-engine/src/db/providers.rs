@@ -82,6 +82,10 @@ pub struct DispatchTarget {
     pub queue_wait_max_ms: i32,
     pub max_attempts: i32,
     pub requires_credential: bool,
+    /// none, optional or required (Phase 6); `requires_credential` mirrors `required`.
+    pub credential_mode: String,
+    /// What the courier asks its customers for (api_key, username ...), when known.
+    pub credential_kinds: Vec<String>,
     /// Minimum time between two dispatches to this provider; 0 means no limit.
     pub min_dispatch_interval_ms: i32,
     /// The credential this lookup uses: the platform's own login (no organization) as read,
@@ -202,6 +206,8 @@ pub struct ProviderState {
     pub waiting_for_login: bool,
     /// The organization that added it; none when the platform did.
     pub added_by_organization: Option<Uuid>,
+    /// What its build asked for when it paused for a login (Phase 6).
+    pub credential_kinds: Vec<String>,
 }
 
 impl ProviderState {
@@ -219,7 +225,8 @@ pub async fn state_by_code(
     code: &str,
 ) -> Result<Option<ProviderState>, sqlx::Error> {
     sqlx::query_as::<_, ProviderState>(
-        "SELECT id, status, enabled, build_failure, waiting_for_login, added_by_organization
+        "SELECT id, status, enabled, build_failure, waiting_for_login, added_by_organization,
+                credential_kinds
            FROM providers WHERE code = $1",
     )
     .bind(code)
@@ -246,7 +253,8 @@ macro_rules! dispatch_target_select {
     () => {
         "SELECT p.id AS provider_id, p.code AS provider_code, a.id AS adapter_id, a.key AS adapter_key,
                 p.timeout_ms, p.queue_wait_max_ms, p.max_attempts,
-                p.requires_credential, p.min_dispatch_interval_ms,
+                p.requires_credential, p.credential_mode, p.credential_kinds,
+                p.min_dispatch_interval_ms,
                 c.id AS credential_id, c.refused_at IS NOT NULL AS credential_refused,
                 EXISTS (SELECT 1 FROM repair_tasks t
                         WHERE t.adapter_key = a.key AND t.kind = 'repair'

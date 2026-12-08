@@ -154,6 +154,9 @@ async fn a_new_couriers_build_task_is_no_failing_adapter(pool: PgPool) {
             login: false,
             domain: None,
             verify_site: false,
+            credential_mode: None,
+            doc_hosts: Vec::new(),
+            has_link: false,
         },
     )
     .await
@@ -166,7 +169,7 @@ async fn every_build_failure_raises_an_alert(pool: PgPool) {
     let (_, admin_key) = admin(&pool, "ops@example.com").await;
     let body = json!({
         "name": "New Co",
-        "tracking_url": "https://track.newco.example/status?awb=",
+        "tracking_url": "https://track.newco.example/status",
         "notes": "Enter the number, press Track; a table of scans appears.",
     });
     let reply = call(

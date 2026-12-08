@@ -55,7 +55,17 @@ from .scaffold import (
     write_migration,
 )
 from .scrub import TRACKING_PLACEHOLDER, scrub, scrub_all
-from .trial import Case, Replayed, Shape, Trial, invented_like, with_negative_control
+from .trial import (
+    NO_DATA_FOR_NUMBER,
+    Case,
+    Replayed,
+    Report,
+    Shape,
+    Trial,
+    credential_mode_of,
+    invented_like,
+    with_negative_control,
+)
 from .workspace import COMMIT_SLOT, GitError, Workspace
 
 log = structlog.get_logger()
@@ -107,11 +117,18 @@ class TaskFailed(Exception):
         login_refused: bool = False,
         login_missing: bool = False,
         site_unverified: bool = False,
+        needs_login: list[str] | None = None,
+        needs_host: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.login_refused = login_refused
         self.login_missing = login_missing
         self.site_unverified = site_unverified
+        #: Phase 6: the courier answers only with a login of these kinds, and none is stored
+        #: (the build pauses for it); or it is reached on a host outside its domain (a
+        #: platform admin decides).
+        self.needs_login = needs_login
+        self.needs_host = needs_host
 
 
 @dataclass(frozen=True)
@@ -219,8 +236,15 @@ class Repairer:
         self._login_needed = False
         #: Where the trial run's requests go; set by the tests (None: the courier itself).
         self.trial_transport: httpx.BaseTransport | None = None
-        #: For a new courier: "api" or "scrape", as the agent said when its work was accepted.
+        #: For a new courier: "api", "scrape" or "browser", as the agent said when its work was
+        #: accepted, and the login kinds it named (Phase 6).
         self._built_method: str | None = None
+        self._built_kinds: list[str] = []
+        #: Phase 6: the credential mode the trial runs proved, the last trial's problems, and
+        #: the whole link behind the task (``{{link.full}}``; only in memory).
+        self._checked_mode: str | None = None
+        self._trial_problems: list[str] = []
+        self._link: str | None = None
         #: The task whose work has been pushed: a pull request may exist for it (bug fixes 4b).
         self.pushed_task: str | None = None
         #: The model of the task being worked on, metered against its token budget (Review_1
@@ -375,6 +399,7 @@ class Repairer:
         ask_method: bool = False,
         domain: str | None = None,
         verify_site: bool = False,
+        doc_hosts: set[str] | None = None,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths.
 
@@ -397,7 +422,10 @@ class Repairer:
             origins_in(code) | (origins or set()),
             max_requests=settings.ai_repair_agent_max_requests,
             domain=domain,
+            doc_hosts=doc_hosts,
         )
+        #: The credential mode the trial runs proved (Phase 6), and the last trial's problems.
+        self._checked_mode, self._trial_problems = None, []
         accepted: list[str] = []
         self._trial_counts, self._shapes = {}, []
         ws.leaks.add_numbers(case.number for case in cases or [])
@@ -504,12 +532,13 @@ class Repairer:
                 fill=tools.fill, hide=tools.hide, holds=tools.holds_login,
                 timeout_s=settings.ai_repair_sandbox_timeout_s,
                 transport=self.trial_transport, env={variable: base} if base else None,
-                browser=in_browser,
+                browser=in_browser, ask=tools.ask_for_trial,
             )  # fmt: skip
             ws.leaks.add_numbers(case.number for case in tried)
             report = trial.run(
                 ws.repo, key, tried, tools.login_fields, new=not before, login_needed=self._login_needed
             )
+            self._trial_problems = list(report.problems)
             if report.site_unverified:
                 # Not the agent's to fix: the site itself is in doubt. No pull request; a
                 # platform admin looks at the site again.
@@ -525,6 +554,8 @@ class Repairer:
                 " (the courier could not always be asked)" if report.inconclusive else ""
             )
             log.info("trial_run", adapter=key, ok=report.ok, result=report.note()[:300])
+            if report.ok and ask_method:
+                return self._check_credential_claim(trial, ws, key, tried, tools, report)
             if report.ok:
                 return None
             return (
@@ -538,7 +569,7 @@ class Repairer:
         tools = Toolbox(
             ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
             known_numbers=[case.number for case in cases or []],
-            asker=self._asker, deadline=self._deadline, real=self._real_courier,
+            asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:
@@ -558,11 +589,23 @@ class Repairer:
         try:
             summary = agent.run(tools.hide(task_text), tools, label=key)
         except AgentGaveUp as error:
+            if ask_method and any(p.startswith(NO_DATA_FOR_NUMBER) for p in self._trial_problems):
+                # Phase 6: the user's number never gave data; "not found" is not enough.
+                raise TaskFailed("no tracking data for the user's number") from None
             raise TaskFailed(str(error)) from None
         finally:
             self._used = agent.used
             self._built_method = tools.method
+            self._built_kinds = list(tools.credential_kinds)
             tools.close()
+        if tools.needs_login is not None:
+            log.warning("needs_login", adapter=key, kinds=tools.needs_login, steps=agent.steps)
+            raise TaskFailed("the courier needs a login", needs_login=list(tools.needs_login))
+        if tools.needs_host is not None:
+            log.warning("needs_host", adapter=key, host=tools.needs_host, steps=agent.steps)
+            raise TaskFailed(
+                "the courier is reached on a host outside its domain", needs_host=tools.needs_host
+            )
         if tools.login_refused is not None:
             log.warning("login_refused", adapter=key, steps=agent.steps)
             raise TaskFailed(
@@ -581,6 +624,36 @@ class Repairer:
             summary = f"(the model's summary is not shown: it held {held})"
         return summary, [*accepted, *tools.fixtures.values()]
 
+    def _check_credential_claim(
+        self, trial: Trial, ws: Workspace, key: str, tried: list[Case], tools: Toolbox, report: Report
+    ) -> str | None:
+        """Phase 6: the login run passed; whether the courier answers without a login is
+        proved by a second run without it (same numbers, no negative control), never taken
+        from the agent's word. The agent's claim must be what the runs show."""
+        login_ok = report.found_for_requester
+        # With no login stored, the first run was already the run without a login (a public
+        # courier built from just a name and a number): its result is the bare result.
+        bare_ok = login_ok
+        if tools.login_fields:
+            cases = [case for case in tried if case.expect != "absent"]
+            bare = trial.run(ws.repo, key, cases, [], new=False, login_needed=False)
+            bare_ok = bare.found_for_requester
+            ws.leaks.add_result_strings(bare.strings)
+        checked = credential_mode_of(
+            login_ok=login_ok, bare_ok=bare_ok, login_stored=bool(tools.login_fields)
+        )
+        if checked is None:
+            return f"{NO_DATA_FOR_NUMBER}: no number a user is waiting for gave tracking events"
+        self._checked_mode = checked
+        claimed = tools.claimed_credential
+        if claimed is not None and claimed != checked:
+            with_or_without = "without" if bare_ok else "only with"
+            return (
+                f"The trial shows the courier answers with data {with_or_without} a login: say "
+                f'"credential": "{checked}"'
+            )
+        return None
+
     # ------------------------------------------------------------------ the two kinds of task
 
     def _repair(
@@ -596,7 +669,18 @@ class Repairer:
             *(guard.hosts_in(text) for path, text in before.items() if path.startswith(ADAPTERS))
         )
         failures, samples = [], list[Sample]()
+        signals: list[tuple[str, str, str]] = []
         for sample in task.samples:
+            if sample.body is None:
+                # A timeout or a sign-in that kept ending (Phase 6): no answer to keep.
+                signals.append(
+                    (
+                        sample.error_class,
+                        sample.signal or "timeout",
+                        scrub(sample.error_message, sample.tracking_number),
+                    )
+                )
+                continue
             # Kept on this machine for the agent, never committed (the repository is public).
             name, scrubbed = f"unreadable_{sample.id[-12:]}", scrub(sample.body, sample.tracking_number)
             samples.append((name, scrubbed, sample.content_type, sample.tracking_number))
@@ -618,7 +702,7 @@ class Repairer:
         )
         if domain is not None and not any(psl.under(host, domain) for host in hosts):
             domain = None
-        message = prompts.repair(key, before, context, failures, hosts, domain=domain)
+        message = prompts.repair(key, before, context, failures, hosts, domain=domain, signals=signals)
         cases = [Case(n.tracking_number, n.expect, n.events) for n in task.trial_numbers]
         for sample in task.samples:
             if all(case.number != sample.tracking_number for case in cases):
@@ -641,7 +725,10 @@ class Repairer:
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
         self._login_needed = spec.needs_credential and not spec.login_optional
-        if spec.needs_credential and not spec.login_optional and not login and self._settings.ai_repair_trial:
+        required = spec.credential_mode == "required" or (
+            not spec.credential_mode and spec.needs_credential and not spec.login_optional
+        )
+        if required and not login and self._settings.ai_repair_trial:
             # Its adapter signs in with the stored login, and its trial run with it too: without
             # one, every step would be spent in vain (bug fixes 2026-12-06: 40 steps).
             raise TaskFailed(LOGIN_MISSING, login_missing=True)
@@ -688,12 +775,24 @@ class Repairer:
             ask_method=True,
             domain=spec.domain,
             verify_site=spec.verify_site,
+            doc_hosts=set(spec.doc_hosts),
         )
         # How the courier is tracked is what the adapter does, whatever was said when it was
         # added (usually nothing): the migration records it.
         method = self._built_method or spec.method
         try:
-            write_migration(ws.repo, scaffolded[-1], replace(spec, method=method))
+            # What the trial proved (Phase 6), not what the agent said: no trial (switched off)
+            # keeps what the Engine knew.
+            write_migration(
+                ws.repo,
+                scaffolded[-1],
+                replace(
+                    spec,
+                    method=method,
+                    credential_mode=self._checked_mode or spec.credential_mode,
+                    credential_kinds=tuple(self._built_kinds),
+                ),
+            )
         except ScaffoldError as error:
             raise TaskFailed(f"the provider could not be set up: {error}") from None
         self._built_method = method
@@ -824,9 +923,13 @@ class Repairer:
         summary = f"Proposed by an earlier attempt at this task.\n\nPull request: {pull.url}"
         return Published(pull.sha, summary, [], pushed=True, pull_request=pull.url)
 
-    def process(self, task: Task, *, login: dict[str, str] | None = None) -> Published:
-        """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done."""
+    def process(
+        self, task: Task, *, login: dict[str, str] | None = None, link: str | None = None
+    ) -> Published:
+        """Does one task. Raises ``TaskFailed`` (or a model / Git error) when it cannot be done.
+        ``link`` (Phase 6): the whole link behind the task, filled into ``{{link.full}}``."""
         self.pushed_task = None
+        self._link = link
         self._asker = TaskQuestions(self._engine, task) if self._engine is not None else None
         self._deadline = time.monotonic() + TASK_DEADLINE_S
         self.metered = Metered(self._model, task.token_budget)
@@ -851,6 +954,7 @@ class Repairer:
             self._trial_note, self._built_method, self._real_courier = "not tried", None, False
             self._shape_note, self._shapes = "no invented fixture", []
             self._login_needed = False
+            self._checked_mode, self._built_kinds, self._trial_problems = None, [], []
             log.info("task_started", task=task.id, kind=task.kind, adapter=task.adapter_key, base=base[:12])
             if task.kind == "repair":
                 summary, paths, title = self._repair(ws, task, login)

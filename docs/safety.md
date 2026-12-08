@@ -2496,3 +2496,45 @@ test stack's user).
   The domain's age (RDAP, critique H2) is not checked; the negative control and the review stand
   in for it. The public suffix list snapshot must be refreshed now and then (a contracts test
   warns after 180 days).
+
+## Intake Phase 6: any method, any organization
+
+- **A request is never lost for a missing login.** A courier that needs a login nobody in the
+  caller's scope gave answers `409 needs_login` with the request's id and the kinds asked for
+  (names only); the request is kept and starts once the login is given (`PUT
+  /v1/tracking-requests/{id}/extras`, `courier login-for`). Only the request's own user may give
+  it (anyone else: 404, so its existence is not told); at most 10 per request and day; a value is
+  never echoed, logged or put in an error.
+- **Each organization's login is its own.** What a user of organization B gives is stored in B's
+  scope and used only for B's own shipments (`org:B`), never for a shared one or another
+  organization's, never for a repair or a build of a courier B did not add. It is marked verified
+  by B's first lookup the courier answered. A platform admin (no organization) cannot give a
+  typed secret this way: it would become every organization's login.
+- **A build pauses instead of failing.** `needs_login` (the agent says the courier answers only
+  with a login, of canonical kinds; refused while a login is stored) pauses the build; only the
+  platform's or the adding organization's login resumes it. After 7 days it fails and the held
+  secrets of the courier are deleted, not only revoked (the ciphertext is gone). `needs_host`
+  names a host outside the domain: a public name under a company's own registrable domain, never
+  an address, internal or punycode name, public suffix, shared hosting, paste site or file
+  sharing (`courier-contracts/paste_denylist.txt`, read by the Engine and the AI service alike).
+- **Hosts outside the domain** wait for one platform admin, who approves exactly the waiting host:
+  `doc` is read by the AI once, as plain text (`read_doc`: one GET, no cookie, no login, no
+  custom header, never in `allowed()`); `api` (only a host the AI asked for) becomes one of the
+  courier's hosts and closes its domain, as the deploy gate requires. A user's link to a paste
+  or file-sharing site is refused at intake.
+- **The trial proves the claims.** A new courier is proposed only if a number a user waits for
+  gave tracking events ("not found", or a person being asked, is not data). With a login, a
+  second run without it decides whether the login is required; the agent's
+  `credential` must be what the runs show. The run without a login fills no placeholder at all.
+  A challenge in the trial is put to a person through the agent's own question flow (at most 3
+  per task); the answer exists only in memory and is hidden from everything shown or committed.
+- **An admin's tracking address** keeps only scheme, host, port and path readable; its query and
+  fragment are stored encrypted (bound to the courier's row) and reach the AI only as
+  `{{link.full}}`, filled as a whole address and only where a login may go. Migration 0054 cut
+  the queries already stored (the courier's link must be given again if it needed one). A link is
+  never a login: the worker and the build get logins without `link_full`.
+- **More repair signals, without false alarms.** Timeouts and sign-ins that keep ending count
+  toward a repair only when the version answered nobody since the first of them and they span at
+  least two hours; a moved address (a block or server error after a redirect elsewhere, 404 or
+  410) counts like an unreadable answer. Attempts the reaper closed (worker lost, no worker in
+  time) count toward `adapter_degraded`, against the newest version.

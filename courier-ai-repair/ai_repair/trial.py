@@ -38,7 +38,7 @@ from typing import Any
 
 import httpx
 
-from .agent.net import Net, NetRefused, checked_transport
+from .agent.net import Net, NetRefused, checked_transport, header_refused
 from .sandbox import BROWSER_ADDRESS_SPACE_BYTES, Sandbox, browser_roots
 
 HARNESS = Path(__file__).with_name("trial_harness.py")
@@ -61,8 +61,6 @@ _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _UNREACHABLE = "the courier could not be reached"
 #: A page follows redirects by itself: one is no sign of trouble there.
 _REDIRECTS = frozenset(range(300, 400))
-#: Request headers the sandbox may not set (cookies are kept on this side).
-_NOT_SENT = frozenset({"cookie", "host", "content-length", "transfer-encoding", "connection"})
 _TEXT = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
 _MAX_BODY = 2_000_000
 #: The fields a result's shape may name (trial_harness.shape), and its status codes.
@@ -213,6 +211,17 @@ class Report:
     #: The negative control failed: the site answered a made-up number with data, or the
     #: number could not be checked (Phase 4). The site itself is in doubt, not the adapter.
     site_unverified: bool = False
+    #: (expect, events) of each looked-up case (Phase 6): what ``found_for_requester`` reads.
+    found: list[tuple[str, int]] = field(default_factory=list)
+
+    @property
+    def found_for_requester(self) -> bool:
+        """Whether a number a user is waiting for gave tracking events (Phase 6). Without such
+        a number (a courier an admin added), one the agent saw found. "Not found", or a person
+        being asked, is no data."""
+        if any(expect == "any" for expect, _ in self.found):
+            return any(expect == "any" and count >= 1 for expect, count in self.found)
+        return any(expect == "agent" and count >= 1 for expect, count in self.found)
 
     @property
     def ok(self) -> bool:
@@ -223,6 +232,22 @@ class Report:
         if not self.lines:
             return "not tried (no tracking number to try)"
         return "; ".join(self.lines)
+
+
+#: The problem a new courier's trial reports when no user's number gave data (Phase 6); the
+#: service ends such a build with ``TaskFailed(NO_DATA_FOR_NUMBER)``.
+NO_DATA_FOR_NUMBER = "no_data_for_number"
+
+
+def credential_mode_of(*, login_ok: bool, bare_ok: bool, login_stored: bool) -> str | None:
+    """What the two trial runs prove (Phase 6): data without a login → "none" (no login
+    stored) or "optional"; only with the login → "required"; neither → None. With no login
+    stored the first run already ran without one, so its data proves "none"."""
+    if bare_ok or (login_ok and not login_stored):
+        return "optional" if login_stored else "none"
+    if login_ok:
+        return "required"
+    return None
 
 
 class Trial:
@@ -239,11 +264,16 @@ class Trial:
         transport: httpx.BaseTransport | None = None,
         env: dict[str, str] | None = None,
         browser: bool = False,
+        ask: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self._sandbox, self._python, self._new_net = sandbox, python, net
         self._hide, self._timeout_s, self._transport = hide, timeout_s, transport
 
         def filled(text: str) -> str:
+            if not self._filling:
+                # A run without a login (Phase 6's bare run) fills nothing: an adapter that
+                # wrote a placeholder itself sends the placeholder, never the stored value.
+                return text
             out = fill(text)
             if out != text and "{{login." in text:  # a one-time code is not the login
                 self._filled_now = True
@@ -253,6 +283,8 @@ class Trial:
 
         #: Fills placeholders, noting that it did, for the login check of ``run``.
         self._fill = filled
+        #: Whether this run fills placeholders at all: only one given login fields.
+        self._filling = True
         self._filled_now = False
         #: Whether the request being forwarded carries a login or answer value (Phase 4).
         self._secret_now = False
@@ -266,6 +298,9 @@ class Trial:
         self._browser = browser
         #: Whether a request of the current run carried a login placeholder.
         self._login_sent = False
+        #: Puts a challenge the adapter raised to a person (Phase 6; the agent's own question
+        #: flow, ``Toolbox.ask_for_trial``): the answer, or None. Never stored or logged here.
+        self._ask = ask
         if browser:
             roots = browser_roots()
             if roots:
@@ -288,6 +323,7 @@ class Trial:
         if not cases:
             return report
         self._login_sent = False
+        self._filling = bool(fields)
         net = self._new_net()
         refused: list[str] = []
         #: Numbers (1, 2 …) whose requests went wrong, as seen here (not as the adapter says).
@@ -299,6 +335,8 @@ class Trial:
         ) as client:
 
             def answer(request: dict[str, Any]) -> dict[str, Any]:
+                if "ask" in request:
+                    return self._put_to_person(request.get("ask"))
                 began = time.monotonic()
                 # What a page asks for by itself (a counter, an advert on another host) is
                 # refused as in the worker, but is no mistake of the adapter's.
@@ -315,7 +353,9 @@ class Trial:
                     troubled.add(case if isinstance(case, int) else 0)
                 return answered
 
-            config = json.dumps({"numbers": [case.number for case in cases], "fields": fields})
+            config = json.dumps(
+                {"numbers": [case.number for case in cases], "fields": fields, "ask": self._ask is not None}
+            )
             run, outcomes = self._sandbox.converse(
                 [self._python, "-c", HARNESS.read_text(), key, config],
                 repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
@@ -358,7 +398,11 @@ class Trial:
                 found = shape_of(outcome)
                 report.counts[case.number] = found.count
                 report.strings |= found.strings
-            seen_data |= outcome.get("outcome") in ("events", "person")
+            report.found.append(
+                (case.expect, report.counts.get(case.number, 0) if outcome.get("outcome") == "events" else 0)
+            )
+            # A person being asked is no data (Phase 6): only events, after an answer too.
+            seen_data |= outcome.get("outcome") == "events"
             report.lines.append(f"trial number {i}: {line}")
             report.inconclusive |= inconclusive
             if inconclusive and i not in troubled:
@@ -374,11 +418,49 @@ class Trial:
                 "the courier needs its stored login, but the adapter never sent it: sign in with "
                 "`await ctx.credentials()` on every lookup, at the address the courier was added with"
             )
-        if new and not seen_data and any(case.expect in ("found", "agent") for case in cases):
+        if new and not report.found_for_requester:
+            report.problems.append(
+                f"{NO_DATA_FOR_NUMBER}: no number a user is waiting for gave tracking events (not "
+                "found, or a person was asked, is not enough)"
+            )
+        elif new and not seen_data and any(case.expect in ("found", "agent") for case in cases):
             report.problems.append(
                 "no trial number gave events, although numbers you saw found were among them"
             )
         return report
+
+    def _put_to_person(self, asked: Any) -> dict[str, Any]:
+        """A challenge from inside the sandbox, put to a person (Phase 6). Only its kind, a
+        short prompt, a picture and a login's field names are passed on; the answer goes back
+        into the sandbox and nowhere else."""
+        if self._ask is None or not isinstance(asked, dict):
+            return {}
+        kind = asked.get("kind")
+        if kind not in ("otp", "captcha", "login"):
+            return {}
+        prompt = "".join(c for c in str(asked.get("prompt", ""))[:500] if c == "\n" or c >= " ").strip()
+        question: dict[str, Any] = {
+            "kind": kind,
+            "prompt": self._hide(prompt) or f"the courier asks for a {kind}",
+        }
+        picture = asked.get("picture")
+        if kind == "captcha" and isinstance(picture, dict):
+            question["image"] = {"content_type": str(picture.get("content_type", ""))[:40],
+                                 "data": str(picture.get("data", ""))[:140_000]}  # fmt: skip
+        if kind == "login":
+            fields = asked.get("fields")
+            if not isinstance(fields, list) or not fields:
+                return {}
+            question["fields"] = [
+                {"name": str(f.get("name", ""))[:32], "label": str(f.get("label", ""))[:80],
+                 "secret": f.get("secret", True) is not False}
+                for f in fields[:8] if isinstance(f, dict)
+            ]  # fmt: skip
+        try:
+            answer = self._ask(question)
+        except Exception:
+            return {}
+        return {} if answer is None else {"answer": answer}
 
     def replay(self, repo: Path, key: str, pages: list[Replayed], fields: list[str]) -> list[Shape]:
         """What the adapter in ``repo`` makes of each kept page, without the network: every
@@ -432,7 +514,9 @@ class Trial:
             # trouble: refused here instead, as the adapter's fault (bug fixes 4b).
             if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in name + value):
                 return {"refused": "not reached"}
-            if name.lower() in _NOT_SENT:
+            # The same names the agent may never set (cookies are kept on this side; a host,
+            # proxy, forwarded address or method override would change where or what is sent).
+            if header_refused(name):
                 continue
             if name.lower() == "content-type":
                 kind = value.lower()

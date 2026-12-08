@@ -63,5 +63,17 @@
   {"host": "acme.google.com", "registrable": "google.com", "public_suffix": "com", "acceptable": false},
   {"host": "acme.lan", "registrable": "acme.lan", "public_suffix": "lan", "acceptable": false},
   {"host": "acme.ck", "registrable": null, "public_suffix": "acme.ck", "acceptable": false},
-  {"host": "www.ck", "registrable": "www.ck", "public_suffix": "ck", "acceptable": true}
+  {"host": "www.ck", "registrable": "www.ck", "public_suffix": "ck", "acceptable": true},
+  {"host": "pastebin.com", "registrable": "pastebin.com", "public_suffix": "com", "acceptable": false, "paste": true},
+  {"host": "www.pastebin.com", "registrable": "pastebin.com", "public_suffix": "com", "acceptable": false, "paste": true},
+  {"host": "gist.github.com", "registrable": "github.com", "public_suffix": "com", "acceptable": false, "paste": true},
+  {"host": "raw.githubusercontent.com", "registrable": "raw.githubusercontent.com", "public_suffix": "githubusercontent.com", "acceptable": true, "paste": true},
+  {"host": "docs.google.com", "registrable": "google.com", "public_suffix": "com", "acceptable": false, "paste": true},
+  {"host": "x.dl.dropboxusercontent.com", "registrable": "dropboxusercontent.com", "public_suffix": "com", "acceptable": false, "paste": true},
+  {"host": "1drv.ms", "registrable": "1drv.ms", "public_suffix": "ms", "acceptable": true, "paste": true},
+  {"host": "notpastebin.com", "registrable": "notpastebin.com", "public_suffix": "com", "acceptable": true, "paste": false},
+  {"host": "pastebin.com.evil.com", "registrable": "evil.com", "public_suffix": "com", "acceptable": false, "paste": false},
+  {"host": "github.com", "registrable": "github.com", "public_suffix": "com", "acceptable": false, "paste": false},
+  {"host": "google.com", "registrable": "google.com", "public_suffix": "com", "acceptable": false, "paste": false},
+  {"host": "track.skyking.co", "registrable": "skyking.co", "public_suffix": "co", "acceptable": false, "paste": false}
 ]

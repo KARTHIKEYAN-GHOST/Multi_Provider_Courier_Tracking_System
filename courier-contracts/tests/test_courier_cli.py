@@ -502,3 +502,166 @@ def test_the_tool_is_executable_and_uses_only_the_standard_library() -> None:
         if line.startswith(("import ", "from ")) and not line.startswith("from __future__")
     }
     assert imported <= set(sys.stdlib_module_names)
+
+
+# --------------------------------------------------------------------------- Phase 6
+
+NEEDS_LOGIN = {
+    "error": {
+        "code": "needs_login",
+        "message": "this courier needs a login, and your organization has none stored; your request "
+        "is kept and starts once it is given",
+        "request_id": REQUEST_ID,
+        "kinds": ["api_key", "username"],
+        "next": f"courier login-for {REQUEST_ID}",
+    }
+}
+
+
+def _waiting_for_login(method: str, path: str, body: Any) -> Reply:
+    if method == "POST" and path == "/v1/tracking-requests":
+        return 409, NEEDS_LOGIN, {}
+    if method == "GET" and path == f"/v1/tracking-requests/{REQUEST_ID}":
+        return 200, view(stage="needs_login", message="Sky King needs a login (API key, username).",
+                         credential_kinds=["api_key", "username"]), {}  # fmt: skip
+    if method == "PUT":
+        return 200, {"id": REQUEST_ID, "stage": "looking_up", "message": "Looking the parcel up.",
+                     "secrets_held": sorted(body), "released": True}, {}  # fmt: skip
+    return 404, {"error": {"code": "not_found", "message": "not found"}}, {}
+
+
+def test_login_for_asks_only_the_requested_kinds_hidden(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_waiting_for_login)
+    hidden: list[str] = []
+    shown: list[str] = []
+
+    def secret(prompt: str = "") -> str:
+        hidden.append(prompt)
+        return "HIDDEN-KEY-77"
+
+    def visible(prompt: str = "") -> str:
+        shown.append(prompt)
+        return "ops@example.com"
+
+    monkeypatch.setattr(cli.getpass, "getpass", secret)
+    monkeypatch.setattr("builtins.input", visible)
+    assert cli.main(["login-for", REQUEST_ID], env(fake)) == 0
+    assert hidden == ["API key (hidden): "]
+    assert shown == ["Username / email: "], "a user name is typed visibly, nothing else is asked"
+    put = fake.requests[-1]
+    assert (put["method"], put["path"]) == ("PUT", f"/v1/tracking-requests/{REQUEST_ID}/extras")
+    assert put["body"] == {"api_key": "HIDDEN-KEY-77", "username": "ops@example.com"}
+    assert "Stored encrypted. Looking the parcel up." in capsys.readouterr().out
+
+
+def test_login_for_never_puts_a_value_on_argv_or_stdout(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_waiting_for_login)
+    # A value given as an argument is refused before anything is sent.
+    assert cli.main(["login-for", REQUEST_ID, "HIDDEN-KEY-77"], env(fake)) == 2
+    assert fake.requests == []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "HIDDEN-KEY-77")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert cli.main(["login-for", REQUEST_ID], env(fake)) == 0
+    printed = capsys.readouterr()
+    assert "HIDDEN-KEY-77" not in printed.out + printed.err
+    # Nothing given: nothing sent.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "")
+    sent = len(fake.requests)
+    assert cli.main(["login-for", REQUEST_ID], env(fake)) == 1
+    assert all(r["method"] != "PUT" for r in fake.requests[sent:])
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_track_on_409_needs_login_keeps_the_request_and_offers_login_for(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, terminal: bool
+) -> None:
+    fake = engine(_waiting_for_login)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: terminal, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal, raising=False)
+    asked: list[str] = []
+
+    def reply(prompt: str = "") -> str:
+        asked.append(prompt)
+        return "y" if prompt.startswith("Give it now") else "ops@example.com"
+
+    monkeypatch.setattr("builtins.input", reply)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "HIDDEN-KEY-77")
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0, "the request exists"
+    out = capsys.readouterr().out
+    assert f"Request {REQUEST_ID} is kept." in out
+    if terminal:
+        assert asked[0] == "Give it now? [y/N] "
+        assert fake.requests[-1]["method"] == "PUT"
+    else:
+        assert asked == []
+        assert f"courier login-for {REQUEST_ID}" in out
+        assert [r["method"] for r in fake.requests] == ["POST"]
+
+
+HOST_WAITING = {
+    "code": "skyking", "name": "Sky King", "status": "building", "discovery": "approved",
+    "pending_host": "api.partnerapi.com", "pending_host_source": "agent",
+    "pending_host_note": "the AI asked for this host",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("use_as", "told"),
+    [("doc", "read as plain text once, never sent a secret"), ("api", "may send the courier's login to it")],
+)
+def test_approve_host_needs_confirmation_and_shows_what_the_host_receives(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, use_as: str, told: str
+) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "GET":
+            return 200, {"items": [HOST_WAITING]}, {}
+        if body is None:
+            return 200, {"code": "skyking", "rejected": True}, {}
+        return 200, {"code": "skyking", "host": body["host"], "as": body["as"]}, {}
+
+    fake = engine(route)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    argv = ["approve-host", "skyking", "api.partnerapi.com", "--as", use_as]
+    assert cli.main(argv, env(fake)) == 1
+    assert [r["method"] for r in fake.requests] == ["GET"], "nothing approved without a yes"
+    out = capsys.readouterr().out
+    assert told in out
+    assert "the AI asked for this host" in out
+    assert cli.main([*argv, "--yes"], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/providers/skyking/hosts/approve"
+    assert fake.requests[-1]["body"] == {"host": "api.partnerapi.com", "as": use_as}
+    # Another host than the one waiting, or another use: refused before anything is sent.
+    sent = len(fake.requests)
+    assert cli.main(["approve-host", "skyking", "evil.example", "--yes"], env(fake)) == 1
+    assert cli.main(["approve-host", "skyking", "api.partnerapi.com", "--as", "all"], env(fake)) == 2
+    assert all(r["method"] == "GET" for r in fake.requests[sent:])
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert cli.main(["reject-host", "skyking"], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/providers/skyking/hosts/reject"
+
+
+def test_server_text_in_pending_host_is_cleaned(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    hostile = {**HOST_WAITING, "pending_host": "api.partner\x1b]0;owned\x07api.com",
+               "pending_host_note": "a user gave this link\x1b[2J‮"}  # fmt: skip
+    fake = engine(lambda m, p, b: (200, {"items": [hostile]}, {}))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    cli.main(["reject-host", "skyking"], env(fake))
+    shown = engine(
+        lambda m, p, b: (
+            200,
+            view(stage="needs_host", pending_host="api.x\x1b[31m.com", credential_kinds=["api_key\x07"]),
+            {},
+        )
+    )
+    cli.main(["show", REQUEST_ID], env(shown))
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "\x07" not in out
+    assert "‮" not in out
+    assert "Waiting   for an administrator to allow" in out

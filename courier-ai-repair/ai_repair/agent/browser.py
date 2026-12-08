@@ -28,12 +28,16 @@ import glob
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
+
 from .. import seccomp
-from .net import FenceProxy, Net, NetRefused
+from .net import FenceProxy, Net, NetRefused, checked_transport
 
 _DESCRIBE = """() => {
   const cut = (s, n) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, n);
@@ -66,6 +70,24 @@ _DESCRIBE = """() => {
 }"""
 
 
+_SCRIPTS = """() => [...document.scripts].slice(0, 200).map((s) => ({
+  src: s.src || '', chars: s.src ? 0 : (s.text || '').length,
+}))"""
+_SCRIPT_TEXT = """(n) => {
+  const s = document.scripts[n];
+  return s ? { src: s.src || '', text: s.src ? '' : (s.text || '').slice(0, 2000000) } : null;
+}"""
+
+
+def window(text: str, offset: int, limit: int) -> str:
+    """``limit`` characters of ``text`` from ``offset`` (kept within it), headed by where."""
+    total = len(text)
+    start = min(max(offset, 0), total)
+    end = min(start + limit, total)
+    more = f"\n[... more: offset {end} ...]" if end < total else ""
+    return f"chars {start}-{end} of {total}\n{text[start:end]}{more}"
+
+
 #: The largest element a CAPTCHA picture may be taken of, in CSS pixels.
 MAX_PICTURE_WIDTH = 600
 MAX_PICTURE_HEIGHT = 300
@@ -79,6 +101,54 @@ PAGE_LINES = "text/x-page-lines"
 _MACHINERY_TYPES = frozenset(
     {"hidden", "password", "checkbox", "radio", "submit", "button", "image", "reset"}
 )
+
+
+#: The page's own requests kept for ``requests`` and ``capture`` (Phase 5): how many, how long
+#: an address, how much of an answer is read at all, kept, and shown in the list.
+MAX_PAGE_REQUESTS = 50
+_MAX_REQUEST_URL = 2_000
+MAX_READ_BYTES = 2_000_000
+MAX_KEPT_BODY = 65_536
+SHOWN_BODY = 2_000
+#: Answers read for the agent: data, never a page (a page is read with page_html).
+_READ_KINDS = ("json", "text/plain", "xml", "javascript")
+#: Request headers never kept: this side's cookies and whatever names a login outright.
+_DROPPED_HEADERS = frozenset({"cookie", "authorization", "x-api-key"})
+
+
+@dataclass
+class PageRequest:
+    """One data request the open page made itself (xhr, fetch, a document), as the agent sees
+    it: request headers without cookies or logins, a filled value shown as ``[filled]``."""
+
+    n: int
+    method: str
+    url: str
+    status: int
+    frame_host: str
+    request_headers: dict[str, str] = dataclass_field(default_factory=dict)
+    content_type: str = ""
+    #: The answer, at most ``MAX_KEPT_BODY`` characters; None when it was not read.
+    body: str | None = None
+    body_note: str = ""
+
+
+def kept_headers(headers: dict[str, str], carries: Any) -> dict[str, str]:
+    """A request's headers as the agent may see them (M5): no cookie, authorization, proxy or
+    API-key header at all, and a header carrying a login or answer value as ``[filled]``."""
+    kept: dict[str, str] = {}
+    for name, value in headers.items():
+        lower = str(name).lower()
+        if lower in _DROPPED_HEADERS or lower.startswith("proxy-"):
+            continue
+        text = str(value)
+        kept[lower] = "[filled]" if carries is not None and text and carries(text) else text[:500]
+    return kept
+
+
+def _readable(kind: str) -> bool:
+    kind = kind.lower()
+    return "html" not in kind and any(part in kind for part in _READ_KINDS)
 
 
 class BrowserUnavailable(Exception):
@@ -227,6 +297,27 @@ def gate_decision(
     return "refused"
 
 
+def read_answer(kind: str, length: str | None, body: Any) -> tuple[str | None, str]:
+    """The answer of a page's request as the agent may read it, and a note on why not:
+    only data (JSON, plain text, XML, script), never past ``MAX_READ_BYTES`` (an answer
+    saying it is larger is not read at all, one that is once read is dropped)."""
+    if not _readable(kind):
+        return None, "not read: a page or a picture (use page_html for the page)"
+    if length is not None:
+        try:
+            if int(length) > MAX_READ_BYTES:
+                return None, "not read: larger than 2 MB"
+        except ValueError:
+            pass
+    try:
+        data: bytes = body()
+    except Exception:
+        return None, "not read: the browser kept no answer"
+    if len(data) > MAX_READ_BYTES:
+        return None, "not read: larger than 2 MB"
+    return data.decode("utf-8", "replace")[:MAX_KEPT_BODY], ""
+
+
 class Browser:
     def __init__(self, net: Net, *, timeout_s: float = 30.0) -> None:
         self._net, self._timeout_ms = net, int(timeout_s * 1000)
@@ -235,6 +326,10 @@ class Browser:
         self._page: Any = None
         self._requests: list[str] = []
         self._refused: list[str] = []
+        #: The page's own data requests (``PageRequest``), at most ``MAX_PAGE_REQUESTS``.
+        self._page_requests: list[PageRequest] = []
+        #: Scripts fetched for ``script_text``, by address.
+        self._script_cache: dict[str, str] = {}
         #: What the page showed as the last ``describe`` read it (``page_data``): its text and
         #: its fields' values, without their names and ids or the requests (the page's data,
         #: ``leaks``; an adapter must name its fields and buttons).
@@ -321,13 +416,44 @@ class Browser:
 
     def _note(self, response: Any) -> None:
         request = response.request
-        if request.resource_type in ("document", "xhr", "fetch") and self._net.allowed(request.url):
-            line = f"{request.method} {request.url[:300]} -> {response.status}"
-            body = request.post_data
-            if body:
-                line += f"\n      sent: {body[:1500]}"
-            if len(self._requests) < 200:
-                self._requests.append(line)
+        if request.resource_type not in ("document", "xhr", "fetch") or not self._net.allowed(request.url):
+            return
+        line = f"{request.method} {request.url[:300]} -> {response.status}"
+        body = request.post_data
+        if body:
+            line += f"\n      sent: {body[:1500]}"
+        if len(self._requests) < 200:
+            self._requests.append(line)
+        try:
+            frame_host = (urlsplit(str(request.frame.url)).hostname or "").lower()
+        except Exception:  # a worker's request: no page vouches for it
+            frame_host = ""
+        host = (urlsplit(request.url).hostname or "").lower()
+        if request.resource_type in ("xhr", "fetch"):
+            # The courier's own page called it: a key it answers with may be captured (M2).
+            self._net.learn_page_host(host, frame_host)
+        if len(self._page_requests) >= MAX_PAGE_REQUESTS:
+            return
+        try:
+            sent = dict(request.headers)
+        except Exception:
+            sent = {}
+        try:
+            answer_headers = {str(k).lower(): str(v) for k, v in dict(response.headers).items()}
+        except Exception:
+            answer_headers = {}
+        kind = answer_headers.get("content-type", "")
+        entry = PageRequest(
+            n=len(self._page_requests) + 1,
+            method=str(request.method),
+            url=str(request.url)[:_MAX_REQUEST_URL],
+            status=int(response.status),
+            frame_host=frame_host,
+            request_headers=kept_headers(sent, self._net.carries_secret),
+            content_type=kind[:200],
+        )
+        entry.body, entry.body_note = read_answer(kind, answer_headers.get("content-length"), response.body)
+        self._page_requests.append(entry)
 
     # ------------------------------------------------------------------ what the agent can do
 
@@ -378,8 +504,9 @@ class Browser:
             raise NetRefused("no page is open yet: use open_page first")
         return self._page
 
-    def html(self, selector: str | None = None, limit: int = 20_000) -> str:
-        """The page's HTML as it is now, or of one element."""
+    def html(self, selector: str | None = None, offset: int = 0, limit: int = 20_000) -> str:
+        """The page's HTML as it is now, or of one element: ``limit`` characters from
+        ``offset``, with where they are (``chars a-b of N``)."""
         page = self._require_page()
         from playwright.sync_api import Error
 
@@ -389,7 +516,72 @@ class Browser:
             )
         except Error as error:
             return f"The browser reports: {str(error).splitlines()[0][:300]}"
-        return text if len(text) <= limit else text[:limit] + "\n[... cut ...]"
+        return window(text, offset, limit)
+
+    def page_requests(self) -> list[PageRequest]:
+        """The page's own data requests so far (a copy)."""
+        return list(self._page_requests)
+
+    def scripts(self) -> list[dict[str, Any]]:
+        """The open page's scripts: number, address (only the host of one outside the approved
+        addresses, marked so) and the size of an inline one."""
+        page = self._require_page()
+        from playwright.sync_api import Error
+
+        try:
+            found: list[dict[str, Any]] = page.evaluate(_SCRIPTS)
+        except Error as error:
+            raise NetRefused(f"the scripts could not be read: {str(error).splitlines()[0][:200]}") from None
+        listed = []
+        for n, script in enumerate(found[:200], 1):
+            src = script.get("src") or None
+            if src and not self._net.allowed(str(src)):
+                src = f"{(urlsplit(str(src)).hostname or '?')} (not approved)"
+            listed.append({"n": n, "src": src, "inline_chars": int(script.get("chars") or 0)})
+        return listed
+
+    def script_text(self, n: int) -> str:
+        """The text of script ``n``: an inline one as the page has it, an external one fetched
+        once without cookies or secrets, only from an approved address, at most 2 MB."""
+        page = self._require_page()
+        from playwright.sync_api import Error
+
+        if n < 1:
+            raise NetRefused(f"there is no script {n}")
+        try:
+            script: dict[str, Any] | None = page.evaluate(_SCRIPT_TEXT, n - 1)
+        except Error as error:
+            raise NetRefused(f"the script could not be read: {str(error).splitlines()[0][:200]}") from None
+        if script is None:
+            raise NetRefused(f"there is no script {n}")
+        src = script.get("src")
+        if not src:
+            return str(script.get("text") or "")
+        return self._fetch_script(str(src))
+
+    def _fetch_script(self, src: str) -> str:
+        if src in self._script_cache:
+            return self._script_cache[src]
+        if not self._net.allowed(src):
+            raise NetRefused("that script is not on an approved address")
+        self._net.spend(src)
+        # The agent's own checked connection (``connect_address``): no cookie, no header of
+        # the page, nothing filled in. A script is the courier's code, never a secret's place.
+        with httpx.Client(
+            timeout=30.0, follow_redirects=False, transport=checked_transport(self._net), trust_env=False
+        ) as client:
+            try:
+                with client.stream("GET", src) as answer:
+                    data = b""
+                    for chunk in answer.iter_bytes():
+                        data += chunk
+                        if len(data) > MAX_READ_BYTES:
+                            raise NetRefused("the script is larger than 2 MB")
+            except httpx.HTTPError as error:
+                raise NetRefused(f"the script could not be fetched ({type(error).__name__})") from None
+        text = data.decode("utf-8", "replace")
+        self._script_cache[src] = text
+        return text
 
     def screenshot(self, selector: str | None = None, *, limit: int = 100_000) -> tuple[str, bytes] | None:
         """A picture of the visible page, or of one element, for a person to read a CAPTCHA

@@ -277,15 +277,23 @@ def test_the_http_action_asks_approved_hosts_and_keeps_answers_scrubbed_on_this_
         return httpx.Response(200, json={"awb": "AB123456", "status": "Delivered", "phone": "9876543210"})
 
     tools = toolbox(tmp_path, server)
+    # A key typed into a header is refused with why (Phase 5, M3), not silently dropped.
+    with pytest.raises(BadAction, match="capture it"):
+        run(
+            tools,
+            act("http", method="post", url="https://api.acme.example/track", form={"awb": "AB123456"},
+                headers={"Authorization": "Bearer stolen", "X-Requested-With": "XMLHttpRequest"}),
+        )  # fmt: skip
+    assert seen == []
     answer = run(
         tools,
         act("http", method="post", url="https://api.acme.example/track", form={"awb": "AB123456"},
-            headers={"Authorization": "Bearer stolen", "X-Requested-With": "XMLHttpRequest"}),
+            headers={"X-Requested-With": "XMLHttpRequest"}),
     )  # fmt: skip
     assert answer.startswith("<<<UNTRUSTED DATA")
     assert "HTTP 200" in answer
     assert seen[0].content == b"awb=AB123456"
-    assert "authorization" not in seen[0].headers, "only harmless headers are passed on"
+    assert "authorization" not in seen[0].headers
     assert seen[0].headers["x-requested-with"] == "XMLHttpRequest"
     assert run(tools, act("http", url="https://elsewhere.example/")).startswith("Refused")
     assert len(seen) == 1
@@ -745,12 +753,18 @@ def test_the_login_is_filled_into_requests_and_never_shown_back(tmp_path: Path) 
         run(tools, act("http", url="https://api.acme.example/?pin={{login.pin}}"))
     assert PASSWORD not in str(refused.value)
 
-    # A key the agent found somewhere else is still not sent.
-    run(
-        tools,
-        act("http", url="https://api.acme.example/x", headers={"Authorization": "Bearer found-in-a-script"}),
-    )
-    assert "authorization" not in seen[-1].headers
+    # A key the agent found somewhere else is still not sent: refused, with why (Phase 5, M3).
+    sent_before = len(seen)
+    with pytest.raises(BadAction, match="capture it"):
+        run(
+            tools,
+            act(
+                "http",
+                url="https://api.acme.example/x",
+                headers={"Authorization": "Bearer found-in-a-script"},
+            ),
+        )
+    assert len(seen) == sent_before
 
     # Refusals name the address with placeholders only.
     refused_answer = run(tools, act("http", url="https://elsewhere.example/?p={{login.password}}"))
@@ -1721,3 +1735,199 @@ def test_a_secret_in_base64_or_url_encoding_counts_as_a_secret(tmp_path: Path) -
     assert tools.carries_secret(base64.urlsafe_b64encode(b"tok-0123456789abcdef").decode().rstrip("="))
     assert tools.carries_secret(json.dumps({"p": PASSWORD}))
     assert not tools.carries_secret("number=AB123456789IN&lang=en")
+
+
+# ----------------------------------------------------------------------------- Phase 6
+
+BROWSER_SOURCE = "class X:\n    uses_browser = True\n"
+
+
+def new_courier_tools(
+    tmp_path: Path,
+    handler: object = None,
+    *,
+    login: dict[str, str] | None = None,
+    link: str | None = None,
+    doc_hosts: set[str] | None = None,
+    domain: str | None = None,
+) -> Toolbox:
+    transport = httpx.MockTransport(handler) if callable(handler) else None
+    net = Net({"api.acme.example"}, pause_s=0, doc_hosts=doc_hosts, domain=domain)
+    return Toolbox(
+        Folder(tmp_path), "acme", net, lambda saved: None, transport=transport, login=login,
+        ask_method=True, link=link,
+    )  # fmt: skip
+
+
+def test_finish_requires_method_and_credential_for_a_new_courier(tmp_path: Path) -> None:
+    tools = new_courier_tools(tmp_path)
+    for missing in (
+        {},
+        {"method": "api"},
+        {"method": "api", "credential": "sometimes"},
+        {"method": "ftp", "credential": "none"},
+        {"method": "api", "credential": "required"},
+        {"method": "api", "credential": "required", "credential_kinds": ["api_key", "pin"]},
+        {"method": "api", "credential": "none", "credential_kinds": "api_key"},
+    ):
+        text, done = tools.run(parse_action(act("finish", summary="done", **missing)))
+        assert not done, missing
+        assert text.startswith("Not finished"), (missing, text)
+    text, done = tools.run(
+        parse_action(
+            act("finish", summary="done", method="api", credential="required", credential_kinds=["api_key"])
+        )
+    )
+    assert (text, done) == ("", True)
+    assert (tools.method, tools.credential, tools.credential_kinds) == ("api", "required", ["api_key"])
+
+
+def test_finish_browser_requires_uses_browser_and_the_reverse(tmp_path: Path) -> None:
+    tools = new_courier_tools(tmp_path)
+    (tmp_path / ADAPTERS / "acme").mkdir(parents=True)
+    adapter = tmp_path / ADAPTERS / "acme" / "adapter.py"
+    adapter.write_text("x = 1\n")
+    text, done = tools.run(parse_action(act("finish", summary="d", method="browser", credential="none")))
+    assert not done
+    assert 'method says "browser" but the adapter uses no browser' in text
+    adapter.write_text(BROWSER_SOURCE)
+    for method in ("api", "scrape"):
+        text, done = tools.run(parse_action(act("finish", summary="d", method=method, credential="none")))
+        assert not done
+        assert "uses a browser" in text
+    assert tools.run(parse_action(act("finish", summary="d", method="browser", credential="none"))) == (
+        "",
+        True,
+    )
+
+
+def test_needs_login_while_a_login_is_stored_is_refused(tmp_path: Path) -> None:
+    stored = new_courier_tools(tmp_path, login={"api_key": "STORED-KEY-0001"})
+    with pytest.raises(BadAction, match="use login_refused"):
+        stored.run(parse_action(act("needs_login", kinds=["api_key"], why="it asks for one")))
+    assert stored.needs_login is None
+    tools = new_courier_tools(tmp_path)
+    for bad in ([], ["pin"], "api_key", ["api_key", "API_KEY"]):
+        with pytest.raises(BadAction):
+            tools.run(parse_action(act("needs_login", kinds=bad, why="x")))
+    assert tools.run(parse_action(act("needs_login", kinds=["token", "api_key", "token"], why="x"))) == (
+        "",
+        True,
+    )
+    assert tools.needs_login == ["api_key", "token"]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "10.0.0.1", "169.254.169.254", "localhost", "printer.local", "api.internal",
+        "xn--acm-dma.example", "co.uk", "com", "acme.vercel.app", "pastebin.com",
+        "raw.githubusercontent.com", "docs.google.com", "127.0.0.1.nip.io",
+        "api.acme.example", "track.acme.com",
+    ],
+)  # fmt: skip
+def test_needs_host_refuses_ip_punycode_public_suffix_paste_and_in_domain_hosts(
+    tmp_path: Path, host: str
+) -> None:
+    tools = new_courier_tools(tmp_path, domain="acme.com")
+    with pytest.raises(BadAction):
+        tools.run(parse_action(act("needs_host", host=host, why="the API lives there")))
+    assert tools.needs_host is None
+
+
+def test_needs_host_names_an_outside_host_for_an_admin(tmp_path: Path) -> None:
+    tools = new_courier_tools(tmp_path, domain="acme.com")
+    assert tools.run(parse_action(act("needs_host", host="API.PartnerApi.com", why="x"))) == ("", True)
+    assert tools.needs_host == "api.partnerapi.com"
+
+
+def test_read_doc_never_fills_a_login_or_sends_custom_headers(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text="<html><body><h1>API guide</h1><script>x()</script></body></html>")
+
+    tools = new_courier_tools(
+        tmp_path, server, login={"api_key": "STORED-KEY-0001"}, doc_hosts={"docs.partner.example"}
+    )
+    with patch_resolution({"docs.partner.example": "93.184.216.34"}):
+        with pytest.raises(BadAction, match="fills nothing in"):
+            run(tools, act("read_doc", url="https://docs.partner.example/?k={{login.api_key}}"))
+        shown = run(tools, act("read_doc", url="https://docs.partner.example/guide", headers={"X-Key": "1"}))
+    assert "API guide" in shown
+    assert "x()" not in shown
+    [request] = seen
+    assert "x-key" not in request.headers
+    assert "authorization" not in request.headers
+    assert "cookie" not in request.headers
+    assert "STORED-KEY-0001" not in str(request.url)
+    # Never a host outside the read-only list, nor one the http action may use.
+    for url in ("https://api.acme.example/doc", "https://other.example/doc", "http://127.0.0.1:9/doc"):
+        assert run(tools, act("read_doc", url=url)).startswith("Refused"), url
+    assert len(seen) == 1
+    assert not tools._net.allowed("https://docs.partner.example/guide"), "read-only hosts are no hosts"
+
+
+def test_read_doc_reads_each_address_once_as_text(tmp_path: Path) -> None:
+    pages = {"/a": "<p>first &amp; only</p>", "/b": "plain text"}
+
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=pages[request.url.path], headers={"content-type": "text/html"})
+
+    tools = new_courier_tools(tmp_path, server, doc_hosts={"docs.partner.example"})
+    with patch_resolution({"docs.partner.example": "93.184.216.34"}):
+        first = run(tools, act("read_doc", url="https://docs.partner.example/a"))
+        assert "first & only" in first
+        assert "<p>" not in first
+        with pytest.raises(BadAction, match="read already"):
+            run(tools, act("read_doc", url="https://docs.partner.example/a"))
+        assert "plain text" in run(tools, act("read_doc", url="https://docs.partner.example/b"))
+
+
+def test_link_placeholder_goes_only_to_its_own_host(tmp_path: Path) -> None:
+    link = "https://api.acme.example/s/7f3a9c1e?token=LINK-SECRET-777"
+    seen: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text=f"you asked for {request.url}")
+
+    tools = new_courier_tools(tmp_path, server, link=link, doc_hosts={"docs.partner.example"})
+    with patch_resolution({"api.acme.example": "93.184.216.34", "docs.partner.example": "93.184.216.35"}):
+        shown = run(tools, act("http", url="{{link.full}}"))
+        assert seen == [link]
+        assert "LINK-SECRET-777" not in shown
+        assert "{{link.full}}" in shown
+        # Never inside another address, a header or a body.
+        with pytest.raises(BadAction, match="whole address"):
+            run(tools, act("http", url="https://api.acme.example/x?next={{link.full}}"))
+        run(tools, act("http", method="POST", url="https://api.acme.example/x", json={"l": "{{link.full}}"}))
+        assert all("LINK-SECRET-777" not in url for url in seen[1:])
+    # A link on a host outside: http never sends it there, and read_doc reads nothing there
+    # until a platform admin approved the host (a user's typed link is no approval).
+    outside_link = "https://docs.other.example/p?k=LINK-SECRET-888"
+    unapproved = new_courier_tools(tmp_path, server, link=outside_link)
+    asked = len(seen)
+    with patch_resolution({"docs.other.example": "93.184.216.36"}):
+        assert run(unapproved, act("read_doc", url="{{link.full}}")).startswith("Refused")
+    assert len(seen) == asked, "nothing was fetched from the unapproved host"
+    outside = new_courier_tools(tmp_path, server, link=outside_link, doc_hosts={"docs.other.example"})
+    assert run(outside, act("http", url="{{link.full}}")).startswith("Refused")
+    with patch_resolution({"docs.other.example": "93.184.216.36"}):
+        read = run(outside, act("read_doc", url="{{link.full}}"))
+    assert "LINK-SECRET-888" not in read
+    assert outside.hide("k=LINK-SECRET-888") != "k=LINK-SECRET-888"
+    assert outside.hide("https://docs.other.example/p") == "https://docs.other.example/p", (
+        "only the link is hidden"
+    )
+
+
+def test_login_note_lists_canonical_kinds() -> None:
+    from ai_repair.agent.tools import CANONICAL_KINDS, LOGIN_NOTE
+
+    note = LOGIN_NOTE.format(fields="api_key, partner_pin")
+    assert "Fields stored: api_key, partner_pin." in note
+    for kind in CANONICAL_KINDS:
+        assert kind in note
+    assert "link.full" in note

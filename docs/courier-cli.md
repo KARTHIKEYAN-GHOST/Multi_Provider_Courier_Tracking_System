@@ -51,7 +51,37 @@ organization's own stored login is never replaced by them. Of a link, only the s
 `#`) is kept whole as a secret too: share links carry short tokens in the path.
 
 A key or password typed as the tracking number, the reference or the courier's name is refused
-("this looks like a key or password ... give it as an extra") and stored nowhere.
+("this looks like a key or password ... give it as an extra") and stored nowhere. A link to a
+paste site or a file-sharing host (pastebin, a Google Doc, Dropbox, a gist ...) is refused too.
+A link to a site outside the courier's own waits for a platform admin (`approve-host`); the
+lookup goes on without it.
+
+A courier that needs a login your organization has not given (nor the platform) answers
+`needs_login`. **The request is kept**: it starts by itself once the login is given. In a
+terminal, `track` asks "Give it now? [y/N]" and runs `login-for`; otherwise it prints the
+command:
+
+```
+Request 0193a1b2-... is kept. this courier needs a login, and your organization has none stored; ...
+Give it later with: courier login-for 0193a1b2-...
+```
+
+## Giving a login for a request
+
+```
+courier login-for 0193a1b2       # an id or its first 6+ characters
+```
+
+It shows the request's stage and asks only for what the courier needs (the kinds the Engine
+names: an API key, a token, a username, a password, a client id or secret, an account code).
+Secret ones are typed hidden; a username and a client id visibly. Without named kinds it asks
+for everything `--extra` asks for, except more tracking numbers. Values are never taken from the
+command line. They are stored encrypted in your organization's scope, never another
+organization's, and released at once where a platform admin approved the courier's site (or it
+is your organization's own address). The answer prints "Stored encrypted." and the request's
+new stage. A platform admin (no organization) is told to store the platform's login with
+`courier-admin set-credential` instead: a typed secret never becomes everyone's login. At most
+10 per request and day.
 
 ## Following your requests
 
@@ -70,7 +100,8 @@ STAGE is one of:
 | `building` | the system is learning to read the courier's tracking |
 | `waiting_review` | the new reader waits for the owner's review |
 | `deploying` | the new reader is being installed |
-| `needs_login` | the courier needs a login; your organization's admin stores it |
+| `needs_login` | the courier needs a login: give it with `courier login-for <id>` (the kinds asked for are shown) |
+| `needs_host` | the courier is reached on a host outside its site; a platform admin decides |
 | `login_refused` | the courier refused the stored login |
 | `site_not_found` | no website was found; try again with its link (`--extra`) |
 | `failed` | the system could not learn to read the courier |
@@ -114,6 +145,22 @@ The same endpoints are in the API: `GET /v1/discoveries`, and
 command line they are `admin list-discoveries`, `approve-site`, `reject-site` and
 `confirm-site`.
 
+## Hosts outside a courier's site (platform admins)
+
+```
+courier approve-host skyking docs.partnerapi.com            # read once as plain text (doc)
+courier approve-host skyking api.partnerapi.com --as api    # one of the courier's hosts
+courier reject-host skyking
+```
+
+A host waits when a user's link points outside the courier's site ("a user gave this link"), or
+when the AI found the courier is reached on another domain ("the AI asked for this host"). Before
+you are asked, the command shows the host, where it came from, and what it will receive: `doc`
+(the default) is read by the AI once, as plain text, and is never sent a secret or used by the
+adapter; `api` (only for a host the AI asked for) becomes one of the courier's hosts, which its
+login may be sent to. Only the exact host that waits can be approved. `--yes` skips the
+question. Rejecting a host the AI asked for fails the courier's build with a plain reason.
+
 ## The API underneath
 
 `POST /v1/tracking-requests` takes `provider_name` (or `provider_code`), `tracking_number`, and
@@ -125,4 +172,14 @@ optionally `reference`, `new_courier` and `extras`. `extras` holds the fixed slo
 admin may also read a member's request, its events and its jobs, but cannot refresh or cancel
 it.
 
-Exit codes: 0 done, 1 an error (the server's message), 2 wrong usage, 3 a choice is needed.
+A courier that needs a login nobody in the caller's scope gave answers `409 needs_login` with
+`request_id`, `kinds` and `next` (`courier login-for <id>`); the request is kept.
+`PUT /v1/tracking-requests/{id}/extras` takes the same `extras` slots (not
+`extra_tracking_numbers`) for the caller's own active request (any other: 404) and answers `id`,
+`stage`, `message`, `secrets_held` (names) and `released`. `POST
+/v1/providers/{code}/hosts/approve` (`{"host", "as": "doc"|"api"}`) and `/hosts/reject` are
+for platform admins; `GET /v1/discoveries` lists `pending_host`, `pending_host_source` and
+`pending_host_note`.
+
+Exit codes: 0 done (a request kept for a login too), 1 an error (the server's message), 2 wrong
+usage, 3 a choice is needed.

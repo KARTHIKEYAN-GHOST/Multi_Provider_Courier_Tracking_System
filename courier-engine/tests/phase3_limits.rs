@@ -32,7 +32,7 @@ async fn organizations_build(pool: &PgPool) -> Uuid {
         "/v1/providers",
         Some(&key),
         Some(json!({ "name": "New Courier",
-                     "tracking_url": "https://track.newcourier.example/status?awb=",
+                     "tracking_url": "https://track.newcourier.example/status",
                      "notes": "Enter the number, press Track." })),
     )
     .await;

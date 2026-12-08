@@ -451,9 +451,10 @@ async fn an_approved_site_becomes_the_only_host_and_the_adapter_is_built(pool: P
     let (status, discovery, url, hosts) = courier(&pool, &code).await;
     assert_eq!(status, "building");
     assert_eq!(discovery.as_deref(), Some("approved"));
+    // Phase 6: only the readable part of an address is kept (a query is never shown to the AI).
     assert_eq!(
         url.as_deref(),
-        Some("https://track.acmeship.example/status?awb=")
+        Some("https://track.acmeship.example/status")
     );
     assert_eq!(hosts, ["track.acmeship.example"]);
     // The build task is open, fenced to the approved host.
@@ -466,7 +467,7 @@ async fn an_approved_site_becomes_the_only_host_and_the_adapter_is_built(pool: P
     assert_eq!(build.2["hosts"], json!(["track.acmeship.example"]));
     assert_eq!(
         build.2["tracking_url"],
-        "https://track.acmeship.example/status?awb="
+        "https://track.acmeship.example/status"
     );
     // Approved once: a second approval finds nothing waiting.
     assert_eq!(approve(json!({})).await.status, 409);

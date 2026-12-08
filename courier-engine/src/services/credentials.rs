@@ -58,8 +58,24 @@ pub trait SecretStore: Send + Sync {
         held: bool,
     ) -> impl Future<Output = Result<(), CredentialError>> + Send;
 
+    /// Encrypts a short text that is no login, bound to `context` (Phase 6: the hidden part of
+    /// a courier's tracking address).
+    fn seal_text(&self, plaintext: &[u8], context: &[u8]) -> Sealed;
+
+    /// Decrypts what `seal_text` sealed with the same `context`.
+    fn open_text(&self, sealed: &Sealed, context: &[u8]) -> Result<Vec<u8>, CryptoError>;
+
     /// Reads a secret back. `None` if the credential does not exist, is revoked or is held.
     fn get(
+        &self,
+        conn: &mut PgConnection,
+        credential_id: Uuid,
+    ) -> impl Future<Output = Result<Option<SecretFields>, CredentialError>> + Send;
+
+    /// Reads a held secret back (`None` if it is not held, or revoked). Only for merging a
+    /// requester's new secret with the one it replaces (`hold_in`) and for the link of a
+    /// link-only row (`link_for_repair`): never for a lookup's login.
+    fn get_held(
         &self,
         conn: &mut PgConnection,
         credential_id: Uuid,
@@ -99,6 +115,14 @@ impl PgSecretStore {
 }
 
 impl SecretStore for PgSecretStore {
+    fn seal_text(&self, plaintext: &[u8], context: &[u8]) -> Sealed {
+        self.master.seal(plaintext, context)
+    }
+
+    fn open_text(&self, sealed: &Sealed, context: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.master.open(sealed, context)
+    }
+
     async fn put(
         &self,
         conn: &mut PgConnection,
@@ -141,11 +165,33 @@ impl SecretStore for PgSecretStore {
         conn: &mut PgConnection,
         credential_id: Uuid,
     ) -> Result<Option<SecretFields>, CredentialError> {
+        self.open_row(conn, credential_id, false).await
+    }
+
+    async fn get_held(
+        &self,
+        conn: &mut PgConnection,
+        credential_id: Uuid,
+    ) -> Result<Option<SecretFields>, CredentialError> {
+        self.open_row(conn, credential_id, true).await
+    }
+}
+
+impl PgSecretStore {
+    /// Decrypts an unrevoked row that is held (`held`) or in use (not `held`).
+    async fn open_row(
+        &self,
+        conn: &mut PgConnection,
+        credential_id: Uuid,
+        held: bool,
+    ) -> Result<Option<SecretFields>, CredentialError> {
         let Some(row) = sqlx::query_as::<_, StoredSecret>(
             "SELECT provider_id, key_version, wrapped_key, key_nonce, ciphertext, nonce
-             FROM provider_credentials WHERE id = $1 AND revoked_at IS NULL AND held_at IS NULL",
+             FROM provider_credentials
+             WHERE id = $1 AND revoked_at IS NULL AND (held_at IS NOT NULL) = $2",
         )
         .bind(credential_id)
+        .bind(held)
         .fetch_optional(conn)
         .await?
         else {
@@ -164,6 +210,97 @@ impl SecretStore for PgSecretStore {
         let secret = serde_json::from_slice(&plaintext).map_err(|_| CryptoError::Decrypt)?;
         Ok(Some(secret))
     }
+}
+
+/// Ties the hidden part of a courier's tracking address to its row (Phase 6), like `binding`.
+fn provider_binding(provider_id: Uuid) -> Vec<u8> {
+    format!("provider:{provider_id}:tracking_url_rest").into_bytes()
+}
+
+/// Stores the query and fragment of an admin's tracking address encrypted on the courier's row
+/// (Phase 6: they were stored plain and shown to the model). Empty `rest` clears it. Same
+/// envelope as a login; the crypto stays in this module.
+pub(crate) async fn seal_for_provider(
+    conn: &mut PgConnection,
+    store: &impl SecretStore,
+    provider_id: Uuid,
+    rest: &str,
+) -> Result<(), sqlx::Error> {
+    if rest.is_empty() {
+        sqlx::query(
+            "UPDATE providers SET tracking_url_rest = NULL, tracking_url_rest_nonce = NULL,
+                                  tracking_url_rest_key = NULL, tracking_url_rest_key_nonce = NULL,
+                                  tracking_url_rest_key_version = NULL
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .execute(conn)
+        .await?;
+        return Ok(());
+    }
+    let sealed = store.seal_text(rest.as_bytes(), &provider_binding(provider_id));
+    sqlx::query(
+        "UPDATE providers SET tracking_url_rest = $2, tracking_url_rest_nonce = $3,
+                              tracking_url_rest_key = $4, tracking_url_rest_key_nonce = $5,
+                              tracking_url_rest_key_version = $6
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(&sealed.ciphertext)
+    .bind(sealed.nonce.as_slice())
+    .bind(&sealed.wrapped_key)
+    .bind(sealed.key_nonce.as_slice())
+    .bind(sealed.key_version)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The hidden part of a courier's tracking address, decrypted; None when there is none.
+pub(crate) async fn open_for_provider(
+    conn: &mut PgConnection,
+    store: &impl SecretStore,
+    provider_id: Uuid,
+) -> Result<Option<String>, CredentialError> {
+    type Row = (
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<i32>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT tracking_url_rest, tracking_url_rest_nonce, tracking_url_rest_key,
+                tracking_url_rest_key_nonce, tracking_url_rest_key_version
+           FROM providers WHERE id = $1",
+    )
+    .bind(provider_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((Some(ciphertext), Some(nonce), Some(wrapped_key), Some(key_nonce), Some(version))) =
+        row
+    else {
+        return Ok(None);
+    };
+    let sealed = Sealed {
+        key_version: version,
+        wrapped_key,
+        key_nonce: key_nonce.try_into().map_err(|_| CryptoError::Decrypt)?,
+        ciphertext,
+        nonce: nonce.try_into().map_err(|_| CryptoError::Decrypt)?,
+    };
+    let plain = store.open_text(&sealed, &provider_binding(provider_id))?;
+    Ok(Some(
+        String::from_utf8(plain).map_err(|_| CryptoError::Decrypt)?,
+    ))
+}
+
+/// A requester's whole link (`link_full`, Phase 3) is stored with the secrets they typed, but
+/// it is never a login (Phase 6): a worker and a build get the login without it. The build
+/// fetches it on its own (`/internal/v1/repair-tasks/{id}/link`).
+pub(crate) fn without_link(mut secret: SecretFields) -> SecretFields {
+    secret.remove("link_full");
+    secret
 }
 
 /// Checks the shape of a secret before it is stored.
@@ -410,7 +547,10 @@ pub(crate) async fn set_credential_in(
 /// held. No lookup, build or worker reads a held row; it is released only when a platform admin
 /// approves or confirms the courier's site, and only where the organization has no login of
 /// its own (`release_held`). It replaces the organization's earlier held secret for the
-/// courier, never its login in use. Audited with the field names only.
+/// courier, never its login in use. A link given alone never wipes a login typed before it, and
+/// a login typed alone keeps the link given before it: the two are merged. A secret holding
+/// only the link is marked `link_only` and is never released (it is no login). Audited with the
+/// field names only.
 pub(crate) async fn hold_in(
     tx: &mut PgConnection,
     store: &impl SecretStore,
@@ -420,6 +560,27 @@ pub(crate) async fn hold_in(
     secret: &SecretFields,
 ) -> Result<Uuid, CredentialError> {
     validate_secret(secret)?;
+    let earlier: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM provider_credentials
+          WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NOT NULL
+            AND organization_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(provider_id)
+    .bind(organization)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut merged = secret.clone();
+    if let Some(id) = earlier
+        && let Some(old) = store.get_held(&mut *tx, id).await?
+    {
+        let only_link = is_link_only(secret);
+        for (name, value) in old {
+            if only_link || name == "link_full" {
+                merged.entry(name).or_insert(value);
+            }
+        }
+    }
+    let link_only = is_link_only(&merged);
     sqlx::query(
         "UPDATE provider_credentials SET revoked_at = now()
           WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NOT NULL
@@ -437,10 +598,16 @@ pub(crate) async fn hold_in(
             provider_id,
             organization,
             "requester",
-            secret,
+            &merged,
             true,
         )
         .await?;
+    if link_only {
+        sqlx::query("UPDATE provider_credentials SET link_only = true WHERE id = $1 AND held_at IS NOT NULL")
+            .bind(credential_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     audit(
         &mut *tx,
         Audit {
@@ -471,7 +638,13 @@ pub(crate) async fn release_held(
     release_held_of(tx, provider_id, None).await
 }
 
+/// Whether a requester's secret holds only the link they were given: no login.
+pub(crate) fn is_link_only(secret: &SecretFields) -> bool {
+    secret.len() == 1 && secret.contains_key("link_full")
+}
+
 /// `release_held`, for one owner only when `only` is set (`Some(None)`: the platform's).
+/// A link-only secret is never released: the worker would get an empty login.
 pub(crate) async fn release_held_of(
     tx: &mut PgConnection,
     provider_id: Uuid,
@@ -480,6 +653,7 @@ pub(crate) async fn release_held_of(
     let released: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "UPDATE provider_credentials h SET held_at = NULL
           WHERE h.provider_id = $1 AND h.revoked_at IS NULL AND h.held_at IS NOT NULL
+            AND NOT h.link_only
             AND ($2 OR h.organization_id IS NOT DISTINCT FROM $3)
             AND NOT EXISTS (SELECT 1 FROM provider_credentials a
                              WHERE a.provider_id = h.provider_id AND a.revoked_at IS NULL
@@ -533,7 +707,9 @@ pub(crate) async fn move_waiting_requests(
           WHERE p.id = $1 AND u.organization_id = $2 AND r.status = 'active'
             AND s.access_scope = 'public' AND s.archived_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
-            AND (p.status = 'building' OR (p.status = 'failed' AND p.waiting_for_login))
+            AND (p.status = 'building' OR (p.status = 'failed' AND p.waiting_for_login)
+                 -- A live courier that needs a login: requests kept without one (Phase 6).
+                 OR (p.status = 'live' AND p.credential_mode = 'required'))
           ORDER BY r.id
           FOR UPDATE OF r",
     )
@@ -785,7 +961,11 @@ pub async fn login_for_repair(
     let Some((provider_id, credential_id)) = found else {
         return Ok(None);
     };
-    let secret = store.get(&mut conn, credential_id).await?;
+    let secret = store
+        .get(&mut conn, credential_id)
+        .await?
+        .map(without_link)
+        .filter(|s| !s.is_empty());
     audit(
         &mut conn,
         Audit {
@@ -800,6 +980,88 @@ pub async fn login_for_repair(
     )
     .await?;
     Ok(secret)
+}
+
+/// The whole link behind a running task (Phase 6): the admin's tracking address with its
+/// hidden query (`tracking_url` + `tracking_url_rest`), or else the link a requester gave,
+/// stored with the login the build may use (`link_full`). Only for a task running under
+/// `claim_token`, never for a site search; audited each time (`link.agent_use`). The service
+/// fills it into the agent's requests as `{{link.full}}` and never shows it to the model.
+pub async fn link_for_repair(
+    pool: &PgPool,
+    store: &impl SecretStore,
+    task_id: Uuid,
+    claim_token: Uuid,
+) -> Result<Option<String>, CredentialError> {
+    let mut conn = pool.acquire().await?;
+    let provider: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT p.id, p.tracking_url FROM repair_tasks t
+           JOIN providers p ON p.id = COALESCE(
+                (SELECT a.provider_id FROM adapters a WHERE a.key = t.adapter_key),
+                (SELECT q.id FROM providers q WHERE q.code = t.adapter_key))
+          WHERE t.id = $1 AND t.status = 'running' AND t.claim_token = $2
+            AND t.kind <> 'discover'",
+    )
+    .bind(task_id)
+    .bind(claim_token)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((provider_id, tracking_url)) = provider else {
+        return Ok(None);
+    };
+    let mut link = match (
+        tracking_url,
+        open_for_provider(&mut conn, store, provider_id).await?,
+    ) {
+        (Some(url), Some(rest)) => Some(format!("{url}{rest}")),
+        _ => None,
+    };
+    let mut credential_id = None;
+    if link.is_none() {
+        // A link given alone is held for good (it is no login), but the build may read it.
+        let found: Option<(Uuid, bool)> = sqlx::query_as(concat!(
+            "SELECT c.id, c.held_at IS NOT NULL",
+            repair_logins!(link),
+            " AND t.status = 'running' AND t.claim_token = $3 AND c.origin = 'requester'
+              -- A held link only once a platform admin approved the site, as a release would.
+              AND (c.held_at IS NULL OR p.site_approved_by = 'admin'
+                   OR (p.site_approved_by = 'adder'
+                       AND p.added_by_organization = c.organization_id))
+              AND (t.login_scope IS NULL OR t.login_scope = ",
+            login_scope!(),
+            // A link given alone is no login: a build running without one may read it.
+            " OR (c.link_only AND t.login_scope = 'none'))
+              ORDER BY (c.organization_id IS NULL) DESC, c.created_at DESC LIMIT 1"
+        ))
+        .bind(task_id)
+        .bind(super::repairs::WINDOW_HOURS)
+        .bind(claim_token)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((id, held)) = found {
+            credential_id = Some(id);
+            let secret = if held {
+                store.get_held(&mut conn, id).await?
+            } else {
+                store.get(&mut conn, id).await?
+            };
+            link = secret.and_then(|secret| secret.get("link_full")?.as_str().map(str::to_owned));
+        }
+    }
+    audit(
+        &mut conn,
+        Audit {
+            actor_type: "ai_repair",
+            action: "link.agent_use",
+            allowed: link.is_some(),
+            provider_id: Some(provider_id),
+            credential_id,
+            details: Some(json!({ "repair_task_id": task_id })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    Ok(link)
 }
 
 /// What an operator may see of a credential: everything except the secret.
@@ -927,6 +1189,7 @@ pub async fn resolve(
         }
         match store.get(&mut conn, active).await {
             Ok(Some(secret)) => {
+                let secret = without_link(secret);
                 // The first login handed out for the attempt is the one its adapter signed in
                 // with: a refusal is that one's (bug fixes 6c, `mark_refused`).
                 sqlx::query(

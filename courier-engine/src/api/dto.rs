@@ -193,6 +193,12 @@ pub struct TrackingRequestView {
     pub weight: Option<WeightView>,
     /// The shipment's most recent lookup job — how the lookup is going.
     pub latest_job: Option<JobView>,
+    /// Phase 6: what a courier that needs a login asks for (names only, never a value), and a
+    /// host the AI asked for that waits for a platform admin. Left out when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credential_kinds: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_host: Option<String>,
 }
 
 /// A place, as the courier names it (Review_1 part 3c: typed, not any JSON).
@@ -296,6 +302,12 @@ impl From<RequestRow> for TrackingRequestView {
                 _ => None,
             },
             latest_job,
+            credential_kinds: if stage == "needs_login" {
+                r.credential_kinds
+            } else {
+                Vec::new()
+            },
+            pending_host: r.pending_host,
         }
     }
 }
@@ -323,6 +335,14 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
                 ),
             )
         }
+        "building" if r.pending_host.is_some() => (
+            "needs_host",
+            format!(
+                "Waiting for an administrator to allow {} for {name}.",
+                r.pending_host.as_deref().unwrap_or_default()
+            ),
+        ),
+        "building" if r.needs_login_since.is_some() => ("needs_login", needs_login_message(r)),
         "building" if published && r.task_merged_at.is_none() => (
             "waiting_review",
             format!("The new {name} reader is waiting for the owner's review."),
@@ -335,10 +355,9 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
             "building",
             format!("Teaching the system to read {name}'s tracking. Your lookup starts by itself."),
         ),
-        "failed" if failure == crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE => (
-            "needs_login",
-            format!("{name} needs a login. Ask your organization's admin to store it."),
-        ),
+        "failed" if failure == crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE => {
+            ("needs_login", needs_login_message(r))
+        }
         "failed" if r.waiting_for_login => (
             "login_refused",
             format!(
@@ -361,6 +380,11 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
             "failed",
             format!("The system could not learn to read {name}. An administrator can try again."),
         ),
+        // A live courier that needs a login nobody in this request's scope gave (Phase 6):
+        // the request is kept and waits for it.
+        "live" if r.login_missing && latest_job.is_none() => {
+            ("needs_login", needs_login_message(r))
+        }
         _ if r.under_repair => (
             "under_repair",
             format!("{name}'s reader is being repaired. Lookups resume by themselves."),
@@ -384,6 +408,36 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
             ("tracked", message)
         }
     }
+}
+
+/// What a request waiting for a login says: the kinds the courier asks for in plain words,
+/// and the command that gives them. Never a value; kinds are the canonical names only.
+fn needs_login_message(r: &RequestRow) -> String {
+    let words: Vec<&str> = r
+        .credential_kinds
+        .iter()
+        .filter_map(|kind| {
+            Some(match kind.as_str() {
+                "api_key" => "API key",
+                "token" => "token",
+                "username" => "username",
+                "password" => "password",
+                "client_id" => "client ID",
+                "client_secret" => "client secret",
+                "account_code" => "account code",
+                _ => return None,
+            })
+        })
+        .collect();
+    let what = if words.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", words.join(", "))
+    };
+    format!(
+        "{} needs a login{what}. Give it with courier login-for {}, and the lookup starts by itself.",
+        r.provider_name, r.id
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -453,6 +507,10 @@ mod stage_tests {
             under_repair: false,
             secrets_held: false,
             requested_by: None,
+            needs_login_since: None,
+            credential_kinds: Vec::new(),
+            pending_host: None,
+            login_missing: false,
         }
     }
 
@@ -583,5 +641,55 @@ mod stage_tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn stage_messages_for_needs_login_and_needs_host_hold_no_secret() {
+        let paused = RequestRow {
+            needs_login_since: Some(Timestamp::now()),
+            credential_kinds: vec!["api_key".into(), "SENTINEL-KIND".into(), "client_id".into()],
+            ..row()
+        };
+        let (stage_word, message) = stage(&paused, None);
+        assert_eq!(stage_word, "needs_login");
+        assert!(message.contains("(API key, client ID)"), "{message}");
+        assert!(
+            message.contains(&format!("courier login-for {}", paused.id)),
+            "{message}"
+        );
+        assert!(!message.contains("SENTINEL"), "{message}");
+        assert!(message.ends_with('.'));
+
+        let failed = RequestRow {
+            provider_status: "failed".into(),
+            waiting_for_login: true,
+            build_failure: Some(crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE.into()),
+            ..row()
+        };
+        let (stage_word, message) = stage(&failed, None);
+        assert_eq!(stage_word, "needs_login");
+        assert!(message.contains("needs a login. Give it"), "{message}");
+
+        let live = RequestRow {
+            provider_status: "live".into(),
+            login_missing: true,
+            credential_kinds: vec!["username".into(), "password".into()],
+            ..row()
+        };
+        assert_eq!(stage(&live, None).0, "needs_login");
+        // Once a lookup ran, the request shows the lookup, not the missing login.
+        assert_eq!(stage(&live, Some(&running_job())).0, "looking_up");
+
+        let host = RequestRow {
+            pending_host: Some("api.other.example".into()),
+            ..row()
+        };
+        let (stage_word, message) = stage(&host, None);
+        assert_eq!(stage_word, "needs_host");
+        assert_eq!(
+            message,
+            "Waiting for an administrator to allow api.other.example for Sky King."
+        );
+        assert!(!message.contains("SENTINEL"));
     }
 }

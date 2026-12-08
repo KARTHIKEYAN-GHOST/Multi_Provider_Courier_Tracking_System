@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 
 const LIST: &str = include_str!("../../../courier-contracts/public_suffix_list.dat");
 const DENYLIST: &str = include_str!("../../../courier-contracts/hosting_denylist.txt");
+const PASTE_LIST: &str = include_str!("../../../courier-contracts/paste_denylist.txt");
 
 struct Rules {
     normal: HashSet<&'static str>,
@@ -24,6 +25,8 @@ struct Rules {
     /// `!city.kawasaki.jp` is kept as `city.kawasaki.jp`: not a suffix after all.
     exception: HashSet<&'static str>,
     denylist: Vec<&'static str>,
+    /// Paste sites and file-sharing hosts (Phase 6): never a courier's page.
+    paste: Vec<&'static str>,
 }
 
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
@@ -32,6 +35,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         wildcard: HashSet::new(),
         exception: HashSet::new(),
         denylist: Vec::new(),
+        paste: Vec::new(),
     };
     for line in LIST.lines() {
         let rule = line.split_whitespace().next().unwrap_or("");
@@ -48,10 +52,15 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
             rules.normal.insert(rule);
         }
     }
-    for line in DENYLIST.lines() {
-        let entry = line.split('#').next().unwrap_or("").trim();
-        if !entry.is_empty() {
-            rules.denylist.push(entry);
+    for (list, entries) in [
+        (DENYLIST, &mut rules.denylist),
+        (PASTE_LIST, &mut rules.paste),
+    ] {
+        for line in list.lines() {
+            let entry = line.split('#').next().unwrap_or("").trim();
+            if !entry.is_empty() {
+                entries.push(entry);
+            }
         }
     }
     rules
@@ -139,6 +148,23 @@ pub fn on_denylist(domain: &str) -> bool {
     RULES.denylist.iter().any(|entry| {
         domain == *entry
             || domain
+                .strip_suffix(entry)
+                .is_some_and(|rest| rest.ends_with('.'))
+    })
+}
+
+/// Whether a host is a paste site or a file-sharing host, or under one (Phase 6): anyone can
+/// put anything there, instructions written for the AI too. A user's link there is refused, and
+/// the AI may never ask for such a host. A host that is no usable name counts as one (fails
+/// closed).
+pub fn paste_or_file_host(host: &str) -> bool {
+    let Some(labels) = labels(host) else {
+        return true;
+    };
+    let host = labels.join(".");
+    RULES.paste.iter().any(|entry| {
+        host == *entry
+            || host
                 .strip_suffix(entry)
                 .is_some_and(|rest| rest.ends_with('.'))
     })

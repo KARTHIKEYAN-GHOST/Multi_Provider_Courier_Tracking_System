@@ -4,7 +4,9 @@
 //! A repair opens only when the adapter cannot read the courier's answer (`repairs`). Crashes
 //! without a page, timeouts, blocks, rate limits, server errors and lost workers were counted
 //! nowhere, so a courier could fail most lookups unnoticed. [`check_health`] counts every
-//! accepted run of each adapter's newest version over the last day; when more than half failed
+//! accepted run of each adapter's newest version over the last day, and (Phase 6) every attempt
+//! the reaper closed because its worker was lost or no worker took it in time, which leaves no
+//! run behind and is counted against the newest version; when more than half failed
 //! (at least `MIN_RUNS` runs), an `adapter_degraded` alert names the failure classes, once a day
 //! per version. Failures that are the user's (a refused login, a challenge not answered) are not
 //! counted. [`flag_unclaimed_tasks`] tells a person about an AI task nobody picked up for a day
@@ -34,7 +36,20 @@ pub async fn check_health(pool: &PgPool) -> Result<usize, sqlx::Error> {
                  -- The user's to fix, not the adapter's.
                  AND l.error_class IS DISTINCT FROM 'AUTH_INVALID'
                  AND l.error_class IS DISTINCT FROM 'INTERVENTION_EXPIRED'
-                 AND l.error_class IS DISTINCT FROM 'CHALLENGE_LIMIT_EXCEEDED'),
+                 AND l.error_class IS DISTINCT FROM 'CHALLENGE_LIMIT_EXCEEDED'
+              UNION ALL
+              -- Phase 6: attempts the reaper closed (the worker was lost, or no worker took the
+              -- job in time) have no execution log. No execution says which version would
+              -- have run, so they count against the newest one.
+              SELECT j.adapter_id, nv.version, 'FAILURE'::job_outcome, a.error_class
+                FROM job_attempts a
+                JOIN tracking_jobs j ON j.id = a.job_id
+                JOIN LATERAL (SELECT v.version FROM adapter_versions v
+                               WHERE v.adapter_id = j.adapter_id
+                               ORDER BY v.first_seen_at DESC, v.version DESC LIMIT 1) nv ON true
+               WHERE a.closed_by = 'reaper'
+                 AND a.error_class IN ('WORKER_LOST', 'QUEUE_WAIT_EXCEEDED')
+                 AND a.closed_at > now() - interval '24 hours'),
           newest AS (
               SELECT DISTINCT ON (v.adapter_id) v.adapter_id, v.version
                 FROM adapter_versions v

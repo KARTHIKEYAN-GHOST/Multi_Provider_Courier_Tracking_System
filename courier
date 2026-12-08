@@ -54,6 +54,14 @@ courier: track parcels with the courier tracking system.
       Approve the website found for a courier:   courier approve skyking
   courier reject <courier> [--reason TEXT] [--yes]  (platform admins)
       Reject it; the search starts again:        courier reject skyking --reason "a shop"
+  courier login-for <id>
+      Give what a courier asks for (an API key, a password ...) for a request waiting for a
+      login: courier login-for 0193a1b2. Secret values are typed hidden, stored encrypted.
+  courier approve-host <courier> <host> [--as doc|api] [--yes]   (platform admins)
+      Let a courier reach a host outside its site: doc (default) is read once as plain text
+      and never sent a secret; api becomes one of its hosts, which may get its login.
+  courier reject-host <courier> [--yes]                          (platform admins)
+      Refuse the waiting host.
   courier help
 
   --json (anywhere) prints the server's answer as JSON.
@@ -290,6 +298,9 @@ class Cli:
         if status == 409 and _code(answer) == "did_you_mean":
             body = self.choose(body, answer)
             status, answer = self.api.call("POST", "/v1/tracking-requests", body)
+        if status == 409 and _code(answer) == "needs_login":
+            self.kept_for_login(answer)
+            return
         if status >= 400:
             raise Failure(error_message(status, answer))
         if self.as_json:
@@ -307,6 +318,49 @@ class Cli:
                 f"Request {clean(item['id'])}  {clean(answer['provider_name'])}  "
                 f"{clean(item['tracking_number'])}"
             )
+
+    def kept_for_login(self, answer: Any) -> None:
+        """The courier needs a login the organization has not given (Phase 6): the request is
+        kept. In a terminal, offer to give it now."""
+        error = answer["error"]
+        request_id = str(error.get("request_id", ""))
+        if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
+            raise Failure("the server kept the request but did not say which one")
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"Request {clean(request_id)} is kept. {clean(error.get('message', ''))}")
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        if interactive and input("Give it now? [y/N] ").strip().lower() in ("y", "yes"):
+            self.login_for([request_id])
+            return
+        out(f"Give it later with: courier login-for {clean(request_id)}")
+
+    def login_for(self, args: list[str]) -> None:
+        """Asks only for the kinds the courier needs (secrets hidden) and stores them for the
+        request; nothing is ever taken from the command line."""
+        if len(args) != 1:
+            usage("courier login-for <id> (the values are asked for, never given as arguments)")
+        request_id = self.resolve_request(args[0])
+        request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+        out(f"{clean(request.get('provider_name', ''))}: {clean(request.get('message', ''))}")
+        kinds = [str(k) for k in request.get("credential_kinds") or [] if str(k) in KIND_LABELS]
+        if kinds:
+            extras: dict[str, Any] = {}
+            for kind in kinds:
+                label, secret = KIND_LABELS[kind]
+                value = getpass.getpass(f"{label} (hidden): ") if secret else input(f"{label}: ").strip()
+                if value:
+                    extras[kind] = value
+        else:
+            extras = ask_extras(numbers=False)
+        if not extras:
+            raise Failure("nothing given")
+        answer = self.api.ok("PUT", f"/v1/tracking-requests/{request_id}/extras", extras)
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"Stored encrypted. {clean(answer.get('message', ''))}")
 
     def choose(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
         candidates = answer["error"].get("details", {}).get("candidates", [])
@@ -418,6 +472,13 @@ class Cli:
             out(f"By        {clean(request['requested_by'])}")
         out(f"Stage     {clean(request.get('stage', ''))}")
         out(f"          {clean(request.get('message', ''))}")
+        if request.get("credential_kinds"):
+            names = ", ".join(
+                clean(KIND_LABELS.get(str(k), (str(k), True))[0]) for k in request["credential_kinds"]
+            )
+            out(f"Needs     {names} (courier login-for {clean(request['id'])})")
+        if request.get("pending_host"):
+            out(f"Waiting   for an administrator to allow {clean(request['pending_host'])}")
         out("History:" if events else "No history yet.")
         for event in events:
             line = f"  {clean(event.get('occurred_at', ''))}  {clean(event.get('raw_status', ''))}"
@@ -561,6 +622,86 @@ class Cli:
         else:
             out(done)
 
+    def host_of_courier(self, given: str) -> dict[str, Any]:
+        """The courier with a host waiting, by code or name (platform admins)."""
+        answer = self.api.ok("GET", "/v1/discoveries")
+        items: list[dict[str, Any]] = (answer or {}).get("items") or []
+        wanted = normalise(given)
+        found = [
+            item
+            for item in items
+            if item.get("pending_host")
+            and (
+                item.get("code") == given
+                or wanted in (normalise(str(item.get("code", ""))), normalise(str(item.get("name", ""))))
+            )
+        ]
+        if len(found) != 1:
+            raise Failure(
+                "no courier has a host waiting by that name or code"
+                if not found
+                else "more than one courier matches; give its code"
+            )
+        item = found[0]
+        out(f"Courier   {clean(item.get('name', ''))} ({clean(item.get('code', ''))})")
+        out(f"Host      {clean(item.get('pending_host', ''))}")
+        out(f"Source    {clean(item.get('pending_host_note') or item.get('pending_host_source') or '')}")
+        return item
+
+    def approve_host(self, args: list[str]) -> None:
+        positional: list[str] = []
+        options: dict[str, Any] = {}
+        rest = list(args)
+        while rest:
+            arg = rest.pop(0)
+            if arg == "--as":
+                if not rest:
+                    usage("--as needs doc or api")
+                options["--as"] = rest.pop(0)
+            elif arg == "--yes":
+                options["--yes"] = True
+            elif arg.startswith("-") and len(arg) > 1:
+                usage(f"unknown option {arg}")
+            else:
+                positional.append(arg)
+        if len(positional) != 2:
+            usage("courier approve-host <courier> <host> [--as doc|api] [--yes]")
+        use_as = options.get("--as", "doc")
+        if use_as not in ("doc", "api"):
+            usage("--as is doc or api")
+        given, host = positional
+        item = self.host_of_courier(given)
+        if host.strip().lower() != str(item.get("pending_host", "")):
+            raise Failure(
+                f"the host waiting for this courier is {clean(item.get('pending_host', ''))}, not that one"
+            )
+        if use_as == "doc":
+            out("As doc: it will be read as plain text once, never sent a secret, never used by the adapter.")
+        else:
+            out("As api: the adapter may send the courier's login to it, like to the courier's own site.")
+        confirm(options, f"Allow {clean(host)} for {clean(item.get('name', ''))} as {use_as}? [y/N] ")
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        answer = self.api.ok(
+            "POST", f"/v1/providers/{code}/hosts/approve", {"host": host.strip().lower(), "as": use_as}
+        )
+        if self.as_json:
+            self.dump(answer)
+        else:
+            out(f"Allowed: {clean(answer.get('host', ''))} as {clean(answer.get('as', ''))}.")
+
+    def reject_host(self, args: list[str]) -> None:
+        given, options = split_options(args, {"--yes": False})
+        item = self.host_of_courier(given)
+        confirm(
+            options, f"Refuse {clean(item.get('pending_host', ''))} for {clean(item.get('name', ''))}? [y/N] "
+        )
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        answer = self.api.ok("POST", f"/v1/providers/{code}/hosts/reject")
+        if self.as_json:
+            self.dump(answer)
+        else:
+            out("Refused.")
+
     def reject(self, args: list[str]) -> None:
         given, options = split_options(args, {"--reason": True, "--yes": False})
         item = self.discovery_of(given)
@@ -627,9 +768,22 @@ VISIBLE_SLOTS = [
 ]
 
 
-def ask_extras() -> dict[str, Any]:
+#: The kinds of login a courier may ask for (the Engine's canonical names): label, and whether
+#: it is typed hidden.
+KIND_LABELS = {
+    "api_key": ("API key", True),
+    "token": ("Token", True),
+    "username": ("Username / email", False),
+    "password": ("Password", True),
+    "client_id": ("Client id", False),
+    "client_secret": ("Client secret", True),
+    "account_code": ("Account or customer code", True),
+}
+
+
+def ask_extras(numbers: bool = True) -> dict[str, Any]:
     """Asks for each thing a courier may have given; Enter skips it. Secret ones are typed
-    hidden and go only into the request's body."""
+    hidden and go only into the request's body. ``numbers``: also further tracking numbers."""
     out("Anything else the courier gave you? Press Enter to skip a question.")
     extras: dict[str, Any] = {}
     for name, label in VISIBLE_SLOTS[:2]:
@@ -643,8 +797,10 @@ def ask_extras() -> dict[str, Any]:
     link = input(f"{VISIBLE_SLOTS[2][1]}: ").strip()
     if link:
         extras["link"] = link
-    numbers = input("Other tracking numbers (comma-separated): ")
-    more = [n.strip() for n in numbers.split(",") if n.strip()]
+    if not numbers:
+        return extras
+    given = input("Other tracking numbers (comma-separated): ")
+    more = [n.strip() for n in given.split(",") if n.strip()]
     if more:
         extras["extra_tracking_numbers"] = more
     return extras
@@ -663,6 +819,9 @@ COMMANDS = {
     "answer": "answer",
     "approve": "approve",
     "reject": "reject",
+    "login-for": "login_for",
+    "approve-host": "approve_host",
+    "reject-host": "reject_host",
 }
 
 

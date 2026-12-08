@@ -417,6 +417,21 @@ async fn on_result(
     if closed.is_some() && p.outcome != JobOutcome::Failure {
         store_answer(conn, shipment_id, provider_id, p).await?;
     }
+    // An organization's own login is verified by its first lookup the courier answered
+    // (Phase 6): found, or "not found" (the login was taken, the number was not known).
+    if closed.is_some() && matches!(p.outcome, JobOutcome::Success | JobOutcome::NotFound) {
+        sqlx::query(
+            "UPDATE provider_credentials c SET verified_at = now()
+               FROM job_attempts a
+              WHERE a.job_id = $1 AND a.attempt = $2 AND c.id = a.credential_id
+                AND c.organization_id IS NOT NULL AND c.verified_at IS NULL
+                AND c.held_at IS NULL",
+        )
+        .bind(p.job_id)
+        .bind(p.attempt)
+        .execute(&mut *conn)
+        .await?;
+    }
     // An answer the adapter could not read is kept as material for repairing the adapter.
     if closed.is_some() {
         super::repairs::record_failure(conn, provider_id, p).await?;

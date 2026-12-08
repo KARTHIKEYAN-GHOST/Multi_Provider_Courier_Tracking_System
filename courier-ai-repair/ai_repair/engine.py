@@ -31,6 +31,9 @@ class Sample:
     tracking_number: str
     content_type: str
     body: Any
+    #: Phase 6: timeout, moved or session_expired; a timeout or an ended session comes
+    #: without an answer (``content_type`` empty, ``body`` None).
+    signal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,8 +206,9 @@ class EngineClient:
                 error_class=str(s["error_class"]),
                 error_message=str(s["error_message"]),
                 tracking_number=str(s["tracking_number"]),
-                content_type=str(s["content_type"]),
-                body=s["body"],
+                content_type=str(s.get("content_type") or ""),
+                body=s.get("body"),
+                signal=s["signal"] if s.get("signal") in ("timeout", "moved", "session_expired") else None,
             )
             for s in data.get("samples", [])
         ]
@@ -240,6 +244,17 @@ class EngineClient:
         if not isinstance(login, dict):
             return None
         return {str(k): str(v) for k, v in login.items() if isinstance(v, (str, int))}
+
+    def link(self, task: Task) -> str | None:
+        """The whole link behind a task (Phase 6): an admin's tracking address with its hidden
+        query, or the link a requester gave. Kept only in memory, never logged."""
+        response = self._post(f"/internal/v1/repairs/{task.id}/link", claim_token=task.claim_token)
+        if response.status_code in (204, 404):
+            return None
+        if response.status_code != 200:
+            raise EngineUnavailable(f"unexpected answer to a link request (HTTP {response.status_code})")
+        link = response.json().get("link")
+        return link if isinstance(link, str) and link.startswith(("https://", "http://")) else None
 
     def ask_person(self, task: Task, question: dict[str, Any]) -> Question:
         """Asks a person on behalf of a task being built or repaired: a one-time code, a
@@ -372,6 +387,8 @@ class EngineClient:
         login_missing: bool = False,
         dry_run: bool = False,
         site_unverified: bool = False,
+        needs_login: list[str] | None = None,
+        needs_host: str | None = None,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
         if login_refused:
@@ -382,6 +399,11 @@ class EngineClient:
             # The negative control failed (Phase 4): an automatically approved site goes back to
             # a platform admin; the Engine ignores it for a site a person approved.
             body["site_unverified"] = True
+        if needs_login:
+            # Kinds only, never a value (Phase 6): the build pauses for a login of these kinds.
+            body["needs_login"] = {"kinds": sorted({str(k) for k in needs_login})}
+        if needs_host:
+            body["needs_host"] = needs_host
         if dry_run:
             # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
             body["dry_run"] = True

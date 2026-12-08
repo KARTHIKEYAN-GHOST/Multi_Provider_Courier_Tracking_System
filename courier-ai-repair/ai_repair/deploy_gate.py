@@ -45,6 +45,7 @@ be checked (counts as refused); 3: GitHub could not be asked (``gate``: try agai
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 import re
@@ -91,7 +92,12 @@ _FIXTURE = re.compile(r"^[a-z0-9][a-z0-9_]{0,59}\.(html|json|txt|xml)$")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SERVICE_NAME = r"  # (?P<name>.+) \(adapter written by the AI repair service\)\. Started only on request\.\n"
 _ROW = re.compile(
-    r"VALUES \('[0-9a-f-]{36}', '(?P<code>[a-z0-9]+)', '(?P<name>[^']*)', '(?P<method>api|scrape)'"
+    r"VALUES \('[0-9a-f-]{36}', '(?P<code>[a-z0-9]+)', '(?P<name>[^']*)', '(?P<method>api|scrape|browser)'"
+)
+#: Phase 6: the credential mode and kinds the templates write after ``requires_credential``.
+_MODE = re.compile(
+    r", (?:true|false),\n\s+'(?P<mode>none|optional|required)', "
+    r"(?P<kinds>ARRAY\[(?:'[a-z_]+'(?:, '[a-z_]+')*)?\]::text\[\]), 2000\)"
 )
 #: A regular file. Not executable, not a symbolic link, not a submodule.
 _PLAIN = "100644"
@@ -205,9 +211,32 @@ def _templates(repo: Path, commit: str, workdir: Path) -> types.ModuleType:
 _LOGINS: tuple[dict[str, bool], ...] = ({}, {"needs_credential": True}, {"login": True})
 
 
-def _spec(templates: types.ModuleType, key: str, name: str, method: str, login: dict[str, bool]) -> object:
-    return templates.ProviderSpec.from_request(
-        {"code": key, "name": name, "method": method, "hosts": ["gate.invalid"], "notes": "", **login}
+def _spec(
+    templates: types.ModuleType,
+    key: str,
+    name: str,
+    method: str,
+    login: dict[str, bool],
+    mode: str | None = None,
+    kinds: tuple[str, ...] = (),
+) -> object:
+    """The spec the templates make of what the commit's files say. ``mode`` and ``kinds``
+    (Phase 6) only for templates that know them: the caller refuses them otherwise."""
+    request: dict[str, object] = {
+        "code": key, "name": name, "method": method, "hosts": ["gate.invalid"], "notes": "", **login
+    }  # fmt: skip
+    if mode is not None:
+        request["credential_mode"] = mode
+    spec = templates.ProviderSpec.from_request(request)
+    if mode is not None:
+        spec = dataclasses.replace(spec, credential_kinds=kinds)
+    return spec
+
+
+def _knows_credential_mode(templates: types.ModuleType) -> bool:
+    """Whether the templates before the commit write a credential mode (Phase 6)."""
+    return dataclasses.is_dataclass(templates.ProviderSpec) and any(
+        f.name == "credential_mode" for f in dataclasses.fields(templates.ProviderSpec)
     )
 
 
@@ -301,6 +330,16 @@ def _check_scaffold(
     if named is None or row is None or row.group("code") != key:
         raise Refused(f"the worker service or the migration of '{key}' is not in the template's form")
     name, method = named.group("name"), row.group("method")
+    # Phase 6: the mode and kinds the trial proved, as the templates write them; templates from
+    # before cannot write them, and then nothing may.
+    moded = _MODE.search(after[migration])
+    knows_mode = _knows_credential_mode(templates)
+    if moded is not None and not knows_mode:
+        raise Refused(f"{migration}: the templates before it cannot write credential_mode")
+    if knows_mode and moded is None:
+        raise Refused(f"{migration}: no credential_mode in the template's form")
+    mode = moded.group("mode") if moded is not None else None
+    kinds = tuple(re.findall(r"'([a-z_]+)'", moded.group("kinds"))) if moded is not None else ()
     # Checked by this checkout's rules, not only by the templates being compared: the parent's
     # scaffold wrote a name with U+2028 that YAML takes as a line break (5a).
     if not valid_name(name):
@@ -310,10 +349,17 @@ def _check_scaffold(
     # An adapter that uses a browser has its worker on the browser image (Review_1 part 3d):
     # the service moves it there after the scaffold, and so does this comparison.
     in_browser = _in_browser(repo, commit, key)
+    # What the migration records must be what the adapter does (Phase 6): a browser adapter
+    # recorded as scrape went to a worker without a browser.
+    if (method == "browser") != in_browser:
+        raise Refused(
+            f"{migration}: records the method '{method}', but the adapter "
+            + ("uses a browser (record it as browser)" if in_browser else "uses no browser")
+        )
     compose_matched = False
     for login in _LOGINS:
         try:
-            spec = _spec(templates, key, name, method, login)
+            spec = _spec(templates, key, name, method, login, mode, kinds)
         except Exception as error:
             raise Refused(f"the templates refuse the courier '{key}': {type(error).__name__}") from None
         written = templates._compose(before[COMPOSE], spec)

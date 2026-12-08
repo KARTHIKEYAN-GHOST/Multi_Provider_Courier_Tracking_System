@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -26,6 +26,8 @@ def new_client(**options: Any) -> httpx.AsyncClient:
     No answer is read past ``MAX_RESPONSE_BYTES``, compressed or not (bug fixes 6b): the size
     was checked once the whole answer was in memory, so a page of gigabytes, or a small one
     that unpacks to gigabytes, ran the worker out of memory."""
+    # Phase 6: the job's context watches each answer's status and address (``JobContext.http``).
+    observe: Callable[[httpx.Request, httpx.Response], None] | None = options.pop("observe", None)
     # Only the encodings the SDK unpacks itself, counting what it unpacks.
     headers = httpx.Headers({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"})
     headers.update(options.pop("headers", {}))  # a name in any case replaces the default
@@ -35,10 +37,10 @@ def new_client(**options: Any) -> httpx.AsyncClient:
     options.setdefault("follow_redirects", False)
     # In a running worker the fence decides where its requests may go (see fence.py).
     client = httpx.AsyncClient(headers=headers, **fence.apply(options))
-    client._transport = _SizeLimited(client._transport)
+    client._transport = _SizeLimited(client._transport, observe)
     # Proxies (from the environment, without the fence) are transports of their own.
     client._mounts = {
-        pattern: None if mounted is None else _SizeLimited(mounted)
+        pattern: None if mounted is None else _SizeLimited(mounted, observe)
         for pattern, mounted in client._mounts.items()
     }
     return client
@@ -47,11 +49,19 @@ def new_client(**options: Any) -> httpx.AsyncClient:
 class _SizeLimited(httpx.AsyncBaseTransport):
     """Answers read up to ``MAX_RESPONSE_BYTES``, unpacked here (gzip, deflate) as they arrive."""
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        observe: Callable[[httpx.Request, httpx.Response], None] | None = None,
+    ) -> None:
         self._inner = inner
+        self._observe = observe
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         response = await self._inner.handle_async_request(request)
+        if self._observe is not None:
+            # Status and headers only; the body is not read here.
+            self._observe(request, response)
         coding = response.headers.get("Content-Encoding", "")
         # As httpx: "identity" and names it does not know ("utf-8", "none" ...) leave the
         # answer as it is.

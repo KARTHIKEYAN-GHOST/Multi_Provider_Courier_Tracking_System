@@ -23,7 +23,7 @@ use crate::{
     services::{
         api_keys::Caller,
         credentials::{self, CredentialError, SecretFields},
-        discovery::{self, Decider, DiscoveryError, Rejected},
+        discovery::{self, Decider, DiscoveryError, HostError, HostUse, Rejected},
         onboarding::{self, Adder, NewCourier, OnboardError},
     },
     state::AppState,
@@ -297,6 +297,7 @@ impl From<DiscoveryError> for ApiError {
                 message: "this courier has no site in use to confirm; approve its waiting site \
                           instead",
             },
+            DiscoveryError::NoCredentialStore => ApiError::Unavailable("credential store"),
             DiscoveryError::Database(error) => error.into(),
         }
     }
@@ -347,6 +348,7 @@ pub async fn discovery_approve(
         .filter(|u| !u.is_empty());
     let approved = discovery::approve(
         &state.pool,
+        state.secrets.as_deref(),
         &code,
         Decider {
             user_id: Some(caller.user_id),
@@ -435,4 +437,86 @@ pub async fn discovery_confirm(
     Ok(Json(
         json!({ "code": code, "site_approved_by": "admin", "held_secrets_released": released }),
     ))
+}
+
+impl From<HostError> for ApiError {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::NotWaiting => ApiError::Conflict {
+                code: "no_host_waiting",
+                message: "no host of this courier waits for approval",
+            },
+            HostError::Invalid(problem) => {
+                let field = problem.split(':').next().unwrap_or("body");
+                ApiError::validation(field, problem)
+            }
+            HostError::Database(error) => error.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostBody {
+    host: String,
+    /// `doc` (read once as plain text; the default) or `api` (one of the courier's hosts).
+    #[serde(default, rename = "as")]
+    use_as: Option<String>,
+}
+
+/// POST /v1/providers/{code}/hosts/approve: a platform admin lets in the host waiting for a
+/// courier (Phase 6, M6), exactly as it waits. `doc`: the AI may read it once as plain text,
+/// never with a secret; `api` (only a host the AI asked for): it becomes one of the courier's
+/// hosts, which its login may be sent to. Checked here, on the server, never by the client.
+pub async fn approve_host(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+    ApiJson(body): ApiJson<HostBody>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let use_as = match body.use_as.as_deref().unwrap_or("doc") {
+        "doc" => HostUse::Doc,
+        "api" => HostUse::Api,
+        _ => return Err(ApiError::validation("as", "doc or api")),
+    };
+    discovery::approve_host(
+        &state.pool,
+        &code,
+        Decider {
+            user_id: Some(caller.user_id),
+        },
+        &body.host,
+        use_as,
+    )
+    .await?;
+    Ok(Json(
+        json!({ "code": code, "host": body.host.trim().to_ascii_lowercase(),
+                    "as": if use_as == HostUse::Doc { "doc" } else { "api" } }),
+    ))
+}
+
+/// POST /v1/providers/{code}/hosts/reject: the waiting host is not let in. A host the AI
+/// asked for fails the courier's build with a plain reason.
+pub async fn reject_host(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    platform_admin_only(&caller)?;
+    if code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    discovery::reject_host(
+        &state.pool,
+        &code,
+        Decider {
+            user_id: Some(caller.user_id),
+        },
+    )
+    .await?;
+    Ok(Json(json!({ "code": code, "rejected": true })))
 }

@@ -1145,3 +1145,93 @@ def test_a_path_or_query_built_at_run_time_is_still_allowed() -> None:
     check_domain(with_line('PAGE = f"https://status.acme.example/track/{URL}?n={URL}"'), "acme.example")
     check_domain(with_line('PAGE = "https://status.acme.example/track/" + URL'), "acme.example")
     check_domain(with_line('PAGE = "https://status.acme.example" + "/track"'), "acme.example")
+
+
+# ----------------------------------------------------------------------------- Phase 5: no keys in code
+
+FETCHING_ADAPTER = GOOD_ADAPTER.replace(
+    "        response = await ctx.http().get(base)\n",
+    "        client = ctx.http()\n"
+    '        key = (await client.get(base + "/key")).json()["k"]\n'
+    '        response = await client.get(base, headers={"KeyValue": key, "Accept": "application/json"})\n',
+)
+
+
+def with_track_line(line: str) -> str:
+    """The good adapter with one line put before its request."""
+    return GOOD_ADAPTER.replace(
+        "        response = await ctx.http().get(base)\n",
+        f"        {line}\n        response = await ctx.http().get(base)\n",
+    )
+
+
+def test_adapter_with_a_literal_keyvalue_header_is_refused() -> None:
+    for line in (
+        'await ctx.http().get(base, headers={"KeyValue": "abc"})',
+        'await ctx.http().get(base, headers={"Authorization": f"Bearer abc"})',
+        'sent = {"X-Api-Key": "short"}; await ctx.http().get(base, headers=sent)',
+    ):
+        with pytest.raises(Rejected, match="is written into the code"):
+            check(adapter=with_track_line(line))
+
+
+def test_adapter_with_headers_update_or_subscript_literal_is_refused() -> None:
+    for line in (
+        'client = ctx.http(); client.headers.update({"KeyValue": "abc"})',
+        'client = ctx.http(); client.headers["KeyValue"] = "abc"',
+    ):
+        with pytest.raises(Rejected, match="header 'KeyValue'"):
+            check(adapter=with_track_line(line))
+
+
+def test_adapter_with_a_32_hex_constant_is_refused() -> None:
+    with pytest.raises(Rejected, match="looks like a key"):
+        check(adapter=with_track_line('token = "d41d8cd98f00b204e9800998ecf8427e"'))
+
+
+def test_adapter_with_a_high_entropy_base64_constant_is_refused() -> None:
+    for literal in (
+        "Kq8vX2mN4pR7sT1wY5zA3bC6dE9fG0hJ",
+        "https://api.acme.example/track?key=sk_live_51HxQwErTyUiOpAsDfGhJkL",
+    ):
+        with pytest.raises(Rejected, match="looks like a key"):
+            check(adapter=with_track_line(f"token = {literal!r}"))
+
+
+def test_adapter_fetching_the_key_and_sending_a_variable_passes() -> None:
+    check(adapter=FETCHING_ADAPTER)
+    # Long names of the courier's own addresses are no key (4.4 bits per character all the same).
+    check(
+        adapter=with_track_line(
+            'path = "https://api.acme.example/api/Track/ConsignmentMTrack_WebSite_AuthNew"'
+        )
+    )
+
+
+def test_uuid_form_id_as_a_form_value_passes() -> None:
+    check(adapter=with_track_line('form = {"formId": "3fa85f64-5717-4562-b3fc-2c963f66afa6"}'))
+    with pytest.raises(Rejected, match="looks like a key"):
+        check(adapter=with_track_line('form_id = "3fa85f64-5717-4562-b3fc-2c963f66afa6"'))
+
+
+def test_aspnet_field_names_pass_but_a_viewstate_value_is_refused() -> None:
+    check(adapter=with_track_line(
+        'form = {"ctl00$ContentPlaceHolder1$ucTrack$txtConsignmentNo": "x", "__VIEWSTATE": "x", '
+        '"__EVENTVALIDATION": "x"}'
+    ))  # fmt: skip
+    with pytest.raises(Rejected, match="looks like a key"):
+        check(adapter=with_track_line('form = {"__VIEWSTATE": "dDwtMTA4MzE0MjEwNTs7Pj9XYz3kQ+Ab8Lm2"}'))
+
+
+def test_test_file_with_an_invented_looking_key_passes_and_a_real_looking_one_is_refused() -> None:
+    check(test=GOOD_TEST + '\nKEY = "fake-Kq8vX2mN4pR7sT1wY5zA3bC6dE9fG0hJ"\n')
+    check(test=GOOD_TEST + '\nHEADERS = {"KeyValue": "invented-key"}\n')
+    with pytest.raises(Rejected, match="looks like a key"):
+        check(test=GOOD_TEST + '\nKEY = "Kq8vX2mN4pR7sT1wY5zA3bC6dE9fG0hJ"\n')
+
+
+def test_standard_header_literals_pass() -> None:
+    check(adapter=with_track_line(
+        'await ctx.http().post(base, headers={"Accept": "text/xml", "User-Agent": "Mozilla/5.0 (X11; '
+        'Linux x86_64) AppleWebKit/537.36", "SOAPAction": "urn:Track"}, content=b"")'
+    ))  # fmt: skip

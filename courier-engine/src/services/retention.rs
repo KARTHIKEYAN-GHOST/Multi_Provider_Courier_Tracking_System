@@ -38,7 +38,8 @@ pub struct MaintenanceReport {
     pub outbox_rows_deleted: u64,
     pub inbox_rows_deleted: u64,
     pub dead_letters_deleted: u64,
-    pub held_credentials_revoked: u64,
+    pub held_credentials_deleted: u64,
+    pub builds_failed_waiting_for_login: u64,
 }
 
 impl MaintenanceReport {
@@ -206,15 +207,16 @@ pub const HELD_SECRET_DAYS: i32 = 30;
 /// Days a held secret is kept after its courier failed: nobody will approve its site.
 pub const HELD_SECRET_FAILED_DAYS: i32 = 7;
 
-/// Revokes held secrets nobody released: older than `HELD_SECRET_DAYS`, or of a courier that
+/// Deletes held secrets nobody released: older than `HELD_SECRET_DAYS`, or of a courier that
 /// has been failed for `HELD_SECRET_FAILED_DAYS`. A secret a user typed is not kept for ever
-/// on the chance of an approval.
-pub async fn revoke_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
+/// on the chance of an approval. Deleted, not only revoked (Phase 6, L3): a revoked row still
+/// held the ciphertext. A held row was never handed to a lookup, so no attempt points at it.
+pub async fn delete_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE provider_credentials SET revoked_at = clock_timestamp()
+        "DELETE FROM provider_credentials
           WHERE id IN (
              SELECT c.id FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
-              WHERE c.revoked_at IS NULL AND c.held_at IS NOT NULL
+              WHERE c.held_at IS NOT NULL
                 AND (c.held_at < clock_timestamp() - $1 * interval '1 day'
                      OR (p.status = 'failed'
                          AND p.updated_at < clock_timestamp() - $2 * interval '1 day'))
@@ -226,6 +228,43 @@ pub async fn revoke_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::E
     .execute(pool)
     .await?
     .rows_affected())
+}
+
+/// Days a courier's build waits, paused, for a login before it fails (Phase 6, L3).
+pub const LOGIN_WAIT_DAYS: i32 = 7;
+
+/// Fails the builds that waited `LOGIN_WAIT_DAYS` for a login nobody gave, and deletes the
+/// secrets requesters typed for them and that are still held: they would never be used. The
+/// courier shows `failed` with a plain message; `admin retry-provider` starts it again.
+/// Returns how many builds failed.
+pub async fn fail_unanswered_logins(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let failed: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE providers SET waiting_for_login = false, build_failure = $1,
+                              needs_login_since = NULL, updated_at = now()
+          WHERE id IN (SELECT id FROM providers
+                        WHERE status = 'failed' AND waiting_for_login AND build_failure = $2
+                          AND needs_login_since < clock_timestamp() - $3 * interval '1 day'
+                        LIMIT $4 FOR UPDATE SKIP LOCKED)
+         RETURNING id",
+    )
+    .bind(crate::services::repairs::LOGIN_NEVER_GIVEN)
+    .bind(crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE)
+    .bind(LOGIN_WAIT_DAYS)
+    .bind(batch)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !failed.is_empty() {
+        sqlx::query(
+            "DELETE FROM provider_credentials
+              WHERE provider_id = ANY($1) AND held_at IS NOT NULL AND revoked_at IS NULL",
+        )
+        .bind(&failed)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(failed.len() as u64)
 }
 
 /// One complete maintenance pass: repeats every step until nothing is left to do.
@@ -267,9 +306,16 @@ pub async fn run_maintenance(
         }
     }
     loop {
-        let revoked = revoke_stale_held(pool, settings.batch).await?;
-        report.held_credentials_revoked += revoked;
-        if (revoked as i64) < settings.batch {
+        let failed = fail_unanswered_logins(pool, settings.batch).await?;
+        report.builds_failed_waiting_for_login += failed;
+        if (failed as i64) < settings.batch {
+            break;
+        }
+    }
+    loop {
+        let deleted = delete_stale_held(pool, settings.batch).await?;
+        report.held_credentials_deleted += deleted;
+        if (deleted as i64) < settings.batch {
             break;
         }
     }

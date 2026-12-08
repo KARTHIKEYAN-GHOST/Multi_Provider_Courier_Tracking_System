@@ -24,7 +24,11 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::credentials::{self, Audit, CredentialError, SecretFields, SecretStore, audit};
+use super::intake;
 use super::repairs::{self, NewProvider, RequestError, valid_code, valid_host};
+
+/// What a user's link to a paste site or a file-sharing host is answered (Phase 6).
+pub const PASTE_LINK: &str = "link: links to paste or file-sharing sites are not used";
 
 /// Tries per round before a courier is marked failed.
 pub const MAX_BUILD_TRIES: i64 = 3;
@@ -249,18 +253,29 @@ pub async fn add_courier<S: SecretStore>(
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty());
-    if method.is_some_and(|m| !matches!(m, "api" | "scrape")) {
+    if method.is_some_and(|m| !matches!(m, "api" | "scrape" | "browser")) {
         return Err(OnboardError::Invalid(
-            "method: leave it out (the AI finds out), or api or scrape",
+            "method: leave it out (the AI finds out), or api, scrape or browser",
         ));
     }
-    let url = input.tracking_url.trim();
+    let given_url = input.tracking_url.trim();
     // Characters, as the message says and as PostgreSQL's length() counts (audit L7).
-    if url.chars().count() > 500 {
+    if given_url.chars().count() > 500 {
         return Err(OnboardError::Invalid(
             "tracking_url: at most 500 characters",
         ));
     }
+    // Phase 6 (the critique's leak): only scheme, host, port and path are kept readable; the
+    // query and fragment can hold a customer's key and are stored encrypted.
+    let (url, url_rest) = if given_url.is_empty() {
+        (String::new(), String::new())
+    } else {
+        intake::split_url_keep_path(given_url).ok_or(OnboardError::Invalid(
+            "tracking_url: the http(s) address of the courier's tracking page, website or API, \
+             on a public host",
+        ))?
+    };
+    let url = url.as_str();
     // No address: the courier's site is searched for first (discovery). Hosts belong to an
     // address; without one there is nothing they could add to.
     let discover = url.is_empty();
@@ -283,6 +298,12 @@ pub async fn add_courier<S: SecretStore>(
         return Err(OnboardError::Invalid(
             "link: the http(s) address of the courier's site, on a public host",
         ));
+    }
+    if site_link
+        .and_then(host_of)
+        .is_some_and(|h| super::psl::paste_or_file_host(&h))
+    {
+        return Err(OnboardError::Invalid(PASTE_LINK));
     }
     if discover && site_link.is_none() && !searchable_name(&input.name) {
         return Err(OnboardError::Invalid(
@@ -353,6 +374,10 @@ pub async fn add_courier<S: SecretStore>(
             return Err(OnboardError::NoMasterKey);
         }
     }
+    // The address's query is stored encrypted, like a login.
+    if !url_rest.is_empty() && store.is_none() {
+        return Err(OnboardError::NoMasterKey);
+    }
 
     let mut tx = pool.begin().await?;
     let exists: bool = sqlx::query_scalar(
@@ -369,11 +394,12 @@ pub async fn add_courier<S: SecretStore>(
     let inserted = sqlx::query(
         "INSERT INTO providers
              (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
-              max_attempts, retry_base_ms, retry_max_ms, requires_credential,
+              max_attempts, retry_base_ms, retry_max_ms, requires_credential, credential_mode,
               min_dispatch_interval_ms, status, tracking_url, hosts, notes, added_by,
               added_by_organization, build_started_at, build_sample, discovery,
               discovered_url, discovery_evidence, site_approved_by, domain)
          VALUES ($1, $2, $3, $4::tracking_method, 20000, 900000, 30000, 3, 5000, 300000, $5,
+                 CASE WHEN $5 THEN 'required' ELSE 'optional' END,
                  2000, 'building', NULLIF($6, ''), $7, NULLIF($8, ''), $9, $10, now(), $11,
                  CASE WHEN $12 THEN 'searching' END,
                  $13,
@@ -417,6 +443,12 @@ pub async fn add_courier<S: SecretStore>(
         other => {
             other?;
         }
+    }
+    if !url_rest.is_empty()
+        && let Some(store) = store
+    {
+        // Same transaction: the courier never exists with its address cut and the rest lost.
+        credentials::seal_for_provider(&mut tx, store, provider_id, &url_rest).await?;
     }
     if site_link.is_some() {
         // Set apart from the insert so the `domain_waiting` alert (an update trigger) tells a
@@ -508,6 +540,9 @@ struct Building {
     last_failure: Option<String>,
     waiting: bool,
     login: bool,
+    credential_mode: String,
+    doc_hosts: Vec<String>,
+    has_link: bool,
 }
 
 /// Opens a new-adapter task for every courier that is being built and has none open, marks
@@ -573,9 +608,21 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                            AND c.refused_at IS NULL AND c.held_at IS NULL
                            -- One the build may use (bug fixes 4c1), as login_for_repair.
                            AND (c.organization_id IS NULL
-                                OR c.organization_id = p.added_by_organization)) AS login
+                                OR c.organization_id = p.added_by_organization)) AS login,
+                p.credential_mode, p.doc_hosts,
+                -- A hidden part the build may fetch (`/repair-tasks/{id}/link`): the admin's
+                -- address's query, or a requester's link stored with a login the build may use.
+                (p.tracking_url_rest IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM provider_credentials c
+                             WHERE c.provider_id = p.id AND c.revoked_at IS NULL
+                               AND c.held_at IS NULL AND c.origin = 'requester'
+                               AND (c.organization_id IS NULL
+                                    OR c.organization_id = p.added_by_organization))) AS has_link
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
+            -- A host the AI asked for waits for a platform admin (Phase 6). A user's link
+            -- outside the domain does not hold the build up: it goes on without it.
+            AND NOT (p.pending_host IS NOT NULL AND p.pending_host_source = 'agent')
             -- A courier whose site is still searched for or waits for approval is not built.
             AND (p.discovery IS NULL OR p.discovery = 'approved')
             -- Nor while any task of it is open (a discovery task finishing, say).
@@ -634,17 +681,20 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             needs_credential: courier.requires_credential,
             notes,
             sample: courier.sample,
-            // Only the first host's own domain, and only when every host is under it: a
-            // further host elsewhere (an API on another domain) keeps the exact hosts, as
-            // before, since the deploy gate refuses any host outside the domain.
-            domain: courier.domain.filter(|d| {
-                super::psl::registrable(&hosts[0]).as_deref() == Some(d.as_str())
-                    && hosts.iter().all(|h| super::psl::under(h, d))
-            }),
+            // Only the first host's own domain. A further host elsewhere (an API a platform
+            // admin approved) is one more exact host; the domain stays, so the page's key
+            // endpoint on another subdomain stays reachable (the scaffold then writes no
+            // domain line for the deploy gate, which would refuse the outside host).
+            domain: courier
+                .domain
+                .filter(|d| super::psl::registrable(&hosts[0]).as_deref() == Some(d.as_str())),
             verify_site: courier.verify_site,
             hosts,
             tracking_url: courier.tracking_url,
             login: courier.login,
+            credential_mode: Some(courier.credential_mode),
+            doc_hosts: courier.doc_hosts,
+            has_link: courier.has_link,
         };
         match repairs::open_as(
             pool,
@@ -771,6 +821,49 @@ async fn give_up(pool: &PgPool, id: Uuid, reason: Option<&str>) -> Result<(), sq
     Ok(())
 }
 
+/// A user's link for a courier that has a site already (Phase 6, M6): when its host is
+/// outside the courier's domain, hosts and read-only hosts, it waits for one platform admin's
+/// approval (`pending_host`, from `user_link`), who may let the AI read it once as plain text.
+/// The build is not held up by it. A host that is no acceptable outside host is ignored; a
+/// courier with another host waiting keeps that one. Returns whether the host now waits.
+pub async fn note_user_link(pool: &PgPool, code: &str, link: &str) -> Result<bool, sqlx::Error> {
+    let Some(host) = host_of(link) else {
+        return Ok(false);
+    };
+    if !repairs::acceptable_outside_host(&host) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let noted = sqlx::query(
+        "UPDATE providers SET pending_host = $2, pending_host_source = 'user_link',
+                              updated_at = now()
+          WHERE code = $1 AND enabled AND pending_host IS NULL
+            AND (tracking_url IS NOT NULL OR cardinality(hosts) > 0)
+            AND NOT ($2 = ANY(hosts)) AND NOT ($2 = ANY(doc_hosts))
+            AND (tracking_url IS NULL OR tracking_url NOT LIKE 'http%://' || $2 || '/%')
+            AND (domain IS NULL OR NOT ($2 = domain OR $2 LIKE '%.' || domain))",
+    )
+    .bind(code)
+    .bind(&host)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if noted {
+        sqlx::query(
+            "SELECT raise_alert('needs_person', $1,
+                                jsonb_build_object('reason', 'host_waiting', 'host', $2::text),
+                                'host_waiting:' || $1 || ':' || $2)",
+        )
+        .bind(code)
+        .bind(&host)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(noted)
+}
+
 /// Puts a failed courier back to 'building' for a new round of tries, and lets its waiting
 /// requests wait again. Returns false when there is no failed courier with this code.
 pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
@@ -778,6 +871,7 @@ pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
     let id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE providers SET status = 'building', build_failure = NULL, build_started_at = now(),
                               waiting_for_login = false, updated_at = now(),
+                              needs_login_since = NULL,
                               -- A courier whose site was not approved is searched for again.
                               discovery = CASE WHEN discovery IN ('searching', 'waiting')
                                                THEN 'searching' ELSE discovery END,
@@ -817,7 +911,8 @@ pub(crate) async fn resume_after_login(
     // failed again without a login it may use (bug fixes 4c1).
     let resumed = sqlx::query(
         "UPDATE providers SET status = 'building', waiting_for_login = false, build_failure = NULL,
-                              build_started_at = now(), updated_at = now()
+                              build_started_at = now(), updated_at = now(),
+                              needs_login_since = NULL
           WHERE id = $1 AND waiting_for_login AND status = 'failed'
             AND ($2::uuid IS NULL OR added_by_organization = $2)",
     )

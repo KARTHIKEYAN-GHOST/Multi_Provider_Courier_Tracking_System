@@ -87,24 +87,67 @@ pub async fn record_failure(
     provider_id: Uuid,
     p: &JobResult,
 ) -> Result<(), sqlx::Error> {
-    let Some(raw) = &p.raw_response else {
-        return Ok(());
-    };
-    let (class, message) = match (p.outcome, &p.error) {
+    let raw = p.raw_response.as_ref();
+    // (class, message, the answer kept, the signal) of a failure that may point at a broken
+    // adapter (Phase 6 adds the signals: no answer to show, or a moved address).
+    let (class, message, kept, signal) = match (p.outcome, &p.error) {
         (JobOutcome::Failure, Some(error))
             if matches!(
                 error.class,
-                // INTERNAL with the answer: the adapter's own code crashed reading it (bug
-                // fixes 8a; the SDK sends the answer only then).
-                ErrorClass::ParseError | ErrorClass::SchemaDrift | ErrorClass::Internal
+                ErrorClass::NetworkTimeout | ErrorClass::AdapterTimeout
             ) =>
         {
-            (class_name(error.class), error.message.clone())
+            (
+                class_name(error.class),
+                error.message.clone(),
+                None,
+                Some("timeout"),
+            )
         }
-        (JobOutcome::NotFound, _) if found_before(&mut *conn, p.job_id).await? => (
-            "NOT_FOUND".to_string(),
-            "the courier says it does not know a shipment it showed before".to_string(),
+        // Only the courier ending a fresh sign-in points at the adapter. `SESSION_LOST` is
+        // the worker's own session store (a person answering an OTP after the session's time,
+        // or the store losing it): a working adapter, so it never opens a repair.
+        (JobOutcome::Failure, Some(error)) if matches!(error.class, ErrorClass::AuthExpired) => (
+            class_name(error.class),
+            error.message.clone(),
+            None,
+            Some("session_expired"),
         ),
+        // The SDK marks a block or a server error after a redirect elsewhere or a 404/410 as
+        // `moved: ` and sends the answer with it (`worker.py`): the courier moved its page.
+        (JobOutcome::Failure, Some(error))
+            if matches!(error.class, ErrorClass::Blocked | ErrorClass::Http5xx)
+                && raw.is_some()
+                && error.message.starts_with("moved: ") =>
+        {
+            (
+                class_name(error.class),
+                error.message.clone(),
+                raw,
+                Some("moved"),
+            )
+        }
+        (JobOutcome::Failure, Some(error))
+            if raw.is_some()
+                && matches!(
+                    error.class,
+                    // INTERNAL with the answer: the adapter's own code crashed reading it (bug
+                    // fixes 8a; the SDK sends the answer only then).
+                    ErrorClass::ParseError | ErrorClass::SchemaDrift | ErrorClass::Internal
+                ) =>
+        {
+            (class_name(error.class), error.message.clone(), raw, None)
+        }
+        (JobOutcome::NotFound, _)
+            if raw.is_some() && found_before(&mut *conn, p.job_id).await? =>
+        {
+            (
+                "NOT_FOUND".to_string(),
+                "the courier says it does not know a shipment it showed before".to_string(),
+                raw,
+                None,
+            )
+        }
         _ => return Ok(()),
     };
     // One failure of an adapter at a time (bug fixes 4c3): two stored at the same moment each
@@ -118,8 +161,8 @@ pub async fn record_failure(
     let inserted = sqlx::query(
         "INSERT INTO adapter_failure_samples
              (id, adapter_key, adapter_version, provider_id, job_id, execution_id, error_class,
-              error_message, tracking_number, content_type, body)
-         SELECT $1, $2, $3, $4, j.id, $6, $7, $8, s.tracking_number, $9, $10
+              error_message, tracking_number, content_type, body, signal)
+         SELECT $1, $2, $3, $4, j.id, $6, $7, $8, s.tracking_number, $9, $10, $11
            FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id WHERE j.id = $5
          ON CONFLICT (execution_id) DO NOTHING",
     )
@@ -131,8 +174,9 @@ pub async fn record_failure(
     .bind(p.execution_id)
     .bind(class)
     .bind(clip(&message, 2000))
-    .bind(&raw.content_type)
-    .bind(&raw.body)
+    .bind(kept.map(|r| &r.content_type))
+    .bind(kept.map(|r| &r.body))
+    .bind(signal)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -176,6 +220,8 @@ pub async fn record_failure(
          SELECT $1, 'repair', $2, $3
           WHERE ((SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
                    WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                     -- An answer, or a moved address (which comes with its answer).
+                     AND (f.signal IS NULL OR f.signal = 'moved')
                      AND f.created_at > now() - make_interval(hours => $5)
                      AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
                                       WHERE m.adapter_key = $2 AND m.adapter_version = $3
@@ -184,6 +230,7 @@ pub async fn record_failure(
                  -- this version has not succeeded since.
                  OR (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
                       WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                        AND (f.signal IS NULL OR f.signal = 'moved')
                         AND f.created_at > now() - make_interval(days => $10)
                         AND f.created_at > COALESCE(
                             (SELECT v.last_success_at FROM adapter_versions v
@@ -191,7 +238,24 @@ pub async fn record_failure(
                               WHERE a.key = $2 AND v.version = $3), '-infinity')
                         AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
                                          WHERE m.adapter_key = $2 AND m.adapter_version = $3
-                                           AND f.created_at <= m.until)) >= $9)
+                                           AND f.created_at <= m.until)) >= $9
+                 -- Phase 6: timeouts and sign-ins that keep ending, which show no answer. A
+                 -- courier that is down is not a broken adapter, so they count only when this
+                 -- version answered nobody since the first of them, and only when they span
+                 -- at least two hours (a short outage opens no repair).
+                 OR (SELECT count(DISTINCT f.tracking_number) >= $9
+                            AND max(f.created_at) - min(f.created_at) >= interval '2 hours'
+                            AND min(f.created_at) > COALESCE(
+                                (SELECT v.last_success_at FROM adapter_versions v
+                                   JOIN adapters a ON a.id = v.adapter_id
+                                  WHERE a.key = $2 AND v.version = $3), '-infinity')
+                       FROM adapter_failure_samples f
+                      WHERE f.adapter_key = $2 AND f.adapter_version = $3
+                        AND f.signal IN ('timeout', 'session_expired')
+                        AND f.created_at > now() - make_interval(days => $10)
+                        AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
+                                         WHERE m.adapter_key = $2 AND m.adapter_version = $3
+                                           AND f.created_at <= m.until)))
             AND NOT EXISTS (
                 SELECT 1 FROM repair_tasks t WHERE t.adapter_key = $2 AND (
                        t.status IN ('pending', 'running')
@@ -353,8 +417,12 @@ pub struct Sample {
     pub error_class: String,
     pub error_message: String,
     pub tracking_number: String,
-    pub content_type: String,
-    pub body: Value,
+    /// None for a signal without an answer (Phase 6).
+    pub content_type: Option<String>,
+    pub body: Option<Value>,
+    /// timeout, moved or session_expired (Phase 6); None for an answer the adapter could not
+    /// read.
+    pub signal: Option<String>,
 }
 
 /// A tracking number the repair service looks up once with the finished adapter, before it
@@ -557,7 +625,7 @@ pub async fn claim_within(
     .await?;
     let samples = sqlx::query_as::<_, Sample>(
         "SELECT f.id, f.adapter_version, f.error_class, f.error_message, f.tracking_number,
-                f.content_type, f.body
+                f.content_type, f.body, f.signal
            FROM adapter_failure_samples f
            JOIN tracking_jobs j ON j.id = f.job_id
            JOIN shipments s ON s.id = j.shipment_id
@@ -674,8 +742,58 @@ pub enum Finish {
         /// automatically.
         #[serde(default)]
         site_unverified: bool,
+        /// A new courier answers only with a login, and none the build may use is stored
+        /// (Phase 6): the agent says which kinds. The build pauses for it (`needs_login`).
+        #[serde(default)]
+        needs_login: Option<NeedsLogin>,
+        /// A new courier is reached on a host outside its domain (an API on another domain):
+        /// the build pauses until a platform admin approves the host (Phase 6).
+        #[serde(default)]
+        needs_host: Option<String>,
     },
 }
+
+/// The login kinds a paused build asks for.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NeedsLogin {
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+/// The names of what a courier gives its customers, as the intake stores them (Phase 6). Any
+/// other name the AI sends is dropped.
+pub const CANONICAL_KINDS: [&str; 7] = [
+    "api_key",
+    "token",
+    "username",
+    "password",
+    "client_id",
+    "client_secret",
+    "account_code",
+];
+
+/// The canonical kinds among `kinds`, sorted, each once.
+pub fn canonical_kinds(kinds: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = kinds
+        .iter()
+        .filter(|k| CANONICAL_KINDS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    kept.sort();
+    kept.dedup();
+    kept
+}
+
+/// What a courier whose paused build waited too long for a login shows (Phase 6, L3).
+pub const LOGIN_NEVER_GIVEN: &str = "the courier needs a login and nobody gave one within 7 \
+     days; an admin can try again (admin retry-provider) once the login is stored";
+
+/// Why a new courier's build failed when no number a user waits for gave tracking events
+/// (Phase 6): "not found", or a person being asked, is not enough to go live.
+pub const NO_DATA_FOR_NUMBER: &str = "no tracking data for the user's number";
+
+/// Why an agent-requested host was turned down by a platform admin (Phase 6).
+pub const HOST_REJECTED: &str = "the courier is reached on a host a platform admin did not approve";
 
 /// Why an automatically approved site went back to a platform admin.
 pub const SITE_UNVERIFIED: &str =
@@ -773,6 +891,22 @@ pub async fn finish(
         }
     }
     if let Finish::Failed {
+        needs_login: Some(asked),
+        ..
+    } = outcome
+        && kind == "new_provider"
+    {
+        paused_for_login(&mut tx, id, &adapter_key, &canonical_kinds(&asked.kinds)).await?;
+    }
+    if let Finish::Failed {
+        needs_host: Some(host),
+        ..
+    } = outcome
+        && kind == "new_provider"
+    {
+        paused_for_host(&mut tx, id, &adapter_key, host).await?;
+    }
+    if let Finish::Failed {
         site_unverified: true,
         ..
     } = outcome
@@ -823,6 +957,103 @@ pub async fn finish(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// A new courier's build pauses for a login (Phase 6): the agent found the courier answers
+/// only with one, of these kinds. Only when no login the build may use is stored (the
+/// platform's, or the adding organization's, as in `login_missing`); with one stored after all
+/// the try counts as an ordinary failed one. No canonical kind: an ordinary failed try too (no
+/// kind is assumed). The try is not counted: storing a login starts a new round.
+async fn paused_for_login(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    adapter_key: &str,
+    kinds: &[String],
+) -> Result<(), sqlx::Error> {
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let paused = sqlx::query(
+        "UPDATE providers SET status = 'failed', waiting_for_login = true, build_failure = $2,
+                              credential_mode = 'required', requires_credential = true,
+                              credential_kinds = $3,
+                              needs_login_since = COALESCE(needs_login_since, now()),
+                              updated_at = now()
+          WHERE code = $1 AND status = 'building'
+            AND NOT EXISTS (SELECT 1 FROM provider_credentials c
+                             WHERE c.provider_id = providers.id AND c.revoked_at IS NULL
+                               AND c.refused_at IS NULL AND c.held_at IS NULL
+                               AND (c.organization_id IS NULL
+                                    OR c.organization_id = providers.added_by_organization))",
+    )
+    .bind(adapter_key)
+    .bind(LOGIN_MISSING_BUILD_FAILURE)
+    .bind(kinds)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if paused > 0 {
+        tracing::warn!(%task_id, adapter = %adapter_key, ?kinds,
+            "the courier needs a login; its build waits for one");
+    }
+    Ok(())
+}
+
+/// A new courier's build pauses for a host outside its domain (Phase 6): one platform admin
+/// approves or rejects it (`POST /v1/providers/{code}/hosts/approve`). The host must be a
+/// public name with a registrable domain of its own, not shared hosting, a paste site or a
+/// file-sharing host; one under the courier's domain or among its hosts needs no approval, so
+/// such a report is an ordinary failed try. The build keeps `building`; the build loop skips it
+/// until the host is decided.
+async fn paused_for_host(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    adapter_key: &str,
+    host: &str,
+) -> Result<(), sqlx::Error> {
+    let host = host.trim().to_ascii_lowercase();
+    if !acceptable_outside_host(&host) {
+        tracing::warn!(%task_id, adapter = %adapter_key, "the host the AI asked for is not acceptable");
+        return Ok(());
+    }
+    let paused = sqlx::query(
+        "UPDATE providers SET pending_host = $2, pending_host_source = 'agent',
+                              build_started_at = now(), updated_at = now()
+          -- A user's link waiting to be read never blocks the host the build needs: the AI's
+          -- request takes the slot (the link is only ever a read-only hint).
+          WHERE code = $1 AND status = 'building'
+            AND (pending_host IS NULL OR pending_host_source = 'user_link')
+            AND NOT ($2 = ANY(hosts)) AND NOT ($2 = ANY(doc_hosts))
+            AND (domain IS NULL OR NOT ($2 = domain OR $2 LIKE '%.' || domain))",
+    )
+    .bind(adapter_key)
+    .bind(&host)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if paused > 0 {
+        tracing::warn!(%task_id, adapter = %adapter_key, %host,
+            "the build waits for a platform admin to approve a host");
+        sqlx::query(
+            "SELECT raise_alert('needs_person', $1,
+                                jsonb_build_object('reason', 'host_waiting', 'host', $2::text),
+                                'host_waiting:' || $1 || ':' || $2)",
+        )
+        .bind(adapter_key)
+        .bind(&host)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A host outside a courier's domain that a platform admin may be asked to approve (Phase 6):
+/// a public name (no address, no internal or punycode name), under a registrable domain that
+/// is no public suffix or shared hosting, and no paste site or file-sharing host.
+pub fn acceptable_outside_host(host: &str) -> bool {
+    super::onboarding::public_host(host)
+        && super::psl::registrable(host).is_some_and(|d| super::psl::acceptable_domain(&d))
+        && !super::psl::paste_or_file_host(host)
 }
 
 /// What became of a report about a published task's pull request.
@@ -1232,6 +1463,17 @@ pub struct NewProvider {
     /// and the site goes back to a person if it answers it with data.
     #[serde(default)]
     pub verify_site: bool,
+    /// none, optional or required (Phase 6): required means the build has no login it may
+    /// use and none was asked for yet; the service then stops at once.
+    #[serde(default)]
+    pub credential_mode: Option<String>,
+    /// Hosts outside the domain a platform admin approved for reading only (Phase 6).
+    #[serde(default)]
+    pub doc_hosts: Vec<String>,
+    /// A link with a hidden part exists (an admin's tracking address's query, or a
+    /// requester's link): the service fetches it over `/repair-tasks/{id}/link`.
+    #[serde(default)]
+    pub has_link: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1331,10 +1573,10 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
     if spec
         .method
         .as_deref()
-        .is_some_and(|m| !matches!(m, "api" | "scrape"))
+        .is_some_and(|m| !matches!(m, "api" | "scrape" | "browser"))
     {
         return Err(RequestError::Invalid(
-            "method: leave it out (the AI finds out), or api or scrape",
+            "method: leave it out (the AI finds out), or api, scrape or browser",
         ));
     }
     if spec.hosts.is_empty()
@@ -1359,14 +1601,14 @@ pub async fn request_new_provider(pool: &PgPool, spec: &NewProvider) -> Result<U
         return Err(RequestError::Invalid("sample: at most 100000 characters"));
     }
     // A domain opens every host under it: only the first host's own registrable domain, and
-    // never a public suffix or shared hosting.
+    // never a public suffix or shared hosting. A further host may lie outside it (an API host
+    // a platform admin approved, Phase 6): it stays one exact host.
     if let Some(domain) = &spec.domain
         && (!super::psl::acceptable_domain(domain)
-            || super::psl::registrable(&spec.hosts[0]).as_deref() != Some(domain.as_str())
-            || !spec.hosts.iter().all(|h| super::psl::under(h, domain)))
+            || super::psl::registrable(&spec.hosts[0]).as_deref() != Some(domain.as_str()))
     {
         return Err(RequestError::Invalid(
-            "domain: the registrable domain of every host, not a public suffix or shared hosting",
+            "domain: the registrable domain of the first host, not a public suffix or shared hosting",
         ));
     }
     let exists: bool = sqlx::query_scalar(

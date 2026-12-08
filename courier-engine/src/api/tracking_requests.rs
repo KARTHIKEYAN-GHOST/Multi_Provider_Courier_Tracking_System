@@ -60,6 +60,11 @@ impl From<DispatchError> for ApiError {
                           an organization's admin must store a new login for this courier, then \
                           look the shipment up again",
             },
+            DispatchError::NeedsLogin { request_id, kinds } => ApiError::NeedsLogin {
+                request_id,
+                kinds,
+                extra_requests: Vec::new(),
+            },
             DispatchError::UnderRepair => ApiError::Conflict {
                 code: "provider_under_repair",
                 message: "the adapter for this provider is being repaired; the lookup starts by \
@@ -170,6 +175,7 @@ pub async fn create(
         })?,
         None => intake::Intake::default(),
     };
+    refuse_paste_link(&intake)?;
     let held = (!intake.secrets.is_empty()).then_some(&intake.secrets);
     if held.is_some() && state.secrets.is_none() {
         return Err(ApiError::Unavailable("credential store"));
@@ -200,7 +206,7 @@ pub async fn create(
         held,
         store: state.secrets.as_deref(),
     };
-    let subscribed = match dispatch::create_tracking_request(&state.pool, &request).await {
+    let first = match dispatch::create_tracking_request(&state.pool, &request).await {
         // A courier code nobody has added: an organization's admin or a platform admin starts
         // it here (Phase 1), and the lookup waits for it like any courier being built. A plain
         // user's unknown CODE starts nothing: a mistyped code must not start a build (a name
@@ -211,9 +217,16 @@ pub async fn create(
             add_unknown_courier(&state, &caller, &code, name, intake.link.clone()).await?;
             // Another organization's courier being built stays as unknown as before (bug
             // fixes 4c4, L6): 404, without saying that someone is adding it.
-            dispatch::create_tracking_request(&state.pool, &request).await?
+            dispatch::create_tracking_request(&state.pool, &request).await
         }
-        other => other?,
+        other => other,
+    };
+    // A courier that needs a login the organization lacks keeps the request (409 below); the
+    // further numbers and the link are still taken, so none of them is lost.
+    let (subscribed, needs_login) = match first {
+        Ok(subscribed) => (Some(subscribed), None),
+        Err(DispatchError::NeedsLogin { request_id, kinds }) => (None, Some((request_id, kinds))),
+        Err(other) => return Err(other.into()),
     };
 
     // Each further number is its own request on the same courier, without the secrets.
@@ -224,9 +237,26 @@ pub async fn create(
             held: None,
             ..request
         };
-        let made = dispatch::create_tracking_request(&state.pool, &extra).await?;
-        extra_requests.push(json!({ "id": made.request_id, "tracking_number": number }));
+        let id = match dispatch::create_tracking_request(&state.pool, &extra).await {
+            Ok(made) => made.request_id,
+            Err(DispatchError::NeedsLogin { request_id, .. }) => request_id,
+            Err(other) => return Err(other.into()),
+        };
+        extra_requests.push(json!({ "id": id, "tracking_number": number }));
     }
+
+    // A link outside the courier's site waits for a platform admin (Phase 6, M6).
+    if let Some(link) = &intake.link {
+        onboarding::note_user_link(&state.pool, &code, link).await?;
+    }
+    let Some(subscribed) = subscribed else {
+        let (request_id, kinds) = needs_login.expect("set when no request was subscribed");
+        return Err(ApiError::NeedsLogin {
+            request_id,
+            kinds,
+            extra_requests,
+        });
+    };
 
     let row = tracking::find_request(&state.pool, caller.user_id, subscribed.request_id)
         .await?
@@ -246,6 +276,185 @@ pub async fn create(
         answer["extra_requests"] = json!(extra_requests);
     }
     Ok((status, Json(answer)).into_response())
+}
+
+/// A link to a paste site or a file-sharing host is refused (Phase 6, M6): it is never a
+/// courier's page, and anyone can put anything there. Without a readable host (a link with a
+/// user part, say) it stays a held secret as before.
+fn refuse_paste_link(intake: &intake::Intake) -> Result<(), ApiError> {
+    if intake
+        .link
+        .as_deref()
+        .and_then(onboarding::host_of)
+        .is_some_and(|host| crate::services::psl::paste_or_file_host(&host))
+    {
+        return Err(ApiError::validation(
+            "extras.link",
+            "links to paste or file-sharing sites are not used",
+        ));
+    }
+    Ok(())
+}
+
+/// PUTs of extras one request may take per day (Phase 6): enough to correct a typo, too few
+/// to try passwords against a courier through the system.
+const MAX_EXTRAS_PER_DAY: i64 = 10;
+
+/// PUT /v1/tracking-requests/{id}/extras — what the courier gave the user, for a request the
+/// user already made (Phase 6: `courier login-for`). The request must be the caller's own and
+/// active; any other answers 404, so its existence is not told. Stored encrypted and held in
+/// the caller's organization's scope, and released as a request's extras are (`hold_secrets`):
+/// at once where a platform admin approved the courier's site (or it is the organization's own
+/// address); a release resumes a build paused for the adding organization's login and starts
+/// the organization's waiting requests. A value is never echoed, logged or put in an error.
+pub async fn put_extras(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(id): super::ApiPath<String>,
+    ApiJson(body): ApiJson<crate::api::dto::Extras>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let request: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT s.provider_id, p.code FROM tracking_requests r
+           JOIN shipments s ON s.id = r.shipment_id
+           JOIN providers p ON p.id = s.provider_id
+          WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active'",
+    )
+    .bind(id)
+    .bind(caller.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((provider_id, code)) = request else {
+        return Err(NOT_FOUND);
+    };
+    // A requester's typed secret never becomes the platform's login, which every organization
+    // uses (the critique; the owner decides about POST).
+    let Some(organization) = caller.organization_id else {
+        return Err(ApiError::validation(
+            "extras",
+            "you belong to no organization: store the platform's login with \
+             `courier-admin set-credential`",
+        ));
+    };
+    if !body.extra_tracking_numbers.is_empty() {
+        return Err(ApiError::validation(
+            "extras.extra_tracking_numbers",
+            "not here: track each further number with its own request",
+        ));
+    }
+    let intake = intake::classify(&body)
+        .map_err(|(field, problem)| ApiError::validation(&format!("extras.{field}"), problem))?;
+    refuse_paste_link(&intake)?;
+    if intake.secrets.is_empty() && intake.link.is_none() {
+        return Err(ApiError::validation(
+            "extras",
+            "give at least one value (api_key, token, username, password, client_id, \
+             client_secret, account_code or link)",
+        ));
+    }
+    let Some(store) = state.secrets.as_deref() else {
+        return Err(ApiError::Unavailable("credential store"));
+    };
+    let mut tx = state.pool.begin().await?;
+    // One at a time per request, so the day's count cannot be passed by sending at once.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('extras:' || $1::text, 0))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let today: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+          WHERE action = 'tracking_request.extras' AND details->>'request_id' = $1::text
+            AND occurred_at > now() - interval '1 day'",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if today >= MAX_EXTRAS_PER_DAY {
+        return Err(ApiError::TooManyRequests(std::time::Duration::from_secs(
+            3600,
+        )));
+    }
+    let mut released = false;
+    if !intake.secrets.is_empty() {
+        crate::services::credentials::hold_in(
+            &mut tx,
+            store,
+            provider_id,
+            Some(organization),
+            caller.user_id,
+            &intake.secrets,
+        )
+        .await?;
+        let approved: Option<bool> = sqlx::query_scalar(
+            "SELECT site_approved_by = 'admin'
+                    OR (site_approved_by = 'adder' AND added_by_organization = $2)
+               FROM providers WHERE id = $1",
+        )
+        .bind(provider_id)
+        .bind(organization)
+        .fetch_one(&mut *tx)
+        .await?;
+        if approved.unwrap_or(false) {
+            released = crate::services::credentials::release_held_of(
+                &mut tx,
+                provider_id,
+                Some(Some(organization)),
+            )
+            .await?
+                > 0;
+        }
+    }
+    crate::services::credentials::audit(
+        &mut tx,
+        crate::services::credentials::Audit {
+            actor_type: "user",
+            actor_id: Some(caller.user_id.to_string()),
+            action: "tracking_request.extras",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(json!({ "request_id": id,
+                                  "fields": intake.secrets.keys().collect::<Vec<_>>(),
+                                  "released": released })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    if released {
+        // A build paused for this organization's login goes on now; the loop would within a
+        // minute anyway.
+        if let Err(error) = onboarding::open_build_tasks(&state.pool).await {
+            tracing::warn!(%error, "the resumed build is asked for later");
+        }
+        // The request's own lookup is looked at again at once (it may have moved to the
+        // organization's own shipment).
+        sqlx::query(
+            "UPDATE shipments s SET next_poll_at = clock_timestamp()
+               FROM tracking_requests r
+              WHERE r.id = $1 AND s.id = r.shipment_id AND s.archived_at IS NULL
+                AND s.next_poll_at IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    }
+    if let Some(link) = &intake.link {
+        onboarding::note_user_link(&state.pool, &code, link).await?;
+    }
+    let row = tracking::find_request(&state.pool, caller.user_id, id)
+        .await?
+        .ok_or(NOT_FOUND)?;
+    let (stage, message) = crate::api::dto::stage(&row, None);
+    tracing::info!(request_id = %id, released, "extras stored for a tracking request");
+    Ok(Json(json!({
+        "id": id,
+        "stage": stage,
+        "message": message,
+        // Names only: a value is never sent back.
+        "secrets_held": intake.secrets.keys().collect::<Vec<_>>(),
+        "released": released,
+    }))
+    .into_response())
 }
 
 /// The courier a typed name stands for: the one it matches, one started for it, or (the
