@@ -166,6 +166,9 @@ pub async fn add(
 pub struct LoginBody {
     login: SecretFields,
     label: Option<String>,
+    /// When the login stops working (RFC 3339, A22): the organization is warned 7 days before.
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 /// PUT /v1/providers/{code}/login: stores the caller's organization's own login for a courier
@@ -205,7 +208,20 @@ pub async fn set_login(
     let actor = if caller.is_admin() { "admin" } else { "user" };
     // Checked where it is stored (`credentials::validate_label`), as from the command line.
     let label = body.label.unwrap_or_else(|| "login".into());
-    credentials::set_credential_for(
+    let expires_at = match body.expires_at.as_deref() {
+        None => None,
+        Some(text) => {
+            let at = crate::timestamp::Timestamp::parse_rfc3339(text).map_err(|_| {
+                ApiError::validation(
+                    "expires_at",
+                    "an RFC 3339 time, such as 2027-01-31T00:00:00Z",
+                )
+            })?;
+            credentials::check_expiry(at).map_err(|why| ApiError::validation("expires_at", why))?;
+            Some(at)
+        }
+    };
+    let credential_id = credentials::set_credential_for(
         &state.pool,
         store,
         &code,
@@ -218,6 +234,9 @@ pub async fn set_login(
         },
     )
     .await?;
+    if expires_at.is_some() {
+        credentials::set_expiry(&state.pool, credential_id, expires_at).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -356,7 +375,7 @@ pub async fn discovery_approve(
         own,
     )
     .await?;
-    let mut answer = json!({ "code": code, "status": "building", "discovery": "approved",
+    let mut answer = json!({ "code": code, "discovery": "approved", "site_approved_by": "admin",
                              "host": approved.host, "domain": approved.domain });
     if approved.domain.is_none() {
         answer["note"] = json!(discovery::EXACT_HOST_ONLY);
@@ -398,6 +417,12 @@ pub async fn discovery_reject(
         }
         Rejected::Failed => {
             json!({ "code": code, "status": "failed", "build_failure": discovery::REJECTED_FAILURE })
+        }
+        Rejected::NextCandidate => {
+            json!({ "code": code, "discovery": "approved", "next_candidate": true })
+        }
+        Rejected::SwitchedOff => {
+            json!({ "code": code, "enabled": false, "switched_off": true })
         }
     }))
 }
@@ -519,4 +544,98 @@ pub async fn reject_host(
     )
     .await?;
     Ok(Json(json!({ "code": code, "rejected": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoTrackingBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// One courier as a platform admin sees it after acting on it.
+#[derive(serde::Serialize, sqlx::FromRow)]
+struct AdminView {
+    code: String,
+    name: String,
+    status: String,
+    no_tracking_reason: Option<String>,
+    recheck_at: Option<crate::timestamp::Timestamp>,
+    build_round: i32,
+    next_round_at: Option<crate::timestamp::Timestamp>,
+}
+
+/// The view of one courier a platform admin acted on: as `GET /v1/providers` shows it to them.
+async fn admin_view(state: &AppState, code: &str) -> Result<Value, ApiError> {
+    let row: Option<AdminView> = sqlx::query_as(
+        "SELECT code, name, status, no_tracking_reason, recheck_at, build_round, next_round_at
+           FROM providers WHERE code = $1",
+    )
+    .bind(code)
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(json!(row.ok_or(ApiError::NotFound("provider"))?))
+}
+
+/// POST /v1/providers/{code}/no-tracking: a platform admin says the courier has no online
+/// tracking (Phase 7.1), from 'building' (its open tasks end), 'failed', or
+/// 'no_online_tracking' (the reason is updated). Its users are told plainly, nothing is built,
+/// and it is looked at again after the re-check wait. A courier with an adapter: 409. Anyone
+/// else gets 404, as if the route did not exist.
+pub async fn mark_no_tracking(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+    ApiJson(body): ApiJson<NoTrackingBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !caller.is_admin() || code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > 500 || r.chars().any(crate::text::unsafe_to_show))
+    {
+        return Err(ApiError::validation(
+            "reason",
+            "at most 500 characters of plain text, on one line",
+        ));
+    }
+    match onboarding::mark_no_tracking_by_admin(&state.pool, &code, reason, Some(caller.user_id))
+        .await?
+    {
+        onboarding::AdminMarked::Marked => Ok(Json(admin_view(&state, &code).await?)),
+        onboarding::AdminMarked::Unknown => Err(ApiError::NotFound("provider")),
+        onboarding::AdminMarked::HasAdapter => Err(ApiError::Conflict {
+            code: "courier_has_adapter",
+            message: "this courier has an adapter (or is live): switch it off first",
+        }),
+    }
+}
+
+/// POST /v1/providers/{code}/retry: a platform admin starts a failed courier's build again
+/// (a new round, automatic rounds counted from one), or looks at a courier with no online
+/// tracking again at once. 409 `not_failed`, or `adapter_merged_not_deployed` when its adapter
+/// waits to be deployed (a second build would make a second adapter). Others get 404.
+pub async fn retry(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(code): super::ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !caller.is_admin() || code.contains('\0') {
+        return Err(ApiError::NotFound("provider"));
+    }
+    match onboarding::retry_provider(&state.pool, &code).await? {
+        onboarding::Retried::Started => Ok(Json(json!({ "code": code, "status": "building" }))),
+        onboarding::Retried::NotFailed => Err(ApiError::Conflict {
+            code: "not_failed",
+            message: "no courier with this code is failed or without online tracking",
+        }),
+        onboarding::Retried::MergedNotDeployed => Err(ApiError::Conflict {
+            code: "adapter_merged_not_deployed",
+            message: onboarding::MERGED_NOT_DEPLOYED,
+        }),
+    }
 }

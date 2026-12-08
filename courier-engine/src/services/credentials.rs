@@ -638,6 +638,48 @@ pub(crate) async fn release_held(
     release_held_of(tx, provider_id, None).await
 }
 
+/// Releases `organization`'s held secrets for a courier at once when its site is trusted
+/// (`site_trusted!`), in the caller's transaction. Returns whether any was released.
+pub(crate) async fn release_if_trusted(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    organization: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let trusted: Option<Option<bool>> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        site_trusted!("$2"),
+        " FROM providers p WHERE p.id = $1"
+    ))
+    .bind(provider_id)
+    .bind(organization)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if !trusted.flatten().unwrap_or(false) {
+        return Ok(false);
+    }
+    Ok(release_held_of(conn, provider_id, Some(organization)).await? > 0)
+}
+
+/// The requesters' secrets of a courier whose chosen site changed to one not trusted yet go
+/// back to being held (Phase 9): a login released for one candidate site must never reach
+/// another the system has not confirmed. Only a courier without an adapter (being built):
+/// nothing reads them meanwhile. Returns how many.
+pub(crate) async fn hold_again(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE provider_credentials c SET held_at = now()
+          WHERE c.provider_id = $1 AND c.origin = 'requester' AND c.held_at IS NULL
+            AND c.revoked_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = $1)",
+    )
+    .bind(provider_id)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Whether a requester's secret holds only the link they were given: no login.
 pub(crate) fn is_link_only(secret: &SecretFields) -> bool {
     secret.len() == 1 && secret.contains_key("link_full")
@@ -698,15 +740,19 @@ pub(crate) async fn move_waiting_requests(
     provider_id: Uuid,
     organization: Uuid,
 ) -> Result<u32, sqlx::Error> {
-    let waiting: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT r.id, r.user_id, s.tracking_number
+    let waiting: Vec<(Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT r.id, r.user_id, s.tracking_number, s.number_type
            FROM tracking_requests r
            JOIN users u ON u.id = r.user_id
            JOIN shipments s ON s.id = r.shipment_id
            JOIN providers p ON p.id = s.provider_id
           WHERE p.id = $1 AND u.organization_id = $2 AND r.status = 'active'
             AND s.access_scope = 'public' AND s.archived_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
+            -- Nothing the courier showed, and no update this organization recorded by hand
+            -- (it would stay behind on the shared shipment, Phase 7.2).
+            AND NOT EXISTS (SELECT 1 FROM tracking_events e
+                             WHERE e.shipment_id = s.id
+                               AND (e.source = 'courier' OR e.organization_id = $2))
             AND (p.status = 'building' OR (p.status = 'failed' AND p.waiting_for_login)
                  -- A live courier that needs a login: requests kept without one (Phase 6).
                  OR (p.status = 'live' AND p.credential_mode = 'required'))
@@ -719,10 +765,15 @@ pub(crate) async fn move_waiting_requests(
     .await?;
     let scope = format!("org:{organization}");
     let mut moved = 0;
-    for (request_id, user_id, number) in waiting {
-        let shipment =
-            crate::db::tracking::upsert_active_shipment(&mut *tx, provider_id, &number, &scope)
-                .await?;
+    for (request_id, user_id, number, number_type) in waiting {
+        let shipment = crate::db::tracking::upsert_active_shipment(
+            &mut *tx,
+            provider_id,
+            &number,
+            number_type.as_deref(),
+            &scope,
+        )
+        .await?;
         let already =
             crate::db::tracking::find_active_request_id(&mut *tx, user_id, shipment.id).await?;
         if already.is_some() {
@@ -859,7 +910,104 @@ pub async fn mark_refused(
         },
     )
     .await?;
+    login_notice(conn, credential_id, "login.refused").await?;
     Ok(Some(credential_id))
+}
+
+/// Tells about a refused or expiring login (Phase 9, A22): one alert for the platform's
+/// admins (`login_refused` / `login_expiring`: the courier's code and ids, never a value), and
+/// a webhook notice to the login's organization (the platform's webhook for the platform's
+/// login). Nobody else is told. Once per login.
+async fn login_notice(
+    conn: &mut PgConnection,
+    credential_id: Uuid,
+    event: &str,
+) -> Result<(), sqlx::Error> {
+    let kind = if event == "login.refused" {
+        "login_refused"
+    } else {
+        "login_expiring"
+    };
+    sqlx::query(
+        "SELECT raise_alert($2, p.code,
+                            jsonb_build_object('code', p.code, 'credential_id', c.id,
+                                               'organization_id', c.organization_id,
+                                               'expires_at', c.expires_at),
+                            c.id::text)
+           FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
+          WHERE c.id = $1 AND c.held_at IS NULL",
+    )
+    .bind(credential_id)
+    .bind(kind)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id, event, provider_id, notice_key, organization_id)
+         SELECT gen_random_uuid(), $2, c.provider_id, $2 || ':' || c.id::text, c.organization_id
+           FROM provider_credentials c
+          WHERE c.id = $1 AND c.held_at IS NULL
+            AND (c.organization_id IS NULL
+                 OR EXISTS (SELECT 1 FROM organization_webhooks w
+                             WHERE w.organization_id = c.organization_id))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(credential_id)
+    .bind(event)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The longest a login's expiry may be set ahead (A22).
+pub const MAX_EXPIRY_YEARS: i64 = 5;
+
+/// Checks an expiry given with a login: in the future, at most `MAX_EXPIRY_YEARS` ahead.
+pub fn check_expiry(at: Timestamp) -> Result<(), &'static str> {
+    let now = Timestamp::now();
+    if at <= now {
+        Err("must be in the future")
+    } else if at > now + time::Duration::days(366 * MAX_EXPIRY_YEARS) {
+        Err("must be at most 5 years ahead")
+    } else {
+        Ok(())
+    }
+}
+
+/// Records when a stored login expires (A22). The expiry itself changes nothing: the courier
+/// decides when it stops taking the login; the organization is only warned 7 days before.
+pub async fn set_expiry(
+    pool: &PgPool,
+    credential_id: Uuid,
+    expires_at: Option<Timestamp>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE provider_credentials SET expires_at = $2, expiry_warned_at = NULL
+          WHERE id = $1 AND held_at IS NULL",
+    )
+    .bind(credential_id)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Maintenance (A22): a login in use that expires within 7 days is warned about once. Returns
+/// how many were.
+pub async fn warn_expiring(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE provider_credentials SET expiry_warned_at = now()
+          WHERE revoked_at IS NULL AND held_at IS NULL AND expiry_warned_at IS NULL
+            AND expires_at > now() AND expires_at <= now() + interval '7 days'
+          RETURNING id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for credential_id in &due {
+        login_notice(&mut tx, *credential_id, "login.expiring").await?;
+    }
+    tx.commit().await?;
+    Ok(due.len() as u64)
 }
 
 /// Closes the lookups in flight that would sign in with this login, which the courier has
@@ -1023,10 +1171,10 @@ pub async fn link_for_repair(
             "SELECT c.id, c.held_at IS NOT NULL",
             repair_logins!(link),
             " AND t.status = 'running' AND t.claim_token = $3 AND c.origin = 'requester'
-              -- A held link only once a platform admin approved the site, as a release would.
-              AND (c.held_at IS NULL OR p.site_approved_by = 'admin'
-                   OR (p.site_approved_by = 'adder'
-                       AND p.added_by_organization = c.organization_id))
+              -- A held link only where a release would send it (Phase 9: a trusted site).
+              AND (c.held_at IS NULL OR ",
+            site_trusted!("c.organization_id"),
+            ")
               AND (t.login_scope IS NULL OR t.login_scope = ",
             login_scope!(),
             // A link given alone is no login: a build running without one may read it.

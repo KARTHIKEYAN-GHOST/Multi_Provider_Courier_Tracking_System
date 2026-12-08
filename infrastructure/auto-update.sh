@@ -3,6 +3,7 @@
 # adapter of the AI repair service whose pull request a person merged), pull them, check them
 # and redeploy.
 #
+#   runs as the user service courier-auto-update (install.sh); by hand: make auto-update
 #   make auto-update                 # runs until stopped with Ctrl+C
 #   infrastructure/auto-update.sh --once
 #   infrastructure/auto-update.sh --approve COMMIT   # after a person looked at refused commits

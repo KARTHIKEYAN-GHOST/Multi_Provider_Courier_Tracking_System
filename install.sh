@@ -14,12 +14,14 @@
 # secrets, never printed, readable by you alone); the images of this commit; PostgreSQL,
 # RabbitMQ and Redis; the database migrations; each worker's own accounts and token (existing
 # ones are kept as they are); the Engine and every courier's worker; the AI repair service when
-# .env sets it up; and the first platform admin, only if there is none, whose API key is
-# printed once and stored nowhere.
+# .env sets it up; the automatic update as a systemd user service (courier-auto-update); and
+# the first platform admin, only if there is none, whose API key is printed once and stored
+# nowhere.
 #
 # Run it again at any time: it changes nothing that is in place. It never overwrites .env,
 # never changes a password, key or token that exists, and never removes data or volumes.
-# Updates afterwards: infrastructure/auto-update.sh (docs/install.md).
+# Updates afterwards: the courier-auto-update user service runs infrastructure/auto-update.sh
+# (docs/install.md).
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
@@ -32,7 +34,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --admin-email) [ $# -ge 2 ] || fail "--admin-email needs an address"; EMAIL=$2; shift 2 ;;
         --admin-email=*) EMAIL=${1#*=}; shift ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown argument: $1 (usage: ./install.sh [--admin-email you@example.com])" ;;
     esac
 done
@@ -120,6 +122,101 @@ fi
 # --------------------------------------------------------------------------- still up?
 # shellcheck disable=SC2046  # one argument per service
 infrastructure/deployed-ok.sh courier $($COMPOSE --profile couriers config --services)
+
+# --------------------------------------------------------------------------- automatic updates
+# The automatic update (infrastructure/auto-update.sh) runs as a systemd user service of this
+# user, so merged pull requests (an adapter the AI wrote, say) reach this server without anyone
+# starting anything (Phase 8.1). It is a user service, never a system one: install.sh never runs
+# as root and never runs sudo; the one root command it needs (lingering, so the service keeps
+# running after you log out) is printed for you to run.
+UNIT=courier-auto-update
+manual_service() {
+    say "to run the automatic update by hand instead: make auto-update   (runs until Ctrl+C)"
+    say "or as a service later: ./install.sh again once 'systemctl --user' works for this user"
+}
+setup_auto_update() {
+    if [ "${COURIER_NO_SERVICE:-}" = 1 ]; then
+        say "automatic update service: not set up (COURIER_NO_SERVICE=1)"
+        manual_service
+        return 0
+    fi
+    if [ "$(id -u)" = 0 ]; then
+        # A user service of root would run the AI's merged code with every right on this machine.
+        say "automatic update service: not set up, because this runs as root. Run ./install.sh as"
+        say "the (non-root) user that owns this checkout and uses Docker."
+        manual_service
+        return 0
+    fi
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        say "automatic update service: not set up, because this user has no systemd user manager"
+        say "(a session without one: su, a container, or no systemd)."
+        manual_service
+        return 0
+    fi
+    local repo=$PWD
+    # The path goes into the unit file as is: a newline would end the line, '%' is a systemd
+    # specifier, '$' is expanded in ExecStart, and quotes or a backslash change how it is read.
+    case "$repo" in
+        *$'\n'*|*%*|*\"*|*\'*|*\\*|*\$*)
+            say "automatic update service: not set up, because the path of this checkout holds a newline,"
+            say "'%', '\$', a quote or a backslash, which a systemd unit cannot carry. Move the checkout."
+            manual_service
+            return 0 ;;
+    esac
+    # The user manager's own PATH lacks ~/.local/bin, where uv usually lives: the update's
+    # checks need it. This installer's PATH is passed when it is safe to write down.
+    local path_line=
+    case "$PATH" in
+        *$'\n'*|*%*|*\"*|*\'*|*\\*|*\$*) ;;
+        *) path_line="Environment=\"PATH=$PATH\"" ;;
+    esac
+    local dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+    local file=$dir/$UNIT.service
+    local wanted
+    wanted=$(cat <<UNITFILE
+[Unit]
+Description=Courier Tracking System: pull merged changes and redeploy
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$repo
+ExecStart="$repo/infrastructure/auto-update.sh"
+${path_line}
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+UNITFILE
+)
+    mkdir -p "$dir"
+    if [ -f "$file" ] && [ "$(cat "$file")" != "$wanted" ]; then
+        # Somebody changed it (or another checkout wrote it): theirs is kept, ours is put beside it.
+        printf '%s\n' "$wanted" >"$file.new"
+        say "automatic update service: $file differs from what this install writes; it was kept"
+        say "as it is and the new version written to $file.new. Compare them, then run:"
+        say "    systemctl --user daemon-reload && systemctl --user restart $UNIT"
+    else
+        [ -f "$file" ] || printf '%s\n' "$wanted" >"$file"
+        if systemctl --user daemon-reload && systemctl --user enable --now "$UNIT.service"; then
+            say "automatic update service: running (it pulls merged pull requests and redeploys)"
+        else
+            say "automatic update service: written to $file but it did not start; see:"
+            say "    systemctl --user status $UNIT"
+        fi
+    fi
+    local me=${USER:-$(id -un)}
+    if [ "$(loginctl show-user "$me" --property=Linger 2>/dev/null)" = Linger=no ]; then
+        say "Run once so it keeps running after you log out: sudo loginctl enable-linger $me"
+    fi
+    for tool in make uv bwrap; do
+        command -v "$tool" >/dev/null || say "note: the automatic update also needs $tool, which is not installed (docs/install.md)"
+    done
+    say "start, stop and status: systemctl --user start|stop|status $UNIT"
+    say "its log: journalctl --user -u $UNIT -f"
+}
+setup_auto_update
 
 # --------------------------------------------------------------------------- first admin
 users=$($COMPOSE exec -T engine courier-engine admin list-users) || fail "the Engine could not list its users"

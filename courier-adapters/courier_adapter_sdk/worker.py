@@ -45,7 +45,7 @@ import structlog
 from aio_pika.abc import AbstractIncomingMessage
 from pydantic import ValidationError
 
-from . import fence
+from . import botwall, fence
 from .base import Adapter, TrackingResult, TrackRequest
 from .browser import ContainedBrowser
 from .config import WorkerSettings
@@ -90,6 +90,7 @@ from .interventions import Challenge, NeedsHuman, relogin_required
 from .logging import get_logger
 from .saved_logins import LoginStore, login_key
 from .sessions import (
+    BROWSER_STATE_KEY,
     LOGIN_REF_KEY,
     RELOGIN_KEY,
     RedisSessionStore,
@@ -628,7 +629,10 @@ class Worker:
                 hidden = ctx.hide_login(prompt, "Enter the answer the courier asks for.", limit=500)
                 challenge = dataclasses.replace(challenge, prompt=hidden[: max(len(prompt), 500)])
             try:
-                return False, await self._pause(challenge, ctx.signed_in_ref or ctx.resolved_id)
+                browser_state = await ctx._browser_state_for_pause()
+                return False, await self._pause(
+                    challenge, ctx.signed_in_ref or ctx.resolved_id, browser_state
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -672,7 +676,10 @@ class Worker:
             # redirect elsewhere, 404, 410) is a moved page, which a repair can fix: it goes with
             # the answer (or a note of the move) and its message says so. No other failure
             # carries anything.
-            if isinstance(error, (Blocked, ProviderServerError)) and ctx.last_url_changed:
+            # A bot wall (Phase 9, A19) is never a moved page: the Engine pauses the courier
+            # for it instead of repairing the adapter.
+            bot_wall = isinstance(error, Blocked) and info.message.startswith(botwall.PREFIX)
+            if isinstance(error, (Blocked, ProviderServerError)) and ctx.last_url_changed and not bot_wall:
                 evidence = ctx.evidence_without_login() or ctx.moved_evidence()
                 if evidence is not None:
                     info = info.model_copy(update={"message": ("moved: " + info.message)[:2000]})
@@ -692,6 +699,9 @@ class Worker:
         session = await self.sessions.load(job.session_ref)
         if session is None:
             raise SavedSessionLost("the session saved for this lookup has expired or is gone")
+        # The browser's cookies and local storage when it paused (Phase 8.4): restored in the
+        # adapter's first ctx.browser(), never shown to the adapter as part of its session.
+        ctx._browser_state_in = session.pop(BROWSER_STATE_KEY, None)
         # The session may be signed in with the login the adapter was given before it paused
         # (bug fixes 6b). If the job now names another one (replaced, or none: removed or
         # refused meanwhile), the one to hide is not known. A session saved without a login,
@@ -758,9 +768,12 @@ class Worker:
         if fields:
             raise relogin_required(type(self.adapter).relogin_prompt, fields, {RELOGIN_KEY: True}) from None
 
-    async def _pause(self, challenge: Challenge, login_ref: str | None) -> _Outcome:
+    async def _pause(
+        self, challenge: Challenge, login_ref: str | None, browser_state: dict[str, Any] | None = None
+    ) -> _Outcome:
         """Saves the adapter's session under a fresh reference. Only then may the Engine be
-        told: a challenge whose session was not stored could never be continued."""
+        told: a challenge whose session was not stored could never be continued. The
+        browser's state goes with it (Phase 8.4), sealed like the rest."""
         if self.sessions is None:
             raise RuntimeError("the adapter raised a challenge but this worker has no session store")
         session_ref = new_id()
@@ -770,6 +783,12 @@ class Worker:
         # Which login the session may be signed in with (a reference, not the secret): the one
         # the adapter was given, or, asked again after a resume, the one it went on with.
         session = challenge.session if login_ref is None else {**challenge.session, LOGIN_REF_KEY: login_ref}
+        if isinstance(session, dict) and (BROWSER_STATE_KEY in session or browser_state):
+            # Only the worker writes the browser's state: one an adapter put in its session is
+            # dropped, so it cannot plant cookies of another site for the resume.
+            session = {k: v for k, v in session.items() if k != BROWSER_STATE_KEY}
+            if browser_state:
+                session[BROWSER_STATE_KEY] = browser_state
         try:
             await self.sessions.save(session_ref, session, ttl_s)
         except (ValueError, TypeError, RecursionError) as error:

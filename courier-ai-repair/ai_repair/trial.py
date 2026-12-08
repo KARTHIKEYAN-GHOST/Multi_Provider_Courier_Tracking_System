@@ -47,6 +47,9 @@ HARNESS = Path(__file__).with_name("trial_harness.py")
 INCONCLUSIVE = frozenset(
     {"NetworkTimeout", "NetworkConnectError", "ProviderServerError", "RateLimited", "Blocked", "Timeout"}
 )
+#: What an adapter raises when it cannot read an answer: for a number a repair's sample failed
+#: on, the same failure again (Phase 8.5).
+STILL_UNREADABLE = frozenset({"ParseError", "SchemaDrift"})
 #: Response headers not passed back into the sandbox.
 _HELD_BACK = frozenset(
     {"set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection"}
@@ -83,8 +86,11 @@ _MIN_STRING, _MAX_STRING, _MAX_STRINGS = 6, 200, 500
 @dataclass(frozen=True)
 class Case:
     """One tracking number to look up. ``expect``: "found" (the adapter read it before),
-    "agent" (the agent looked it up while working), "any" (a user waits for it) or "absent"
-    (a made-up number the site must answer "not found": the negative control, Phase 4)."""
+    "failed" (a repair's sample failed on it: it must now be read, or answered not found,
+    Phase 8.5), "agent" (the agent looked it up while working), "any" (a user waits for it),
+    "requester" (a user waits for it, at a site the system chose: its events prove the site
+    and are shown to the user at once, Phase 9) or "absent" (a made-up number the site must
+    answer "not found": the negative control, Phase 4)."""
 
     number: str
     expect: str = "any"
@@ -211,16 +217,34 @@ class Report:
     #: The negative control failed: the site answered a made-up number with data, or the
     #: number could not be checked (Phase 4). The site itself is in doubt, not the adapter.
     site_unverified: bool = False
+    #: The site answered the made-up number with data, first or last ask (Phase 9: the site
+    #: answers anything; the next candidate is tried).
+    control_data: bool = False
+    #: How each requester's number ended ("events", "not_found", "person", "error", "crash"),
+    #: and the trial's own result for each that gave events (Phase 9, 0b: shown to the user at
+    #: once). Real data: never put into lines or problems, never shown to the model.
+    requester_outcomes: dict[str, str] = field(default_factory=dict)
+    first_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The numbers users wait for that were looked up, and those of them that met a
+    #: bot-protection page (Phase 9, A19: the SDK's ``Blocked("bot_wall: ...")``).
+    waiting_numbers: list[str] = field(default_factory=list)
+    bot_walls: set[str] = field(default_factory=set)
     #: (expect, events) of each looked-up case (Phase 6): what ``found_for_requester`` reads.
     found: list[tuple[str, int]] = field(default_factory=list)
+
+    @property
+    def behind_bot_wall(self) -> bool:
+        """Every number users wait for met a bot-protection page: nothing to fix or prove."""
+        return bool(self.waiting_numbers) and all(n in self.bot_walls for n in self.waiting_numbers)
 
     @property
     def found_for_requester(self) -> bool:
         """Whether a number a user is waiting for gave tracking events (Phase 6). Without such
         a number (a courier an admin added), one the agent saw found. "Not found", or a person
         being asked, is no data."""
-        if any(expect == "any" for expect, _ in self.found):
-            return any(expect == "any" and count >= 1 for expect, count in self.found)
+        waiting = ("any", "requester")
+        if any(expect in waiting for expect, _ in self.found):
+            return any(expect in waiting and count >= 1 for expect, count in self.found)
         return any(expect == "agent" and count >= 1 for expect, count in self.found)
 
     @property
@@ -354,7 +378,14 @@ class Trial:
                 return answered
 
             config = json.dumps(
-                {"numbers": [case.number for case in cases], "fields": fields, "ask": self._ask is not None}
+                {
+                    "numbers": [case.number for case in cases],
+                    "fields": fields,
+                    "ask": self._ask is not None,
+                    # Only a requester's own number brings its result back (Phase 9, 0b): never
+                    # the made-up one, nor one the agent found.
+                    "results_for": [case.number for case in cases if case.expect == "requester"],
+                }
             )
             run, outcomes = self._sandbox.converse(
                 [self._python, "-c", HARNESS.read_text(), key, config],
@@ -388,12 +419,26 @@ class Trial:
             # commit message and the pull request.
             line, problem, inconclusive = _judge(case, outcome)
             if case.expect == "absent":
-                # Never the agent's to fix (Phase 4): reported, and the site goes back to a person.
+                # Never the agent's to fix (Phase 4): reported; the site itself is in doubt.
                 report.lines.append(f"trial number {i}: {line}")
                 if problem:
                     report.site_unverified = True
+                    report.control_data |= outcome.get("outcome") == "events"
                     report.problems.append(f"trial number {i} (a made-up number): {problem}")
                 continue
+            if case.expect in ("any", "requester"):
+                report.waiting_numbers.append(case.number)
+                if (
+                    outcome.get("outcome") == "error"
+                    and outcome.get("class") == "Blocked"
+                    and str(outcome.get("message", "")).startswith("bot_wall: ")
+                ):
+                    report.bot_walls.add(case.number)
+            if case.expect == "requester":
+                report.requester_outcomes[case.number] = str(outcome.get("outcome"))
+                result = outcome.get("result")
+                if outcome.get("outcome") == "events" and isinstance(result, dict):
+                    report.first_results[case.number] = result
             if outcome.get("outcome") == "events":
                 found = shape_of(outcome)
                 report.counts[case.number] = found.count
@@ -662,6 +707,10 @@ def _expected(case: Case) -> str:
         return f"read before, {case.events} events stored"
     if case.expect == "agent":
         return "a number you looked up yourself"
+    if case.expect == "failed":
+        return "a shipment the adapter failed on"
+    if case.expect == "requester":
+        return "a number a user is waiting for"
     return "a number to look up"
 
 
@@ -715,6 +764,13 @@ def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
     if kind == "person":
         return f"asks a person ({_word(outcome.get('kind', 'challenge'))})", None, False
     name, message = _word(outcome.get("class", "?")), str(outcome.get("message", ""))
+    if case.expect == "failed" and (kind == "crash" or (kind == "error" and name in STILL_UNREADABLE)):
+        # Events or "not found" are fine for it (above); failing the same way is not.
+        return (
+            f"crash ({name})" if kind == "crash" else name,
+            f"the adapter still cannot read a shipment it failed on ({name}: {message})",
+            False,
+        )
     if kind == "error" and name in INCONCLUSIVE:
         return f"inconclusive ({name})", None, True
     if kind == "error" and name == "AuthInvalid":

@@ -2,8 +2,8 @@
 //!
 //! Every handler resolves the `{id}` together with the caller's user ID. A request that does
 //! not exist and a request that belongs to someone else are indistinguishable: both are 404.
-//! An organization's admin may also read (never refresh or cancel) the requests of the
-//! organization's users (Phase 3); another organization's stay 404.
+//! An organization's admin may also read and cancel (never refresh) the requests of the
+//! organization's users (Phase 3; cancel since Phase 9, A23); another organization's stay 404.
 
 use axum::{
     Extension, Json,
@@ -16,19 +16,24 @@ use uuid::Uuid;
 
 use super::{
     ApiJson, CorrelationId,
-    dto::{CreateTrackingRequest, EventView, JobView, ListParams, TrackingRequestView, page},
+    dto::{
+        CreateTrackingRequest, EventView, JobView, ListParams, ManualUpdateBody,
+        TrackingRequestView, page,
+    },
 };
 use crate::{
     db::tracking,
-    domain::tracking_number,
+    domain::{ShipmentStatus, tracking_number},
     error::ApiError,
     services::{
         api_keys::{Caller, Role},
         dispatch::{self, DispatchError, NewTrackingRequest, RefreshResult},
+        events::{self, ManualUpdate, RecordedManual, Recorder},
         intake::{self, Match},
         onboarding::{self, Adder, NewCourier, OnboardError},
     },
     state::AppState,
+    timestamp::Timestamp,
 };
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
@@ -79,11 +84,78 @@ impl From<DispatchError> for ApiError {
                 code: "adapter_build_failed",
                 message: "no adapter could be built for this courier; an admin can try again",
             },
+            DispatchError::NoOnlineTracking => ApiError::Conflict {
+                code: "no_online_tracking",
+                message: "this courier has no online tracking, so there is nothing to look up; \
+                          ask the courier directly and record what it says (courier update)",
+            },
+            DispatchError::CourierUnreachable { name, until } => ApiError::ConflictWith {
+                code: "courier_unreachable",
+                message: format!(
+                    "could not reach {name}; trying again at {} UTC",
+                    until.minute()
+                ),
+                details: serde_json::json!({ "retry_at": until }),
+            },
             DispatchError::NoCredentialStore => ApiError::Unavailable("credential store"),
             DispatchError::Credential(e) => e.into(),
             DispatchError::Database(e) => e.into(),
         }
     }
+}
+
+/// Asks before a number of another shape than the courier's examples is stored or sent
+/// (409 `number_format`). Only a courier the caller may see is checked, so its name never
+/// tells a stranger that another organization's courier exists; a courier without examples
+/// is never checked. Each further number is checked the same way.
+async fn check_number_format(
+    state: &AppState,
+    caller: &Caller,
+    code: &str,
+    join_building: bool,
+    body: &CreateTrackingRequest,
+    intake: &intake::Intake,
+) -> Result<(), ApiError> {
+    let mut conn = state.pool.acquire().await?;
+    let visible = crate::db::providers::state_by_code(&mut conn, code)
+        .await?
+        .is_some_and(|p| {
+            caller.is_admin()
+                || p.visible_to(caller.organization_id)
+                || (join_building
+                    && p.enabled
+                    && (p.status == "building" || p.status == "no_online_tracking"))
+        });
+    if !visible {
+        return Ok(());
+    }
+    let Some((name, examples)) = sqlx::query_as::<_, (String, Vec<String>)>(
+        "SELECT name, number_examples FROM providers WHERE code = $1",
+    )
+    .bind(code)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some(first) = examples.first() else {
+        return Ok(());
+    };
+    let shapes: Vec<String> = examples.iter().map(|e| tracking_number::shape(e)).collect();
+    let numbers = std::iter::once(&body.tracking_number).chain(&intake.extra_numbers);
+    for number in numbers {
+        // Already checked: every number here parses.
+        let Ok(stored) = tracking_number::normalize(number) else {
+            continue;
+        };
+        if !shapes.contains(&tracking_number::shape(&stored)) {
+            return Err(ApiError::NumberFormat {
+                courier: name,
+                example: first.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// An ID that is not a UUID cannot name anything, so it is a 404 like any other unknown ID.
@@ -188,12 +260,15 @@ pub async fn create(
                 &state,
                 &caller,
                 name.expect("checked above"),
-                &body,
+                body.new_courier,
                 &intake,
             )
             .await?
         }
     };
+    if !body.force {
+        check_number_format(&state, &caller, &code, join_building, &body, &intake).await?;
+    }
     let request = NewTrackingRequest {
         user_id: caller.user_id,
         organization_id: caller.organization_id,
@@ -242,7 +317,9 @@ pub async fn create(
             Err(DispatchError::NeedsLogin { request_id, .. }) => request_id,
             Err(other) => return Err(other.into()),
         };
-        extra_requests.push(json!({ "id": id, "tracking_number": number }));
+        // The number as stored (checked by `intake::classify`, so it parses).
+        let stored = tracking_number::normalize(number).unwrap_or_else(|_| number.clone());
+        extra_requests.push(json!({ "id": id, "tracking_number": stored }));
     }
 
     // A link outside the courier's site waits for a platform admin (Phase 6, M6).
@@ -267,7 +344,13 @@ pub async fn create(
     } else {
         StatusCode::OK
     };
-    let mut answer = json!(TrackingRequestView::from(row));
+    // A13: a recognised format whose check digit is wrong is a warning, never a refusal: the
+    // courier is the authority on its numbers.
+    let warnings = check_digit_warnings(&row.tracking_number);
+    let mut answer = json!(TrackingRequestView::for_caller(row, caller.is_admin()));
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
     if !intake.secrets.is_empty() {
         // Names only: a value is never sent back.
         answer["secrets_held"] = json!(intake.secrets.keys().collect::<Vec<_>>());
@@ -276,6 +359,22 @@ pub async fn create(
         answer["extra_requests"] = json!(extra_requests);
     }
     Ok((status, Json(answer)).into_response())
+}
+
+/// The warnings about a stored number (A13): a UPU, UPS, container or air waybill number
+/// whose check digit does not match.
+fn check_digit_warnings(number: &str) -> Vec<serde_json::Value> {
+    use crate::domain::number_kinds;
+    match number_kinds::recognise(number) {
+        Some(kind) if !number_kinds::check_digit_ok(kind, number) => vec![json!({
+            "code": "check_digit",
+            "message": format!(
+                "the check digit of this {} does not match: check the number for a typo",
+                number_kinds::family_noun(kind)
+            ),
+        })],
+        _ => Vec::new(),
+    }
 }
 
 /// A link to a paste site or a file-sharing host is refused (Phase 6, M6): it is never a
@@ -385,24 +484,12 @@ pub async fn put_extras(
             &intake.secrets,
         )
         .await?;
-        let approved: Option<bool> = sqlx::query_scalar(
-            "SELECT site_approved_by = 'admin'
-                    OR (site_approved_by = 'adder' AND added_by_organization = $2)
-               FROM providers WHERE id = $1",
+        released = crate::services::credentials::release_if_trusted(
+            &mut tx,
+            provider_id,
+            Some(organization),
         )
-        .bind(provider_id)
-        .bind(organization)
-        .fetch_one(&mut *tx)
         .await?;
-        if approved.unwrap_or(false) {
-            released = crate::services::credentials::release_held_of(
-                &mut tx,
-                provider_id,
-                Some(Some(organization)),
-            )
-            .await?
-                > 0;
-        }
     }
     crate::services::credentials::audit(
         &mut tx,
@@ -465,7 +552,7 @@ async fn by_name(
     state: &AppState,
     caller: &Caller,
     name: &str,
-    body: &CreateTrackingRequest,
+    new_courier: bool,
     intake: &intake::Intake,
 ) -> Result<(String, bool), ApiError> {
     let typed = intake::normalise(name);
@@ -473,7 +560,7 @@ async fn by_name(
         let mut conn = state.pool.acquire().await?;
         match intake::match_courier(&mut conn, &typed, caller).await? {
             Match::Known(code) => return Ok((code, false)),
-            Match::Suggest(candidates) if !body.new_courier => {
+            Match::Suggest(candidates) if !new_courier => {
                 return Err(ApiError::Suggest(candidates));
             }
             Match::Suggest(_) | Match::Unknown => {}
@@ -513,15 +600,21 @@ async fn by_name(
         } else {
             format!("{}{}", &base[..base.len().min(26)], random_suffix())
         };
-        let taken: Option<(String, String, bool, Option<uuid::Uuid>)> = sqlx::query_as(
-            "SELECT p.name, p.status, p.enabled, p.added_by_organization FROM providers p
+        // The name, status, switch and adder of the courier holding the code, and whether the
+        // typed name is one of its aliases (a name it was added or joined by).
+        let taken: Option<(String, String, bool, Option<uuid::Uuid>, bool)> = sqlx::query_as(
+            "SELECT p.name, p.status, p.enabled, p.added_by_organization,
+                    EXISTS (SELECT 1 FROM provider_aliases a
+                             WHERE a.provider_id = p.id AND a.normalized = $2) AS alias
+               FROM providers p
               WHERE p.code = $1
              UNION ALL
-             SELECT '', 'adapter', false, NULL FROM adapters a
+             SELECT '', 'adapter', false, NULL, false FROM adapters a
               WHERE a.key = $1 AND NOT EXISTS (SELECT 1 FROM providers q WHERE q.code = $1)
              LIMIT 1",
         )
         .bind(&code)
+        .bind(&typed.key)
         .fetch_optional(&state.pool)
         .await?;
         match taken {
@@ -555,7 +648,7 @@ async fn by_name(
                     Err(error) => return Err(error.into()),
                 }
             }
-            Some((existing, status, enabled, by))
+            Some((existing, status, enabled, by, _))
                 if enabled
                     && status == "building"
                     && !caller.is_admin()
@@ -568,6 +661,18 @@ async fn by_name(
                 // told (the owner's decision; by code it stays 404, bug fixes 4c4 L6).
                 return Ok((code, true));
             }
+            Some((existing, status, enabled, _, alias))
+                if enabled
+                    && status == "no_online_tracking"
+                    && !typed.key.is_empty()
+                    && (alias || intake::normalise(&existing).key == typed.key) =>
+            {
+                // A courier of this very name was found to have no online tracking (D9): the
+                // request joins it and is answered so at once, instead of a second search and
+                // build for the same courier. Only on the exact name or one of its aliases:
+                // it is never offered as a "did you mean" to another organization.
+                return Ok((code, true));
+            }
             // Another courier's code, one the caller sees (then it was not wanted:
             // new_courier), or switched off: the next code.
             Some(_) => continue,
@@ -577,6 +682,200 @@ async fn by_name(
         code: "provider_exists",
         message: "a courier with this code exists already",
     })
+}
+
+/// POST /v1/couriers/find `{"provider_name": "..."}` (Phase 9, 2.2): a user gives a courier's
+/// name and no number. The courier is matched as a tracking request would match it (or a
+/// "did you mean" answered, 300), or started: its site is searched for, and nothing is built
+/// until a number arrives. No shipment is made. The answer says where it stands in plain words.
+pub async fn find_courier(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(body): ApiJson<FindCourierBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let name = body.provider_name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err(ApiError::validation("provider_name", "1 to 200 characters"));
+    }
+    if intake::looks_like_key(name) {
+        return Err(ApiError::validation(
+            "provider_name",
+            intake::KEY_IN_PLAIN_FIELD,
+        ));
+    }
+    let (code, _) = by_name(
+        &state,
+        &caller,
+        name,
+        body.new_courier,
+        &intake::Intake::default(),
+    )
+    .await?;
+    courier_state(&state, &caller, &code)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::NotFound("provider"))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindCourierBody {
+    provider_name: String,
+    /// The caller saw `did_you_mean` and says the courier is another one.
+    #[serde(default)]
+    new_courier: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindCourierQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// GET /v1/couriers/find?code=<code> or ?name=<name>: how a courier stands, read-only (the
+/// `courier track "<name>"` command asks again while it is looked for). By code, only a
+/// courier the caller sees; by name, the one the name matches, or a courier of exactly that
+/// name another organization started (which a request would join). Nothing is started here.
+pub async fn find_courier_state(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiQuery(query): super::ApiQuery<FindCourierQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let code = match (query.code.as_deref(), query.name.as_deref().map(str::trim)) {
+        (Some(code), None) if is_valid_provider_code(code) => {
+            let visible: Option<bool> = sqlx::query_scalar(
+                "SELECT $3 OR (p.enabled AND (p.status = 'live' OR p.added_by_organization IS NULL
+                                              OR p.added_by_organization = $2))
+                   FROM providers p WHERE p.code = $1",
+            )
+            .bind(code)
+            .bind(caller.organization_id)
+            .bind(caller.is_admin())
+            .fetch_optional(&state.pool)
+            .await?;
+            visible
+                .filter(|v| *v)
+                .map(|_| code.to_string())
+                .ok_or(ApiError::NotFound("provider"))?
+        }
+        (None, Some(name)) if !name.is_empty() && name.chars().count() <= 200 => {
+            let typed = intake::normalise(name);
+            let mut conn = state.pool.acquire().await?;
+            match intake::match_courier(&mut conn, &typed, &caller).await? {
+                Match::Known(code) => code,
+                _ => {
+                    // A courier of exactly this name being built, or found to have no online
+                    // tracking, by another organization: the one a request would join.
+                    let joined: Option<(String, String)> = sqlx::query_as(
+                        "SELECT code, name FROM providers
+                          WHERE code = $1 AND enabled
+                            AND status IN ('building', 'no_online_tracking')",
+                    )
+                    .bind(onboarding::code_from_name(name).unwrap_or_default())
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    joined
+                        .filter(|(_, existing)| {
+                            !typed.key.is_empty() && intake::normalise(existing).key == typed.key
+                        })
+                        .map(|(code, _)| code)
+                        .ok_or(ApiError::NotFound("provider"))?
+                }
+            }
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "code",
+                "give either a courier's code or its name",
+            ));
+        }
+    };
+    courier_state(&state, &caller, &code)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::NotFound("provider"))
+}
+
+/// Where a courier stands for someone who gave its name: `ready` (send a number), `found` (its
+/// site is known; send a number), `looking`, `no_online_tracking` or `not_available`. Plain
+/// words; platform admins also get the backend stage.
+async fn courier_state(
+    state: &AppState,
+    caller: &Caller,
+    code: &str,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    type Row = (String, String, bool, bool, Option<String>, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT p.name, p.status, p.enabled,
+                EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id),
+                p.discovery, p.hosts[1]
+           FROM providers p WHERE p.code = $1",
+    )
+    .bind(code)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((name, status, enabled, has_adapter, discovery, host)) = row else {
+        return Ok(None);
+    };
+    let name = crate::text::shown(&name);
+    let (word, site, message, detail) = match (status.as_str(), enabled) {
+        (_, false) => (
+            "not_available",
+            None,
+            format!("{name}'s tracking cannot be read right now. Try again later."),
+            "switched_off",
+        ),
+        ("live", true) if has_adapter => (
+            "ready",
+            host.clone(),
+            format!("{name} is ready; send a tracking number to track."),
+            "live",
+        ),
+        ("building", true)
+            if discovery.as_deref().is_none_or(|d| d == "approved") && host.is_some() =>
+        {
+            (
+                "found",
+                host.clone(),
+                format!(
+                    "Found {name} ({}); send a tracking number to track.",
+                    host.as_deref().unwrap_or_default()
+                ),
+                "building",
+            )
+        }
+        ("no_online_tracking", true) => (
+            "no_online_tracking",
+            None,
+            format!("{name} has no online tracking. Ask them directly."),
+            "no_online_tracking",
+        ),
+        ("failed", true) => (
+            "not_available",
+            None,
+            format!("{name}'s tracking cannot be read right now. Try again later."),
+            "failed",
+        ),
+        _ => (
+            "looking",
+            None,
+            format!("Looking for {name}'s tracking."),
+            match discovery.as_deref() {
+                Some("searching") => "searching_site",
+                Some("waiting") => "waiting_site_approval",
+                _ => "building",
+            },
+        ),
+    };
+    let mut answer = json!({ "code": code, "name": name, "state": word, "site": site,
+                             "message": message });
+    if caller.is_admin() {
+        answer["detail_stage"] = json!(detail);
+    }
+    Ok(Some(answer))
 }
 
 /// Four random lower-case letters and digits, for a courier code whose plain form is taken.
@@ -683,7 +982,11 @@ pub async fn list(
         None
     };
 
-    let items: Vec<TrackingRequestView> = rows.into_iter().map(Into::into).collect();
+    let platform_admin = caller.is_admin();
+    let items: Vec<TrackingRequestView> = rows
+        .into_iter()
+        .map(|row| TrackingRequestView::for_caller(row, platform_admin))
+        .collect();
     Ok(Json(json!({ "items": items, "next_cursor": next_cursor })).into_response())
 }
 
@@ -701,7 +1004,10 @@ pub async fn get_one(
     {
         row = tracking::find_request_in_organization(&state.pool, organization, id).await?;
     }
-    Ok(Json(row.ok_or(NOT_FOUND)?.into()))
+    Ok(Json(TrackingRequestView::for_caller(
+        row.ok_or(NOT_FOUND)?,
+        caller.is_admin(),
+    )))
 }
 
 /// The shipment behind a request the caller may read: its own, or (an organization's admin)
@@ -723,7 +1029,8 @@ async fn readable_shipment(state: &AppState, caller: &Caller, id: &str) -> Resul
     }
 }
 
-/// GET /v1/tracking-requests/{id}/events — tracking history, oldest first.
+/// GET /v1/tracking-requests/{id}/events — tracking history, oldest first: the courier's
+/// events and the updates the request's organization recorded by hand.
 pub async fn events(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -732,9 +1039,137 @@ pub async fn events(
 ) -> Result<Response, ApiError> {
     let shipment_id = readable_shipment(&state, &caller, &id).await?;
     let limit = params.page_size(MAX_PAGE_SIZE, MAX_PAGE_SIZE)?;
-    let rows =
-        tracking::list_events(&state.pool, shipment_id, params.id_cursor()?, limit + 1).await?;
+    let rows = tracking::list_events(
+        &state.pool,
+        shipment_id,
+        parse_id(&id)?,
+        params.id_cursor()?,
+        limit + 1,
+    )
+    .await?;
     Ok(Json(page(rows, limit, |r| json!(r.id), EventView::from)).into_response())
+}
+
+/// The statuses a user may record by hand: what a courier can say; UNKNOWN is a note and is
+/// recorded by leaving the status out.
+const MANUAL_STATUSES: [(&str, ShipmentStatus); 7] = [
+    ("CREATED", ShipmentStatus::Created),
+    ("PICKED_UP", ShipmentStatus::PickedUp),
+    ("IN_TRANSIT", ShipmentStatus::InTransit),
+    ("OUT_FOR_DELIVERY", ShipmentStatus::OutForDelivery),
+    ("DELIVERED", ShipmentStatus::Delivered),
+    ("RETURNED", ShipmentStatus::Returned),
+    ("EXCEPTION", ShipmentStatus::Exception),
+];
+
+/// The update, checked: plain text without control or direction characters (it is shown on
+/// terminals), within the sizes, a known status, and a time given as RFC 3339.
+fn manual_update(body: ManualUpdateBody) -> Result<ManualUpdate, ApiError> {
+    let plain = |text: &str| !text.chars().any(crate::text::unsafe_to_show);
+    let description = body.description.trim();
+    if description.is_empty() || description.chars().count() > 2000 {
+        return Err(ApiError::validation("description", "1 to 2000 characters"));
+    }
+    if !plain(description) {
+        return Err(ApiError::validation(
+            "description",
+            "one line of plain text: no line breaks, control or text-direction characters",
+        ));
+    }
+    let status = match body.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(given) => Some(
+            MANUAL_STATUSES
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(given))
+                .map(|(_, status)| *status)
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        "status",
+                        "CREATED, PICKED_UP, IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, RETURNED \
+                         or EXCEPTION; leave it out for a note",
+                    )
+                })?,
+        ),
+    };
+    let place = body
+        .place
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(place) = place
+        && (place.chars().count() > 200 || !plain(place))
+    {
+        return Err(ApiError::validation(
+            "place",
+            "at most 200 characters of plain text",
+        ));
+    }
+    let occurred_at = match body.occurred_at.as_deref().map(str::trim) {
+        None | Some("") => Timestamp::now(),
+        Some(given) => Timestamp::parse_rfc3339(given).map_err(|_| {
+            ApiError::validation("occurred_at", "a time such as 2026-12-08T10:00:00Z")
+        })?,
+    };
+    Ok(ManualUpdate {
+        description: description.to_string(),
+        status,
+        place: place.map(str::to_string),
+        occurred_at,
+    })
+}
+
+/// POST /v1/tracking-requests/{id}/updates — records what the courier told the user by phone
+/// or at its counter (Phase 7.2): `{"description", "status"?, "place"?, "occurred_at"?}`.
+/// The request's owner, or an admin of the owner's organization, may; anyone else gets 404.
+/// The update is seen only inside the owner's organization and never changes the shipment
+/// others share. 201 with the event; 200 with the existing one when it was recorded before.
+pub async fn add_update(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(id): super::ApiPath<String>,
+    ApiJson(body): ApiJson<ManualUpdateBody>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let update = manual_update(body)?;
+    let recorder = Recorder {
+        user_id: caller.user_id,
+        organization_id: caller.organization_id,
+        org_admin: caller.role == Role::OrgAdmin,
+    };
+    let (status, event_id) = match events::record_manual(&state.pool, recorder, id, &update).await?
+    {
+        RecordedManual::New(event) => (StatusCode::CREATED, event),
+        RecordedManual::Existing(event) => (StatusCode::OK, event),
+        RecordedManual::NotFound => return Err(NOT_FOUND),
+        RecordedManual::RequestNotActive => {
+            return Err(ApiError::Conflict {
+                code: "request_not_active",
+                message: "this tracking request was cancelled; updates are recorded for active \
+                          requests only",
+            });
+        }
+        RecordedManual::ShipmentArchived => {
+            return Err(DispatchError::ShipmentArchived.into());
+        }
+        RecordedManual::TooMany => {
+            return Err(ApiError::Conflict {
+                code: "too_many_updates",
+                message: "this request holds 500 updates recorded by hand, the most it may",
+            });
+        }
+        RecordedManual::OutOfRange => {
+            return Err(ApiError::validation(
+                "occurred_at",
+                "not more than a day ahead, nor more than a year before the request",
+            ));
+        }
+    };
+    let event = tracking::event_by_id(&state.pool, event_id)
+        .await?
+        .ok_or(NOT_FOUND)?;
+    tracing::info!(request_id = %id, %event_id, "an update was recorded by hand");
+    Ok((status, Json(EventView::from(event))).into_response())
 }
 
 /// GET /v1/tracking-requests/{id}/jobs — lookup jobs for the shipment, newest first.
@@ -783,13 +1218,17 @@ pub async fn refresh(
     Ok((status, Json(body)).into_response())
 }
 
-/// DELETE /v1/tracking-requests/{id} — cancels the caller's subscription only.
+/// DELETE /v1/tracking-requests/{id} — cancels the caller's subscription, or (an organization's
+/// admin) a colleague's (Phase 9, A23).
 pub async fn cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     super::ApiPath(id): super::ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    if tracking::cancel_request(&state.pool, caller.user_id, parse_id(&id)?).await? {
+    let admin_of = caller
+        .organization_id
+        .filter(|_| caller.role == crate::db::api_keys::Role::OrgAdmin);
+    if tracking::cancel_request_as(&state.pool, caller.user_id, admin_of, parse_id(&id)?).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(NOT_FOUND)

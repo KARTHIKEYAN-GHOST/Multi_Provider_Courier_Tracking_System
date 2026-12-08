@@ -353,7 +353,7 @@ class Leaks:
     def add_numbers(self, numbers: Iterable[str | None]) -> None:
         """Tracking numbers of the task (the trial's, the samples', those the agent used)."""
         for raw in numbers:
-            number = str(raw or "").strip()[:60]
+            number = str(raw or "").strip()[:100]
             letters = _alnum(number)
             if not letters or any(letters == known for _, known, _ in self._numbers):
                 continue
@@ -369,6 +369,11 @@ class Leaks:
             for written in {number, number.upper(), number.lower()}:
                 forms |= _base64_cores(written)
                 forms |= {written.encode().hex(), written.encode().hex().upper()}
+            if letters != number:
+                # Phase 7: a number with spaces or symbols ("IND 67101/A") is also written
+                # percent-encoded, with "+" for spaces, HTML-escaped or in NFKC form, where
+                # its letters and digits alone no longer stand together.
+                forms |= encodings(number)
             self._encoded_numbers.append((label, forms))
 
     def add_hosts(self, hosts: Iterable[str]) -> None:

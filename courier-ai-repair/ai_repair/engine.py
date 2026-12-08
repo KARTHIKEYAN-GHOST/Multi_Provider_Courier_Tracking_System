@@ -41,7 +41,9 @@ class TrialNumber:
     """A tracking number the finished adapter looks up once before it is published."""
 
     tracking_number: str
-    #: "found": the adapter read it before; "any": a user waits for it.
+    #: "found": the adapter read it before; "failed": a repair's sample failed on it (Phase
+    #: 8.5); "any": a user waits for it; "requester": the same, for a site the system chose
+    #: (Phase 9): its events prove the site and are shown to the user at once.
     expect: str
     events: int
 
@@ -88,6 +90,9 @@ class AwaitingReview:
     commit_sha: str
     #: When the task was published (None from an Engine that does not say).
     published_at: datetime | None = None
+    #: "repair" or "new_provider" ("" from an Engine that does not say): a new courier's
+    #: closed pull request is rebuilt once from its review (Phase 9, 0b).
+    kind: str = ""
 
 
 def _budget(value: Any) -> int | None:
@@ -225,7 +230,10 @@ class EngineClient:
             trial_numbers=[
                 TrialNumber(
                     tracking_number=str(n["tracking_number"]),
-                    expect="found" if n.get("expect") == "found" else "any",
+                    # "failed" (Phase 8.5): a repair's sample failed on it; "requester" (Phase
+                    # 9): a user's number that proves a site the system chose; anything
+                    # unknown is a number to look up, whatever the courier answers.
+                    expect=str(n["expect"]) if n.get("expect") in ("found", "failed", "requester") else "any",
                     events=int(n.get("events") or 0),
                 )
                 for n in data.get("trial_numbers", [])
@@ -371,12 +379,20 @@ class EngineClient:
         if response.status_code != 204:
             raise EngineUnavailable(f"the Engine did not take the task's usage: {_error(response)}")
 
-    def published(self, task: Task, commit_sha: str, summary: str) -> None:
+    def published(self, task: Task, commit_sha: str, summary: str, *, proven: bool = False) -> None:
         # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's
         # page or the sandbox (bug fixes 4c2b).
-        self._finish(
-            task, {"status": "published", "commit_sha": commit_sha, "summary": summary.replace("\x00", "")}
-        )
+        body: dict[str, Any] = {
+            "status": "published",
+            "commit_sha": commit_sha,
+            "summary": summary.replace("\x00", ""),
+        }
+        if proven:
+            # Phase 9: the trial proved the site the system chose with a requester's own number;
+            # only this marks it proven (sent only when true, as an older Engine knows no such
+            # field).
+            body["proven"] = True
+        self._finish(task, body)
 
     def failed(
         self,
@@ -386,36 +402,62 @@ class EngineClient:
         login_refused: bool = False,
         login_missing: bool = False,
         dry_run: bool = False,
-        site_unverified: bool = False,
+        proof: str | None = None,
+        proof_numbers: list[str] | None = None,
+        site_not_trusted: bool = False,
         needs_login: list[str] | None = None,
         needs_host: str | None = None,
+        no_online_tracking: str | None = None,
+        courier_unreachable: bool = False,
+        bot_wall: bool = False,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
+        if courier_unreachable:
+            # Phase 9, A17: the site did not answer the probe; the try is not counted.
+            body["courier_unreachable"] = True
+        if bot_wall:
+            # A19: a bot-protection page for every number users wait for.
+            body["bot_wall"] = True
         if login_refused:
             body["login_refused"] = True
         if login_missing:
             body["login_missing"] = True
-        if site_unverified:
-            # The negative control failed (Phase 4): an automatically approved site goes back to
-            # a platform admin; the Engine ignores it for a site a person approved.
-            body["site_unverified"] = True
+        if proof:
+            # Phase 9: the proof of a site the system chose failed (site_answers_anything,
+            # no_events: the next candidate is tried; number_unknown: the site is kept and the
+            # numbers are marked unknown there). Ignored for a site a person approved.
+            body["proof"] = proof
+            if proof_numbers:
+                body["proof_numbers"] = [str(n)[:100] for n in proof_numbers[:10]]
+        if site_not_trusted:
+            # A courier reached only with a login, on a site not confirmed well enough to send
+            # one to it (Phase 9): it fails plainly; nobody's login is sent.
+            body["site_not_trusted"] = True
         if needs_login:
             # Kinds only, never a value (Phase 6): the build pauses for a login of these kinds.
             body["needs_login"] = {"kinds": sorted({str(k) for k in needs_login})}
         if needs_host:
             body["needs_host"] = needs_host
+        if no_online_tracking:
+            # Phase 7.1: no_own_site, no_tracking_on_site (the search) or agent (the AI). The
+            # Engine marks the courier and looks again after weeks; a repair's is ignored.
+            body["no_online_tracking"] = {"kind": no_online_tracking}
         if dry_run:
             # Shown by the Engine as a dry run, not as a failed repair (audit 2026-12-04 M16).
             body["dry_run"] = True
         self._finish(task, body)
 
-    def discovered(self, task: Task, url: str, evidence: dict[str, Any]) -> str | None:
-        """Reports the site a discovery task found. None: taken (the courier waits for a
-        platform admin's approval) or the claim is gone; otherwise why the Engine refused it,
-        to be reported as the task's failure."""
+    def discovered(self, task: Task, candidates: list[tuple[str, dict[str, Any]]]) -> str | None:
+        """Reports the candidate sites a discovery task found, best first (Phase 9). None:
+        taken (the Engine checks them, chooses one and builds it) or the claim is gone;
+        otherwise why the Engine refused them, to be reported as the task's failure."""
         response = self._post(
             f"/internal/v1/repairs/{task.id}/found",
-            {"url": url.replace("\x00", ""), "evidence": evidence},
+            {
+                "candidates": [
+                    {"url": url.replace("\x00", ""), "evidence": evidence} for url, evidence in candidates[:5]
+                ]
+            },
             claim_token=task.claim_token,
         )
         if response.status_code == 204:
@@ -428,8 +470,26 @@ class EngineClient:
                 problem = str(response.json()["error"]["message"])[:300]
             except (ValueError, KeyError, TypeError):
                 problem = "refused"
-            return f"the Engine refused the site found: {problem}"
+            return f"the Engine refused the sites found: {problem}"
         raise EngineUnavailable(f"unexpected answer to a found site (HTTP {response.status_code})")
+
+    def first_result(self, task: Task, tracking_number: str, result: dict[str, Any]) -> bool:
+        """The events the trial read for a requester's own number, shown to the user at once
+        (Phase 9, 0b). ``result``: the SDK's own contract objects (``events``, ``shipment``).
+        Returns whether the Engine stored them; a refusal is logged, never fatal (the user then
+        waits for the deployed adapter, as before)."""
+        body = {
+            "tracking_number": tracking_number,
+            "events": result.get("events") or [],
+            "shipment": result.get("shipment"),
+        }
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/first-result", body, claim_token=task.claim_token
+        )
+        if response.status_code == 204:
+            return True
+        log.warning("first_result_not_taken", task=task.id, status=response.status_code)
+        return False
 
     def awaiting_review(self) -> list[AwaitingReview]:
         """The published tasks whose pull request is not merged yet, with the commit each
@@ -444,6 +504,7 @@ class EngineClient:
                 str(item["adapter_key"]),
                 str(item["commit_sha"]),
                 _time(item.get("published_at")),
+                str(item.get("kind") or ""),
             )
             for item in items
             if isinstance(item, dict) and item.get("id") and item.get("commit_sha")
@@ -457,17 +518,19 @@ class EngineClient:
         response = self._post(f"/internal/v1/repairs/{task_id}/merged", {"commit_sha": commit_sha})
         return self._reported(response, "a merged pull request")
 
-    def not_merged(self, task_id: str, pull_request: str, commit_sha: str) -> bool:
+    def not_merged(self, task_id: str, pull_request: str, commit_sha: str, review_notes: str = "") -> bool:
         """The pull request that proposed ``commit_sha`` for a published task was closed
-        without being merged (S4): the task failed after all. False when the Engine has no
-        such published task (told already) or refuses the commit as not the task's."""
-        response = self._post(
-            f"/internal/v1/repairs/{task_id}/not-merged",
-            {
-                "reason": f"the pull request was closed without being merged: {pull_request}"[:2000],
-                "commit_sha": commit_sha,
-            },
-        )
+        without being merged (S4): the task failed after all. ``review_notes``: what the
+        repository's owner or a writer said on it (Phase 9, 0b): a new courier is rebuilt once
+        from them. False when the Engine has no such published task (told already) or refuses
+        the commit as not the task's."""
+        body: dict[str, Any] = {
+            "reason": f"the pull request was closed without being merged: {pull_request}"[:2000],
+            "commit_sha": commit_sha,
+        }
+        if review_notes:
+            body["review_notes"] = review_notes.replace("\x00", "")[:4000]
+        response = self._post(f"/internal/v1/repairs/{task_id}/not-merged", body)
         return self._reported(response, "a closed pull request")
 
     def never_linked(self, task_id: str, commit_sha: str, days: int) -> bool:

@@ -334,7 +334,7 @@ services:
     environment:
       AI_REPAIR_ENGINE_URL: http://engine:8081
       ENGINE_REPAIR_TOKEN: ${ENGINE_REPAIR_TOKEN:-}
-      # openrouter (default), claude-code (setup token, laptop) or anthropic (API key, server)
+      # claude-code (default: setup token, laptop), anthropic (API key, server) or openrouter
       AI_REPAIR_MODEL_SUPPLIER: ${AI_REPAIR_MODEL_SUPPLIER:-}
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -345,11 +345,16 @@ services:
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-}
       AI_REPAIR_GITHUB_REPO: ${AI_REPAIR_GITHUB_REPO:-}
       AI_REPAIR_GITHUB_TOKEN: ${AI_REPAIR_GITHUB_TOKEN:-}
-      AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-true}
+      # Off by default (Phase 8.1): the work still reaches the system only through a pull
+      # request the owner merges.
+      AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-false}
+      # Wait after an empty claim; after a finished task the next claim is made at once.
+      AI_REPAIR_POLL_S: ${AI_REPAIR_POLL_S:-10}
       # How often unmapped status wordings are looked for, for the AI to propose (Review_1 3c).
       AI_REPAIR_MAPPING_CHECK_S: ${AI_REPAIR_MAPPING_CHECK_S:-1800}
-      # Finding the site of a courier added by its name only (Phase 1): Wikidata first (no
-      # key), then a Tavily web search with this key.
+      # Finding the site of a courier added by its name only (Phase 9): Wikidata, domains made
+      # from the name and a keyless web search (empty: off). The Tavily key is optional.
+      AI_REPAIR_KEYLESS_SEARCH_URL: ${AI_REPAIR_KEYLESS_SEARCH_URL:-https://html.duckduckgo.com/html/}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       # The same values the automatic update (deploy_gate, on this machine, from .env) reads,
       # with the defaults of ai_repair/config.py, so the two never disagree (bug fixes M14).
@@ -372,8 +377,11 @@ services:
     #   once with `sudo make apparmor` before make up-ai: without it the container does not
     #   start. AI_REPAIR_APPARMOR in .env names another profile (unconfined turns it off);
     # - systempaths: lets bubblewrap give the sandbox and the browser a /proc of their own,
-    #   so they cannot see the service's processes (Docker's masks prevent a new /proc).
+    #   so they cannot see the service's processes (Docker's masks prevent a new /proc);
+    # - no-new-privileges: nothing in the container can gain rights through a setuid file;
+    #   bubblewrap needs none (Debian's non-setuid build, user namespaces) (Phase 8.6.5).
     security_opt:
+      - no-new-privileges:true
       - seccomp=./seccomp/ai-repair.json
       - apparmor=${AI_REPAIR_APPARMOR:-courier-ai-repair}
       - systempaths=unconfined

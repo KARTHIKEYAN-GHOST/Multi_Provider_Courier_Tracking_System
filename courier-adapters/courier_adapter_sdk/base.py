@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from .context import JobContext
 from .contracts import RawResponse, ShipmentDetails, TrackingEvent
@@ -67,6 +67,15 @@ class Adapter(ABC):
     relogin_fields: ClassVar[tuple[Field, ...]] = ()
     #: The words shown to that person (the adapter's own, never the courier's page).
     relogin_prompt: ClassVar[str] = RELOGIN_PROMPT
+    #: Up to five INVENTED numbers in the courier's format (same letters/digits pattern as its
+    #: real numbers, other values). A soft check only: the Engine asks the user before sending
+    #: a number of another shape, and the user can send it anyway. Empty: no check.
+    number_examples: ClassVar[tuple[str, ...]] = ()
+    #: How the courier's site writes numeric dates (Phase 9, A3): day first (``DMY``, as in
+    #: India), month first (``MDY``) or year first (``YMD``). ``dates.event`` reads by it.
+    date_order: ClassVar[Literal["DMY", "MDY", "YMD"]] = "DMY"
+    #: The time zone of the times the courier's site shows when they name none (an IANA name).
+    timezone: ClassVar[str] = "Asia/Kolkata"
 
     async def startup(self) -> None:  # noqa: B027 - optional hook
         """Open process-wide resources (called once before consuming)."""

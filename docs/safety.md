@@ -2538,3 +2538,158 @@ test stack's user).
   least two hours; a moved address (a block or server error after a redirect elsewhere, 404 or
   410) counts like an unreadable answer. Attempts the reaper closed (worker lost, no worker in
   time) count toward `adapter_degraded`, against the newest version.
+
+## Phase 7: no online tracking, updates recorded by hand, courier notices
+
+- **"No online tracking" is never the AI's word about a live courier.** The Engine takes the
+  verdict only from a site search for a courier being built (no own site; its own site carries
+  no tracking word) or from the agent building a new courier. A repair's verdict is ignored, a
+  courier with an adapter is never marked, an unknown verdict kind is refused (422). The agent's
+  tool refuses before a page of the approved site answered, and while a stored login was not
+  used. A missing search key, a failed search, an unreachable site, a name under three letters,
+  or a courier that tracking portals list is never a verdict. Tests: phase7_offline.rs,
+  test_discover.py, test_agent.py.
+- **Updates recorded by hand stay inside the recording organization.** Only the request's owner
+  or an admin of the owner's organization may record one (anyone else: 404, the same as an
+  unknown id). They are never shown through another organization's request on a shared
+  shipment, never change the shared shipment's status or its polling, are never courier
+  wordings to map or to propose mappings for, and never count as "found" for a repair's trial.
+  The text is one line without control or direction characters, at most 2,000 characters; the
+  audit records ids only. Tests: phase7_manual.rs.
+- **Courier notices tell only who waits.** An organization is told only when its own users wait
+  on the courier, with its own request ids; the platform's webhook gets no request ids. A notice
+  carries a fixed reason word, never the courier's name, a number or the failure's text (a
+  courier page's words, markup included). Sending keeps the fence of challenge webhooks: an
+  address changed behind the API's back to a private one is dropped. Tests: phase7_notices.rs.
+- **Automatic rounds and re-checks spend AI only for somebody.** A failed build starts again
+  after 1, 3 and 7 days and a re-check after 60 days only while an active request waits on the
+  courier; a courier whose merged adapter waits to be deployed is never built a second time.
+
+## Phase 8: hands-free, kept sign-ins and browser state, the terminal's pictures
+
+- **Hands-free defaults change no rule about what runs.** The AI repair service now opens real
+  pull requests by default (`AI_REPAIR_DRY_RUN=false`) and uses Claude (`claude-code`); the
+  automatic update still pulls merged pull requests only, so nothing the AI writes runs before
+  a person merges it. The ai-repair container also runs with `no-new-privileges` (bubblewrap
+  needs no setuid). Tests: test_claude.py.
+- **The automatic update runs as a user service, never as root.** install.sh writes
+  `~/.config/systemd/user/courier-auto-update.service` under umask 077, refuses to set it up as
+  root or for a checkout whose path holds a newline, `%`, `$`, a quote or a backslash (it would
+  write lines of its own into the unit), never overwrites a unit someone changed (the new one
+  goes beside it as `.service.new`), and only prints the one root command lingering needs.
+  Tests: test_install.py (stand-in systemctl and loginctl, a throwaway HOME).
+- **A kept sign-in stays the login owner's.** AI-written adapters may use
+  `ctx.saved_login.load/save/forget` and `relogin_fields`; the saved-login store's private names
+  stay refused by the guard, so another organization's signed-in state is out of an adapter's
+  reach. The trial keeps sign-ins in memory for its own run only. Tests: test_guard.py,
+  test_trial.py.
+- **A paused browser resumes with its own cookies only.** When a lookup that used the browser
+  pauses for a person, the worker keeps the context's cookies and local storage of the
+  adapter's own hosts (another site's are dropped), at most 128 KiB, sealed with the session
+  (AES-256-GCM, bound to its reference, with its lifetime). The adapter never sees the key; one
+  it puts in its session itself is dropped and the guard refuses the name, so it cannot plant
+  cookies for the resume. A malformed state is ignored. Tests: test_browser.py, test_sessions.py,
+  test_guard.py.
+- **The CLI's pictures are only drawn, never interpreted.** The inline protocols get the
+  picture's bytes in base64; the PNG decoder checks every chunk's CRC, the size before it
+  allocates, and inflates no more than the header announces (a zip bomb is refused); picture
+  programs run on a private temporary copy with a list of arguments and a timeout. A question
+  the AI wrote from a courier's page is marked as such. Tests: test_courier_cli.py.
+- **A repair is tried on what it failed on.** The trial looks up, live, a number a sample of the
+  task failed on (same scope rule as the samples); failing the same way again fails the trial.
+  The samples are those of the version being repaired, older ones only when it left none, and
+  labelled so. Tests: phase3_repair.rs, test_trial.py.
+- **Small fixes.** A host under a rejected site's domain is refused too (phase1_discovery.rs); a
+  courier inserted by hand with an empty address is searched for; a task nobody picks up raises
+  `needs_person` after 6 hours, when its courier's pause lifts (phase3_repair.rs); the adapters'
+  CI job runs every test (bubblewrap, the browser and Redis there; a skip fails).
+
+## Phase 9 (items 0 and 0b): a site approved by proof, the first result, plain stages
+
+- **No person approves a site; nothing the service writes approves one either.** The repair
+  service reports up to five candidates. The Engine checks each again from its address alone
+  (no IP address or `xn--` name; no public suffix, shared hosting, paste or file host; the
+  courier's name in the domain; not within two edits of another live courier's domain) and
+  takes the first that passes. Evidence (a page claiming to be the courier, a forged "official
+  website") can only withhold a login, never let a site in. Tests: phase9_site_proof.rs,
+  discovery.rs unit tests, test_discover.py.
+- **The build is the proof.** A made-up number of the same shape is asked first and last and
+  must be "not found"; the requester's own number must give events. An echo site (data for any
+  number) is never built: the next candidate is tried, and no pull request is made. A failed
+  proof is never the agent's to fix. Tests: test_service.py, test_trial.py.
+- **A login goes only to a confirmed site.** A requester's held login is released to a site the
+  system chose only once a public lookup of a requester's own number proved it. The strong
+  checks (exactly the name or Wikidata's own website, the name on its page, a form, no bot wall)
+  are only a hint: Wikidata is editable by anyone, a domain that is exactly the name can be
+  registered by anyone, and the page is the site's own word (review of Phase 9). A requester's
+  link is only a hint for the search, never the site by itself, and only an https one. A login
+  released for a candidate that then failed goes back to being held. A
+  courier reachable only with a login on an unconfirmed site fails plainly; nobody is asked and
+  the login is never sent. Tests: phase9_site_proof.rs.
+- **The first result is the courier's own answer, checked like a worker's.** Only for the
+  running build's claim, only for a waiting shipment of its courier that the build may read
+  (shared, or the login owner's; never another organization's private one), only the
+  requester's own number (never the made-up one or one the agent found), with the contract's
+  checks and no control or direction characters. It is never shown to the model. No lookup is
+  scheduled before the reviewed adapter runs. Tests: phase9_first_result.rs, test_service.py,
+  test_trial.py.
+- **A review steers the one rebuild only as data.** Only the repository owner's and writers'
+  comments are taken (a stranger's are dropped), without control characters, cut to 4000
+  characters, and quoted after a warning in the prompt. Tests: test_github.py.
+- **Users see plain stages.** Backend steps (building, reviews, approvals, repairs) are in
+  `detail_stage` for platform admins only. Tests: dto.rs unit tests.
+
+## Phase 9 (the edge cases): personal data, private numbers, unreachable sites, people who leave
+
+- **A stranger's details are masked before a courier's text is stored (A15).** Phone numbers
+  (Indian shapes, and any number written with a "+" country code), e-mail addresses, one-time
+  codes ("OTP 482913") and the name after "delivered to", "received by" and the like become
+  `[phone]`, `[email]`, `OTP [code]` and `[name]`; a role ("Delivered to SELF", "Received by
+  security") stays. The wording is masked for every shipment (it keys the courier's shared
+  status mappings); the description and the place are masked on a shipment other
+  organizations may share, and kept for one organization's own (`org:`, `priv:`). The shipment's
+  own number is never taken for a phone number. Events stored before are masked once by the
+  maintenance loop. The scanner is hand-written and linear (a 20 000-character text in well
+  under a second). A wording still holding a long number or an "@" never goes to the AI's
+  status-mapping list, and the AI's scrubber also blanks a table column headed "Receiver" or
+  "POD Name" and international numbers. Tests: text.rs unit tests, phase9_data.rs,
+  test_scrub.py.
+- **A phone number or an e-mail address given as the number is private (A16).** Its shipment is
+  the organization's own (`priv:org:<id>`, or `priv:user:<id>` without one): never shared with
+  another organization, never a trial number of an AI build, never in a webhook. An explicit
+  label wins ("LR 9876543210" is a lorry receipt and shared as before). Tests: phase9_data.rs,
+  phase9_couriers.rs.
+- **Number keys (A12).** Two spellings of a number are one shipment also across look-alike
+  Cyrillic and Greek letters, other scripts' digits and symbols ("AB/12" and "AB12"); the
+  number sent to the courier is never changed by this. Old rows are re-keyed by maintenance. A
+  digits-only number shorter than the courier's same-length all-digit examples is tried once
+  with left zeros after a "not found"; a number with a letter never is.
+- **A courier whose site stops answering is left alone (A17).** Five courier-side failures
+  (timeouts, refused connections, 5xx, rate limits, blocks) of at least two shipments within 30
+  minutes open its breaker for 1 hour, then 4, then 24; one shipment is probed when it ends and
+  an answer closes it. One bad number cannot open it. Nothing is polled or retried while it is
+  open; new requests are kept and say when. Before a timeout repair the AI service probes the
+  site (at most two fenced GETs); a site that does not answer ends the task without the AI and
+  without counting a try. Tests: phase9_couriers.rs, test_service.py.
+- **A bot wall is not the system's to defeat (A19).** The SDK recognises the big vendors' walls by
+  their own markers only (a page that merely names a vendor is not one) and raises
+  `Blocked("bot_wall: <vendor>")`; the Engine pauses the courier for a day, opens no repair, and
+  a build that meets one for every waiting number fails for good. The prompt tells the agent to
+  stop at one. Tests: test_botwall.py, phase9_couriers.rs.
+- **Public CAPTCHAs (A20).** The user whose own lookup raised a CAPTCHA on the platform's login
+  may answer it (no secret of the platform is in a picture check); OTPs and logins of the
+  platform's login stay with platform admins; another user of the same organization sees
+  nothing. Tests: phase9_people.rs.
+- **Logins (A22).** A refused login raises one alert and tells only its own organization's
+  webhook (the platform's for the platform's login); a login may carry an expiry, warned about
+  once 7 days before. Values never appear. Tests: phase9_people.rs.
+- **People and organizations who leave (A23).** Disabling a user revokes their keys at once,
+  moves their requests to a colleague of the same organization (or ends them) and deletes the
+  secrets they typed that are still held. An organization's admin may disable only the other
+  users of their organization, never a platform admin. Disabling an organization revokes its
+  keys and logins, ends its requests, expires its challenges and deletes its webhook. Keys are
+  listed by prefix only. Tests: phase9_people.rs.
+- **Status webhooks (A10).** A status change is sent to each organization with an active
+  request on the shipment, with only its own request ids and the new and previous status: no
+  number, courier wording or name.
+

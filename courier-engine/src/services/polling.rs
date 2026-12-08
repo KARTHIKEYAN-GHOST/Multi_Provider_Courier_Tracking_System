@@ -155,6 +155,11 @@ impl PollStats {
     }
 }
 
+/// When a number the courier does not know is looked up again, in hours after each "not
+/// found": a new consignment can appear hours after booking. After the last, polling stops
+/// (`shipments.number_not_found_at`) until the user refreshes (`events::note_not_found`).
+pub const NOT_FOUND_RECHECK_HOURS: [i32; 3] = [2, 6, 24];
+
 #[derive(sqlx::FromRow)]
 struct Due {
     id: Uuid,
@@ -163,7 +168,16 @@ struct Due {
     current_status: ShipmentStatus,
     has_subscriber: bool,
     gave_up: bool,
+    /// The courier did not know the number after every re-check, and no new request is owed
+    /// a lookup.
+    number_not_found: bool,
     provider_status: String,
+    /// The courier's breaker is open until then (A17): nothing is asked before.
+    breaker_until: Option<crate::timestamp::Timestamp>,
+    /// The breaker was open and has ended, and no answer has closed it yet: one shipment is
+    /// looked up first (the probe); `probe_running` says one is on its way.
+    probing: bool,
+    probe_running: bool,
 }
 
 // A subscriber whose shipment has had no lookup since they asked: their lookup is owed to
@@ -196,7 +210,17 @@ pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Erro
                 AND NOT ",
         lookup_owed!(),
         " AS gave_up,
-                p.status AS provider_status
+                s.number_not_found_at IS NOT NULL AND NOT ",
+        lookup_owed!(),
+        " AS number_not_found,
+                p.status AS provider_status,
+                CASE WHEN p.breaker_until > clock_timestamp() THEN p.breaker_until END
+                    AS breaker_until,
+                p.breaker_level > 0 AND NOT COALESCE(p.breaker_until > clock_timestamp(), false)
+                    AS probing,
+                p.breaker_level > 0 AND EXISTS (
+                    SELECT 1 FROM tracking_jobs pj JOIN shipments ps ON ps.id = pj.shipment_id
+                     WHERE ps.provider_id = p.id AND pj.completed_at IS NULL) AS probe_running
          FROM shipments s
          JOIN providers p ON p.id = s.provider_id
          WHERE s.next_poll_at <= clock_timestamp() AND s.archived_at IS NULL
@@ -212,7 +236,14 @@ pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Erro
     db::providers::lock_in_order(&mut tx, &providers).await?;
 
     let mut stats = PollStats::default();
+    let mut probes = std::collections::HashSet::new();
     for shipment in due {
+        // A17: one probe per courier whose breaker just ended; its other shipments wait.
+        if shipment.probing && (shipment.probe_running || !probes.insert(shipment.provider_id)) {
+            defer_for_build(&mut tx, shipment.id).await?;
+            stats.postponed += 1;
+            continue;
+        }
         // Each shipment in its own savepoint: one that cannot be handled is looked at again
         // later instead of undoing (and blocking) the whole batch (bug fixes 2, item 8).
         let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
@@ -236,12 +267,29 @@ async fn poll_one(
     stats: &mut PollStats,
 ) -> Result<(), sqlx::Error> {
     // Polling continues only while somebody is subscribed and the shipment can still change.
-    if shipment.current_status.is_terminal() || !shipment.has_subscriber || shipment.gave_up {
+    // A courier with no online tracking has nothing to look up (Phase 7.1); a re-check that
+    // starts a build schedules its waiting lookups again.
+    if shipment.current_status.is_terminal()
+        || !shipment.has_subscriber
+        || shipment.gave_up
+        || shipment.number_not_found
+        || shipment.provider_status == "no_online_tracking"
+    {
         sqlx::query("UPDATE shipments SET next_poll_at = NULL WHERE id = $1")
             .bind(shipment.id)
             .execute(&mut *conn)
             .await?;
         stats.stopped += 1;
+        return Ok(());
+    }
+    // The courier's site is not answering (A17): asked again when the breaker ends.
+    if let Some(until) = shipment.breaker_until {
+        sqlx::query("UPDATE shipments SET next_poll_at = $2 WHERE id = $1")
+            .bind(shipment.id)
+            .bind(until)
+            .execute(&mut *conn)
+            .await?;
+        stats.postponed += 1;
         return Ok(());
     }
     let target = db::providers::dispatch_target_by_id(conn, shipment.provider_id).await?;

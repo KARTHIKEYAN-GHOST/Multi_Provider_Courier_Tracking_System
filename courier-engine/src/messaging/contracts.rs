@@ -218,6 +218,31 @@ pub struct ProviderEvent {
     pub occurred_at: Timestamp,
     #[serde(default)]
     pub location: Option<serde_json::Value>,
+    /// How precise `occurred_at` is (Phase 9, A3 + A4): absent means exact, as before.
+    #[serde(default)]
+    pub time_precision: TimePrecision,
+}
+
+/// How precise an event's time is. A courier that prints only a date gives `Date` (its local
+/// midnight); one that prints no date at all gives `None` (the time is when it was read).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimePrecision {
+    #[default]
+    Exact,
+    Date,
+    None,
+}
+
+impl TimePrecision {
+    /// The word stored in `tracking_events.time_precision`.
+    pub fn word(self) -> &'static str {
+        match self {
+            TimePrecision::Exact => "exact",
+            TimePrecision::Date => "date",
+            TimePrecision::None => "none",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +388,7 @@ fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Invalid> {
 }
 
 /// Hand-written equivalents of the JSON Schema rules, one function per schema.
-mod validate {
+pub mod validate {
     use super::{Invalid, Value};
     use crate::domain::{ErrorClass, JobOutcome};
 
@@ -413,6 +438,12 @@ mod validate {
     }
 
     /// `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`, and a real instant.
+    /// A checked timestamp (`is_timestamp`) whose seconds and fraction are all zeros.
+    fn whole_minute(text: &str) -> bool {
+        let b = text.as_bytes();
+        b.len() >= 20 && b[17..b.len() - 1].iter().all(|c| matches!(c, b'0' | b'.'))
+    }
+
     pub fn is_timestamp(text: &str) -> bool {
         let b = text.as_bytes();
         if b.len() < 20 || b[b.len() - 1] != b'Z' {
@@ -463,13 +494,12 @@ mod validate {
             })
     }
 
-    /// `^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$`
+    /// Any printable text of 1 to 100 characters: `domain::tracking_number::is_stored_form`
+    /// is the rule, and the adapter SDK's `TrackingNumber` mirrors it. ASCII lower case is
+    /// allowed here, as the contract has always allowed it (the Engine itself only stores and
+    /// sends upper case); the contract's `trackingNumber` pattern is a looser subset.
     pub fn is_tracking_number(text: &str) -> bool {
-        let b = text.as_bytes();
-        (1..=100).contains(&b.len())
-            && b[0].is_ascii_alphanumeric()
-            && b.iter()
-                .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(c))
+        crate::domain::tracking_number::is_stored_form(&text.to_ascii_uppercase())
     }
 
     /// `^1\.(0|[1-9][0-9]*)$` — only major version 1 is understood.
@@ -674,6 +704,80 @@ mod validate {
         execution_identity(p, "payload")
     }
 
+    /// A result's events: at most 1000, each with its wording (1-200 characters), an optional
+    /// description, a UTC time and an optional place. Shared by a worker's job.result and a
+    /// build's first result (Phase 9).
+    pub fn events(events: &Value, path: &str) -> Check {
+        let Some(events) = events.as_array() else {
+            return fail(path, "events must be an array");
+        };
+        if events.len() > 1000 {
+            return fail(path, "events has more than 1000 items");
+        }
+        for (i, event) in events.iter().enumerate() {
+            let path = format!("payload.events[{i}]");
+            object(event, &path)?;
+            if !length(string(event, "raw_status", &path)?, 1, 200) {
+                return fail(&path, "raw_status must be 1 to 200 characters");
+            }
+            optional_text(event, "raw_description", &path, 2000)?;
+            timestamp_field(event, "occurred_at", &path)?;
+            match event.get("time_precision") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(word)) if word == "exact" || word == "none" => {}
+                // A date is its local midnight: always a whole minute. Anything else is a time
+                // read as a date (and would be keyed and ranked as a day).
+                Some(Value::String(word)) if word == "date" => {
+                    let at = string(event, "occurred_at", &path)?;
+                    if !whole_minute(at) {
+                        return fail(
+                            &path,
+                            "a date-only event's occurred_at must be a whole minute",
+                        );
+                    }
+                }
+                Some(_) => return fail(&path, "time_precision must be exact, date or none"),
+            }
+            if let Some(location) = event.get("location") {
+                self::location(location, &format!("{path}.location"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a SUCCESS says about the parcel: ETA, origin, destination and weight.
+    pub fn shipment(shipment: &Value) -> Check {
+        let path = "payload.shipment";
+        object(shipment, path)?;
+        if !matches!(shipment.get("eta"), None | Some(Value::Null)) {
+            timestamp_field(shipment, "eta", path)?;
+        }
+        for key in ["origin", "destination"] {
+            match shipment.get(key) {
+                None | Some(Value::Null) => {}
+                Some(place) => self::location(place, &format!("{path}.{key}"))?,
+            }
+        }
+        match shipment.get("weight") {
+            None | Some(Value::Null) => {}
+            Some(weight) => {
+                let path = "payload.shipment.weight";
+                object(weight, path)?;
+                if !weight
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| v > 0.0 && v <= 1_000_000.0)
+                {
+                    return fail(path, "value must be a number above 0, at most 1000000");
+                }
+                if !matches!(string(weight, "unit", path)?, "kg" | "g" | "lb" | "oz") {
+                    return fail(path, "unit must be kg, g, lb or oz");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn job_result(p: &Value) -> Check {
         let path = "payload";
         execution_identity(p, path)?;
@@ -697,24 +801,7 @@ mod validate {
         }
 
         if let Some(events) = p.get("events") {
-            let Some(events) = events.as_array() else {
-                return fail(path, "events must be an array");
-            };
-            if events.len() > 1000 {
-                return fail(path, "events has more than 1000 items");
-            }
-            for (i, event) in events.iter().enumerate() {
-                let path = format!("payload.events[{i}]");
-                object(event, &path)?;
-                if !length(string(event, "raw_status", &path)?, 1, 200) {
-                    return fail(&path, "raw_status must be 1 to 200 characters");
-                }
-                optional_text(event, "raw_description", &path, 2000)?;
-                timestamp_field(event, "occurred_at", &path)?;
-                if let Some(location) = event.get("location") {
-                    self::location(location, &format!("{path}.location"))?;
-                }
-            }
+            self::events(events, path)?;
         }
 
         match p.get("shipment") {
@@ -722,36 +809,7 @@ mod validate {
             Some(_) if outcome != JobOutcome::Success => {
                 return fail(path, "only SUCCESS describes the shipment");
             }
-            Some(shipment) => {
-                let path = "payload.shipment";
-                object(shipment, path)?;
-                if !matches!(shipment.get("eta"), None | Some(Value::Null)) {
-                    timestamp_field(shipment, "eta", path)?;
-                }
-                for key in ["origin", "destination"] {
-                    match shipment.get(key) {
-                        None | Some(Value::Null) => {}
-                        Some(place) => self::location(place, &format!("{path}.{key}"))?,
-                    }
-                }
-                match shipment.get("weight") {
-                    None | Some(Value::Null) => {}
-                    Some(weight) => {
-                        let path = "payload.shipment.weight";
-                        object(weight, path)?;
-                        if !weight
-                            .get("value")
-                            .and_then(Value::as_f64)
-                            .is_some_and(|v| v > 0.0 && v <= 1_000_000.0)
-                        {
-                            return fail(path, "value must be a number above 0, at most 1000000");
-                        }
-                        if !matches!(string(weight, "unit", path)?, "kg" | "g" | "lb" | "oz") {
-                            return fail(path, "unit must be kg, g, lb or oz");
-                        }
-                    }
-                }
-            }
+            Some(shipment) => self::shipment(shipment)?,
         }
 
         if let Some(error) = p.get("error") {

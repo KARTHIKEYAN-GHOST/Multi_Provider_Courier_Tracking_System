@@ -71,6 +71,7 @@ async fn merged(pool: &PgPool, key: &str) -> Uuid {
     }
     let task = repairs::claim(pool).await.unwrap().unwrap();
     let done = Finish::Published {
+        proven: false,
         commit_sha: SHA.into(),
         summary: "reads the new layout".into(),
     };
@@ -358,14 +359,16 @@ async fn a_success_in_between_means_the_odd_failures_are_not_a_broken_adapter(po
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn mostly_failing_lookups_raise_a_degraded_alert_once(pool: PgPool) {
     let (_, key) = user(&pool, "a@example.com").await;
+    // The adapter's own failures: blocks and timeouts on the courier's side would open the
+    // courier's breaker instead (Phase 9, A17), which is no adapter's fault.
     for i in 0..10 {
         let job = new_job(&pool, &key, &format!("DUMMY-H{i}")).await;
         if i < 4 {
             finish(&pool, job, "0.1.0", "SUCCESS", None).await;
         } else if i < 7 {
-            finish(&pool, job, "0.1.0", "FAILURE", Some("BLOCKED")).await;
+            finish(&pool, job, "0.1.0", "FAILURE", Some("UNKNOWN")).await;
         } else {
-            finish(&pool, job, "0.1.0", "FAILURE", Some("NETWORK_TIMEOUT")).await;
+            finish(&pool, job, "0.1.0", "FAILURE", Some("ADAPTER_TIMEOUT")).await;
         }
     }
     assert_eq!(health::check_health(&pool).await.unwrap(), 1);
@@ -376,7 +379,7 @@ async fn mostly_failing_lookups_raise_a_degraded_alert_once(pool: PgPool) {
     assert_eq!(degraded[0]["succeeded"], 4);
     assert_eq!(
         degraded[0]["failures"],
-        json!({ "BLOCKED": 3, "NETWORK_TIMEOUT": 3 })
+        json!({ "UNKNOWN": 3, "ADAPTER_TIMEOUT": 3 })
     );
 }
 
@@ -435,4 +438,117 @@ async fn every_version_a_worker_runs_is_recorded_with_its_last_success(pool: PgP
         versions,
         [("0.3.0".to_string(), false), ("0.3.1".to_string(), true)]
     );
+}
+
+// ----------------------------------------------------------------------------- Phase 8.5 / 8.6
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_task_not_picked_up_for_6_hours_raises_needs_person(pool: PgPool) {
+    assert_eq!(
+        health::UNCLAIMED_HOURS,
+        6,
+        "as long as a repair pauses its courier"
+    );
+    sqlx::query(
+        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, created_at)
+         VALUES ($1, 'repair', 'dummy', '0.1.0', now() - interval '6 hours 1 minute'),
+                ($2, 'repair', 'other', '0.0.9', now() - interval '5 hours 50 minutes')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(health::flag_unclaimed_tasks(&pool).await.unwrap(), 1);
+    let needs = alerts(&pool, "needs_person").await;
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0]["adapter_key"], "dummy");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_tasks_trial_numbers_include_the_failed_shipments(pool: PgPool) {
+    let (_, key) = user(&pool, "a@example.com").await;
+    // One shipment read last week: it must still be found.
+    let good = new_job(&pool, &key, "DUMMY-OK-9").await;
+    finish(&pool, good, "0.1.0", "SUCCESS", None).await;
+    for number in ["DUMMY-F1", "DUMMY-F2", "DUMMY-F3"] {
+        let job = new_job(&pool, &key, number).await;
+        finish(&pool, job, "0.1.0", "FAILURE", Some("SCHEMA_DRIFT")).await;
+    }
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(task.kind, "repair");
+    let numbers: Vec<(&str, &str)> = task
+        .trial_numbers
+        .iter()
+        .map(|n| (n.tracking_number.as_str(), n.expect.as_str()))
+        .collect();
+    assert_eq!(numbers[0], ("DUMMY-OK-9", "found"));
+    let failed: Vec<&str> = numbers
+        .iter()
+        .filter(|(_, e)| *e == "failed")
+        .map(|(n, _)| *n)
+        .collect();
+    assert_eq!(
+        failed.len(),
+        1,
+        "at most half of the trial numbers: {numbers:?}"
+    );
+    assert!(failed[0].starts_with("DUMMY-F"));
+    assert!(
+        task.samples.iter().any(|s| s.tracking_number == failed[0]),
+        "a number of this claim's own samples"
+    );
+}
+
+/// Three failures with `version`, each a new shipment.
+async fn failures_of(pool: &PgPool, key: &str, version: &str, prefix: &str) {
+    for n in 1..=3 {
+        let job = new_job(pool, key, &format!("{prefix}{n}")).await;
+        finish(pool, job, version, "FAILURE", Some("SCHEMA_DRIFT")).await;
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_gets_the_samples_of_its_own_version_only(pool: PgPool) {
+    let (_, key) = user(&pool, "a@example.com").await;
+    failures_of(&pool, &key, "0.1.0", "DUMMY-V-").await;
+    // Two of the shipments failed again with the newer version the task repairs.
+    sqlx::query(
+        "UPDATE adapter_failure_samples SET adapter_version = '0.2.0'
+          WHERE tracking_number IN ('DUMMY-V-2', 'DUMMY-V-3')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE repair_tasks SET adapter_version = '0.2.0'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    let mut numbers: Vec<&str> = task
+        .samples
+        .iter()
+        .map(|s| s.tracking_number.as_str())
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(
+        numbers,
+        ["DUMMY-V-2", "DUMMY-V-3"],
+        "an older version's failure may be fixed already"
+    );
+    assert!(task.samples.iter().all(|s| s.adapter_version == "0.2.0"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_repair_whose_version_left_no_sample_gets_the_older_ones_labelled(pool: PgPool) {
+    let (_, key) = user(&pool, "a@example.com").await;
+    failures_of(&pool, &key, "0.1.0", "DUMMY-OLD-").await;
+    sqlx::query("UPDATE repair_tasks SET adapter_version = '0.2.0'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task = repairs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(task.adapter_version.as_deref(), Some("0.2.0"));
+    assert!(!task.samples.is_empty(), "falls back to every version");
+    assert!(task.samples.iter().all(|s| s.adapter_version == "0.1.0"));
 }

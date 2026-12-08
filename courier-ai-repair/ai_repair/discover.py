@@ -1,24 +1,36 @@
-"""Finds the official site of a courier added by its name only (Phase 1 of the Review_1
-features). The Engine opens a task of kind ``discover``; this answers it.
+"""Finds the official site of a courier added by its name only (Phase 9, item 0: the system
+finds it and proves it; nobody approves it). The Engine opens a task of kind ``discover``; this
+answers it with up to ``MAX_CANDIDATES`` ranked candidate sites.
 
-No model is involved: what is read here (Wikidata, search results, a stranger's page) only
-feeds fixed rules, so nothing in it can steer what is done. The steps:
+No model is involved: what is read here (Wikidata, search results, strangers' pages) only feeds
+fixed rules, so nothing in it can steer what is done. The sources, in this order:
 
-1. Wikidata first (no key): an item named like the courier whose description says it is a
-   courier or logistics company, and its "official website" (P856). People curate it, so a
-   look-alike site ranking well in search results does not get there.
-2. Otherwise two web searches on Tavily (``TAVILY_API_KEY``). Candidates: https addresses on
-   public hosts whose domain carries the courier's name, without aggregators and tracking
-   portals (also those named after the courier, like <name>tracking.com), marketplaces,
-   social networks, look-alike (punycode) names and the hosts a platform admin rejected.
-3. Ranked by fixed rules: the courier's name in the domain counts most, then its words in the
-   domain, the search rank, and "track" in the address or title.
-4. The best few are fetched, each through a fence that lets only that host (and redirects
-   within its own domain, https only) be reached, with the checked-address connection of the
-   agent (``checked_transport``): a name that resolves into this machine is refused.
-5. The first that answers is reported with what was seen. A platform admin approves it
-   before anything is built: the approved host becomes the fence of the AI's work and of the
-   adapter.
+1. Wikidata (no key): an item named like the courier whose description says it is a courier or
+   logistics company, and its "official website" (P856). People curate it.
+2. Domains made from the courier's name (``guessed_domains``: acmeship.com, acmeship.in, ...),
+   each checked by the same rules before it is fetched; one that does not exist costs a failed
+   name lookup.
+3. A keyless web search (DuckDuckGo's HTML page, ``AI_REPAIR_KEYLESS_SEARCH_URL``; empty: off),
+   one request fenced to that one host.
+4. Tavily, only when ``TAVILY_API_KEY`` is set. No source is required: a missing key or a failed
+   search only means fewer candidates.
+
+Candidates must be https addresses on public hosts whose domain carries the courier's name,
+without aggregators, tracking portals (also those named after the courier), marketplaces,
+social networks, shared hosting, look-alike (punycode) names and hosts rejected before. They are
+merged by registrable domain and ranked by fixed rules (the name in the domain, the sources that
+named it, the name on its page, tracking words, the domain being exactly the name). Each is
+fetched through a fence that lets only its own host (and redirects within its own domain, https
+only) be reached, with the checked-address connection of the agent (``checked_transport``).
+
+The Engine checks every candidate again from its address alone, chooses the first that passes,
+and builds it: the build is the proof (a made-up number must be "not found", the requester's own
+number must give events). A failed proof moves to the next candidate.
+
+Some couriers have no online tracking (Phase 7.1). Only two narrow cases say so
+(``NoOnlineTracking``): Wikidata answered, the guesses and at least one search worked and gave no
+site of the courier's own; or every own site a search found carries none of the tracking words.
+A missing key, failed searches or an unreachable site are never such a verdict.
 """
 
 from __future__ import annotations
@@ -28,12 +40,12 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 import httpx
 import structlog
 
-from . import psl
+from . import botwall, psl
 from .agent.net import Net, NetRefused, checked_transport
 from .engine import Task
 
@@ -58,9 +70,15 @@ _LOOK_ALIKE_WORDS = (
     "help", "support",
 )  # fmt: skip
 
-#: The most search results read per query, and how many candidates are fetched.
+#: The most search results read per query, how many candidates of Wikidata and the searches are
+#: fetched, how many are reported, and how many domains are guessed from the name.
 RESULTS_PER_QUERY = 10
-MAX_VERIFIED = 3
+MAX_VERIFIED = 8
+MAX_CANDIDATES = 5
+MAX_GUESSES = 24
+#: The endings tried for a guessed domain, and the words added to the name for more guesses.
+GUESS_SUFFIXES = (".com", ".in", ".co.in", ".co", ".net", ".org")
+GUESS_WORDS = ("courier", "couriers", "logistics", "express", "cargo", "transport")
 MAX_REDIRECTS = 3
 #: The most bytes read of a search answer and of a candidate page.
 MAX_SEARCH_BYTES = 2 * 1024 * 1024
@@ -70,7 +88,7 @@ MAX_PAGE_BYTES = 512 * 1024
 #: One request's time. 30 s: a real courier's site answered in 15-23 s from a slow network on
 #: 2026-12-07 and was taken for unreachable; the task's own deadline still bounds the whole.
 TIMEOUT_S = 30.0
-TASK_DEADLINE_S = 120.0
+TASK_DEADLINE_S = 180.0
 #: How much of a page is looked at for the name and the title.
 MAX_ANALYSED_BYTES = 128 * 1024
 #: The pages and the search API are asked for uncompressed bytes: a compressed answer could
@@ -103,8 +121,46 @@ _FILLER = frozenset(
 )  # fmt: skip
 
 
+#: Words that tell no courier apart: a domain that holds only these of a name is not the
+#: courier's ("Azeem Transport" is not besttransport.com). A superset of ``_FILLER``.
+_GENERIC = frozenset(
+    {"transport", "transports", "transporter", "transporters", "logistic", "logistics", "cargo",
+     "cargos", "express", "courier", "couriers", "carrier", "carriers", "freight", "roadways",
+     "roadlines", "roadline", "movers", "packers", "shipping", "travels", "lines", "parcel",
+     "parcels", "delivery", "services", "service", "company", "agency", "agencies", "enterprises",
+     "trading", "global", "international", "india", "group", "the", "and", "of", "co", "ltd",
+     "limited", "pvt", "private", "inc"}
+)  # fmt: skip
+
+#: Words a page that offers tracking carries somewhere (its text, a form's attributes, a
+#: script): case-folded. English only (a known limit: the owner is told).
+TRACKING_WORDS = (
+    "track", "trace", "consignment", "docket", "awb", "airway bill", "waybill", "way bill",
+    "lr no", "lr number", "c-note", "cnote", "shipment status", "where is my",
+)  # fmt: skip
+
+
 class DiscoveryFailed(Exception):
     """No site could be found. The text is reported to the Engine and holds no secret."""
+
+
+class NoOnlineTracking(DiscoveryFailed):
+    """The courier has no online tracking (Phase 7.1): ``kind`` is ``no_own_site`` (both
+    searches worked and none gave a site of its own) or ``no_tracking_on_site`` (its own site
+    answered and carries none of the tracking words). The Engine marks the courier and looks
+    again after weeks; its users are told plainly."""
+
+    def __init__(self, reason: str, kind: str) -> None:
+        super().__init__(reason)
+        self.kind = kind
+
+
+def tracking_signals(body: bytes) -> list[str]:
+    """The tracking words found in a page: its raw HTML case-folded (text, attributes and
+    script alike), the first ``MAX_ANALYSED_BYTES`` only. A plain substring search: linear, so a
+    hostile page cannot slow it down."""
+    text = body[:MAX_ANALYSED_BYTES].decode("utf-8", "replace").casefold()
+    return [word for word in TRACKING_WORDS if word in text]
 
 
 class _TooSlow(Exception):
@@ -113,8 +169,45 @@ class _TooSlow(Exception):
 
 @dataclass(frozen=True)
 class Discovered:
+    """The candidate sites found, best first: (address to propose, what was seen)."""
+
+    candidates: list[tuple[str, dict[str, Any]]]
+
+    @property
+    def url(self) -> str:
+        """The best candidate's address."""
+        return self.candidates[0][0]
+
+    @property
+    def evidence(self) -> dict[str, Any]:
+        """What was seen of the best candidate (with ``tried`` and the other candidates)."""
+        return self.candidates[0][1]
+
+
+@dataclass
+class _Page:
+    status: int
     url: str
-    evidence: dict[str, Any]
+    body: bytes
+    headers: dict[str, str]
+
+
+@dataclass
+class _Site:
+    """A candidate site, merged by registrable domain from every source that named it."""
+
+    url: str
+    host: str
+    domain: str
+    sources: list[str]
+    score: float
+    reasons: list[str]
+    title: str = ""
+    rank: int = 99
+    official_website: str | None = None
+    wikidata: dict[str, str] | None = None
+    page: _Page | None = None
+    fetched: bool = False
 
 
 @dataclass
@@ -181,11 +274,60 @@ def _refused_because(error: NetRefused) -> str:
     return "NetRefused: not an approved address"
 
 
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+#: A result link of the keyless search page: bounded, so a hostile page cannot slow it down.
+_RESULT_LINK = re.compile(rb'<a[^<>]{0,400}href="([^"]{1,600})"')
+#: A password field: the page signs people in (a courier's customer login).
+_PASSWORD_FIELD = re.compile(rb"<input[^<>]{0,500}type\s{0,3}=\s{0,3}[\"']?password", re.IGNORECASE)
+
+
+def guessed_domains(name: str) -> list[str]:
+    """Domains a courier's own site is likely at, made from its name alone: its words run
+    together (with and without generic words, and with dashes), then with a courier word added,
+    under the usual endings. ASCII only: a name without Latin letters gives none. At most
+    ``MAX_GUESSES``, each a valid name; ``site_problem`` still checks each before it is fetched."""
+    words = name_words(name)
+    if not any(c.isalpha() for word in words for c in word):
+        # Nothing of the name to make a domain from (no Latin letters, or digits only).
+        return []
+    distinct = [w for w in words if w not in _GENERIC]
+    bases: list[str] = []
+    for base in ("".join(words), "".join(distinct) if len("".join(distinct)) >= 3 else "", "-".join(words)):
+        if base and base not in bases:
+            bases.append(base)
+    core = "".join(distinct) or "".join(words)
+    for word in GUESS_WORDS:
+        if core and word not in words and core + word not in bases:
+            bases.append(core + word)
+    guesses: list[str] = []
+    for base in bases:
+        if not (3 <= len(base) <= 63 and _LABEL.fullmatch(base)) or not any(c.isalpha() for c in base):
+            continue
+        for suffix in GUESS_SUFFIXES:
+            domain = base + suffix
+            if domain not in guesses:
+                guesses.append(domain)
+    return guesses[:MAX_GUESSES]
+
+
+def login_form(body: bytes) -> bool:
+    """Whether a page carries a password field (the first ``MAX_ANALYSED_BYTES``)."""
+    return _PASSWORD_FIELD.search(body[:MAX_ANALYSED_BYTES]) is not None
+
+
+def name_on_page(name: str, body: bytes) -> bool:
+    """Whether every telling word of the name is a word of the page's text (tags left out)."""
+    words = name_words(name)
+    page = _ascii_words(_TAG.sub(b" ", body[:MAX_ANALYSED_BYTES]).decode("utf-8", "replace"))
+    return bool(words) and set(words) <= set(page)
+
+
 class Finder:
-    """Looks the courier up on Wikidata (``wikidata_url``, no key) and searches with ``api_key``
-    at ``search_url`` (Tavily; empty: no web search). ``transport`` (both APIs) and
-    ``page_transport`` replace the network in tests; in service every connection goes through
-    the fence."""
+    """Looks the courier up on Wikidata (``wikidata_url``, no key), guesses its domains, and
+    searches with the keyless page at ``keyless_url`` (empty: off) and with ``api_key`` at
+    ``search_url`` (Tavily; no key: no Tavily search). ``transport`` (the APIs and the keyless
+    page) and ``page_transport`` (candidate sites) replace the network in tests; in service
+    every connection goes through the fence."""
 
     def __init__(
         self,
@@ -193,11 +335,13 @@ class Finder:
         search_url: str = "https://api.tavily.com/search",
         *,
         wikidata_url: str = "https://www.wikidata.org/w/api.php",
+        keyless_url: str = "",
         transport: httpx.BaseTransport | None = None,
         page_transport: httpx.BaseTransport | None = None,
         pause_s: float = 1.0,
     ) -> None:
         self._key, self._search_url, self._wikidata_url = api_key, search_url, wikidata_url
+        self._keyless_url = keyless_url.strip()
         self._transport, self._page_transport, self._pause_s = transport, page_transport, pause_s
         self._deadline = time.monotonic() + TASK_DEADLINE_S
 
@@ -347,6 +491,54 @@ class Finder:
         results = found.get("results") if isinstance(found, dict) else None
         return [r for r in results if isinstance(r, dict)] if isinstance(results, list) else []
 
+    def _keyless(self, query: str) -> list[dict[str, Any]]:
+        """The result links of the keyless search page (one GET, fenced to its host, no
+        cookies), as ``{"url", "title"}`` like Tavily's results. Only https addresses; a
+        DuckDuckGo redirect (``uddg=``) is decoded. Fails with ``DiscoveryFailed``."""
+        url = self._keyless_url
+        host = (urlsplit(url).hostname or "").lower()
+        net = Net({host}, max_requests=1, pause_s=0)
+        try:
+            net.spend(url)
+        except NetRefused as error:
+            raise DiscoveryFailed(
+                f"the keyless search: its address is not usable ({_refused_because(error)})"
+            ) from None
+        transport = self._transport or checked_transport(net)
+        headers = {"Accept": "text/html", "User-Agent": USER_AGENT, **_PLAIN}
+        with httpx.Client(transport=transport, timeout=self._timeout(), follow_redirects=False) as client:
+            try:
+                with client.stream("GET", url, params={"q": query[:200]}, headers=headers) as response:
+                    if response.status_code != 200:
+                        raise DiscoveryFailed(f"the keyless search answered HTTP {response.status_code}")
+                    if _compressed(response):
+                        raise DiscoveryFailed(
+                            "the keyless search sent a compressed answer, though asked not to"
+                        )
+                    raw = _read_capped(response, MAX_SEARCH_BYTES, self._deadline)
+            except _TooSlow:
+                raise DiscoveryFailed("the keyless search answered too slowly") from None
+            except NetRefused as error:
+                raise DiscoveryFailed(
+                    f"the keyless search could not be reached ({_refused_because(error)})"
+                ) from None
+            except httpx.HTTPError as error:
+                raise DiscoveryFailed(
+                    f"the keyless search could not be reached ({type(error).__name__})"
+                ) from None
+        found: list[dict[str, Any]] = []
+        for match in _RESULT_LINK.finditer(raw):
+            href = match.group(1).decode("utf-8", "replace").replace("&amp;", "&")
+            if "uddg=" in href:
+                target = parse_qs(urlsplit(href).query).get("uddg", [""])[0]
+                href = target
+            if not href.startswith("https://") or any(r["url"] == href for r in found):
+                continue
+            found.append({"url": href[:600], "title": ""})
+            if len(found) >= RESULTS_PER_QUERY:
+                break
+        return found
+
     # ------------------------------------------------------------------ ranking
 
     @staticmethod
@@ -379,15 +571,17 @@ class Finder:
 
     # ------------------------------------------------------------------ checking a candidate
 
-    def _fetch(self, candidate: _Candidate) -> tuple[int, str, bytes] | None:
-        """(status, final url, start of the body), following redirects only over https within
-        the candidate's own domain; None when it cannot be reached."""
-        url = candidate.url
+    def _fetch(self, start: str, domain: str, deadline: float | None = None) -> _Page | None:
+        """The page at ``start`` (status, final url, start of the body, headers), following
+        redirects only over https within ``domain``; None when it cannot be reached before
+        ``deadline`` (the task's by default)."""
+        deadline = min(deadline or self._deadline, self._deadline)
+        url = start
         for _ in range(MAX_REDIRECTS + 1):
-            if time.monotonic() >= self._deadline:
+            if time.monotonic() >= deadline:
                 return None
             checked = _https_public(url)
-            if checked is None or _domain(checked[1]) != candidate.domain:
+            if checked is None or _domain(checked[1]) != domain:
                 return None
             url, host = checked
             net = Net({host}, max_requests=1, pause_s=0)
@@ -411,77 +605,11 @@ class Finder:
                     if _compressed(response):
                         # Never unpacked (it could grow far past the read limit); not readable.
                         return None
-                    return response.status_code, url, _read_capped(response, MAX_PAGE_BYTES, self._deadline)
+                    body = _read_capped(response, MAX_PAGE_BYTES, deadline)
+                    headers = {k.lower(): v[:300] for k, v in list(response.headers.items())[:50]}
+                    return _Page(response.status_code, url, body, headers)
             except (httpx.HTTPError, NetRefused, ValueError, _TooSlow):
                 return None
-        return None
-
-    def _from_wikidata(
-        self, task: Task, name: str, rejected: set[str], tried: list[dict[str, Any]]
-    ) -> Discovered | None:
-        """The courier's official website from Wikidata, if it passes the same rules as a
-        search result and answers over https with the name in its domain or on its page. A
-        failing Wikidata is not the task's failure: the web search follows."""
-        try:
-            urls, item = self._wikidata(name)
-        except DiscoveryFailed as error:
-            log.warning("wikidata_not_asked", task=task.id, reason=str(error)[:200])
-            tried.append({"host": "wikidata", "outcome": str(error)[:120]})
-            return None
-        except (TypeError, AttributeError, KeyError, ValueError) as error:
-            log.warning("wikidata_not_usable", task=task.id, error=type(error).__name__)
-            tried.append(
-                {"host": "wikidata", "outcome": f"an answer of an unexpected shape ({type(error).__name__})"}
-            )
-            return None
-        words = name_words(name)
-        for url in urls:
-            checked = _https_public(url)
-            if checked is None:
-                tried.append({"host": "wikidata", "outcome": "its website is no plain public address"})
-                continue
-            host = checked[1]
-            domain = _domain(host)
-            problem = site_problem(host, name, rejected)
-            if problem is not None:
-                # A social network page, a portal: a small company's "website" can be one.
-                tried.append({"host": host, "outcome": problem})
-                continue
-            candidate = _Candidate(checked[0], host, domain, item.get("label", ""), 0)
-            fetched = self._fetch(candidate)
-            if fetched is None or fetched[0] >= 400:
-                tried.append(
-                    {"host": host, "outcome": "unreachable" if fetched is None else f"HTTP {fetched[0]}"}
-                )
-                continue
-            status, final_url, body = fetched
-            body = body[:MAX_ANALYSED_BYTES]
-            on_page = bool(words) and all(
-                w in _ascii_words(_TAG.sub(b" ", body).decode("utf-8", "replace")) for w in words
-            )
-            matched = name_in_domain(domain, name)
-            in_domain = matched is not None
-            if not (in_domain or on_page):
-                tried.append(
-                    {"host": host, "outcome": "the courier's name is neither in its domain nor on its page"}
-                )
-                continue
-            evidence = {
-                "source": "wikidata",
-                "wikidata": item,
-                "official_website": url[:500],
-                "status": status,
-                "final_url": final_url,
-                "page_title": _title(body),
-                # How the name matched (the whole name, or some of its words), as for a search
-                # result: one word in the domain is weaker evidence than the whole name.
-                "name_in_domain": list(matched[1]) if matched else [],
-                "name_on_page": on_page,
-                "tried": tried,
-                "note": "the official website Wikidata gives for this courier; check it before approving",
-            }
-            log.info("site_found", task=task.id, courier=task.adapter_key, host=host, source="wikidata")
-            return Discovered(reportable(final_url), evidence)
         return None
 
     def _timeout(self) -> httpx.Timeout:
@@ -494,76 +622,300 @@ class Finder:
         if not name:
             raise DiscoveryFailed("the task names no courier")
         rejected = {str(h).lower() for h in task.request.get("rejected_hosts") or [] if isinstance(h, str)}
-        words = name_words(name)
         tried: list[dict[str, Any]] = []
-        # Wikidata gets half the task's time: a slow site it names must not leave the web
-        # search none.
+        failures: list[str] = []
+        sites: dict[str, _Site] = {}
+
+        def add(url: str, source: str, **known: Any) -> None:
+            """A candidate from ``source``, merged by domain; one that breaks a rule is noted
+            (Wikidata's) or left out silently (a search result: most are other sites)."""
+            checked = _https_public(url)
+            note = source == "wikidata"
+            if checked is None:
+                if note:
+                    tried.append({"host": "wikidata", "outcome": "its website is no plain public address"})
+                return
+            url, host = checked
+            domain = _domain(host)
+            problem = site_problem(host, name, rejected)
+            matched = name_in_domain(domain, name)
+            if problem is None and matched is None:
+                problem = "the domain does not carry the courier's name"
+            if problem is not None:
+                if note:
+                    tried.append({"host": host, "outcome": problem})
+                return
+            assert matched is not None
+            site = sites.get(domain)
+            if site is None:
+                site = sites[domain] = _Site(url, host, domain, [], matched[0], list(matched[1]))
+            if source not in site.sources:
+                site.sources.append(source)
+            for attribute, value in known.items():
+                if value is not None and getattr(site, attribute) in (None, "", 99):
+                    setattr(site, attribute, value)
+            if known.get("rank") is not None:
+                site.rank = min(site.rank, int(known["rank"]))
+
+        # 1. Wikidata, with half the task's time at most: a slow site it names must not leave
+        # the others none.
+        wikidata_answered, wikidata_named = False, False
         deadline, self._deadline = self._deadline, min(self._deadline, time.monotonic() + TASK_DEADLINE_S / 2)
         try:
-            found = self._from_wikidata(task, name, rejected, tried)
+            urls, item = self._wikidata(name)
+            wikidata_answered, wikidata_named = True, bool(urls)
+            for url in urls:
+                add(url, "wikidata", official_website=url[:500], wikidata=item, title=item.get("label", ""))
+        except DiscoveryFailed as error:
+            log.warning("wikidata_not_asked", task=task.id, reason=str(error)[:200])
+            tried.append({"host": "wikidata", "outcome": str(error)[:120]})
+            failures.append(str(error))
+        except (TypeError, AttributeError, KeyError, ValueError) as error:
+            log.warning("wikidata_not_usable", task=task.id, error=type(error).__name__)
+            tried.append(
+                {"host": "wikidata", "outcome": f"an answer of an unexpected shape ({type(error).__name__})"}
+            )
         finally:
             self._deadline = deadline
-        if found is not None:
-            return found
-        if not self._key:
-            raise DiscoveryFailed(
-                "Wikidata gave no usable site for this courier"
-                + (f" ({_tried(tried)})" if tried else "")
-                + ", and TAVILY_API_KEY is not set for a web search; add the key, or add the courier "
-                "with its tracking address"
+
+        # 2. Domains made from the name, each fetched now (a name that does not exist fails at
+        # once), with a third of what is left at most.
+        guessed_alive = self._guess(name, rejected, sites, tried)
+
+        # 3. and 4. The searches. None is required; each that worked is noted.
+        searched: list[list[dict[str, Any]]] = []
+        if self._keyless_url:
+            try:
+                results = self._keyless(f"{name} courier tracking")
+                searched.append(results)
+                for candidate in self._rank(name, rejected, [results]):
+                    add(candidate.url, "keyless", title=candidate.title, rank=candidate.rank)
+            except DiscoveryFailed as error:
+                tried.append({"host": "keyless search", "outcome": str(error)[:120]})
+                failures.append(str(error))
+        if self._key:
+            try:
+                tavily = self._tavily(name)
+                searched.extend(tavily)
+                for candidate in self._rank(name, rejected, tavily):
+                    add(candidate.url, "tavily", title=candidate.title, rank=candidate.rank)
+            except DiscoveryFailed as error:
+                tried.append({"host": "the search API", "outcome": str(error)[:120]})
+                failures.append(str(error))
+
+        reported, without_tracking = self._check(name, sites, tried)
+        if reported:
+            return self._report(task, name, reported, tried)
+        if without_tracking:
+            seen = without_tracking[0]
+            where = seen.page.url if seen.page else seen.url
+            title = _title(seen.page.body) if seen.page else ""
+            raise NoOnlineTracking(
+                "the courier's own website shows no way to track a consignment ("
+                + f"{where}: {title!r}"[:300]
+                + ")",
+                "no_tracking_on_site",
             )
-        queries = [f"{name} official website", f"{name} courier tracking"]
+        searched_from_search = any(set(site.sources) & {"keyless", "tavily"} for site in sites.values())
+        if (
+            wikidata_answered
+            and not wikidata_named
+            and not guessed_alive
+            and searched
+            and any(searched)
+            and not searched_from_search
+            and not _listed_by_portals(name, searched)
+        ):
+            raise NoOnlineTracking(
+                "no website of the courier's own was found: Wikidata names none, no domain made from "
+                "its name answers, and the searches that worked gave no site with its name in the address",
+                "no_own_site",
+            )
+        # The sites' own outcomes first, then the sources' failures, then the guesses' count.
+        shown = [t for t in tried if t["host"] not in ("guesses", "wikidata")]
+        shown += [t for t in tried if t["host"] == "guesses"]
+        if searched and not any(searched) and not sites:
+            reason = "the searches gave no results at all; tried again later"
+        elif not sites:
+            reason = "no search result was a possible courier site"
+        else:
+            reason = "no candidate site answered and carried the courier's name"
+        details = "; ".join(x for x in (_tried(shown), *failures) if x)[:600]
+        if not self._key and not self._keyless_url:
+            details = (
+                details + "; " if details else ""
+            ) + "no web search is set up (TAVILY_API_KEY, the keyless search)"
+        raise DiscoveryFailed(reason + (f" ({details})" if details else ""))
+
+    def _tavily(self, name: str) -> list[list[dict[str, Any]]]:
+        """Tavily's results for the two queries, a pause between them."""
         results = []
-        for number, query in enumerate(queries):
+        for number, query in enumerate((f"{name} official website", f"{name} courier tracking")):
             if number:
                 time.sleep(self._pause_s)
-            try:
-                results.append(self._search(query))
-            except DiscoveryFailed as error:
-                # What Wikidata gave is said too: a site it named may be right but slow.
-                raise DiscoveryFailed(f"{error}" + (f" ({_tried(tried)})" if tried else "")) from None
-        candidates = self._rank(name, rejected, results)
-        if not candidates:
-            raise DiscoveryFailed(
-                "no search result was a possible courier site" + (f" ({_tried(tried)})" if tried else "")
+            results.append(self._search(query))
+        return results
+
+    def _guess(
+        self, name: str, rejected: set[str], sites: dict[str, _Site], tried: list[dict[str, Any]]
+    ) -> bool:
+        """Fetches the domains made from the name (``https://<d>/``, then ``https://www.<d>/``)
+        and adds those that answer. Returns whether any answered with the courier's name on its
+        page. A domain Wikidata named already is not fetched twice: it only gains the source."""
+        until = time.monotonic() + max(0.0, self._deadline - time.monotonic()) / 3
+        alive, missing = False, 0
+        for domain_name in guessed_domains(name):
+            if time.monotonic() >= until:
+                break
+            domain = _domain(domain_name)
+            if site_problem(domain_name, name, rejected) is not None or domain != domain_name:
+                continue
+            matched = name_in_domain(domain, name)
+            if matched is None:
+                continue
+            if domain in sites:
+                if "guess" not in sites[domain].sources:
+                    sites[domain].sources.append("guess")
+                continue
+            page = None
+            for url in (f"https://{domain}/", f"https://www.{domain}/"):
+                page = self._fetch(url, domain, until)
+                if page is not None and page.status < 400:
+                    break
+            if page is None or page.status >= 400:
+                # Most guesses name no site at all: counted, not listed one by one.
+                missing += 1
+                continue
+            checked = _https_public(page.url)
+            host = checked[1] if checked else domain
+            site = _Site(
+                page.url, host, domain, ["guess"], matched[0], list(matched[1]), page=page, fetched=True
             )
-        for candidate in candidates[:MAX_VERIFIED]:
-            fetched = self._fetch(candidate)
-            if fetched is None:
-                tried.append({"host": candidate.host, "outcome": "unreachable"})
+            sites[domain] = site
+            alive |= name_on_page(name, page.body)
+        if missing:
+            tried.append(
+                {"host": "guesses", "outcome": f"{missing} domains made from the name do not answer"}
+            )
+        return alive
+
+    def _check(
+        self, name: str, sites: dict[str, _Site], tried: list[dict[str, Any]]
+    ) -> tuple[list[_Site], list[_Site]]:
+        """Fetches the best candidates not fetched yet (at most ``MAX_VERIFIED``) and scores
+        each by fixed rules. Returns those that may be reported, best first, and the search's
+        own sites that answered with the name but carry no tracking (Phase 7.1)."""
+
+        def first_score(site: _Site) -> float:
+            bonus = max(0.0, 3 - site.rank * 0.3) if site.rank < 99 else 0.0
+            return site.score + bonus + 6 * ("wikidata" in site.sources) + 3 * (len(site.sources) - 1)
+
+        fetched = 0
+        for site in sorted(sites.values(), key=lambda s: (-first_score(s), s.rank, s.domain)):
+            if site.fetched or fetched >= MAX_VERIFIED:
                 continue
-            status, final_url, body = fetched
-            body = body[:MAX_ANALYSED_BYTES]
-            page = _TAG.sub(b" ", body).decode("utf-8", "replace")
-            on_page = bool(words) and all(w in _ascii_words(page) for w in words)
-            page_title = _title(body)
-            tried.append({"host": candidate.host, "outcome": f"HTTP {status}"})
-            # The name is in its domain (every candidate's is, see ``_rank``).
-            if status >= 400:
+            fetched += 1
+            # Half of what is left at most: a slow site must not leave the next ones no time.
+            until = time.monotonic() + max(0.0, self._deadline - time.monotonic()) / 2
+            site.page, site.fetched = self._fetch(site.url, site.domain, until), True
+        reported: list[_Site] = []
+        without_tracking: list[_Site] = []
+        for site in sites.values():
+            page = site.page
+            if not site.fetched:
                 continue
-            evidence = {
-                "source": "web search",
-                "queries": queries,
-                "name_in_domain": [r for r in candidate.reasons if r != "about_tracking"],
-                "name_on_page": on_page,
-                "status": status,
-                "final_url": final_url,
-                "page_title": page_title,
-                "search_title": candidate.title,
-                "search_rank": candidate.rank + 1,
-                "score": round(candidate.score, 2),
-                "reasons": candidate.reasons,
-                "tried": tried,
-                "candidates": [{"host": c.host, "score": round(c.score, 2)} for c in candidates[:8]],
-                "note": "found by fixed rules from search results; check the site before approving",
+            if page is None or page.status >= 400:
+                if "guess" not in site.sources or len(site.sources) > 1:
+                    tried.append(
+                        {
+                            "host": site.host,
+                            "outcome": "unreachable" if page is None else f"HTTP {page.status}",
+                        }
+                    )
+                continue
+            on_page = name_on_page(name, page.body)
+            signals = tracking_signals(page.body)
+            password = login_form(page.body)
+            if not on_page:
+                # A domain that happens to hold the name's words: the page must say it too.
+                tried.append({"host": site.host, "outcome": "name not on the page"})
+                continue
+            if not (signals or password or "wikidata" in site.sources):
+                # A guess alone that shows no tracking may be anyone of that name: no verdict.
+                if set(site.sources) & {"keyless", "tavily"}:
+                    tried.append({"host": site.host, "outcome": "no tracking on the page"})
+                    without_tracking.append(site)
+                continue
+            tried.append({"host": site.host, "outcome": f"HTTP {page.status}"})
+            site.score = (
+                first_score(site)
+                + 4
+                + 3 * bool(signals)
+                + 2 * ("domain_is_the_name" in site.reasons)
+                + (1 if "track" in site.url.lower() or "track" in site.title.lower() else 0)
+            )
+            reported.append(site)
+        reported.sort(key=lambda s: (-s.score, s.rank, s.domain))
+        return reported[:MAX_CANDIDATES], without_tracking
+
+    def _report(self, task: Task, name: str, sites: list[_Site], tried: list[dict[str, Any]]) -> Discovered:
+        """The candidates with what was seen of each, never the pages themselves."""
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        for number, site in enumerate(sites):
+            page = site.page
+            assert page is not None
+            body = page.body[:MAX_ANALYSED_BYTES]
+            wall = botwall.detect(page.status, page.headers, body)
+            evidence: dict[str, Any] = {
+                "source": "wikidata"
+                if "wikidata" in site.sources
+                else ("guess" if site.sources == ["guess"] else "web search"),
+                "sources": site.sources,
+                "name_in_domain": [r for r in site.reasons if r != "about_tracking"],
+                "name_on_page": True,
+                "tracking_signals": tracking_signals(body),
+                "login_form": login_form(body),
+                "bot_wall": wall or False,
+                "status": page.status,
+                "final_url": page.url,
+                "page_title": _title(body),
+                "score": round(site.score, 2),
             }
-            log.info("site_found", task=task.id, courier=task.adapter_key, host=candidate.host)
-            return Discovered(reportable(final_url), evidence)
-        raise DiscoveryFailed(
-            "no candidate site answered and carried the courier's name ("
-            + ", ".join(f"{t['host']}: {t['outcome']}" for t in tried)[:600]
-            + ")"
-        )
+            if site.official_website:
+                evidence["official_website"] = site.official_website
+                evidence["wikidata"] = site.wikidata or {}
+            if site.title and "wikidata" not in site.sources:
+                evidence["search_title"] = site.title
+            if site.rank < 99:
+                evidence["search_rank"] = site.rank + 1
+            if number == 0:
+                # Once for the whole report.
+                evidence["tried"] = tried[:30]
+                evidence["candidates"] = [{"host": s.host, "score": round(s.score, 2)} for s in sites]
+                evidence["note"] = "found by fixed rules; the Engine checks it again and the build proves it"
+            candidates.append((reportable(page.url), evidence))
+        log.info(
+            "sites_found", task=task.id, courier=task.adapter_key, hosts=[s.host for s in sites],
+            sources=[s.sources for s in sites],
+        )  # fmt: skip
+        return Discovered(candidates)
+
+
+def _listed_by_portals(name: str, results: list[list[dict[str, Any]]]) -> bool:
+    """Whether some search result names the courier together with tracking (a portal's page
+    "acme-ship tracking"): portals track it, so it has tracking online somewhere, and a search
+    that only found them is no verdict. A name under three letters is in nearly everything and
+    never allows a verdict either."""
+    compact = _compacts(name)[0]
+    if len(compact) < 3:
+        return True
+    for query_results in results:
+        for result in query_results:
+            text = f"{result.get('url') or ''} {result.get('title') or ''}".casefold()[:2000]
+            plain = "".join(c for c in text if c.isalnum())
+            if compact in plain and any(word in text for word in TRACKING_WORDS):
+                return True
+    return False
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -613,7 +965,10 @@ def site_problem(host: str, name: str, rejected: set[str]) -> str | None:
 
 def name_in_domain(domain: str, name: str) -> tuple[float, tuple[str, ...]] | None:
     """(score, reasons) when the domain carries the courier's name; None otherwise. Under three
-    letters a name is part of nearly every domain and does not count."""
+    letters a name is part of nearly every domain and does not count. Some of its words count
+    only when they are all of its telling words (generic words such as "transport" or
+    "logistics" left out): "Azeem Transport" is not besttransport.com, and "Shree Maruti
+    Courier" is not maruti.com."""
     compact, full = _compacts(name)
     bare = domain.split(".")[0].replace("-", "")
     if len(compact) >= 3 and bare in (compact, full):
@@ -621,10 +976,10 @@ def name_in_domain(domain: str, name: str) -> tuple[float, tuple[str, ...]] | No
         return 12.0, ("name_in_domain", "domain_is_the_name")
     if len(compact) >= 3 and compact in bare:
         return 10.0, ("name_in_domain",)
-    words = name_words(name)
-    hits = sum(1 for w in words if len(w) >= 3 and w in bare)
-    if hits:
-        return 4 * hits / max(len(words), 1), ("name_words_in_domain",)
+    distinctive = [w for w in name_words(name) if w not in _GENERIC and len(w) >= 3]
+    if distinctive and all(w in bare for w in distinctive):
+        words = name_words(name)
+        return 4 * len(distinctive) / max(len(words), 1), ("name_words_in_domain",)
     return None
 
 

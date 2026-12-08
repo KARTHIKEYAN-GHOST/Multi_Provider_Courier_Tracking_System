@@ -1,8 +1,15 @@
 //! Webhooks: "a challenge waits" sent to an organization's own webhook, or to the platform's
-//! (Review_1 part 2).
+//! (Review_1 part 2); and notices about a courier (Phase 7.6): `courier.live`,
+//! `courier.failed` and `courier.no_online_tracking`, sent to each organization whose users
+//! wait on it and to the platform's webhook (made by a database trigger on the courier's
+//! status, migration 0060). Since Phase 9: `shipment.status_changed` to each organization with
+//! an active request on a shipment whose status changed (A10, migration 0063), and
+//! `login.refused` / `login.expiring` to a login's organization (A22).
 //!
-//! The message carries identifiers only (challenge, kind, courier, expiry, a link to answer
-//! it), never the prompt, the picture or a tracking number: it leaves the system. It is signed
+//! A message carries identifiers only (challenge, kind, courier code, expiry, a link to answer
+//! it; for a notice a fixed reason word, the organization's own request ids and when the
+//! courier is tried again), never the prompt, the picture, a tracking number, a courier's
+//! name or a failure's text (it can hold a page's text): it leaves the system. It is signed
 //! with HMAC-SHA256 over `<timestamp>.<body>`, so the receiver can tell it came from here and
 //! is fresh.
 //!
@@ -359,20 +366,81 @@ impl Sender for HttpSender {
 #[derive(sqlx::FromRow)]
 struct Due {
     id: Uuid,
-    intervention_id: Uuid,
+    /// `challenge.waiting`, or a courier notice (`courier.live` ...).
+    event: String,
+    intervention_id: Option<Uuid>,
     organization_id: Option<Uuid>,
     attempts: i32,
-    kind: String,
+    kind: Option<String>,
     purpose: String,
     courier: Option<String>,
-    expires_at: Timestamp,
+    expires_at: Option<Timestamp>,
     still_waiting: bool,
+    /// A notice's fixed reason word, its organization's waiting requests, and when the courier
+    /// is tried again (the next build round, or the re-check).
+    reason: Option<String>,
+    request_ids: Vec<Uuid>,
+    retry_at: Option<Timestamp>,
+    /// A status change (A10): the shipment's new and previous status, and when.
+    shipment_status: Option<String>,
+    previous_status: Option<String>,
+    created_at: Timestamp,
     url: Option<String>,
     key_version: Option<i32>,
     wrapped_key: Option<Vec<u8>>,
     key_nonce: Option<Vec<u8>>,
     ciphertext: Option<Vec<u8>>,
     nonce: Option<Vec<u8>>,
+}
+
+/// The most request ids one notice lists.
+pub const NOTICE_MAX_REQUESTS: usize = 100;
+
+/// The message for a courier notice (Phase 7.6): the event, the courier's code, a fixed reason
+/// word, the receiving organization's own waiting requests (none for the platform's webhook),
+/// and when the courier is tried again. Never a name, a number or a failure's text.
+pub fn notice(
+    event: &str,
+    courier: Option<&str>,
+    reason: &str,
+    request_ids: &[Uuid],
+    retry_at: Option<Timestamp>,
+) -> Value {
+    json!({
+        "event": event,
+        "courier": courier,
+        "reason": reason,
+        "request_ids": request_ids.iter().take(NOTICE_MAX_REQUESTS).collect::<Vec<_>>(),
+        "retry_at": retry_at,
+    })
+}
+
+/// The message for a status change (Phase 9, A10): the receiving organization's own active
+/// requests on the shipment, and the new and previous status. Never the number, the courier or
+/// its words.
+pub fn status_notice(
+    status: &str,
+    previous: Option<&str>,
+    request_ids: &[Uuid],
+    changed_at: Timestamp,
+) -> Value {
+    json!({
+        "event": "shipment.status_changed",
+        "request_ids": request_ids.iter().take(NOTICE_MAX_REQUESTS).collect::<Vec<_>>(),
+        "status": status,
+        "previous_status": previous,
+        "changed_at": changed_at,
+    })
+}
+
+/// The message for a refused or expiring login (A22): the courier's code and the receiving
+/// organization's own requests on it. Never a value, a label or who stored it.
+pub fn login_notice(event: &str, courier: Option<&str>, request_ids: &[Uuid]) -> Value {
+    json!({
+        "event": event,
+        "courier": courier,
+        "request_ids": request_ids.iter().take(NOTICE_MAX_REQUESTS).collect::<Vec<_>>(),
+    })
 }
 
 /// The message for a challenge: identifiers only.
@@ -416,17 +484,41 @@ pub async fn deliver_due(
 ) -> Result<usize, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let due = sqlx::query_as::<_, Due>(
-        "SELECT d.id, d.intervention_id, d.organization_id, d.attempts, i.kind,
+        "SELECT d.id, d.event, d.intervention_id, d.organization_id, d.attempts, i.kind,
                 CASE WHEN i.repair_task_id IS NULL THEN 'lookup' ELSE 'build' END AS purpose,
-                COALESCE(p.code, adapter_courier(t.adapter_key)) AS courier, i.expires_at,
-                (i.status = 'pending' AND i.expires_at > clock_timestamp()) AS still_waiting,
+                COALESCE(p2.code, p.code, adapter_courier(t.adapter_key)) AS courier, i.expires_at,
+                CASE WHEN d.event = 'challenge.waiting'
+                     THEN (i.status = 'pending' AND i.expires_at > clock_timestamp())
+                     -- A status change is sent as long as its shipment exists (it cascades).
+                     WHEN d.event = 'shipment.status_changed' THEN true
+                     -- A notice is sent as long as its courier exists.
+                     ELSE p2.id IS NOT NULL END AS still_waiting,
+                d.reason,
+                -- This organization's own waiting requests only; the platform's webhook gets
+                -- none (it is no organization's).
+                COALESCE((SELECT array_agg(x.id ORDER BY x.id)
+                            FROM (SELECT r.id FROM tracking_requests r
+                                    JOIN shipments rs ON rs.id = r.shipment_id
+                                    JOIN users ru ON ru.id = r.user_id
+                                   WHERE d.event <> 'challenge.waiting'
+                                     AND (rs.id = d.shipment_id
+                                          OR (d.shipment_id IS NULL
+                                              AND rs.provider_id = d.provider_id))
+                                     AND r.status = 'active'
+                                     AND ru.organization_id = d.organization_id
+                                   ORDER BY r.id LIMIT $2) x), '{}') AS request_ids,
+                CASE WHEN d.event = 'courier.failed' THEN p2.next_round_at
+                     WHEN d.event = 'courier.no_online_tracking' THEN p2.recheck_at
+                END AS retry_at,
+                d.shipment_status, d.previous_status, d.created_at,
                 w.url, w.key_version, w.wrapped_key, w.key_nonce, w.ciphertext, w.nonce
          FROM webhook_deliveries d
-         JOIN human_interventions i ON i.id = d.intervention_id
+         LEFT JOIN human_interventions i ON i.id = d.intervention_id
          LEFT JOIN tracking_jobs j ON j.id = i.job_id
          LEFT JOIN shipments s ON s.id = j.shipment_id
          LEFT JOIN providers p ON p.id = s.provider_id
          LEFT JOIN repair_tasks t ON t.id = i.repair_task_id
+         LEFT JOIN providers p2 ON p2.id = d.provider_id
          LEFT JOIN organization_webhooks w ON w.organization_id = d.organization_id
          WHERE d.status = 'pending' AND d.next_attempt_at <= clock_timestamp()
          ORDER BY d.next_attempt_at
@@ -434,6 +526,7 @@ pub async fn deliver_due(
          FOR UPDATE OF d SKIP LOCKED",
     )
     .bind(BATCH)
+    .bind(NOTICE_MAX_REQUESTS as i64)
     .fetch_all(&mut *tx)
     .await?;
     let mut calls = Vec::new();
@@ -441,7 +534,11 @@ pub async fn deliver_due(
         // What cannot be sent is settled now, without a try.
         let target = 'target: {
             if !d.still_waiting {
-                break 'target Err("the challenge no longer waits");
+                break 'target Err(if d.event == "challenge.waiting" {
+                    "the challenge no longer waits"
+                } else {
+                    "the courier no longer exists"
+                });
             }
             match d.organization_id {
                 None => match &settings.platform {
@@ -515,15 +612,35 @@ pub async fn deliver_due(
                 .bind(CLAIM_S)
                 .execute(&mut *tx)
                 .await?;
-                let body = serde_json::to_vec(&message(
-                    d.intervention_id,
-                    &d.kind,
-                    &d.purpose,
-                    d.courier.as_deref(),
-                    d.expires_at,
-                    settings.public_url.as_deref(),
-                ))
-                .unwrap_or_default();
+                let payload = match (&d.event[..], d.intervention_id, &d.kind, d.expires_at) {
+                    ("challenge.waiting", Some(challenge), Some(kind), Some(expires_at)) => {
+                        message(
+                            challenge,
+                            kind,
+                            &d.purpose,
+                            d.courier.as_deref(),
+                            expires_at,
+                            settings.public_url.as_deref(),
+                        )
+                    }
+                    ("shipment.status_changed", _, _, _) => status_notice(
+                        d.shipment_status.as_deref().unwrap_or("UNKNOWN"),
+                        d.previous_status.as_deref(),
+                        &d.request_ids,
+                        d.created_at,
+                    ),
+                    (event @ ("login.refused" | "login.expiring"), _, _, _) => {
+                        login_notice(event, d.courier.as_deref(), &d.request_ids)
+                    }
+                    (event, _, _, _) => notice(
+                        event,
+                        d.courier.as_deref(),
+                        d.reason.as_deref().unwrap_or("build_failed"),
+                        &d.request_ids,
+                        d.retry_at,
+                    ),
+                };
+                let body = serde_json::to_vec(&payload).unwrap_or_default();
                 let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
                 let signature = signature(&secret, timestamp, &body);
                 calls.push((
@@ -720,6 +837,52 @@ mod tests {
             hex::encode(mac.finalize().into_bytes()),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn a_courier_notice_carries_identifiers_and_a_reason_word_only() {
+        let ids: Vec<Uuid> = (0..150).map(|_| Uuid::now_v7()).collect();
+        let at = Timestamp::from(time::OffsetDateTime::UNIX_EPOCH);
+        let n = notice(
+            "courier.failed",
+            Some("acme"),
+            "build_failed",
+            &ids,
+            Some(at),
+        );
+        let keys: Vec<&String> = n.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["courier", "event", "reason", "request_ids", "retry_at"]
+        );
+        assert_eq!(
+            n["request_ids"].as_array().unwrap().len(),
+            NOTICE_MAX_REQUESTS
+        );
+        let none = notice("courier.live", Some("acme"), "live", &[], None);
+        assert_eq!(none["request_ids"], json!([]));
+        assert!(none["retry_at"].is_null());
+    }
+
+    #[test]
+    fn status_and_login_notices_carry_identifiers_and_status_words_only() {
+        let ids = [Uuid::now_v7()];
+        let at = Timestamp::from(time::OffsetDateTime::UNIX_EPOCH);
+        let status = status_notice("DELIVERED", Some("IN_TRANSIT"), &ids, at);
+        let keys: Vec<&String> = status.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "changed_at",
+                "event",
+                "previous_status",
+                "request_ids",
+                "status"
+            ]
+        );
+        let login = login_notice("login.refused", Some("acme"), &ids);
+        let keys: Vec<&String> = login.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["courier", "event", "request_ids"]);
     }
 
     #[test]

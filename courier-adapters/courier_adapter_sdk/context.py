@@ -152,6 +152,11 @@ class JobContext:
     _login_digest: str | None = field(default=None, repr=False)
     #: The worker's browser, for an adapter that uses one (set by the worker; Review_1 3d).
     _browser: Any = field(default=None, repr=False)
+    #: Phase 8.4: the cookies and local storage a paused lookup left (set by the worker on
+    #: resume), restored in the first ``browser()``; and the contexts this job opened, the
+    #: newest of which is kept when the lookup pauses for a person.
+    _browser_state_in: Any = field(default=None, repr=False)
+    _browser_contexts: list[Any] = field(default_factory=list, repr=False)
     #: A signed-in state kept across lookups with the same login (see saved_logins.py).
     saved_login: SavedLogin = field(init=False, repr=False)
     #: Phase 6: the last answer's status, and whether it said the courier's address moved (a
@@ -306,7 +311,12 @@ class JobContext:
 
         if self._browser is None:
             raise BrowserUnavailable("this worker has no browser (uses_browser, the browser worker image)")
-        context, page = await self._browser.new_page(BROWSER_ACTION_TIMEOUT_S)
+        state, self._browser_state_in = self._browser_state_in, None
+        if state:
+            context, page = await self._browser.new_page(BROWSER_ACTION_TIMEOUT_S, storage_state=state)
+        else:
+            context, page = await self._browser.new_page(BROWSER_ACTION_TIMEOUT_S)
+        self._browser_contexts.append(context)
 
         async def close() -> None:
             with contextlib.suppress(Exception):
@@ -314,6 +324,23 @@ class JobContext:
 
         self._stack.push_async_callback(close)
         return Page(page)
+
+    async def _browser_state_for_pause(self) -> dict[str, Any] | None:
+        """The state of the newest browser context of this job, to keep with a paused lookup
+        (Phase 8.4); None when the adapter opened none, or the state cannot be read. Read
+        before the job's contexts are closed."""
+        if not self._browser_contexts:
+            # A resume that paused again before it opened the browser: what it was given goes on.
+            return self._browser_state_in if isinstance(self._browser_state_in, dict) else None
+        keep = getattr(self._browser, "storage_state", None)
+        if keep is None:
+            return None
+        try:
+            state = await keep(self._browser_contexts[-1], self.log)
+        except Exception as error:  # a closed or crashed context: the resume starts empty
+            self.log.warning("browser_state_not_kept", error_type=type(error).__name__)
+            return None
+        return state if isinstance(state, dict) and (state.get("cookies") or state.get("origins")) else None
 
     def keep_page(self, html: str, content_type: str = "text/html") -> None:
         """``keep_evidence`` for a page read in the browser."""

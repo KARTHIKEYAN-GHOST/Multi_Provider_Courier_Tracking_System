@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import glob
+import json
 import os
 import shutil
 import tempfile
@@ -40,11 +41,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import seccomp
+from . import botwall, seccomp
 from .contracts import ErrorClass
-from .errors import AdapterError
+from .errors import AdapterError, Blocked
 from .fence import AddressRefused, Fence, fenced_transport
 from .http import DEFAULT_TIMEOUT, _SizeLimited
+from .sessions import MAX_BROWSER_STATE_BYTES
 
 #: Nothing in the background, no QUIC; shared memory in /tmp (the container's /dev/shm is small).
 CHROMIUM_ARGS = (
@@ -159,6 +161,90 @@ class Relay:
         await self._client.aclose()
 
 
+# ---------------------------------------------------------------------------- kept state
+
+_SAME_SITE = frozenset({"Strict", "Lax", "None"})
+
+
+def _under(name: str, hosts: set[str]) -> bool:
+    """Whether a cookie's domain or an origin's host belongs to one of ``hosts``: the host
+    itself, a name under it, or a parent the browser sends the host's cookies for."""
+    name = name.lower().lstrip(".")
+    if not name:
+        return False
+    # A parent is taken only with a dot in it ("example.com", never "com"); Chromium itself
+    # refuses cookies for public suffixes such as "co.uk".
+    return any(
+        name == host or name.endswith("." + host) or ("." in name and host.endswith("." + name))
+        for host in hosts
+    )
+
+
+def _cookie(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    text = ("name", "value", "domain", "path")
+    if not all(isinstance(value.get(key), str) for key in text):
+        return None
+    cookie: dict[str, Any] = {key: value[key] for key in text}
+    expires = value.get("expires", -1)
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return None
+    cookie["expires"] = expires
+    for flag in ("httpOnly", "secure"):
+        if not isinstance(value.get(flag, False), bool):
+            return None
+        cookie[flag] = value.get(flag, False)
+    same_site = value.get("sameSite", "Lax")
+    if same_site not in _SAME_SITE:
+        return None
+    cookie["sameSite"] = same_site
+    return cookie
+
+
+def _origin(value: Any, hosts: set[str]) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or not isinstance(value.get("origin"), str):
+        return None
+    parts = urlsplit(value["origin"])
+    if parts.scheme not in ("http", "https") or not parts.hostname or not _under(parts.hostname, hosts):
+        return None
+    storage = value.get("localStorage", [])
+    if not isinstance(storage, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("value"), str)
+        for item in storage
+    ):
+        return None
+    return {
+        "origin": value["origin"],
+        "localStorage": [{"name": i["name"], "value": i["value"]} for i in storage],
+    }
+
+
+def _filtered_state(state: Any, hosts: set[str]) -> dict[str, Any] | None:
+    if not isinstance(state, dict) or not isinstance(state.get("cookies", []), list):
+        return None
+    if not isinstance(state.get("origins", []), list):
+        return None
+    cookies = [
+        c for c in map(_cookie, state.get("cookies", [])) if c is not None and _under(c["domain"], hosts)
+    ]
+    origins = [o for o in (_origin(v, hosts) for v in state.get("origins", [])) if o is not None]
+    return {"cookies": cookies, "origins": origins}
+
+
+def _fits(kept: dict[str, Any]) -> bool:
+    return len(json.dumps(kept, separators=(",", ":")).encode()) <= MAX_BROWSER_STATE_BYTES
+
+
+def kept_browser_state(state: Any, hosts: set[str]) -> dict[str, Any] | None:
+    """What of a browser context's state (Playwright's ``storage_state``) may be kept for a
+    resume: the cookies and local storage of the adapter's own hosts only, in the shape
+    Playwright takes back. A malformed state gives None; so does one over
+    ``MAX_BROWSER_STATE_BYTES`` as JSON. A malformed cookie or origin is left out."""
+    kept = _filtered_state(state, hosts)
+    return kept if kept is not None and _fits(kept) else None
+
+
 # ---------------------------------------------------------------------------- the page
 
 
@@ -181,7 +267,20 @@ class Page:
             # file://, data:, javascript: … never reach the relay, so never the fence.
             raise AddressRefused(f"the browser opens only http and https addresses, not {url[:60]!r}")
         response = await self._page.goto(url)
-        return None if response is None else int(response.status)
+        if response is None:
+            return None
+        status = int(response.status)
+        # A bot-protection page instead of the courier's (Phase 9, A19): not the adapter's to
+        # get past.
+        headers = getattr(response, "headers", None)
+        vendor = botwall.detect(
+            status,
+            headers if isinstance(headers, dict) else {},
+            (await self.content()).encode("utf-8", "replace")[: botwall.MAX_BYTES],
+        )
+        if vendor is not None:
+            raise Blocked(f"{botwall.PREFIX}{vendor}")
+        return status
 
     async def fill(self, selector: str, value: str) -> None:
         await self._page.fill(selector, value)
@@ -326,11 +425,20 @@ class ContainedBrowser:
                 ) from None
             return self._browser
 
-    async def new_page(self, timeout_s: float) -> tuple[Any, Any]:
+    def _hosts(self) -> set[str]:
+        return set(self._fence.hosts) | set(self._fence.trusted)
+
+    async def new_page(self, timeout_s: float, storage_state: Any = None) -> tuple[Any, Any]:
         """A fresh context and its page, every request of which the worker relays. The caller
-        closes the context (which closes its relay too)."""
+        closes the context (which closes its relay too). ``storage_state``: the cookies and
+        local storage of a paused lookup (Phase 8.4), restored when well formed and only for
+        the adapter's own hosts; anything else starts empty."""
         browser = await self._started()
-        context = await browser.new_context(accept_downloads=False, service_workers="block")
+        options: dict[str, Any] = {"accept_downloads": False, "service_workers": "block"}
+        restored = kept_browser_state(storage_state, self._hosts()) if storage_state is not None else None
+        if restored and (restored["cookies"] or restored["origins"]):
+            options["storage_state"] = restored
+        context = await browser.new_context(**options)
         relay = Relay(self._fence)
         try:
             context.set_default_timeout(timeout_s * 1000)
@@ -348,6 +456,19 @@ class ContainedBrowser:
 
         context.on("close", closed)
         return context, page
+
+    async def storage_state(self, context: Any, log: Any = None) -> dict[str, Any]:
+        """The cookies and local storage of ``context`` worth keeping for a resume: the
+        adapter's own hosts only, at most ``MAX_BROWSER_STATE_BYTES`` (else nothing: the
+        resume then starts with an empty browser, as before Phase 8.4)."""
+        kept = _filtered_state(await context.storage_state(), self._hosts())
+        if kept is None:
+            return {}
+        if not _fits(kept):
+            if log is not None:
+                log.warning("browser_state_not_kept", reason="browser state too large, not kept")
+            return {}
+        return kept
 
     @property
     def refused(self) -> list[str]:

@@ -45,6 +45,8 @@ from typing import Any
 
 #: One lookup may take this long; a courier slower than that is not the adapter's fault.
 LOOKUP_TIMEOUT_S = 60.0
+#: The most a requester's first result may be (JSON bytes); a larger one is not sent back.
+MAX_RESULT_BYTES = 256 * 1024
 #: The codes adapters.india.status_code reduces wording to.
 STATUS_CODES = frozenset(
     {"in-transit", "undelivered", "out-for-delivery", "delivered", "picked-up", "booked", "returned"}
@@ -113,10 +115,13 @@ def main() -> int:
     from courier_adapter_sdk.credentials import CredentialDenied, Secret
     from courier_adapter_sdk.errors import AdapterError, ShipmentNotFound
     from courier_adapter_sdk.interventions import NeedsHuman
+    from courier_adapter_sdk.saved_logins import SavedLogin
 
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
     fields: list[str] = [str(f) for f in config.get("fields", [])]
     replaying = config.get("replay") is True
+    #: The requesters' own numbers, whose results come back (Phase 9, 0b); never in a replay.
+    results_for = set() if replaying else {str(n) for n in config.get("results_for", [])}
     #: Questions this run may still put to a person (Phase 6): at most three.
     asks_left = [3 if config.get("ask") is True and not replaying else 0]
     code_of: Any = str  # an adapter tree without status_code: every status counts as unmapped
@@ -219,6 +224,29 @@ def main() -> int:
 
     trial_browser = TrialBrowser()
 
+    class TrialLogins:
+        """Saved logins (Phase 8.3) for this run only, in memory: no Redis in the sandbox. An
+        adapter that keeps its sign-in signs in once for all the numbers, as in a worker."""
+
+        def __init__(self) -> None:
+            self.kept: dict[str, dict[str, str]] = {}
+
+        async def save_login(self, name: str, data: dict[str, str], ttl_s: int) -> None:
+            self.kept[name] = dict(data)
+
+        async def load_login(self, name: str) -> dict[str, Any] | None:
+            found = self.kept.get(name)
+            return dict(found) if found is not None else None
+
+        async def forget_login(self, name: str) -> None:
+            self.kept.pop(name, None)
+
+    trial_logins = TrialLogins()
+
+    async def trial_login_digest() -> str | None:
+        # As in a worker: only a stored login's sign-in is kept (none without one).
+        return "trial-login" if fields or replaying else None
+
     class TrialContext(JobContext):
         def http(self, **options: Any) -> httpx.AsyncClient:
             # Whatever transport the adapter names, its requests go through the service.
@@ -267,11 +295,29 @@ def main() -> int:
             ][:8]
         return asked
 
-    async def outcome_of(call: Any) -> tuple[dict[str, Any], Any]:
-        """The outcome of one ``track`` or ``resume``, and the challenge it raised, if any."""
+    async def outcome_of(call: Any, keep: bool = False) -> tuple[dict[str, Any], Any]:
+        """The outcome of one ``track`` or ``resume``, and the challenge it raised, if any.
+        ``keep``: a requester's own number (Phase 9, 0b): its events and shipment come back as
+        the SDK's contract objects, at most ``MAX_RESULT_BYTES``, for the user to see at once."""
         try:
             result = await asyncio.wait_for(call, LOOKUP_TIMEOUT_S)
-            return {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}, None
+            found = {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}
+            if keep:
+                kept = {
+                    "events": [
+                        e.model_dump(mode="json", by_alias=True, exclude_none=True) for e in result.events
+                    ],
+                    "shipment": (
+                        result.shipment.model_dump(mode="json", by_alias=True, exclude_none=True)
+                        if result.shipment is not None
+                        else None
+                    ),
+                }
+                if len(json.dumps(kept)) <= MAX_RESULT_BYTES:
+                    found["result"] = kept
+                else:
+                    found["result_too_large"] = True
+            return found, None
         except ShipmentNotFound:
             return {"outcome": "not_found"}, None
         except NeedsHuman as asked:
@@ -299,9 +345,11 @@ def main() -> int:
             correlation_id="trial", log=structlog.get_logger().bind(),
             _browser=trial_browser if getattr(adapter, "uses_browser", False) is True else None,
         )  # fmt: skip
+        ctx.saved_login = SavedLogin(trial_logins, b"t" * 32, "trial", trial_login_digest, ctx.log)
         request = TrackRequest(provider_code=key, tracking_number=number)
+        keep = number in results_for
         try:
-            outcome, challenge = await outcome_of(adapter.track(request, ctx))
+            outcome, challenge = await outcome_of(adapter.track(request, ctx), keep)
             answered = False
             while challenge is not None and asks_left[0] > 0:
                 asks_left[0] -= 1
@@ -311,7 +359,7 @@ def main() -> int:
                 answered = True
                 # Only here, passed straight on: never printed, stored or sent back.
                 outcome, challenge = await outcome_of(
-                    adapter.resume(request, ctx, challenge.session, reply.pop("answer"))
+                    adapter.resume(request, ctx, challenge.session, reply.pop("answer")), keep
                 )
                 del reply
             if answered:

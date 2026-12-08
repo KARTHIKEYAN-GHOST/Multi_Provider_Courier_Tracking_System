@@ -11,7 +11,7 @@ use super::{
     close_attempt::RetryPolicy,
     polling::poll_due,
     reaper::reap_expired,
-    retention::{RetentionSettings, run_maintenance},
+    retention::{self, RetentionSettings, run_maintenance},
     retry_scheduler::open_due_attempts,
 };
 
@@ -119,6 +119,25 @@ pub async fn run_maintenance_loop(
         }
         if let Err(error) = super::health::flag_unclaimed_tasks(&pool).await {
             tracing::error!(%error, "checking for unclaimed AI tasks failed");
+        }
+        // Phase 9: number keys and personal data of rows stored before rewritten, a batch at a
+        // time (A12, A15); unreachable couriers told about (A17); logins about to expire
+        // warned of (A22).
+        match retention::rekey_shipments(&pool, retention::REWRITE_BATCH).await {
+            Ok(0) => {}
+            Ok(rekeyed) => tracing::info!(rekeyed, "number keys rewritten"),
+            Err(error) => tracing::error!(%error, "rewriting number keys failed"),
+        }
+        match retention::mask_stored_events(&pool, retention::REWRITE_BATCH).await {
+            Ok(0) => {}
+            Ok(masked) => tracing::info!(masked, "stored courier events masked"),
+            Err(error) => tracing::error!(%error, "masking stored courier events failed"),
+        }
+        if let Err(error) = super::breaker::check(&pool).await {
+            tracing::error!(%error, "checking unreachable couriers failed");
+        }
+        if let Err(error) = super::credentials::warn_expiring(&pool).await {
+            tracing::error!(%error, "warning of expiring logins failed");
         }
         // Old alerts deleted (bug fixes 9b).
         match super::alerts::delete_old(&pool).await {

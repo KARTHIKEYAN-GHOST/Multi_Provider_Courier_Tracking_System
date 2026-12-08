@@ -127,6 +127,7 @@ fn spec() -> NewProvider {
         credential_mode: None,
         doc_hosts: Vec::new(),
         has_link: false,
+        review_notes: None,
     }
 }
 
@@ -220,6 +221,7 @@ async fn a_published_repair_is_not_reopened_by_workers_still_running_the_old_ver
     );
 
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -264,6 +266,12 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         site_unverified: false,
         needs_login: None,
         needs_host: None,
+        no_online_tracking: None,
+        proof: None,
+        proof_numbers: Vec::new(),
+        site_not_trusted: false,
+        courier_unreachable: false,
+        bot_wall: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -321,6 +329,7 @@ async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_
     drift(&pool, "DUMMY-A", "0.1.0", 3).await;
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -528,6 +537,12 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
         site_unverified: false,
         needs_login: None,
         needs_host: None,
+        no_online_tracking: None,
+        proof: None,
+        proof_numbers: Vec::new(),
+        site_not_trusted: false,
+        courier_unreachable: false,
+        bot_wall: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -553,6 +568,7 @@ async fn a_fix_that_is_not_running_a_day_after_its_merge_is_repaired_again(pool:
     drift(&pool, "DUMMY-A", "0.1.0", 3).await;
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "reads the new layout".into(),
     };
@@ -662,6 +678,7 @@ async fn an_admin_can_fail_a_task_that_will_not_end_by_itself(pool: PgPool) {
             .unwrap();
     assert_eq!(reason, "failed by an administrator: the service is gone");
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "late".into(),
     };
@@ -699,6 +716,7 @@ async fn an_admin_can_fail_a_task_that_will_not_end_by_itself(pool: PgPool) {
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     assert_eq!(task.id, id);
     let published = Finish::Published {
+        proven: false,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "new adapter".into(),
     };
@@ -1118,6 +1136,7 @@ async fn a_provider_under_repair_starts_no_lookup_until_the_repair_has_ended(poo
     // long that takes (bug fixes 2, item 3), and just after the merge, until it is deployed.
     let task = repairs::claim(&pool).await.unwrap().expect("the open task");
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -1980,9 +1999,14 @@ async fn a_repair_task_carries_numbers_the_adapter_read_before_for_its_trial_run
         .iter()
         .map(|n| (n.tracking_number.as_str(), n.expect.as_str(), n.events))
         .collect();
-    assert_eq!(numbers, vec![("DUMMY-GOOD-1", "found", 1)]);
+    // Phase 8.5: one shipment it failed on is tried live too, after the found ones.
+    assert_eq!(numbers.len(), 2, "{numbers:?}");
+    assert_eq!(numbers[0], ("DUMMY-GOOD-1", "found", 1));
+    assert!(numbers[1].0.starts_with("DUMMY-TRIAL"), "{numbers:?}");
+    assert_eq!((numbers[1].1, numbers[1].2), ("failed", 0));
     let shown = serde_json::to_value(&task).unwrap();
     assert_eq!(shown["trial_numbers"][0]["expect"], "found");
+    assert_eq!(shown["trial_numbers"][1]["expect"], "failed");
 }
 
 // ----------------------------------------------------------------------------- bug fixes 2
@@ -2007,6 +2031,7 @@ async fn a_task_handed_out_three_times_without_a_result_fails(pool: PgPool) {
 
     // An earlier claim's late result is not taken.
     let done = Finish::Published {
+        proven: false,
         commit_sha: "0123abc".into(),
         summary: "late".into(),
     };

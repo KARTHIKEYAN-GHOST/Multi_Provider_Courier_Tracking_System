@@ -6,7 +6,14 @@ import json
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 from .envelope import Contract, Envelope, UtcTimestamp
 from .job import ExecutionIdentity
@@ -59,6 +66,26 @@ class TrackingEvent(Contract):
     raw_description: Annotated[str, StringConstraints(max_length=2000)] | None = None
     occurred_at: UtcTimestamp
     location: Location | None = None
+    #: How precise ``occurred_at`` is (Phase 9, A3 + A4): ``date`` when the courier shows a day
+    #: only (``occurred_at`` is that day's local midnight), ``none`` when it shows no date at all
+    #: (the time it was read). Build events with ``courier_adapter_sdk.dates``.
+    time_precision: Literal["exact", "date", "none"] = "exact"
+
+    @model_serializer(mode="wrap")
+    def _exact_is_left_out(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # An exact time is what every event had before: it is left out, so an event of an
+        # adapter that does not use dates is sent exactly as before (and older Engines read it).
+        data: dict[str, Any] = handler(self)
+        if data.get("time_precision") == "exact":
+            del data["time_precision"]
+        return data
+
+    @model_validator(mode="after")
+    def _date_is_a_whole_minute(self) -> Self:
+        # A date is its local midnight: a time with seconds read as a date is a mistake.
+        if self.time_precision == "date" and (self.occurred_at.second or self.occurred_at.microsecond):
+            raise ValueError("a date-only event's occurred_at must be a whole minute")
+        return self
 
 
 class Weight(Contract):

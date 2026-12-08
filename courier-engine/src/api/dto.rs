@@ -32,6 +32,10 @@ pub struct CreateTrackingRequest {
     /// The caller saw `did_you_mean` and says the courier is another one.
     #[serde(default)]
     pub new_courier: bool,
+    /// The caller saw `number_format` and sends the number anyway: the courier's examples
+    /// are a soft check only, a courier may print numbers of more than one shape.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// The fixed slots of what a courier gave a user (Phase 3). Each value is a [`Secret`]: it is
@@ -162,11 +166,18 @@ pub struct TrackingRequestView {
     pub id: Uuid,
     pub provider_code: String,
     pub provider_name: String,
-    /// Where the request stands, as a word a program can test (`searching_site`, `tracked`,
-    /// ...; see [`stage`]).
+    /// Where the request stands, as a word a program can test (`looking_up`, `first_result`,
+    /// `tracked`, ...; see [`user_stage`]). Plain for every user (Phase 9, 0b): it never names
+    /// a backend step (building, reviewing, approving), which is the system's business.
     pub stage: &'static str,
     /// The same, as a plain sentence for a person. Never the build's failure text or the AI's.
     pub message: String,
+    /// Platform admins only: the backend stage behind it (`searching_site`, `building`,
+    /// `waiting_review`, ...; see [`detail_stage`]) and its sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_message: Option<String>,
     /// The user who asked: only in an organization admin's view of the organization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
@@ -199,6 +210,25 @@ pub struct TrackingRequestView {
     pub credential_kinds: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_host: Option<String>,
+    /// The label given with the number ("LR" for "IND-67101 (LR)"); left out when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number_type: Option<String>,
+    /// The spelling the courier knows the number by, when not as typed (A12: left zeros).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looked_up_as: Option<String>,
+    /// What the courier says now (A9): its newest wording, classified or not. Null before
+    /// the courier showed anything.
+    pub courier_says: Option<CourierSays>,
+}
+
+/// The courier's newest event as it wrote it (A9). Personal data masked as stored (A15).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct CourierSays {
+    pub raw_status: String,
+    pub raw_description: Option<String>,
+    pub occurred_at: Timestamp,
+    /// False while the wording is not mapped to a status yet.
+    pub classified: bool,
 }
 
 /// A place, as the courier names it (Review_1 part 3c: typed, not any JSON).
@@ -247,7 +277,17 @@ pub struct WeightView {
 }
 
 impl From<RequestRow> for TrackingRequestView {
+    /// The view every user gets: the plain stage only.
     fn from(r: RequestRow) -> Self {
+        TrackingRequestView::for_caller(r, false)
+    }
+}
+
+impl TrackingRequestView {
+    /// The view of a request for its caller: a platform admin also gets the backend stage
+    /// (`detail_stage`, `detail_message`); everyone else, organization admins too, only the
+    /// plain one.
+    pub fn for_caller(r: RequestRow, platform_admin: bool) -> Self {
         // The job columns come from a LEFT JOIN: either all present or all absent.
         let latest_job = match (
             r.job_id,
@@ -278,13 +318,16 @@ impl From<RequestRow> for TrackingRequestView {
             }),
             _ => None,
         };
-        let (stage, message) = stage(&r, latest_job.as_ref());
+        let (detail, detail_message) = detail_stage(&r, latest_job.as_ref());
+        let (stage, message) = user_stage(detail, &r, latest_job.as_ref());
         TrackingRequestView {
             id: r.id,
             provider_code: r.provider_code,
             provider_name: r.provider_name,
             stage,
             message,
+            detail_stage: platform_admin.then_some(detail),
+            detail_message: platform_admin.then_some(detail_message),
             requested_by: r.requested_by,
             provider_status: r.provider_status,
             tracking_number: r.tracking_number,
@@ -302,25 +345,241 @@ impl From<RequestRow> for TrackingRequestView {
                 _ => None,
             },
             latest_job,
-            credential_kinds: if stage == "needs_login" {
+            credential_kinds: if detail == "needs_login" {
                 r.credential_kinds
             } else {
                 Vec::new()
             },
             pending_host: r.pending_host,
+            number_type: r.number_type,
+            looked_up_as: r.lookup_number,
+            courier_says: match (r.latest_raw_status, r.latest_occurred_at) {
+                (Some(raw_status), Some(occurred_at)) => Some(CourierSays {
+                    raw_status,
+                    raw_description: r.latest_raw_description,
+                    occurred_at,
+                    classified: r
+                        .latest_normalized
+                        .is_some_and(|s| s != ShipmentStatus::Unknown),
+                }),
+                _ => None,
+            },
         }
     }
 }
 
-/// Where a request stands: a stage word and a plain sentence (Phase 3). The first rule that
-/// holds wins. The sentence names the courier and says what happens next; it never carries
-/// `build_failure` or anything the AI wrote, which can hold a stranger's page text.
+/// Where a request stands for its user (Phase 9, 0b): the plain stage and sentence. Every
+/// user, organization admins too, gets this; only platform admins also see the backend stage.
 pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, String) {
+    let (detail, _) = detail_stage(r, latest_job);
+    user_stage(detail, r, latest_job)
+}
+
+/// The plain stage behind a backend stage `detail` (Phase 9, 2.4). The user is never told
+/// about building, reviews, approvals or repairs: while the system works on a courier, their
+/// parcel "is being looked up"; once the build read it, they see that first result. Only what
+/// they can act on (a login, a challenge, a number the courier does not know, no online
+/// tracking) is said as such.
+pub fn user_stage(
+    detail: &'static str,
+    r: &RequestRow,
+    latest_job: Option<&JobView>,
+) -> (&'static str, String) {
+    let name = r.provider_name.as_str();
+    let looking = format!("Looking up your parcel at {name}.");
+    match detail {
+        "searching_site"
+        | "building"
+        | "waiting_review"
+        | "deploying"
+        | "needs_host"
+        | "under_repair"
+        | "waiting_site_approval"
+        | "retry_scheduled" => {
+            if detail == "waiting_site_approval" && r.secrets_held {
+                return (
+                    "looking_up",
+                    format!(
+                        "{looking} Your login is kept encrypted and sent only to {name}'s own \
+                         website."
+                    ),
+                );
+            }
+            if r.last_event_at.is_some() {
+                // The build's first result, or what the courier showed before (a repair).
+                let (_, status) = status_sentence(r);
+                return if r.first_result_at.is_some() && detail != "under_repair" {
+                    (
+                        "first_result",
+                        format!("{status} First result; it is checked again by itself."),
+                    )
+                } else {
+                    (
+                        "tracked",
+                        format!("{status} It is checked again by itself."),
+                    )
+                };
+            }
+            if r.provider_status == "building" && r.number_type.as_deref() == Some("PHONE") {
+                // A phone number is kept private (A16) and never used to set a courier up
+                // (review of Phase 9): say how to send a parcel's number shaped like one.
+                return (
+                    "looking_up",
+                    format!(
+                        "{looking} A phone number cannot be used to set {name} up. If {} is \
+                         the parcel's tracking number, send it again with its label (for \
+                         example: AWB {}).",
+                        r.tracking_number, r.tracking_number
+                    ),
+                );
+            }
+            if r.not_found_checks > 0 && r.provider_status == "building" {
+                // The site the system found does not know this number (its proof).
+                return (
+                    "number_not_found",
+                    format!(
+                        "{name} does not know number {}: check it and try again.{}",
+                        r.tracking_number,
+                        looks_like(r)
+                    ),
+                );
+            }
+            if detail == "retry_scheduled"
+                && let Some(at) = r.next_round_at
+            {
+                return (
+                    "looking_up",
+                    format!("{looking} The next try is on {}.", at.date()),
+                );
+            }
+            ("looking_up", looking)
+        }
+        "site_not_found" | "failed" | "switched_off" => (
+            "not_available",
+            format!(
+                "{name}'s tracking cannot be read right now. Try again later, or record what \
+                 they tell you: courier update {} \"...\"",
+                r.id
+            ),
+        ),
+        "courier_unreachable" => (
+            "courier_unreachable",
+            format!(
+                "Could not reach {name}; trying again at {} UTC.",
+                r.breaker_until.map(|at| at.minute()).unwrap_or_default()
+            ),
+        ),
+        "bot_wall" => (
+            "bot_wall",
+            format!(
+                "{name}'s website blocks automated tracking. Ask {name} directly, or record \
+                 updates with courier update {} \"...\"",
+                r.id
+            ),
+        ),
+        "site_not_confirmed" => (
+            "site_not_confirmed",
+            format!(
+                "{name}'s website could not be confirmed, so your login was not sent anywhere. \
+                 Try again later."
+            ),
+        ),
+        // tracked, looking_up, needs_login, login_refused, needs_person, number_not_found,
+        // no_online_tracking: already the user's side, said as it is.
+        _ => detail_stage(r, latest_job),
+    }
+}
+
+/// The shipment's status as a sentence: "Status: in transit (last update ...)."
+fn status_sentence(r: &RequestRow) -> (&'static str, String) {
+    let status = serde_json::to_value(r.shipment_status)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().replace('_', " ")))
+        .unwrap_or_else(|| "unknown".into());
+    let mut message = match r.last_event_at {
+        Some(at) => format!("Status: {status} (last update {at})."),
+        None => format!("Status: {status}."),
+    };
+    // The courier's newest wording is not classified yet (A9): said beside the status, so a
+    // new kind of update is not hidden behind the last known one.
+    if r.latest_normalized == Some(ShipmentStatus::Unknown)
+        && let Some(raw) = &r.latest_raw_status
+    {
+        let shown: String = crate::text::shown(raw).chars().take(80).collect();
+        message.push_str(&format!(
+            " {} says \"{shown}\" (not yet classified).",
+            r.provider_name
+        ));
+    }
+    ("tracked", message)
+}
+
+/// " This number looks like a UPS number." for a number the courier does not know that has the
+/// shape of a recognised format the courier's own examples do not have (A13).
+fn looks_like(r: &RequestRow) -> String {
+    use crate::domain::number_kinds;
+    let Some(kind) = number_kinds::recognise(&r.tracking_number) else {
+        return String::new();
+    };
+    if r.number_examples
+        .iter()
+        .any(|e| number_kinds::recognise(e) == Some(kind))
+    {
+        return String::new();
+    }
+    format!(
+        " This number looks like {}.",
+        number_kinds::family_name(kind)
+    )
+}
+
+/// Where a request stands in the backend: a stage word and a plain sentence (Phase 3; shown to
+/// platform admins only since Phase 9). The first rule that holds wins. The sentence names the
+/// courier and says what happens next; it never carries `build_failure` or anything the AI
+/// wrote, which can hold a stranger's page text.
+pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, String) {
     let name = r.provider_name.as_str();
     let status = r.provider_status.as_str();
     let failure = r.build_failure.as_deref().unwrap_or_default();
     let published = r.task_status.as_deref() == Some("published");
     match status {
+        // First: held secrets or a site waiting change nothing for a courier that has no online
+        // tracking (Phase 7.1). Said plainly, with what the user can do.
+        "no_online_tracking" => (
+            "no_online_tracking",
+            format!(
+                "{name} has no online tracking. Ask them directly, or record updates with: \
+                 courier update {} \"what they said\"",
+                r.id
+            ),
+        ),
+        // Its login cannot be sent to a site the system could not confirm (Phase 9, 1.3): said
+        // before the held login, which is never sent there.
+        "failed" if failure == crate::services::discovery::SITE_NOT_TRUSTED_FAILURE => (
+            "site_not_confirmed",
+            format!("{name}'s website could not be confirmed well enough to send a login to it."),
+        ),
+        // The courier closed its tracking (A17): its requests ended, and the successor, if
+        // one is named, is the courier to track new parcels with.
+        _ if r.retired_at.is_some() => {
+            let mut message = format!("{name} has closed its tracking.");
+            if let Some(successor) = &r.successor_name {
+                message.push_str(&format!(" Track new parcels with {successor}."));
+            }
+            ("retired", message)
+        }
+        // Its website shows a bot-protection page to every lookup (A19): not the system's to
+        // get past.
+        "failed" if failure == crate::services::repairs::BOT_WALL_FAILURE => (
+            "bot_wall",
+            format!("{name}'s website blocks automated tracking."),
+        ),
+        // An admin switched the courier off (its chosen site rejected, say): nothing is
+        // looked up.
+        _ if !r.provider_enabled => (
+            "switched_off",
+            format!("{name} is switched off by an administrator."),
+        ),
         "building" if r.discovery.as_deref() == Some("searching") && !r.secrets_held => {
             ("searching_site", format!("Looking for {name}'s website."))
         }
@@ -358,14 +617,24 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
         "failed" if failure == crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE => {
             ("needs_login", needs_login_message(r))
         }
+
         "failed" if r.waiting_for_login => (
             "login_refused",
             format!(
                 "{name} refused the stored login. Your organization's admin must store a new one."
             ),
         ),
+        // Its build starts again by itself (Phase 7.4).
+        "failed" if r.next_round_at.is_some() => (
+            "retry_scheduled",
+            format!(
+                "The system could not learn to read {name} yet. It tries again by itself on {}.",
+                r.next_round_at.map(|at| at.date()).unwrap_or_default()
+            ),
+        ),
         "failed"
             if failure == crate::services::discovery::REJECTED_FAILURE
+                || failure == crate::services::discovery::SITE_NOT_FOUND_FAILURE
                 || failure.contains("could not be found") =>
         {
             (
@@ -385,6 +654,21 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
         "live" if r.login_missing && latest_job.is_none() => {
             ("needs_login", needs_login_message(r))
         }
+        // The site answered with a bot wall (A19), or stopped answering (A17): looked up
+        // again when the breaker ends.
+        _ if r.bot_wall_since.is_some() && !latest_job.is_some_and(|j| !j.status.is_terminal()) => {
+            (
+                "bot_wall",
+                format!("{name}'s website blocks automated tracking."),
+            )
+        }
+        _ if r.breaker_until.is_some() && !latest_job.is_some_and(|j| !j.status.is_terminal()) => (
+            "courier_unreachable",
+            format!(
+                "Could not reach {name}; trying again at {} UTC.",
+                r.breaker_until.map(|at| at.minute()).unwrap_or_default()
+            ),
+        ),
         _ if r.under_repair => (
             "under_repair",
             format!("{name}'s reader is being repaired. Lookups resume by themselves."),
@@ -396,17 +680,21 @@ pub fn stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static str, Str
         _ if latest_job.is_some_and(|j| !j.status.is_terminal()) => {
             ("looking_up", "Looking the parcel up.".to_string())
         }
-        _ => {
-            let status = serde_json::to_value(r.shipment_status)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().replace('_', " ")))
-                .unwrap_or_else(|| "unknown".into());
-            let message = match r.last_event_at {
-                Some(at) => format!("Status: {status} (last update {at})."),
-                None => format!("Status: {status}."),
-            };
-            ("tracked", message)
+        // The courier answered that it does not know the number, and never showed it: say so
+        // plainly, and when it is asked again by itself (a new consignment can appear hours
+        // after booking).
+        _ if r.not_found_checks > 0 && r.last_event_at.is_none() && latest_job.is_some() => {
+            let number = r.tracking_number.as_str();
+            let mut message = format!(
+                "{name} does not know number {number}: check it and try again.{}",
+                looks_like(r)
+            );
+            if let Some(at) = r.next_poll_at {
+                message.push_str(&format!(" It is looked up again by itself at {at}."));
+            }
+            ("number_not_found", message)
         }
+        _ => status_sentence(r),
     }
 }
 
@@ -449,6 +737,15 @@ pub struct EventView {
     pub normalized_status: ShipmentStatus,
     pub occurred_at: Timestamp,
     pub location: Option<LocationView>,
+    /// `courier`, or `manual`: recorded by a user of the organization (Phase 7.2), whose
+    /// email is `recorded_by` (null for the courier's own events).
+    pub source: String,
+    pub recorded_by: Option<String>,
+    /// `exact`; `date` when the courier gave a day only (its local midnight); `none` when it
+    /// gave no date (the time it was seen).
+    pub time_precision: String,
+    /// The courier stopped showing it (A6): kept for the record, not the status.
+    pub withdrawn: bool,
 }
 
 impl From<EventRow> for EventView {
@@ -460,8 +757,29 @@ impl From<EventRow> for EventView {
             normalized_status: e.normalized_status,
             occurred_at: e.occurred_at,
             location: LocationView::from_stored(e.location.as_ref()),
+            source: e.source,
+            recorded_by: e.recorded_by,
+            time_precision: e.time_precision,
+            withdrawn: e.withdrawn,
         }
     }
+}
+
+/// An update a user records for a request (Phase 7.2): what the courier told them by phone or
+/// at its counter.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualUpdateBody {
+    pub description: String,
+    /// CREATED, PICKED_UP, IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, RETURNED or EXCEPTION;
+    /// left out: a note (UNKNOWN).
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub place: Option<String>,
+    /// RFC 3339; left out: now.
+    #[serde(default)]
+    pub occurred_at: Option<String>,
 }
 
 #[cfg(test)]
@@ -511,6 +829,21 @@ mod stage_tests {
             credential_kinds: Vec::new(),
             pending_host: None,
             login_missing: false,
+            not_found_checks: 0,
+            number_type: None,
+            next_round_at: None,
+            first_result_at: None,
+            provider_enabled: true,
+            breaker_until: None,
+            bot_wall_since: None,
+            retired_at: None,
+            successor_name: None,
+            lookup_number: None,
+            number_examples: Vec::new(),
+            latest_raw_status: None,
+            latest_raw_description: None,
+            latest_occurred_at: None,
+            latest_normalized: None,
         }
     }
 
@@ -632,7 +965,7 @@ mod stage_tests {
             ("tracked", live(row()), None),
         ];
         for (expected, row, job) in cases {
-            let (stage, message) = stage(&row, job.as_ref());
+            let (stage, message) = detail_stage(&row, job.as_ref());
             assert_eq!(stage, expected, "{message}");
             assert!(!message.contains("SENTINEL"), "{stage}: {message}");
             assert!(!message.trim().is_empty());
@@ -650,7 +983,7 @@ mod stage_tests {
             credential_kinds: vec!["api_key".into(), "SENTINEL-KIND".into(), "client_id".into()],
             ..row()
         };
-        let (stage_word, message) = stage(&paused, None);
+        let (stage_word, message) = detail_stage(&paused, None);
         assert_eq!(stage_word, "needs_login");
         assert!(message.contains("(API key, client ID)"), "{message}");
         assert!(
@@ -666,7 +999,7 @@ mod stage_tests {
             build_failure: Some(crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE.into()),
             ..row()
         };
-        let (stage_word, message) = stage(&failed, None);
+        let (stage_word, message) = detail_stage(&failed, None);
         assert_eq!(stage_word, "needs_login");
         assert!(message.contains("needs a login. Give it"), "{message}");
 
@@ -676,20 +1009,466 @@ mod stage_tests {
             credential_kinds: vec!["username".into(), "password".into()],
             ..row()
         };
-        assert_eq!(stage(&live, None).0, "needs_login");
+        assert_eq!(detail_stage(&live, None).0, "needs_login");
         // Once a lookup ran, the request shows the lookup, not the missing login.
-        assert_eq!(stage(&live, Some(&running_job())).0, "looking_up");
+        assert_eq!(detail_stage(&live, Some(&running_job())).0, "looking_up");
 
         let host = RequestRow {
             pending_host: Some("api.other.example".into()),
             ..row()
         };
-        let (stage_word, message) = stage(&host, None);
+        let (stage_word, message) = detail_stage(&host, None);
         assert_eq!(stage_word, "needs_host");
         assert_eq!(
             message,
             "Waiting for an administrator to allow api.other.example for Sky King."
         );
         assert!(!message.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn a_courier_with_no_online_tracking_says_so_first_and_names_the_update_command() {
+        // Even with secrets held or a site waiting, the plain answer comes first.
+        let offline = RequestRow {
+            provider_status: "no_online_tracking".into(),
+            secrets_held: true,
+            discovery: Some("waiting".into()),
+            build_failure: Some(SENTINEL.into()),
+            ..row()
+        };
+        let (stage_word, message) = detail_stage(&offline, None);
+        assert_eq!(stage_word, "no_online_tracking");
+        assert_eq!(
+            message,
+            format!(
+                "Sky King has no online tracking. Ask them directly, or record updates with: \
+                 courier update {} \"what they said\"",
+                offline.id
+            )
+        );
+        assert!(!message.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn a_failed_build_with_a_round_to_come_says_the_day_it_tries_again() {
+        let at = Timestamp::parse_rfc3339("2026-12-09T08:00:00Z").unwrap();
+        let failed = RequestRow {
+            provider_status: "failed".into(),
+            build_failure: Some(SENTINEL.into()),
+            next_round_at: Some(at),
+            ..row()
+        };
+        let (stage_word, message) = detail_stage(&failed, None);
+        assert_eq!(stage_word, "retry_scheduled");
+        assert_eq!(
+            message,
+            "The system could not learn to read Sky King yet. It tries again by itself on 2026-12-09."
+        );
+        // Waiting for a login wins: storing one starts the build, not the calendar.
+        let login = RequestRow {
+            waiting_for_login: true,
+            ..failed
+        };
+        assert_eq!(detail_stage(&login, None).0, "login_refused");
+    }
+
+    #[test]
+    fn a_number_the_courier_does_not_know_is_said_plainly_with_the_next_check() {
+        let finished = JobView {
+            status: ExecutionStatus::Completed,
+            outcome: Some(JobOutcome::NotFound),
+            completed_at: Some(Timestamp::now()),
+            ..running_job()
+        };
+        let row = RequestRow {
+            provider_status: "live".into(),
+            tracking_number: "AB 12/3".into(),
+            not_found_checks: 1,
+            next_poll_at: Some(Timestamp::now()),
+            ..row()
+        };
+        let (stage_word, message) = detail_stage(&row, Some(&finished));
+        assert_eq!(stage_word, "number_not_found");
+        assert!(
+            message.starts_with("Sky King does not know number AB 12/3: check it"),
+            "{message}"
+        );
+        assert!(message.contains("looked up again by itself"), "{message}");
+        assert!(!message.contains("SENTINEL"));
+        // After the last re-check nothing more is promised.
+        let stopped = RequestRow {
+            next_poll_at: None,
+            ..row
+        };
+        assert!(
+            !detail_stage(&stopped, Some(&finished))
+                .1
+                .contains("again by itself")
+        );
+        // While a lookup runs, the lookup is shown.
+        assert_eq!(detail_stage(&stopped, Some(&running_job())).0, "looking_up");
+    }
+
+    /// Every backend arm, as a row and a lookup: (detail word, row, job).
+    fn every_detail_arm() -> Vec<(&'static str, RequestRow, Option<JobView>)> {
+        let live = |mut r: RequestRow| {
+            r.provider_status = "live".into();
+            r
+        };
+        let failed = |mut r: RequestRow| {
+            r.provider_status = "failed".into();
+            r
+        };
+        let finished = JobView {
+            status: ExecutionStatus::Completed,
+            outcome: Some(JobOutcome::NotFound),
+            completed_at: Some(Timestamp::now()),
+            ..running_job()
+        };
+        vec![
+            (
+                "searching_site",
+                RequestRow {
+                    discovery: Some("searching".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "waiting_site_approval",
+                RequestRow {
+                    discovery: Some("waiting".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "waiting_site_approval",
+                RequestRow {
+                    secrets_held: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "needs_host",
+                RequestRow {
+                    pending_host: Some("api.x.example".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "needs_login",
+                RequestRow {
+                    needs_login_since: Some(Timestamp::now()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "waiting_review",
+                RequestRow {
+                    task_status: Some("published".into()),
+                    ..row()
+                },
+                None,
+            ),
+            (
+                "deploying",
+                RequestRow {
+                    task_status: Some("published".into()),
+                    task_merged_at: Some(Timestamp::now()),
+                    ..row()
+                },
+                None,
+            ),
+            ("building", row(), None),
+            (
+                "needs_login",
+                RequestRow {
+                    build_failure: Some(
+                        crate::services::repairs::LOGIN_MISSING_BUILD_FAILURE.into(),
+                    ),
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "site_not_confirmed",
+                RequestRow {
+                    build_failure: Some(
+                        crate::services::discovery::SITE_NOT_TRUSTED_FAILURE.into(),
+                    ),
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "login_refused",
+                RequestRow {
+                    waiting_for_login: true,
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "retry_scheduled",
+                RequestRow {
+                    next_round_at: Some(Timestamp::now()),
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "site_not_found",
+                RequestRow {
+                    build_failure: Some(crate::services::discovery::SITE_NOT_FOUND_FAILURE.into()),
+                    ..failed(row())
+                },
+                None,
+            ),
+            ("failed", failed(row()), None),
+            (
+                "switched_off",
+                RequestRow {
+                    provider_enabled: false,
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "under_repair",
+                RequestRow {
+                    under_repair: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "needs_person",
+                RequestRow {
+                    needs_person: true,
+                    ..live(row())
+                },
+                None,
+            ),
+            ("looking_up", live(row()), Some(running_job())),
+            (
+                "number_not_found",
+                RequestRow {
+                    not_found_checks: 1,
+                    ..live(row())
+                },
+                Some(finished),
+            ),
+            (
+                "no_online_tracking",
+                RequestRow {
+                    provider_status: "no_online_tracking".into(),
+                    ..row()
+                },
+                None,
+            ),
+            ("tracked", live(row()), None),
+            // Phase 9: a site that does not answer (A17), a bot wall (A19), a retired courier.
+            (
+                "courier_unreachable",
+                RequestRow {
+                    breaker_until: Some(Timestamp::now() + time::Duration::hours(1)),
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "bot_wall",
+                RequestRow {
+                    bot_wall_since: Some(Timestamp::now()),
+                    ..live(row())
+                },
+                None,
+            ),
+            (
+                "bot_wall",
+                RequestRow {
+                    build_failure: Some(crate::services::repairs::BOT_WALL_FAILURE.into()),
+                    ..failed(row())
+                },
+                None,
+            ),
+            (
+                "retired",
+                RequestRow {
+                    retired_at: Some(Timestamp::now()),
+                    successor_name: Some("Sky Queen".into()),
+                    provider_enabled: false,
+                    ..live(row())
+                },
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_retired_courier_names_its_successor_and_an_unreachable_one_says_when() {
+        let arms = every_detail_arm();
+        let said = |detail: &str| {
+            let (_, row, job) = arms.iter().find(|(d, _, _)| *d == detail).unwrap();
+            stage(row, job.as_ref())
+        };
+        assert_eq!(
+            said("retired"),
+            (
+                "retired",
+                "Sky King has closed its tracking. Track new parcels with Sky Queen.".to_string()
+            )
+        );
+        let (word, message) = said("courier_unreachable");
+        assert_eq!(word, "courier_unreachable");
+        assert!(
+            message.starts_with("Could not reach Sky King; trying again at "),
+            "{message}"
+        );
+        assert!(message.ends_with(" UTC."), "{message}");
+    }
+
+    #[test]
+    fn an_unclassified_newest_wording_is_shown_beside_the_status() {
+        let says = RequestRow {
+            shipment_status: ShipmentStatus::InTransit,
+            latest_raw_status: Some("Held at customs \u{1b}[2J".into()),
+            latest_normalized: Some(ShipmentStatus::Unknown),
+            provider_status: "live".into(),
+            ..row()
+        };
+        let (_, message) = stage(&says, None);
+        assert!(
+            message.ends_with("Sky King says \"Held at customs [2J\" (not yet classified)."),
+            "{message}"
+        );
+        let classified = RequestRow {
+            latest_normalized: Some(ShipmentStatus::InTransit),
+            ..says
+        };
+        assert!(!stage(&classified, None).1.contains("not yet classified"));
+    }
+
+    #[test]
+    fn no_user_message_names_a_backend_step() {
+        const BANNED: [&str; 8] = [
+            "build",
+            "reader",
+            "review",
+            "approve",
+            "administrator",
+            "repair",
+            "pull request",
+            "rejected",
+        ];
+        for (detail, row, job) in every_detail_arm() {
+            assert_eq!(
+                detail_stage(&row, job.as_ref()).0,
+                detail,
+                "the row builds the arm"
+            );
+            let (word, message) = stage(&row, job.as_ref());
+            let lower = message.to_lowercase();
+            for banned in BANNED {
+                assert!(!lower.contains(banned), "{detail} -> {word}: {message}");
+                assert!(!word.contains(banned), "{detail} -> {word}");
+            }
+            assert!(!message.contains("SENTINEL"), "{detail}: {message}");
+            assert!(!message.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn backend_steps_read_as_looking_up_and_failures_as_not_available() {
+        let plain: Vec<(&str, &str)> = every_detail_arm()
+            .iter()
+            .map(|(detail, row, job)| (*detail, stage(row, job.as_ref()).0))
+            .collect();
+        for (detail, word) in plain {
+            let expected = match detail {
+                "searching_site"
+                | "waiting_site_approval"
+                | "needs_host"
+                | "waiting_review"
+                | "deploying"
+                | "building"
+                | "retry_scheduled"
+                | "under_repair" => "looking_up",
+                "site_not_found" | "failed" | "switched_off" => "not_available",
+                other => other,
+            };
+            assert_eq!(word, expected, "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_held_login_is_said_to_go_only_to_the_couriers_own_website() {
+        let held = RequestRow {
+            secrets_held: true,
+            provider_status: "live".into(),
+            ..row()
+        };
+        let (word, message) = stage(&held, None);
+        assert_eq!(word, "looking_up");
+        assert_eq!(
+            message,
+            "Looking up your parcel at Sky King. Your login is kept encrypted and sent only to \
+             Sky King's own website."
+        );
+    }
+
+    #[test]
+    fn a_build_that_read_the_parcel_shows_its_first_result() {
+        let first = RequestRow {
+            first_result_at: Some(Timestamp::now()),
+            last_event_at: Some(Timestamp::now()),
+            shipment_status: ShipmentStatus::InTransit,
+            task_status: Some("published".into()),
+            ..row()
+        };
+        let (word, message) = stage(&first, None);
+        assert_eq!(word, "first_result");
+        assert!(
+            message.starts_with("Status: in transit (last update "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("First result; it is checked again by itself."),
+            "{message}"
+        );
+        // The platform admin still sees the backend step behind it.
+        assert_eq!(detail_stage(&first, None).0, "waiting_review");
+    }
+
+    #[test]
+    fn a_number_the_found_site_does_not_know_is_said_while_the_courier_is_built() {
+        let unknown = RequestRow {
+            not_found_checks: 1,
+            tracking_number: "ZZ 1".into(),
+            ..row()
+        };
+        let (word, message) = stage(&unknown, None);
+        assert_eq!(word, "number_not_found");
+        assert_eq!(
+            message,
+            "Sky King does not know number ZZ 1: check it and try again."
+        );
+    }
+
+    #[test]
+    fn a_platform_admin_also_gets_the_backend_stage_and_others_only_the_plain_one() {
+        let view = TrackingRequestView::for_caller(row(), true);
+        assert_eq!(view.stage, "looking_up");
+        assert_eq!(view.detail_stage, Some("building"));
+        assert!(view.detail_message.as_deref().unwrap().contains("Teaching"));
+        let plain = TrackingRequestView::for_caller(row(), false);
+        assert_eq!(plain.detail_stage, None);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("detail_stage").is_none(), "{json}");
+        assert!(json.get("detail_message").is_none(), "{json}");
     }
 }

@@ -402,8 +402,35 @@ async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(p
             .unwrap();
     assert!(failure.contains("timed out"), "{failure}");
 
-    // New requests and refreshes say so.
-    let reply = track(&app, &key, "hardcourier", "H2").await;
+    // Phase 7.4: a new round starts by itself in a day; a request meanwhile is kept and
+    // says when.
+    let scheduled: bool = sqlx::query_scalar(
+        "SELECT next_round_at > now() + interval '23 hours' FROM providers
+          WHERE code = 'hardcourier'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(scheduled);
+    let kept = track(&app, &key, "hardcourier", "H2").await;
+    assert_eq!(kept.status, 201, "{:?}", kept.body);
+    // Phase 9: the user is told it is being looked up, and when the next try is.
+    assert_eq!(kept.body["stage"], "looking_up");
+    assert!(
+        kept.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("The next try is on "),
+        "{:?}",
+        kept.body
+    );
+
+    // After the last automatic round, new requests and refreshes say it failed.
+    sqlx::query("UPDATE providers SET next_round_at = NULL WHERE code = 'hardcourier'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reply = track(&app, &key, "hardcourier", "H3").await;
     assert_eq!(reply.body["error"]["code"], "adapter_build_failed");
     let refresh = call(
         &app,
@@ -1211,6 +1238,12 @@ async fn a_courier_waits_for_the_review_of_its_pull_request_and_fails_when_it_is
         "building",
         "not failed by a stranger"
     );
+    // Phase 9 (0b): a first close is built once more from the review (phase9_first_result.rs);
+    // this courier had that rebuild already, so this close ends it as before.
+    sqlx::query("UPDATE providers SET review_rebuilds = 1 WHERE code = 'lostcourier'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let body = json!({ "reason": "the pull request was closed without being merged: https://github.com/o/r/pull/7",
                        "commit_sha": "abcdef1234567890abcdef1234567890abcdef12" });
     let unsigned = call(&internal, Method::POST, &path, None, Some(body.clone())).await;
@@ -1396,8 +1429,8 @@ async fn a_merged_adapter_that_is_not_deployed_in_time_fails_the_courier_until_i
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_courier_failed_for_an_undeployed_adapter_can_be_built_again(pool: PgPool) {
-    // Bug fixes 3c: the merged task of the old round must not fail the new round at once.
+async fn a_courier_failed_for_an_undeployed_adapter_is_not_built_twice(pool: PgPool) {
+    // Its pull request was merged, but no worker registered the adapter in time.
     let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     assert_eq!(add(&app, &key, courier("Slow Courier")).await.status, 202);
@@ -1409,21 +1442,27 @@ async fn a_courier_failed_for_an_undeployed_adapter_can_be_built_again(pool: PgP
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(status(&pool, "slowcourier").await, "failed");
 
-    // The operator starts a new round (the old adapter was removed, say).
-    assert!(onboarding::retry(&pool, "slowcourier").await.unwrap());
-    assert_eq!(status(&pool, "slowcourier").await, "building");
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM repair_tasks WHERE status = 'pending'")
-            .fetch_one(&pool)
+    // Phase 7 (check-review1 B15): a new round would build a second adapter for the courier
+    // while the merged one waits to be deployed; the retry is refused and nothing changes.
+    let before = tasks(&pool, "slowcourier").await.len();
+    assert_eq!(
+        onboarding::retry_provider(&pool, "slowcourier")
             .await
-            .unwrap();
-    assert_eq!(pending, 1, "a new build task");
+            .unwrap(),
+        onboarding::Retried::MergedNotDeployed
+    );
+    assert_eq!(status(&pool, "slowcourier").await, "failed");
     onboarding::open_build_tasks(&pool).await.unwrap();
     assert_eq!(
-        status(&pool, "slowcourier").await,
-        "building",
-        "still building a minute later"
+        tasks(&pool, "slowcourier").await.len(),
+        before,
+        "no second build"
     );
+
+    // Once the adapter is deployed, the courier goes live by itself.
+    adapter_arrives(&pool, "slowcourier").await;
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert_eq!(status(&pool, "slowcourier").await, "live");
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

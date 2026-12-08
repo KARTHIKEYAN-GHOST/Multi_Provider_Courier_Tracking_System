@@ -324,12 +324,13 @@ AI_REPAIR_GITHUB_TOKEN=github_pat_…
 ```bash
 sudo apt install bubblewrap        # once; you do this, the service only uses it
 make setup                         # creates courier-ai-repair/.venv and courier-adapters/.venv
-make run-ai-repair                 # asks the Engine for work every 60 seconds
+make run-ai-repair                 # asks the Engine for work every 10 seconds (at once after a task)
 ```
 
-The service starts in dry-run mode: everything happens except the push and the pull request,
-and the task is reported as failed with the note "dry run". Set `AI_REPAIR_DRY_RUN=false` in
-`.env` when finished work should really be proposed.
+Since Phase 8 the service opens real pull requests by default (`AI_REPAIR_DRY_RUN=false`):
+nothing it writes runs before a person merges it. With `AI_REPAIR_DRY_RUN=true` everything
+happens except the push and the pull request, and the task is reported as failed with the note
+"dry run".
 
 ### On the other devices
 
@@ -413,15 +414,16 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENGINE_REPAIR_TOKEN` | — | shared by Engine and service; at least 32 characters |
-| `OPENROUTER_API_KEY` | — | required |
+| `AI_REPAIR_MODEL_SUPPLIER` | `claude-code` | `claude-code`, `anthropic` or `openrouter` (docs/phase-11.md) |
+| `OPENROUTER_API_KEY` | — | required with `openrouter` |
 | `OPENROUTER_MODEL` | two free models, then `openrouter/free` | the model that writes the code; several names = first choice and fallbacks |
 | `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN` | — | required |
 | `AI_REPAIR_PUSH_BRANCH` | `main` | the branch it clones and opens pull requests against (never pushed to) |
 | `AI_REPAIR_BRANCH_PREFIX` | `ai-repair/` | where its own branches go |
 | `AI_REPAIR_REVIEW_CHECK_S` | `300` | seconds between looks for its pull requests closed without merging |
-| `AI_REPAIR_DRY_RUN` | `true` | `true`: everything except the push and the pull request. Set `false` to publish |
+| `AI_REPAIR_DRY_RUN` | `false` | `true`: everything except the push and the pull request |
 | `AI_REPAIR_AGENT_MAX_STEPS` | `40` | actions the agent may take on one task |
-| `AI_REPAIR_POLL_S` | `60` | seconds between questions to the Engine |
+| `AI_REPAIR_POLL_S` | `10` | seconds to wait after the Engine had no task (after a task it asks again at once) |
 | `AI_REPAIR_ENGINE_URL` | `http://127.0.0.1:8081` | the Engine's internal API |
 | `AI_REPAIR_SANDBOX_TIMEOUT_S` | `300` | limit for one check |
 | `AI_REPAIR_TRIAL` | `true` | `false`: no trial run before publishing |

@@ -39,6 +39,10 @@ use crate::messaging::{
 /// Wrong-format answers tolerated per challenge before it stops accepting any.
 pub const MAX_SUBMIT_FAILURES: i32 = 5;
 /// What a closed challenge no longer needs: the stored answer and the CAPTCHA picture.
+/// Wrong CAPTCHA answers a requester may give at one courier within an hour on the platform's
+/// login before its challenges go to the platform admins only (review of Phase 9).
+pub const MAX_REQUESTER_WRONG_CAPTCHAS: i64 = 3;
+
 const WIPE: &str = "wrapped_key = NULL, key_nonce = NULL, ciphertext = NULL, nonce = NULL, \
      key_version = NULL, image = NULL, image_content_type = NULL";
 
@@ -228,9 +232,39 @@ pub(crate) async fn on_intervention_required(
     // user whose lookup hit it may answer only a challenge on their own organization's login:
     // the platform's login is answered by platform admins (its codes go to the platform).
     let organization = db::providers::scope_organization(&job.access_scope);
-    let requester = job
-        .initiated_by
-        .filter(|_| organization.is_some() && job.initiator_organization == organization);
+    // A CAPTCHA on the platform's login holds no secret of the platform: the user whose own
+    // lookup raised it may answer it too (Phase 9, A20). OTPs and logins of the platform's
+    // login stay with platform admins: their codes go to the platform.
+    let mut requester = job.initiated_by.filter(|_| {
+        (organization.is_some() && job.initiator_organization == organization)
+            || (organization.is_none() && p.kind == "captcha")
+    });
+    if organization.is_none()
+        && let Some(user) = requester
+    {
+        // Each wrong answer counts against the platform's account at the courier, which may
+        // lock it for everyone (review of Phase 9). After a requester's wrong answer in this
+        // job, or three at this courier within an hour, the platform admins answer instead.
+        let wrong: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE h.job_id = $2), count(*)
+               FROM human_interventions h
+               JOIN tracking_jobs j ON j.id = h.job_id
+               JOIN shipments s ON s.id = j.shipment_id
+              WHERE h.answered_by = $1 AND h.kind = 'captcha' AND h.status = 'rejected'
+                AND h.organization_id IS NULL
+                AND h.answered_at > clock_timestamp() - interval '1 hour'
+                AND s.provider_id = (SELECT provider_id FROM shipments
+                                      WHERE id = (SELECT shipment_id FROM tracking_jobs
+                                                   WHERE id = $2))",
+        )
+        .bind(user)
+        .bind(p.job_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if wrong.0 >= 1 || wrong.1 >= MAX_REQUESTER_WRONG_CAPTCHAS {
+            requester = None;
+        }
+    }
     sqlx::query(
         "INSERT INTO human_interventions
              (id, job_id, attempt, sequence, kind, prompt, image_content_type, image, response_format,
@@ -304,7 +338,10 @@ macro_rules! visible_to_caller {
         "EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.status = 'active'
                    AND (u.role = 'admin'
                         OR (i.organization_id IS NOT NULL AND i.organization_id = u.organization_id
-                            AND (u.role = 'org_admin' OR i.requester_id = u.id))))"
+                            AND (u.role = 'org_admin' OR i.requester_id = u.id))
+                        -- A public CAPTCHA: the user whose lookup raised it (A20).
+                        OR (i.organization_id IS NULL AND i.kind = 'captcha'
+                            AND i.requester_id = u.id)))"
     };
 }
 
@@ -708,6 +745,8 @@ pub async fn submit(
     .execute(&mut *tx)
     .await?;
 
+    // The same number and params the lookup was started with (review of Phase 7.3).
+    let (lookup, params) = super::dispatch::lookup_of(&mut tx, job_id).await?;
     let message = Envelope::new(
         JOB_RESUME,
         job.correlation_id,
@@ -717,8 +756,8 @@ pub async fn submit(
             attempt: job.attempt,
             adapter_key: target.adapter_key.clone(),
             provider_code: target.provider_code.clone(),
-            tracking_number: job.tracking_number,
-            params: serde_json::Map::new(),
+            tracking_number: lookup.unwrap_or(job.tracking_number),
+            params,
             timeout_ms: target.timeout_ms,
             expires_at: queue_deadline_at,
             credential_ref: target.credential_ref(),

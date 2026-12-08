@@ -272,5 +272,39 @@
       "outcome"
     ],
     "reason": "only SUCCESS describes the shipment"
+  },
+  "job.track.number_with_rlo.json": {
+    "keyword": "pattern",
+    "path": [
+      "payload",
+      "tracking_number"
+    ],
+    "reason": "a text-direction character can disguise a number"
+  },
+  "job.track.number_with_newline.json": {
+    "keyword": "pattern",
+    "path": [
+      "payload",
+      "tracking_number"
+    ],
+    "reason": "a line break inside a number is refused"
+  },
+  "job.track.number_101_chars.json": {
+    "keyword": "maxLength",
+    "path": [
+      "payload",
+      "tracking_number"
+    ],
+    "reason": "a number is at most 100 characters"
+  },
+  "job.result.event_bad_precision.json": {
+    "keyword": "enum",
+    "path": [
+      "payload",
+      "events",
+      0,
+      "time_precision"
+    ],
+    "reason": "time_precision is exact, date or none"
   }
 }

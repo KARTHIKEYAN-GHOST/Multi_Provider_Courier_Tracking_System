@@ -220,9 +220,24 @@ hide_personal {"values": ["<a name>", "<an address>", "<a phone>"]}
                                                   details you saw with invented ones in every fixture
 login_refused {"evidence": "<what the courier said>"}
                                                   stop: the courier refuses the stored login itself (only
-                                                  after signing in with it; see the login note)"""
+                                                  after signing in with it; see the login note)
+no_online_tracking {"reason": "<one sentence>"}
+                                                  stop: the courier's own site offers no way to track a
+                                                  consignment online; only for a new courier, only after
+                                                  you looked at its site"""
 
-LOGIN_NOTE = """\
+#: How an adapter keeps a sign-in across lookups (Phase 8.3): signing in on every lookup is
+#: slow and, at some couriers, sends the person a new one-time code each time.
+SAVED_LOGIN_NOTE = (
+    "Sign in once and keep what it gives with `await ctx.saved_login.save({...}, ttl_s=...)`; at "
+    "the start of each lookup try `await ctx.saved_login.load()`; when the courier says the "
+    "session ended, `await ctx.saved_login.forget()` and sign in again; if signing in needs a "
+    "person each time, set `relogin_fields = (Field(...),)` and raise `AuthExpired` so the "
+    "worker asks for it."
+)
+
+LOGIN_NOTE = (
+    """\
 A login for this courier is stored, and you may use it to log in while you work: write
 {{{{login.<field>}}}} wherever the value belongs: in an http url, header, form or json value, in
 open_page, or in the text of type. Fields stored: {fields}. They are named after what the courier
@@ -230,7 +245,9 @@ gave: api_key, token, username, password, client_id, client_secret, account_code
 when the user gave a link). You never see the values: they are filled
 in when the request is sent, and shown as the placeholder in everything you read back. In the
 adapter's code, read the login with `secret = await ctx.credentials()` (secret["<field>"]); in
-tests and fixtures use made-up values. Also sign in once with a made-up wrong password, to see
+tests and fixtures use made-up values. """
+    + SAVED_LOGIN_NOTE.replace("{", "{{").replace("}", "}}")
+    + """ Also sign in once with a made-up wrong password, to see
 what a refused login looks like: the adapter raises AuthInvalid for it (never SchemaDrift), and a
 test checks that.
 If the courier refuses the stored login itself (its sign-in says the email or password is wrong,
@@ -238,6 +255,7 @@ or the account is locked or disabled), the adapter cannot be built or checked wi
 login_refused with the courier's words, and stop. The user is then asked for a new login, and
 the work starts again by itself. Never use it for a wrong one-time code or CAPTCHA, a slow or
 broken page, or a login you only typed wrong yourself (check the placeholders first)."""
+)
 
 
 REAL_COURIER_NOTE = """\
@@ -572,8 +590,15 @@ class Toolbox:
         clock: Callable[[], float] = time.monotonic,
         real: bool = False,
         link: str | None = None,
+        new_courier: bool = False,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: Phase 7.1: a new courier (not a repair) may be found to have no online tracking, and
+        #: only after a page of its own approved site answered (``_site_pages``).
+        self._new_courier = new_courier
+        self._site_pages = 0
+        #: Set when the agent reports that the courier has no online tracking.
+        self.no_tracking: str | None = None
         #: A real courier (the owner's choice, 2026-12-06: the repository stays public until
         #: the project is approved): the details of people its answers show are invented
         #: (``hide_personal``) before the work may be finished.
@@ -681,6 +706,8 @@ class Toolbox:
         if action.name == "login_refused" and self.login_refused is not None:
             return "", True
         if action.name in ("needs_login", "needs_host") and result == "":
+            return "", True
+        if action.name == "no_online_tracking" and self.no_tracking is not None:
             return "", True
         return self.hide(result), False
 
@@ -1136,7 +1163,11 @@ class Toolbox:
         # A login or answer in the address: only where secrets may go (Phase 4, H1); a
         # captured value only back to its own host (M2).
         self._check_reach(filled, kinds, origins)
-        return self._page_shown("the page", browser.open(filled))
+        described = browser.open(filled)
+        if not described.startswith("The browser reports"):
+            # A page of an approved host opened: the agent has looked at the courier's site.
+            self._site_pages += 1
+        return self._page_shown("the page", described)
 
     def _secret_refusal(self) -> str:
         hosts = ", ".join(sorted(self._net.secret_hosts)) or "none"
@@ -1345,6 +1376,9 @@ class Toolbox:
             lines.append(f"redirect {hop + 1}: {response.status_code} -> {shown[:300]}")
             url = target
         assert response is not None
+        if response.status_code < 400:
+            # An approved host answered (read_doc hosts are not reached through here).
+            self._site_pages += 1
         text = response.text
         self._last_http = (response.headers.get("content-type", ""), text, str(response.request.url))
         lines += [f"HTTP {response.status_code}", f"content-type: {response.headers.get('content-type', '')}"]
@@ -2010,6 +2044,28 @@ class Toolbox:
             )
         evidence = action.text("evidence", default="", limit=500)
         self.login_refused = self.hide(" ".join(evidence.split()))[:300] or "no details given"
+        return ""
+
+    def _do_no_online_tracking(self, action: Action) -> str:
+        """The courier's own site offers no way to track a consignment (Phase 7.1): the work
+        stops, the Engine marks the courier and tells its users plainly, and looks again after
+        weeks. Refused for a repair (a live courier never loses its tracking by the model's
+        word), before any page of its site answered, and while a stored login was not used (the
+        tracking may be behind it)."""
+        if not self._new_courier:
+            raise BadAction("no_online_tracking is only for a new courier; this adapter is being repaired")
+        if self._site_pages < 1:
+            raise BadAction(
+                "look at the courier's site first: open_page or http on an approved address, and "
+                "use no_online_tracking only when it offers no tracking"
+            )
+        if self._login and not self._login_sent:
+            raise BadAction(
+                "a login is stored: sign in with the {{login.<field>}} placeholders first; the "
+                "tracking may be behind the login"
+            )
+        reason = action.text("reason", default="", limit=500)
+        self.no_tracking = self.hide(" ".join(reason.split()))[:300] or "no details given"
         return ""
 
     def _do_needs_login(self, action: Action) -> str:

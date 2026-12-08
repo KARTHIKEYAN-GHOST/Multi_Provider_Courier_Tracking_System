@@ -9,8 +9,8 @@
 //! run behind and is counted against the newest version; when more than half failed
 //! (at least `MIN_RUNS` runs), an `adapter_degraded` alert names the failure classes, once a day
 //! per version. Failures that are the user's (a refused login, a challenge not answered) are not
-//! counted. [`flag_unclaimed_tasks`] tells a person about an AI task nobody picked up for a day
-//! (the AI repair service is not running).
+//! counted. [`flag_unclaimed_tasks`] tells a person about an AI task nobody picked up while its
+//! courier was paused (`UNCLAIMED_HOURS`, 6 hours: the AI repair service is not running).
 
 use sqlx::PgPool;
 
@@ -19,8 +19,10 @@ pub const MIN_RUNS: i64 = 10;
 /// Below this share of successful runs (in percent) an adapter is degraded. "Not found" counts
 /// as success: the adapter read the courier's answer.
 pub const MIN_SUCCESS_PERCENT: i64 = 50;
-/// A task waiting this long for the AI repair service is reported.
-pub const UNCLAIMED_HOURS: i32 = 24;
+/// A task waiting this long for the AI repair service is reported: as long as a repair
+/// pauses its courier (`REPAIR_PAUSE_HOURS`), so a person is told when the pause lifts, not
+/// 18 hours later (Phase 8.6.3).
+pub const UNCLAIMED_HOURS: i32 = crate::db::providers::REPAIR_PAUSE_HOURS as i32;
 
 /// Raises `adapter_degraded` for each adapter whose newest version failed too often in the last
 /// day (module docs). Returns how many adapters were found degraded (alerted before or not).
@@ -83,7 +85,13 @@ pub async fn check_health(pool: &PgPool) -> Result<usize, sqlx::Error> {
                                            'failures', coalesce(f.failures, '{}'::jsonb)),
                         a.key || ':' || c.adapter_version || ':' || current_date::text)
                     -- Inside, not in an outer WHERE: the alert is raised for these rows only.
-                    WHERE c.runs >= $1 AND c.succeeded * 100 < c.runs * $2) x",
+                    WHERE c.runs >= $1 AND c.succeeded * 100 < c.runs * $2
+                      -- A courier whose site does not answer or shows a bot wall (A17, A19)
+                      -- is paused already: its failures are not the adapter's.
+                      AND NOT EXISTS (SELECT 1 FROM providers hp
+                                       WHERE hp.id = a.provider_id
+                                         AND (hp.unreachable_since IS NOT NULL
+                                              OR hp.bot_wall_since IS NOT NULL))) x",
     )
     .bind(MIN_RUNS)
     .bind(MIN_SUCCESS_PERCENT)
@@ -118,7 +126,8 @@ pub async fn flag_unclaimed_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     .fetch_all(pool)
     .await?;
     for (adapter,) in &flagged {
-        tracing::warn!(%adapter, "an AI task waited a day without the AI repair service taking it");
+        tracing::warn!(%adapter, hours = UNCLAIMED_HOURS,
+                       "an AI task waited without the AI repair service taking it");
     }
     Ok(flagged.len())
 }

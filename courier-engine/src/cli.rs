@@ -106,6 +106,10 @@ enum AdminCommand {
         /// the platform's login, used by everyone who has none of their own.
         #[arg(long)]
         organization: Option<String>,
+        /// When the login stops working (2027-01-31, or an RFC 3339 time): a warning is sent 7
+        /// days before
+        #[arg(long)]
+        expires: Option<String>,
     },
     /// Revoke the provider's credential in use
     RevokeCredential {
@@ -186,10 +190,55 @@ enum AdminCommand {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Start building the adapter of a courier marked failed again (three more tries)
+    /// Start building the adapter of a courier marked failed again (three more tries), or
+    /// check a courier with no online tracking again now
     RetryProvider {
         #[arg(long)]
         code: String,
+    },
+    /// Retire a courier that closed its tracking: switched off, its requests ended (they name
+    /// the successor), its shipments archived
+    RetireProvider {
+        #[arg(long)]
+        code: String,
+        /// The courier that took over its parcels
+        #[arg(long)]
+        successor: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Disable a user who left: their keys stop working at once; their requests move to a
+    /// colleague of the same organization (--transfer-to) or end
+    DisableUser {
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        transfer_to: Option<String>,
+    },
+    /// List API keys (prefix, user, organization, dates; never the key)
+    ListApiKeys {
+        #[arg(long)]
+        email: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Disable an organization: its keys, requests, logins and webhook end
+    DisableOrganization {
+        #[arg(long)]
+        name: String,
+    },
+    /// Enable a disabled organization again (its status only: keys are issued anew)
+    EnableOrganization {
+        #[arg(long)]
+        name: String,
+    },
+    /// Mark a courier as having no online tracking: its users are told so, nothing is built,
+    /// and it is checked again after ENGINE_NO_TRACKING_RECHECK_DAYS while somebody waits
+    NoTracking {
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// List couriers with their status (building, live, failed)
     ListProviders,
@@ -299,6 +348,12 @@ pub async fn run() -> anyhow::Result<()> {
     }
     let config = Config::from_env()?;
     telemetry::init(&config.log_format);
+    // Checked for every command: `admin retry-provider` and `serve` both schedule re-checks.
+    crate::services::onboarding::set_recheck_days(
+        config
+            .no_tracking_recheck_days()
+            .map_err(anyhow::Error::msg)?,
+    );
 
     let pool = db::connect(&config.database_url, config.db_max_connections)
         .await
@@ -582,7 +637,24 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             provider,
             label,
             organization,
+            expires,
         } => {
+            let expires_at = match expires.as_deref() {
+                None => None,
+                Some(text) => {
+                    // A date alone is its start (00:00 UTC).
+                    let full = if text.len() == 10 {
+                        format!("{text}T00:00:00Z")
+                    } else {
+                        text.to_string()
+                    };
+                    let at = crate::timestamp::Timestamp::parse_rfc3339(&full)
+                        .map_err(|_| anyhow::anyhow!("--expires: a date such as 2027-01-31"))?;
+                    credentials::check_expiry(at)
+                        .map_err(|why| anyhow::anyhow!("--expires {why}"))?;
+                    Some(at)
+                }
+            };
             let store = secret_store(config)?
                 .context("CREDENTIAL_MASTER_KEY is not set; credentials cannot be stored")?;
             let mut input = String::new();
@@ -616,6 +688,9 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                 credentials::Actor::admin_cli(),
             )
             .await?;
+            if expires_at.is_some() {
+                credentials::set_expiry(pool, id, expires_at).await?;
+            }
             println!("credential_id: {id}");
             println!("The previous credential of this provider, if any, has been revoked.");
         }
@@ -826,13 +901,159 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                         crate::services::discovery::REJECTED_FAILURE
                     );
                 }
+                crate::services::discovery::Rejected::NextCandidate => {
+                    println!("{code}: rejected; the next site the system found is built now");
+                }
+                crate::services::discovery::Rejected::SwitchedOff => {
+                    println!(
+                        "{code}: rejected; the courier had an adapter for it and is switched off"
+                    );
+                }
             }
         }
-        AdminCommand::RetryProvider { code } => {
-            if !crate::services::onboarding::retry(pool, &code).await? {
-                bail!("there is no courier marked failed with this code");
+        AdminCommand::RetireProvider {
+            code,
+            successor,
+            reason,
+        } => {
+            use crate::services::people::{self, Acting, Retired};
+            match people::retire_provider(
+                pool,
+                Acting::command_line(),
+                &code,
+                successor.as_deref(),
+                reason.as_deref(),
+            )
+            .await?
+            {
+                Retired::Done { requests_ended } => {
+                    println!("{code}: retired; {requests_ended} active request(s) ended");
+                }
+                Retired::UnknownCourier => bail!("no courier with this code"),
+                Retired::BadSuccessor => bail!("--successor: another courier's code, not retired"),
             }
-            println!("{code}: building again");
+        }
+        AdminCommand::DisableUser { email, transfer_to } => {
+            use crate::services::people::{self, Acting, Disabled};
+            let user = people::user_by_email(pool, &email)
+                .await?
+                .with_context(|| format!("no user {email:?}"))?;
+            let to = match transfer_to.as_deref() {
+                None => None,
+                Some(other) => Some(
+                    people::user_by_email(pool, other)
+                        .await?
+                        .with_context(|| format!("no user {other:?}"))?,
+                ),
+            };
+            match people::disable_user(pool, Acting::command_line(), user, to).await? {
+                Disabled::Done {
+                    keys_revoked,
+                    requests_moved,
+                    requests_cancelled,
+                } => println!(
+                    "{}: disabled; {keys_revoked} key(s) revoked, {requests_moved} request(s) moved, \
+                     {requests_cancelled} ended",
+                    shown(&email)
+                ),
+                Disabled::NotFound => bail!("no such user"),
+                Disabled::BadTransfer => {
+                    bail!("--transfer-to: another active user of the same organization")
+                }
+            }
+        }
+        AdminCommand::ListApiKeys { email, org } => {
+            let keys = crate::services::people::list_api_keys(
+                pool,
+                None,
+                email.as_deref(),
+                org.as_deref(),
+            )
+            .await?;
+            println!(
+                "{:<14} {:<32} {:<20} {:<20} {:<20} revoked",
+                "prefix", "user", "organization", "created", "last used"
+            );
+            for k in keys {
+                println!(
+                    "{:<14} {:<32} {:<20} {:<20} {:<20} {}",
+                    k.prefix,
+                    shown(&k.user_email),
+                    shown(k.organization.as_deref().unwrap_or("-")),
+                    k.created_at.minute(),
+                    k.last_used_at
+                        .map(|t| t.minute())
+                        .unwrap_or_else(|| "-".into()),
+                    k.revoked_at
+                        .map(|t| t.minute())
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
+        AdminCommand::DisableOrganization { name } => {
+            match crate::services::people::disable_organization(pool, &name).await? {
+                Some(done) => println!(
+                    "{}: disabled; {} key(s) revoked, {} request(s) ended, {} login(s) revoked",
+                    shown(&name),
+                    done.keys_revoked,
+                    done.requests_cancelled,
+                    done.logins_revoked
+                ),
+                None => bail!("no organization named {name:?}"),
+            }
+        }
+        AdminCommand::EnableOrganization { name } => {
+            if !crate::services::people::enable_organization(pool, &name).await? {
+                bail!("no organization named {name:?}");
+            }
+            println!(
+                "{}: enabled (issue new API keys for its users)",
+                shown(&name)
+            );
+        }
+        AdminCommand::RetryProvider { code } => {
+            use crate::services::onboarding::{self, Retried};
+            let was: Option<String> =
+                sqlx::query_scalar("SELECT status FROM providers WHERE code = $1")
+                    .bind(&code)
+                    .fetch_optional(pool)
+                    .await?;
+            match onboarding::retry_provider(pool, &code).await? {
+                Retried::Started if was.as_deref() == Some("no_online_tracking") => {
+                    println!("{code}: checking again whether it has online tracking");
+                }
+                Retried::Started => println!("{code}: building again"),
+                Retried::NotFailed => {
+                    bail!(
+                        "there is no courier marked failed, or without online tracking, with this code"
+                    )
+                }
+                Retried::MergedNotDeployed => {
+                    bail!("{code}: {}", onboarding::MERGED_NOT_DEPLOYED)
+                }
+            }
+        }
+        AdminCommand::NoTracking { code, reason } => {
+            use crate::services::onboarding::{self, AdminMarked};
+            match onboarding::mark_no_tracking_by_admin(pool, &code, reason.as_deref(), None)
+                .await?
+            {
+                AdminMarked::Marked => {
+                    let recheck: Option<crate::timestamp::Timestamp> =
+                        sqlx::query_scalar("SELECT recheck_at FROM providers WHERE code = $1")
+                            .bind(&code)
+                            .fetch_one(pool)
+                            .await?;
+                    println!(
+                        "{code}: no online tracking (re-checked on {})",
+                        recheck.map(|at| at.date()).unwrap_or_default()
+                    );
+                }
+                AdminMarked::Unknown => bail!("there is no courier with this code"),
+                AdminMarked::HasAdapter => {
+                    bail!("{code} has an adapter (or is live): switch it off first")
+                }
+            }
         }
         AdminCommand::ListProviders => {
             #[derive(sqlx::FromRow)]

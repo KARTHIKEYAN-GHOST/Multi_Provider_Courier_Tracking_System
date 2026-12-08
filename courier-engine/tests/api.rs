@@ -303,9 +303,12 @@ async fn invalid_input_is_rejected_with_422_and_writes_nothing(pool: PgPool) {
         json!({ "provider_code": "dummy", "tracking_number": "" }),
         json!({ "provider_code": "dummy", "tracking_number": "   " }),
         json!({ "provider_code": "dummy", "tracking_number": "A".repeat(101) }),
-        json!({ "provider_code": "dummy", "tracking_number": "AB 12" }),
-        json!({ "provider_code": "dummy", "tracking_number": "AB'; DROP TABLE users;--" }),
-        json!({ "provider_code": "dummy", "tracking_number": "-AB12" }),
+        // Any printable text is a number now ("AB 12" is accepted, see below); what can hide
+        // or reorder text is refused: a direction override, a NUL, a line break inside.
+        json!({ "provider_code": "dummy", "tracking_number": "AB\u{202e}12" }),
+        json!({ "provider_code": "dummy", "tracking_number": "AB\u{0}12" }),
+        json!({ "provider_code": "dummy", "tracking_number": "AB\n12" }),
+        json!({ "provider_code": "dummy", "tracking_number": "!!!" }),
         json!({ "provider_code": "dummy", "tracking_number": 12345 }),
         json!({ "provider_code": "dummy" }),
         json!({ "tracking_number": "DUMMY-OK-1" }),

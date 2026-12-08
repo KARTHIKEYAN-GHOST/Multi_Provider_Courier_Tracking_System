@@ -78,7 +78,7 @@ from .guard import (
 )
 from .guard import _local as _local_host
 from .sandbox import Bubblewrap, SandboxUnavailable, python_roots
-from .scaffold import valid_name
+from .scaffold import adapter_number_examples, valid_name
 
 #: How the AI repair service signs its commits (``Settings.ai_repair_git_email``), and the
 #: line every one of its commit messages ends with. Either marks a commit as the AI's.
@@ -235,8 +235,13 @@ def _spec(
 
 def _knows_credential_mode(templates: types.ModuleType) -> bool:
     """Whether the templates before the commit write a credential mode (Phase 6)."""
+    return _knows_field(templates, "credential_mode")
+
+
+def _knows_field(templates: types.ModuleType, field: str) -> bool:
+    """Whether the templates before the commit know ``field`` of a provider spec."""
     return dataclasses.is_dataclass(templates.ProviderSpec) and any(
-        f.name == "credential_mode" for f in dataclasses.fields(templates.ProviderSpec)
+        f.name == field for f in dataclasses.fields(templates.ProviderSpec)
     )
 
 
@@ -357,9 +362,15 @@ def _check_scaffold(
             + ("uses a browser (record it as browser)" if in_browser else "uses no browser")
         )
     compose_matched = False
+    # Phase 7: the number examples the migration records must be those the adapter declares,
+    # read by this checkout's rules (an edited migration is refused like any other change).
+    examples = adapter_number_examples(_show(repo, commit, f"{ADAPTERS}/{key}/adapter.py") or "")
+    knows_examples = _knows_field(templates, "number_examples")
     for login in _LOGINS:
         try:
             spec = _spec(templates, key, name, method, login, mode, kinds)
+            if knows_examples:
+                spec = dataclasses.replace(spec, number_examples=examples)  # type: ignore[type-var]
         except Exception as error:
             raise Refused(f"the templates refuse the courier '{key}': {type(error).__name__}") from None
         written = templates._compose(before[COMPOSE], spec)

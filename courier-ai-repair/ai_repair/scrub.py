@@ -6,17 +6,22 @@ e-mail addresses and phone numbers, and names and street addresses where the ans
 them (bug fixes 7c): a JSON field named for a person or an address ("consignee_name",
 "delivery_address", or any name or address under "receiver"), and in a page the value after
 such a label ("Received by: ...", "<td>Consignee</td><td>...</td>"). A name the page does not
-label, or a table whose header row holds the labels, is not recognized; see docs/phase-9.md.
+label is not recognized; a table whose header row names a person ("Receiver", "POD Name") has
+that column blanked in every row (Phase 9, A15; at most 200 rows of a table).
 
 A JSON number is checked too (bug fixes 9): one that is the tracking number becomes the text
 placeholder, one that is a phone number the number 9000000000. Not recognized: a number that
-holds the tracking number only as a part, a phone number written without any separator after
-a landline's STD code ("02212345678"), and a phone number from outside India.
+holds the tracking number only as a part, and a phone number written without any separator
+after a landline's STD code ("02212345678"). A number from outside India is recognised when it
+is written with its "+" country code (Phase 9).
 """
 
 from __future__ import annotations
 
+import functools
+import html
 import re
+import urllib.parse
 from collections.abc import Iterable
 from typing import Any
 
@@ -41,7 +46,10 @@ _LANDLINE = (
     r"(?:\+?91[\s-]?|0[\s-]?)"
     r"(?:[1-9]\d[\s-]\d{4}[\s-]?\d{4}|[1-9]\d{2}[\s-]\d{3}[\s-]?\d{4}|[1-9]\d{3}[\s-]\d{3}[\s-]?\d{3})"
 )
-_PHONE = re.compile(rf"(?<![\dA-Za-z])(?:{_MOBILE}|{_LANDLINE})(?![\dA-Za-z])")
+# Any country's number written with its "+" code (Phase 9, A15): "+44 20 7946 0958",
+# "+1 415 555 0100". Bounded: at most 14 digits after the code, one separator between them.
+_INTERNATIONAL = r"\+\d{1,3}[\s-]?(?:\d[\s-]?){6,13}\d"
+_PHONE = re.compile(rf"(?<![\dA-Za-z])(?:{_MOBILE}|{_LANDLINE}|{_INTERNATIONAL})(?![\dA-Za-z])")
 PHONE_PLACEHOLDER = "9000000000"
 
 
@@ -70,7 +78,7 @@ _PERSON_GROUPS = {"consignee", "receiver", "recipient", "shipper", "sender", "cu
 _PERSON_LABELS = sorted(
     ["consignee name", "consignee", "receiver name", "receiver", "recipient name", "recipient",
      "shipper name", "shipper", "sender name", "sender", "customer name", "contact person",
-     "contact name", "received by", "delivered to", "signed by", "signatory"],
+     "contact name", "received by", "delivered to", "signed by", "signatory", "pod name"],
     key=len, reverse=True,
 )  # fmt: skip
 _ADDRESS_LABELS = sorted(
@@ -156,6 +164,33 @@ def _numbers(tracking_numbers: Iterable[str | None]) -> tuple[str, ...]:
     )
 
 
+@functools.lru_cache(maxsize=256)
+def _number_pattern(number: str) -> re.Pattern[str]:
+    """Where a tracking number stands in a sample. A number of letters and digits only is
+    matched as written (any case), as before. One with spaces or symbols ("IND 67101/A",
+    Phase 7) is also matched percent-encoded, with "+" for spaces, HTML-escaped, and with
+    other separators between its letter-and-digit parts ("IND-67101-A")."""
+    forms = {number}
+    parts = re.findall(r"[^\W_]+", number)
+    if parts and "".join(parts) != number:
+        forms |= {
+            urllib.parse.quote(number, safe=""),
+            urllib.parse.quote_plus(number),
+            html.escape(number),
+            html.escape(number, quote=False),
+            number.replace(" ", "%20"),
+        }
+    alternatives = [re.escape(form) for form in sorted(forms, key=lambda f: (-len(f), f))]
+    # Its letters and digits alone too, as a page shows them: "12345678" for "#12345678" or
+    # "(AB1234567)" (review of Phase 7.3: a single part was only matched with its symbols, and
+    # the bare number reached the model's prompt). Four characters at least, so a short part
+    # does not hide ordinary words.
+    if parts and "".join(parts) != number and len("".join(parts)) >= 4:
+        gapped = r"[\W_]{0,3}".join(re.escape(part) for part in parts)
+        alternatives.append(rf"(?<![^\W_]){gapped}(?![^\W_])")
+    return re.compile("|".join(alternatives), re.IGNORECASE)
+
+
 def scrub_text(text: str, tracking_number: str | None = None) -> str:
     return _scrub_text(text, _numbers([tracking_number]))
 
@@ -164,10 +199,51 @@ def _scrub_text(text: str, numbers: tuple[str, ...]) -> str:
     # Every tracking number first, before the phone rule could take one that looks like a
     # phone number (review of bug fixes 9: a 10-digit AWB became 9000000000).
     for number in numbers:
-        text = re.sub(re.escape(number), TRACKING_PLACEHOLDER, text, flags=re.IGNORECASE)
+        text = _number_pattern(number).sub(TRACKING_PLACEHOLDER, text)
     text = _EMAIL.sub("person@example.com", text)
     text = _PHONE.sub(PHONE_PLACEHOLDER, text)
+    text = _hide_person_columns(text) if "<t" in text.lower() else text
     return _LABELLED.sub(_hide_labelled, text)
+
+
+# A table whose header row names a person ("Receiver", "POD Name") holds a person in that
+# column of every row (Phase 9, A15): the label rule above sees only a value next to its label.
+_TABLE = re.compile(r"(<table\b[^<>]{0,200}>)(.*?)(</table\s{0,5}>)", re.IGNORECASE | re.DOTALL)
+_ROW_START = re.compile(r"<tr\b[^<>]{0,200}>", re.IGNORECASE)
+_CELL = re.compile(r"(<(t[hd])\b[^<>]{0,200}>)(.*?)(</t[hd]\s{0,5}>)", re.IGNORECASE | re.DOTALL)
+_TAG = re.compile(r"<[^<>]{0,200}>")
+#: Rows of one table looked at, at most: a page is bounded, but its tables need not be.
+MAX_TABLE_ROWS = 200
+
+
+def _hide_person_columns(text: str) -> str:
+    return _TABLE.sub(_hide_table_columns, text)
+
+
+def _hide_table_columns(table: re.Match[str]) -> str:
+    rows = _ROW_START.split(table.group(2))
+    starts = _ROW_START.findall(table.group(2))
+    columns: set[int] = set()
+    out = [rows[0]]
+    for index, (start, row) in enumerate(zip(starts, rows[1:], strict=True)):
+        cells = list(_CELL.finditer(row))
+        if not columns and index < MAX_TABLE_ROWS:
+            words = [_TAG.sub("", c.group(3)).strip().lower().rstrip(":").strip() for c in cells]
+            columns = {i for i, word in enumerate(words) if word in _PERSON_LABELS}
+            out.append(start + row)
+            continue
+        if not columns or index >= MAX_TABLE_ROWS:
+            out.append(start + row)
+            continue
+        pieces, last = [], 0
+        for i, cell in enumerate(cells):
+            value = _TAG.sub("", cell.group(3)).strip()
+            if i in columns and cell.group(2).lower() == "td" and any(ch.isalpha() for ch in value):
+                pieces.append(row[last : cell.start(3)] + PERSON_PLACEHOLDER)
+                last = cell.end(3)
+        pieces.append(row[last:])
+        out.append(start + "".join(pieces))
+    return table.group(1) + "".join(out) + table.group(3)
 
 
 def scrub(body: Any, tracking_number: str | None = None) -> Any:

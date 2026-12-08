@@ -8,13 +8,18 @@ nothing at all was sent.
 from __future__ import annotations
 
 import base64
+import datetime
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import stat
+import struct
 import sys
 import threading
+import urllib.parse
+import zlib
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -342,6 +347,86 @@ def test_track_needs_a_name_and_a_number(engine: Any) -> None:
     assert fake.requests == []
 
 
+# --------------------------------------------------------------------------- numbers (Phase 7)
+
+
+@pytest.mark.parametrize(
+    ("argv", "name", "number"),
+    [
+        (["Azeem", "Transport", "IND-67101", "(LR)"], "Azeem Transport", "IND-67101 (LR)"),
+        (["Azeem", "Transport", "LR", "IND-67101"], "Azeem Transport", "LR IND-67101"),
+        (["Azeem", "Transport", "LR:", "IND-67101"], "Azeem Transport", "LR: IND-67101"),
+        (["Azeem Transport", "IND-67101 (LR)"], "Azeem Transport", "IND-67101 (LR)"),
+        (["LR", "IND-67101"], "LR", "IND-67101"),
+        # A label with its word, as couriers print it (review of Phase 7.3).
+        (["Azeem", "LR", "No.", "12345"], "Azeem", "LR No. 12345"),
+        (["Azeem", "Transport", "AWB", "Number", "12345"], "Azeem Transport", "AWB Number 12345"),
+    ],
+)
+def test_a_label_beside_the_number_is_sent_with_it_as_typed(
+    engine: Any, argv: list[str], name: str, number: str, capsys: Any
+) -> None:
+    fake = engine(lambda m, p, b: (201, view(tracking_number="IND-67101", number_type="LR"), {}))
+    assert cli.main(["track", *argv], env(fake)) == 0
+    body = fake.requests[0]["body"]
+    assert (body["provider_name"], body["tracking_number"]) == (name, number)
+    assert "force" not in body
+    assert f"Request {REQUEST_ID}  Sky King  IND-67101 (LR)" in capsys.readouterr().out
+
+
+def test_number_sends_one_value_with_its_spaces(engine: Any) -> None:
+    fake = engine(lambda m, p, b: (201, view(), {}))
+    assert cli.main(["track", "Sky", "King", "--number", "AB 12/34#5"], env(fake)) == 0
+    body = fake.requests[0]["body"]
+    assert (body["provider_name"], body["tracking_number"]) == ("Sky King", "AB 12/34#5")
+
+
+def test_a_refused_number_shows_the_servers_rule(engine: Any, capsys: Any) -> None:
+    answer = {
+        "error": {
+            "code": "validation_failed",
+            "message": "tracking_number: may not contain control, invisible or text-direction characters",
+            "details": {"field": "tracking_number"},
+        }
+    }
+    fake = engine(lambda m, p, b: (422, answer, {}))
+    assert cli.main(["track", "Sky King", "--number", "AB\u202e12"], env(fake)) == 1
+    assert "courier: tracking_number: may not contain control" in capsys.readouterr().err
+
+
+def _number_format(method: str, path: str, body: Any) -> Reply:
+    if body.get("force"):
+        return 201, view(), {}
+    message = (
+        "this does not look like a Sky King number (example: SK 1234/A): check it, or send it "
+        "anyway with force=true (courier track --force)"
+    )
+    return 409, {"error": {"code": "number_format", "message": message, "example": "SK 1234/A"}}, {}
+
+
+def test_the_format_question_resends_with_force_when_the_user_says_yes(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_number_format)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", answers({"Send it anyway?": "y"}))
+    assert cli.main(["track", "Sky King", "12345"], env(fake)) == 0
+    assert [r["body"].get("force") for r in fake.requests] == [None, True]
+    assert "example: SK 1234/A" in capsys.readouterr().out
+
+
+def test_the_format_question_exits_3_when_not_a_terminal_and_force_skips_it(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = engine(_number_format)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    assert cli.main(["track", "Sky King", "12345"], env(fake)) == 3
+    assert len(fake.requests) == 1
+    assert cli.main(["track", "Sky King", "12345", "--force"], env(fake)) == 0
+    assert fake.requests[-1]["body"]["force"] is True
+
+
 # --------------------------------------------------------------------------- challenges
 
 
@@ -659,9 +744,786 @@ def test_server_text_in_pending_host_is_cleaned(
             {},
         )
     )
-    cli.main(["show", REQUEST_ID], env(shown))
+    # Phase 9: the waiting host is the system's business, shown with --detail.
+    cli.main(["show", REQUEST_ID, "--detail"], env(shown))
     out = capsys.readouterr().out
     assert "\x1b" not in out
     assert "\x07" not in out
     assert "‮" not in out
     assert "Waiting   for an administrator to allow" in out
+
+
+# --------------------------------------------------------------------------- Phase 7: updates by hand
+
+
+def _update_route(recorded: list[Any]) -> Callable[[str, str, Any], Reply]:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "GET" and path.startswith("/v1/tracking-requests?"):
+            return 200, {"items": [view()], "next_cursor": None}, {}
+        if method == "GET":
+            return 200, view(), {}
+        recorded.append(body)
+        event = {"id": "e1", "raw_status": body.get("status", "NOTE"),
+                 "raw_description": body["description"], "source": "manual",
+                 "recorded_by": "me@a.example.com"}  # fmt: skip
+        return 201, event, {}
+
+    return route
+
+
+def test_update_sends_the_description_status_place_and_time(engine: Any, capsys: Any) -> None:
+    recorded: list[Any] = []
+    fake = engine(_update_route(recorded))
+    argv = ["update", REQUEST_ID[:8], "Reached Chennai hub", "--status", "in-transit",
+            "--place", "Chennai", "--at", "2026-12-08T10:00:00+05:30"]  # fmt: skip
+    assert cli.main(argv, env(fake)) == 0
+    assert recorded == [
+        {"description": "Reached Chennai hub", "status": "IN_TRANSIT", "place": "Chennai",
+         "occurred_at": "2026-12-08T04:30:00Z"}
+    ]  # fmt: skip
+    assert fake.requests[-1]["path"] == f"/v1/tracking-requests/{REQUEST_ID}/updates"
+    assert "Recorded for Sky King SK123456: IN_TRANSIT Reached Chennai hub" in capsys.readouterr().out
+
+
+def test_update_takes_a_local_time_and_sends_it_in_utc(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    import time as _time
+
+    _time.tzset()
+    try:
+        recorded: list[Any] = []
+        fake = engine(_update_route(recorded))
+        assert cli.main(["update", REQUEST_ID, "a note", "--at", "2026-12-08 15:30"], env(fake)) == 0
+        assert recorded == [{"description": "a note", "occurred_at": "2026-12-08T10:00:00Z"}]
+    finally:
+        monkeypatch.delenv("TZ")
+        _time.tzset()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["update", REQUEST_ID],
+        ["update", REQUEST_ID, "  "],
+        ["update", REQUEST_ID, "x", "--status", "lost"],
+        ["update", REQUEST_ID, "x", "--status", "unknown"],
+        ["update", REQUEST_ID, "x", "--at", "yesterday"],
+        ["update", REQUEST_ID, "x", "--at", "2026-12-08T10:00:00"],
+        ["update", REQUEST_ID, "x", "--colour", "red"],
+    ],
+)
+def test_update_refuses_wrong_arguments_before_sending_anything(engine: Any, argv: list[str]) -> None:
+    fake = engine(_update_route([]))
+    assert cli.main(argv, env(fake)) == 2
+    assert fake.requests == []
+
+
+def test_show_marks_an_update_recorded_by_hand(engine: Any, capsys: Any) -> None:
+    events = [
+        {"occurred_at": "2026-12-08T09:00:00Z", "raw_status": "Booked", "source": "courier",
+         "recorded_by": None},
+        {"occurred_at": "2026-12-08T10:00:00Z", "raw_status": "IN_TRANSIT",
+         "raw_description": "phoned", "source": "manual", "recorded_by": "me@a.example.com\x1b[2J"},
+    ]  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if "/events" in path:
+            return 200, {"items": events, "next_cursor": None}, {}
+        return 200, view(stage="no_online_tracking"), {}
+
+    fake = engine(route)
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "IN_TRANSIT  phoned  (manual, me@a.example.com[2J)" in printed
+    assert "\x1b" not in printed
+    assert "Booked\n" in printed or printed.count("(manual") == 1
+
+
+# --------------------------------------------------------------------------- Phase 7: admins
+
+COURIERS = {
+    "items": [
+        {"code": "azeemtransport", "name": "Azeem Transport Company", "status": "building"},
+        {"code": "azeemtrans", "name": "Azeem Trans", "status": "no_online_tracking"},
+    ],
+    "next_cursor": None,
+}
+
+
+def _admin_route(method: str, path: str, body: Any) -> Reply:
+    if method == "GET":
+        return 200, COURIERS, {}
+    if path.endswith("/no-tracking"):
+        return 200, {"code": "azeemtransport", "status": "no_online_tracking",
+                     "recheck_at": "2027-02-06T10:00:00Z"}, {}  # fmt: skip
+    return 200, {"code": path.split("/")[3], "status": "building"}, {}
+
+
+def test_no_tracking_resolves_the_exact_name_asks_and_sends_the_reason(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_admin_route)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert cli.main(["no-tracking", "Azeem Transport Company", "they said so"], env(fake)) == 1
+    assert [r["method"] for r in fake.requests] == ["GET"], "nothing done without a yes"
+    argv = ["no-tracking", "azeem transport company", "they said so", "--yes"]
+    assert cli.main(argv, env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/providers/azeemtransport/no-tracking"
+    assert fake.requests[-1]["body"] == {"reason": "they said so"}
+    assert "Azeem Transport Company: no online tracking (re-checked on 2027-02-06)" in capsys.readouterr().out
+
+
+def test_no_tracking_and_retry_never_pick_a_near_name(engine: Any, capsys: Any) -> None:
+    fake = engine(_admin_route)
+    assert cli.main(["no-tracking", "Azeem", "--yes"], env(fake)) == 1
+    assert cli.main(["retry", "Azeem Transport Co", "--yes"], env(fake)) == 1
+    assert "no such courier" in capsys.readouterr().err
+    assert all(r["method"] == "GET" for r in fake.requests)
+
+
+def test_retry_says_checking_again_for_a_courier_without_online_tracking(engine: Any, capsys: Any) -> None:
+    fake = engine(_admin_route)
+    assert cli.main(["retry", "azeemtrans", "--yes"], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/providers/azeemtrans/retry"
+    assert "Azeem Trans: checking again whether it has online tracking" in capsys.readouterr().out
+    assert cli.main(["retry", "Azeem Transport Company", "--yes"], env(fake)) == 0
+    assert "Azeem Transport Company: building again" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- challenges (Phase 8.2)
+
+
+def _chunk(kind: bytes, body: bytes, good_crc: bool = True) -> bytes:
+    crc = zlib.crc32(kind + body) ^ (0 if good_crc else 1)
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _filtered(rows: list[bytes], bpp: int, filter_type: int) -> bytes:
+    """The rows encoded with one PNG filter, as an encoder would write them."""
+    out = b""
+    previous = bytes(len(rows[0]))
+    for row in rows:
+        line = bytearray()
+        for i, value in enumerate(row):
+            left = row[i - bpp] if i >= bpp else 0
+            up = previous[i]
+            corner = previous[i - bpp] if i >= bpp else 0
+            predictor = [0, left, up, (left + up) >> 1, _paeth(left, up, corner)][filter_type]
+            line.append((value - predictor) & 0xFF)
+        out += bytes([filter_type]) + bytes(line)
+        previous = row
+    return out
+
+
+def make_png(
+    width: int,
+    height: int,
+    color: int,
+    rows: list[bytes],
+    *,
+    palette: bytes | None = None,
+    depth: int = 8,
+    interlace: int = 0,
+    filter_type: int = 0,
+    good_crc: bool = True,
+    end: bool = True,
+    data: bytes | None = None,
+) -> bytes:
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    header = struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace)
+    raw = data if data is not None else zlib.compress(_filtered(rows, bpp, filter_type))
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", header)
+    if palette is not None:
+        png += _chunk(b"PLTE", palette)
+    png += _chunk(b"IDAT", raw, good_crc)
+    if end:
+        png += _chunk(b"IEND", b"")
+    return png
+
+
+def test_the_decoder_reads_gray_rgb_rgba_palette_and_gray_alpha() -> None:
+    assert cli.decode_png(make_png(2, 1, 0, [b"\x00\xff"])) == (2, 1, [b"\x00\x00\x00\xff\xff\xff"])
+    assert cli.decode_png(make_png(1, 2, 2, [b"\x01\x02\x03", b"\x04\x05\x06"]))[2] == [
+        b"\x01\x02\x03",
+        b"\x04\x05\x06",
+    ]
+    # Alpha is blended on black: half transparent white is mid grey, fully transparent is black.
+    assert cli.decode_png(make_png(2, 1, 6, [b"\xff\xff\xff\xff\xff\xff\xff\x00"]))[2] == [
+        b"\xff\xff\xff\x00\x00\x00"
+    ]
+    assert cli.decode_png(make_png(1, 1, 4, [b"\xc8\x80"]))[2] == [bytes([200 * 128 // 255] * 3)]
+    palette = b"\x10\x20\x30\x40\x50\x60"
+    assert cli.decode_png(make_png(3, 1, 3, [b"\x01\x00\x01"], palette=palette))[2] == [
+        b"\x40\x50\x60\x10\x20\x30\x40\x50\x60"
+    ]
+
+
+@pytest.mark.parametrize("filter_type", [0, 1, 2, 3, 4])
+def test_the_decoder_undoes_each_filter_type(filter_type: int) -> None:
+    rows = [bytes((x * 37 + y * 91 + c * 13) % 256 for x in range(5) for c in range(3)) for y in range(4)]
+    assert cli.decode_png(make_png(5, 4, 2, rows, filter_type=filter_type)) == (5, 4, rows)
+
+
+def _bomb() -> bytes:
+    # Declares 2x2 gray (2 * 3 = 6 bytes once inflated) but inflates to a megabyte.
+    return make_png(2, 2, 0, [], data=zlib.compress(b"\0" * 1_000_000))
+
+
+@pytest.mark.parametrize(
+    ("picture", "unsupported"),
+    [
+        (make_png(1, 1, 0, [b"\x00"], interlace=1), True),
+        (make_png(1, 1, 0, [b"\x00\x00"], depth=16), True),
+        (make_png(1, 1, 0, [b"\x00"], good_crc=False), False),
+        (make_png(1, 1, 0, [b"\x00"])[:-20], False),
+        (make_png(5000, 5000, 0, [b"\x00"], data=b""), False),
+        (_bomb(), False),
+        (make_png(1, 1, 0, [b"\x00"], end=False), False),
+        (b"GIF89a" + b"\x00" * 40, False),
+        (make_png(1, 1, 3, [b"\x05"], palette=b"\x00\x00\x00"), False),
+        (make_png(1, 1, 3, [b"\x00"]), False),
+    ],
+    ids=[
+        "interlaced",
+        "16-bit",
+        "bad CRC",
+        "truncated",
+        "5000x5000",
+        "zip bomb",
+        "no IEND",
+        "not a PNG",
+        "index past the palette",
+        "no palette",
+    ],
+)
+def test_the_decoder_refuses_what_it_cannot_read_safely(picture: bytes, unsupported: bool) -> None:
+    """Hostile: the picture comes from a courier's page; nothing it says is trusted."""
+    with pytest.raises(cli.PngUnsupported if unsupported else cli.PngError):
+        cli.decode_png(picture)
+
+
+def test_a_well_formed_picture_over_the_size_limits_is_refused_by_its_header() -> None:
+    """Hostile: the limits hold even when everything else about the picture is valid."""
+    with pytest.raises(cli.PngError, match="too large"):
+        cli.decode_png(make_png(5000, 1, 0, [bytes(5000)]))
+    with pytest.raises(cli.PngError, match="too large"):
+        cli.decode_png(make_png(3, 3, 0, [bytes(3)] * 3), max_pixels=8)
+    assert cli.decode_png(make_png(3, 3, 0, [bytes(3)] * 3), max_pixels=9)[0] == 3
+
+
+def test_half_blocks_draw_a_10x4_picture_at_5_columns_as_one_line_of_5() -> None:
+    image = cli.decode_png(make_png(10, 4, 0, [bytes(range(10))] * 4))
+    lines = cli.half_blocks(image, 5)
+    assert len(lines) == 1
+    assert lines[0].count("▀") == 5
+    assert lines[0].endswith("\x1b[0m")
+    assert all("\x1b[" in cell for cell in lines[0].split("▀")[:-1])
+
+
+GOOD_PNG = make_png(4, 2, 2, [bytes(12), bytes(12)])
+
+
+class Picture:
+    """show_picture with every outside effect replaced and recorded."""
+
+    def __init__(self, found: tuple[str, ...] = ()) -> None:
+        self.found = found
+        self.ran: list[list[str]] = []
+        self.opened: list[list[str]] = []
+        self.temp_files: list[str] = []
+
+    def which(self, name: str) -> str | None:
+        return f"/usr/bin/{name}" if name in self.found else None
+
+    def run(self, argv: list[str], **options: Any) -> Any:
+        self.ran.append(argv)
+        self.temp_files.append(argv[1])
+        assert stat.S_IMODE(os.stat(argv[1]).st_mode) == 0o600
+        assert "shell" not in options
+        return type("Done", (), {"returncode": 0})()
+
+    def popen(self, argv: list[str], **options: Any) -> None:
+        self.opened.append(argv)
+
+    def show(self, data: bytes, ext: str = "png", is_tty: bool = True, **environment: str) -> str:
+        return str(
+            cli.show_picture(
+                data,
+                ext,
+                CHALLENGE_ID,
+                environment,
+                is_tty=is_tty,
+                which=self.which,
+                run=self.run,
+                popen=self.popen,
+                columns=80,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("environment", "data", "found", "expected"),
+    [
+        ({"KITTY_WINDOW_ID": "1", "COLORTERM": "truecolor"}, GOOD_PNG, ("chafa",), "kitty"),
+        ({"TERM_PROGRAM": "iTerm.app", "COLORTERM": "truecolor"}, GOOD_PNG, ("chafa",), "iterm"),
+        ({"TERM_PROGRAM": "WezTerm"}, b"\xff\xd8jpeg", (), "iterm"),
+        ({"COLORTERM": "truecolor"}, GOOD_PNG, ("chafa",), "half_blocks"),
+        ({"TERM": "xterm-256color"}, GOOD_PNG, (), "half_blocks"),
+        ({"COLORTERM": "truecolor"}, b"\xff\xd8jpeg", ("chafa", "viu"), "chafa"),
+        ({"TERM": "xterm"}, GOOD_PNG, ("viu", "img2sixel"), "viu"),
+        ({"TERM": "xterm"}, GOOD_PNG, ("img2sixel", "xdg-open"), "img2sixel"),
+        ({"TERM": "xterm", "DISPLAY": ":0"}, GOOD_PNG, ("xdg-open",), "viewer"),
+        ({"TERM": "xterm"}, GOOD_PNG, ("xdg-open",), "saved"),
+    ],
+)
+def test_the_picture_is_shown_the_best_way_the_terminal_allows(
+    environment: dict[str, str], data: bytes, found: tuple[str, ...], expected: str, capsys: Any, home: Path
+) -> None:
+    picture = Picture(found)
+    assert picture.show(data, "png" if data == GOOD_PNG else "jpg", **environment) == expected
+    printed = capsys.readouterr().out
+    if expected == "kitty":
+        assert printed.startswith("\x1b_Gf=100,a=T,m=0;" + base64.b64encode(GOOD_PNG).decode())
+    if expected == "iterm":
+        assert printed.startswith(f"\x1b]1337;File=inline=1;size={len(data)}:")
+    if expected in ("chafa", "viu", "img2sixel"):
+        assert picture.ran == [[f"/usr/bin/{expected}", picture.temp_files[0]]]
+        assert not Path(picture.temp_files[0]).exists(), "the temporary copy is removed"
+    saved = list(home.glob("challenge-*"))
+    assert bool(saved) == (expected in ("viewer", "saved"))
+    if expected == "viewer":
+        assert picture.opened == [["/usr/bin/xdg-open", str(saved[0].name)]]
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"KITTY_WINDOW_ID": "1", "TMUX": "/tmp/tmux-1/default,1,0"},
+        {"TERM_PROGRAM": "iTerm.app", "STY": "1.pts-0"},
+        {"KITTY_WINDOW_ID": "1", "TERM": "dumb"},
+    ],
+)
+def test_no_graphics_inside_tmux_or_screen_or_on_a_dumb_terminal(environment: dict[str, str]) -> None:
+    assert cli.terminal_graphics(environment, True) is None
+
+
+def test_no_graphics_when_not_a_terminal_and_forcing_works_inside_tmux(capsys: Any) -> None:
+    assert cli.terminal_graphics({"KITTY_WINDOW_ID": "1"}, False) is None
+    assert cli.terminal_graphics({"TMUX": "x", "COURIER_GRAPHICS": "kitty"}, True) == "kitty"
+    assert cli.terminal_graphics({"STY": "x", "COURIER_GRAPHICS": "iterm"}, True) == "iterm"
+    assert cli.terminal_graphics({"KITTY_WINDOW_ID": "1", "COURIER_GRAPHICS": "kitty"}, False) is None
+    # Not a terminal: nothing is drawn and no program is run; the picture is only saved.
+    picture = Picture(("chafa", "viu"))
+    assert picture.show(GOOD_PNG, is_tty=False, KITTY_WINDOW_ID="1", COLORTERM="truecolor") == "saved"
+    assert picture.ran == []
+    assert "\x1b" not in capsys.readouterr().out
+
+
+def test_a_picture_program_that_fails_hands_on_to_the_next_way(home: Path) -> None:
+    picture = Picture(("chafa",))
+    picture.run = lambda argv, **options: type("Done", (), {"returncode": 1})()  # type: ignore[method-assign]
+    assert picture.show(b"\xff\xd8jpeg", "jpg", TERM="xterm") == "saved"
+    assert list(home.glob("challenge-*.jpg"))
+
+
+def _soon(minutes: int) -> str:
+    moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)  # noqa: UP017
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _waiting(**extra: Any) -> dict[str, Any]:
+    item = {
+        "id": CHALLENGE_ID,
+        "kind": "otp",
+        "prompt": "Enter the code sent to your phone",
+        "provider_code": "skyking",
+        "tracking_number": "SK123456",
+        "response_format": {"min_length": 6, "max_length": 6, "charset": "digits"},
+        "expires_at": _soon(10),
+        "purpose": "lookup",
+        "fields": None,
+    }
+    return {**item, **extra}
+
+
+def _one_challenge(item: dict[str, Any]) -> Callable[[str, str, Any], Reply]:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST":
+            return 202, {"status": "answered"}, {}
+        if path.startswith("/v1/interventions?"):
+            return 200, {"items": [item], "next_cursor": None}, {}
+        return 200, item, {}
+
+    return route
+
+
+@pytest.mark.parametrize(
+    ("response_format", "text"),
+    [
+        ({"min_length": 6, "max_length": 6, "charset": "digits"}, "expects 6 digits"),
+        ({"min_length": 4, "max_length": 6, "charset": "alphanumeric"}, "expects 4-6 letters or digits"),
+        ({"min_length": 1, "max_length": 64, "charset": "any"}, "expects 1-64 characters"),
+    ],
+)
+def test_challenges_say_the_deadline_and_the_format(
+    engine: Any, capsys: Any, response_format: dict[str, Any], text: str
+) -> None:
+    fake = engine(_one_challenge(_waiting(response_format=response_format)))
+    assert cli.main(["challenges"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    first = printed.splitlines()[0]
+    assert first.startswith(f"{CHALLENGE_ID}  otp  skyking  SK123456  answer before ")
+    assert re.search(r"answer before \d\d:\d\d \(in (9|10) min\)$", first)
+    assert text in printed
+    assert "Written by the AI" not in printed
+
+
+def test_the_ai_warning_is_shown_only_for_build_questions(engine: Any, capsys: Any) -> None:
+    fake = engine(_one_challenge(_waiting(purpose="build", tracking_number=None)))
+    assert cli.main(["challenges"], env(fake)) == 0
+    warning = (
+        "Written by the AI from skyking's website, which anyone could have changed: "
+        "answer only what you expect."
+    )
+    assert warning in capsys.readouterr().out
+
+
+def test_a_wrong_format_answer_is_asked_again_without_a_request(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_one_challenge(_waiting(purpose="build")))
+    typed = iter(["12ab56", "12345", "123456"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(typed))
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
+    posts = [r for r in fake.requests if r["method"] == "POST"]
+    assert [r["body"] for r in posts] == [{"response": "123456"}], "only the fitting answer is sent"
+    printed = capsys.readouterr().out
+    assert printed.count("Not sent:") == 2
+    assert "expects 6 digits" in printed
+    assert "Written by the AI" in printed
+
+
+def test_three_wrong_answers_send_nothing(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = engine(_one_challenge(_waiting()))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "abc")
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 1
+    assert all(r["method"] == "GET" for r in fake.requests)
+
+
+def test_an_expired_challenge_is_said_so_and_nothing_is_asked(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_one_challenge(_waiting(expires_at=_soon(-1))))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nothing is asked"))
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 1
+    assert "This challenge has expired." in capsys.readouterr().err
+    assert all(r["method"] == "GET" for r in fake.requests)
+
+
+def test_answer_takes_a_short_id_prefix(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = engine(_one_challenge(_waiting()))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "123456")
+    assert cli.main(["answer", CHALLENGE_ID[:8]], env(fake)) == 0
+    assert fake.requests[-1]["path"] == f"/v1/interventions/{CHALLENGE_ID}/response"
+    assert cli.main(["answer", "ffffff"], env(fake)) == 1
+    assert cli.main(["answer", "abc"], env(fake)) == 2
+
+
+# --------------------------------------------------------------------------- Phase 9
+
+
+def test_a_name_alone_finds_the_courier_and_asks_for_a_number(engine: Any, capsys: Any) -> None:
+    found = {"code": "skyking", "name": "Sky King", "state": "found", "site": "skyking.example",
+             "message": "Found Sky King (skyking.example); send a tracking number to track."}  # fmt: skip
+    fake = engine(lambda m, p, b: (200, found, {}))
+    assert cli.main(["track", "Sky King"], env(fake)) == 0
+    assert [(r["method"], r["path"], r["body"]) for r in fake.requests] == [
+        ("POST", "/v1/couriers/find", {"provider_name": "Sky King"})
+    ]
+    assert "Found Sky King (skyking.example)" in capsys.readouterr().out
+    # A number still makes a tracking request, as before.
+    fake = engine(lambda m, p, b: (201, view(), {}))
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert fake.requests[0]["path"] == "/v1/tracking-requests"
+
+
+def test_in_a_terminal_the_name_is_asked_about_again_while_it_is_looked_for(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    states = iter(
+        [
+            {"code": "skyking", "state": "looking", "message": "Looking for Sky King's tracking."},
+            {"code": "skyking", "state": "looking", "message": "Looking for Sky King's tracking."},
+            {"code": "skyking", "state": "found", "site": "skyking.example",
+             "message": "Found Sky King (skyking.example)\x1b[2J; send a tracking number to track."},
+        ]
+    )  # fmt: skip
+    fake = engine(lambda m, p, b: (200, next(states), {}))
+    slept: list[float] = []
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King"], env(fake)) == 0
+    assert [r["path"] for r in fake.requests] == [
+        "/v1/couriers/find", "/v1/couriers/find?code=skyking", "/v1/couriers/find?code=skyking"
+    ]  # fmt: skip
+    assert slept == [5.0, 5.0]
+    printed = capsys.readouterr().out
+    assert printed.count("Looking for Sky King's tracking.") == 1, "each change is said once"
+    assert "\x1b" not in printed
+    assert 'courier track "Sky King" <number>' in printed
+
+
+def test_the_wait_for_a_courier_ends_after_three_minutes(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looking = {"code": "skyking", "state": "looking", "message": "Looking for Sky King's tracking."}
+    fake = engine(lambda m, p, b: (200, looking, {}))
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King"], env(fake)) == 0
+    assert len(fake.requests) == 1 + 36
+    # With --json it is said once and nothing is asked again.
+    fake = engine(lambda m, p, b: (200, looking, {}))
+    assert cli.main(["track", "Sky King", "--json"], env(fake)) == 0
+    assert len(fake.requests) == 1
+
+
+def test_show_prints_the_backend_step_only_with_detail(engine: Any, capsys: Any) -> None:
+    shown = view(
+        stage="looking_up", message="Looking up your parcel at Sky King.", detail_stage="needs_host",
+        detail_message="Waiting for an administrator to allow api.x.example for Sky King.",
+        pending_host="api.x.example",
+    )  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if "/events" in path:
+            return 200, {"items": [], "next_cursor": None}, {}
+        return 200, shown, {}
+
+    fake = engine(route)
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    plain = capsys.readouterr().out
+    assert "Looking up your parcel at Sky King." in plain
+    assert "needs_host" not in plain
+    assert "administrator" not in plain
+    assert cli.main(["show", REQUEST_ID, "--detail"], env(fake)) == 0
+    detailed = capsys.readouterr().out
+    assert "Detail    needs_host" in detailed
+    assert "Waiting   for an administrator to allow api.x.example" in detailed
+
+
+def test_candidates_lists_the_sites_found_dropped_and_failed(engine: Any, capsys: Any) -> None:
+    discovery = {
+        "code": "skyking", "name": "Sky King", "tracking_url": "https://skyking.example/",
+        "site_approved_by": "auto", "site_proven_at": None,
+        "candidates": [
+            {"host": "skyking.example", "score": 23.0, "sources": ["guess", "keyless"], "secret_safe": True},
+            {"host": "skyking-cargo.example", "score": 15.5, "sources": ["tavily"], "secret_safe": False},
+        ],
+        "evidence": {
+            "dropped": [{"host": "skyklng.co\x1b]0;x\x07", "why": "too close to another courier's domain"}],
+            "proof_failed": [{"host": "skyking.in", "why": "it answered a made-up number with data"}],
+        },
+        "rejected_hosts": ["skyking.in"],
+    }  # fmt: skip
+    fake = engine(lambda m, p, b: (200, discovery, {}))
+    assert cli.main(["candidates", "skyking"], env(fake)) == 0
+    assert fake.requests[0]["path"] == "/v1/providers/skyking/discovery"
+    printed = capsys.readouterr().out
+    assert "skyking.example  score 23.0  (guess, keyless)  strong match" in printed
+    assert "Chosen    by auto, not proven yet" in printed
+    assert "skyklng.co]0;x  too close to another courier's domain" in printed
+    assert "skyking.in  it answered a made-up number with data" in printed
+    assert "\x1b" not in printed
+    assert cli.main(["candidates", "../etc"], env(fake)) == 2
+
+
+def test_reject_says_whether_the_next_site_is_built_or_the_courier_switched_off(
+    engine: Any, capsys: Any
+) -> None:
+    chosen = {**WAITING, "discovery": "approved", "site_approved_by": "auto"}
+
+    def route(answer: dict[str, Any]) -> Callable[[str, str, Any], Reply]:
+        def answer_route(method: str, path: str, body: Any) -> Reply:
+            if method == "GET":
+                return 200, {"items": [chosen]}, {}
+            return 200, answer, {}
+
+        return answer_route
+
+    fake = engine(route({"code": "skyking", "next_candidate": True}))
+    assert cli.main(["reject", "skyking", "--yes"], env(fake)) == 0
+    assert "The next site the system found is built now." in capsys.readouterr().out
+    fake = engine(route({"code": "skyking", "switched_off": True, "enabled": False}))
+    assert cli.main(["reject", "skyking", "--yes"], env(fake)) == 0
+    assert "switched off" in capsys.readouterr().out
+
+
+def test_approve_overrides_a_site_the_system_chose(engine: Any) -> None:
+    chosen = {**WAITING, "discovery": "approved", "site_approved_by": "auto"}
+    fake = engine(_discoveries([chosen]))
+    assert cli.main(["approve", "skyking", "--yes"], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/providers/skyking/discovery/approve"
+
+
+# --------------------------------------------------------------------------- Phase 9: data, people
+
+
+def test_show_marks_dates_without_a_time_undated_and_withdrawn_events(engine: Any, capsys: Any) -> None:
+    events = [
+        {"occurred_at": "2026-11-24T18:30:00Z", "raw_status": "Booked", "source": "courier",
+         "time_precision": "date", "withdrawn": False},
+        {"occurred_at": "2026-11-25T10:30:12Z", "raw_status": "In transit", "source": "courier",
+         "time_precision": "none", "withdrawn": False},
+        {"occurred_at": "2026-11-25T11:00:00Z", "raw_status": "Delivered", "source": "courier",
+         "time_precision": "exact", "withdrawn": True},
+    ]  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if "/events" in path:
+            return 200, {"items": events, "next_cursor": None}, {}
+        return 200, view(stage="tracked", looked_up_as="000004521"), {}
+
+    fake = engine(route)
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "2026-11-25 (time not given)  Booked" in printed
+    assert "undated (seen 2026-11-25 10:30)  In transit" in printed
+    assert "Delivered  (withdrawn by the courier)" in printed
+    assert "Asked as  000004521" in printed
+
+
+def test_a_check_digit_warning_goes_to_stderr_and_the_request_is_made(engine: Any, capsys: Any) -> None:
+    warned = view(warnings=[{"code": "check_digit", "message": "the check digit of this UPS number does not match"}])
+    fake = engine(lambda m, p, b: (201, warned, {}))
+    assert cli.main(["track", "--json", "Sky King", "1Z999AA10123456785"], env(fake)) == 0
+    captured = capsys.readouterr()
+    assert "warning: the check digit of this UPS number does not match" in captured.err
+    assert json.loads(captured.out)["id"] == REQUEST_ID
+
+
+def _courier_route(method: str, path: str, body: Any) -> Reply:
+    if method == "GET" and path.startswith("/v1/providers"):
+        items = [
+            {"code": "skyking", "name": "Sky King", "status": "live", "credential_kinds": ["api_key"]},
+            {"code": "skyqueen", "name": "Sky Queen", "status": "live"},
+        ]
+        return 200, {"items": items, "next_cursor": None}, {}
+    if path.endswith("/retire"):
+        return 200, {"code": "skyking", "status": "retired", "requests_ended": 2}, {}
+    if path.endswith("/login"):
+        return 204, None, {}
+    return 404, {"error": {"code": "not_found", "message": "not found"}}, {}
+
+
+def test_retire_names_the_successor_and_sends_its_code(engine: Any, capsys: Any) -> None:
+    fake = engine(_courier_route)
+    assert cli.main(["retire", "Sky King", "--successor", "skyqueen", "--reason", "closed", "--yes"], env(fake)) == 0
+    sent = fake.requests[-1]
+    assert (sent["method"], sent["path"]) == ("POST", "/v1/providers/skyking/retire")
+    assert sent["body"] == {"successor": "skyqueen", "reason": "closed"}
+    assert "Sky King: retired; 2 request(s) told; new parcels go to Sky Queen" in capsys.readouterr().out
+
+
+def test_courier_login_asks_hidden_and_sends_the_expiry_never_on_argv(
+    engine: Any, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = engine(_courier_route)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "sk-secret-value")
+    assert cli.main(["login", "skyking", "--expires", "2027-01-31"], env(fake)) == 0
+    sent = fake.requests[-1]
+    assert (sent["method"], sent["path"]) == ("PUT", "/v1/providers/skyking/login")
+    assert sent["body"] == {"login": {"api_key": "sk-secret-value"}, "expires_at": "2027-01-31T00:00:00Z"}
+    printed = capsys.readouterr().out
+    assert "sk-secret-value" not in printed
+    assert "login stored encrypted (expires 2027-01-31)" in printed
+
+
+def test_courier_login_without_a_courier_still_signs_in(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = engine(lambda m, p, b: (200, {"items": [], "next_cursor": None}, {}))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": KEY)
+    assert cli.main(["login"], {"COURIER_URL": fake.url}) == 0
+    assert fake.requests[0]["path"] == "/v1/tracking-requests?limit=1"
+
+
+def test_disable_user_moves_the_requests_and_api_keys_never_shows_a_key(engine: Any, capsys: Any) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path.startswith("/v1/users/"):
+            return 200, {"status": "disabled", "keys_revoked": 1, "requests_moved": 3, "requests_cancelled": 0}, {}
+        keys = [{"prefix": "ctk_0123", "user_email": "a@one.example.com", "organization": "One",
+                 "last_used_at": None, "revoked_at": "2026-12-08T10:00:00Z"}]  # fmt: skip
+        return 200, {"items": keys}, {}
+
+    fake = engine(route)
+    args = ["disable-user", "leaver@one.example.com", "--transfer-to", "stayer@one.example.com", "--yes"]
+    assert cli.main(args, env(fake)) == 0
+    sent = fake.requests[-1]
+    assert (sent["method"], sent["path"]) == ("POST", "/v1/users/leaver@one.example.com/disable")
+    assert sent["body"] == {"transfer_to": "stayer@one.example.com"}
+    assert "1 key(s) revoked, 3 request(s) moved" in capsys.readouterr().out
+    assert cli.main(["api-keys", "--org", "One"], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/api-keys?organization=One"
+    listed = capsys.readouterr().out
+    assert "ctk_0123" in listed and "revoked 2026-12-08" in listed
+    assert cli.main(["disable-user", "not-an-email", "--yes"], env(fake)) == 2
+
+
+# --------------------------------------------------------------------------- review of Phase 9
+
+
+def _finder(known: set[str], made: list[dict[str, Any]]) -> Callable[[str, str, Any], Reply]:
+    """An Engine that knows the couriers named in `known` (read-only find) and records what a
+    track sends."""
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "GET" and path.startswith("/v1/couriers/find?"):
+            name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["name"][0]
+            if name in known:
+                return 200, {"code": name.lower(), "state": "live", "message": "x"}, {}
+            return 404, {"error": {"code": "not_found", "message": "no"}}, {}
+        if method == "POST" and path == "/v1/couriers/find":
+            made.append({"find": body})
+            return 200, {"code": "x", "state": "found", "message": "Found."}, {}
+        made.append(body)
+        return 201, view(), {}
+
+    return route
+
+
+def test_a_letters_only_code_after_a_known_couriers_name_is_the_number(engine: Any) -> None:
+    made: list[dict[str, Any]] = []
+    fake = engine(_finder({"DHL"}, made))
+    assert cli.main(["track", "DHL", "ABCXYZ"], env(fake)) == 0
+    assert made[-1]["provider_name"] == "DHL"
+    assert made[-1]["tracking_number"] == "ABCXYZ"
+
+
+def test_a_two_word_name_that_names_a_courier_is_a_name_alone(engine: Any) -> None:
+    made: list[dict[str, Any]] = []
+    fake = engine(_finder({"Sky King"}, made))
+    assert cli.main(["track", "Sky", "King"], env(fake)) == 0
+    assert made == [{"find": {"provider_name": "Sky King"}}]
+
+
+def test_an_unknown_name_and_a_code_send_the_code_as_the_number_and_say_so(
+    engine: Any, capsys: Any
+) -> None:
+    made: list[dict[str, Any]] = []
+    fake = engine(_finder(set(), made))
+    assert cli.main(["track", "Swift", "Cargo", "AB#XY"], env(fake)) == 0
+    assert made[-1]["tracking_number"] == "AB#XY"
+    assert "taken as the tracking number" in capsys.readouterr().err
+    # Words that read as a name stay a new courier's name.
+    made.clear()
+    assert cli.main(["track", "Swift", "Cargo"], env(fake)) == 0
+    assert made == [{"find": {"provider_name": "Swift Cargo"}}]

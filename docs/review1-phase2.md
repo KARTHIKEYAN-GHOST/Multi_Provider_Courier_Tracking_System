@@ -76,13 +76,29 @@ Headers: `X-Courier-Delivery` (an id, the same on every try), `X-Courier-Timesta
 seconds) and `X-Courier-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<body>` with
 the secret. Check the signature, and refuse a timestamp more than a few minutes old.
 
+Notices about a courier (Phase 7.6) go to the same webhooks, signed the same way: the courier
+went live (`courier.live`), its build failed (`courier.failed`), or it has no online tracking
+(`courier.no_online_tracking`). Each organization whose users wait on the courier, and that has
+a webhook, is told, with the ids of its own waiting requests; the platform's webhook is told of
+every change, with none. Nobody else is: a notice would tell a stranger the courier exists.
+They are made by a database trigger on the courier's status (migration 0060), so every path
+sends them. `reason` is a fixed word (`live`, `no_online_tracking`, `site_not_found`,
+`build_failed`, `needs_login`, `login_refused`); `retry_at` is when the courier is tried again
+(the next automatic build round, or the re-check), or null. Never the courier's name, a number
+or the failure's text, which can hold a courier page's words:
+
+```json
+{"event": "courier.failed", "courier": "azeemtransport", "reason": "build_failed",
+ "request_ids": ["0193a1b2-…"], "retry_at": "2026-12-09T08:00:00Z"}
+```
+
 Sending is fenced, because the address is chosen by someone else: https only; the name is
 resolved first and every address must be public (no loopback, private, link-local, shared,
 unique-local, multicast or documentation range, also none embedded in an IPv6 address); the
 connection goes to that checked address only; no redirects; 10 seconds at most; the answer is not
 read; port 443 or 8443 only. Calls go out side by side, so a slow receiver delays no one else. A
 failed call is tried again after 10 s, 30 s, 1, 2 and 5 minutes (six tries), and only while the
-challenge still waits. Settled deliveries are deleted after a week. Setting or deleting a webhook
+challenge still waits (a notice: while its courier exists). Settled deliveries are deleted after a week. Setting or deleting a webhook
 is audited (`webhook.set`, `webhook.delete`, with the address's host only).
 
 ## Logins reused, and a session that ended
@@ -132,6 +148,7 @@ Internal API (the AI repair service's token, and the claim token in `X-Claim-Tok
 |---|---|---|
 | `ENGINE_WEBHOOK_URL`, `ENGINE_WEBHOOK_SECRET` | `.env` | the platform's webhook (both or neither) |
 | `ENGINE_PUBLIC_URL` | `.env` | the Engine's public https address, for the link in webhook calls, e.g. `https://courier.example.com` |
+| `ENGINE_NO_TRACKING_RECHECK_DAYS` | `.env` | days before a courier with no online tracking is looked at again while somebody waits on it (default 60, 30-365; the Engine refuses to start otherwise) |
 | `ENGINE_BUILD_JOBS` | `.env` | compile jobs of the Engine image (default 1; each takes about a gigabyte) |
 
 Every AI-written worker now gets the Engine's internal address and a worker token (also the four

@@ -32,6 +32,24 @@ macro_rules! repair_logins {
     };
 }
 
+/// Whether a requester's secret held for courier `p` may be released to its site for the
+/// organization `$org` (Phase 9, P2): a platform admin approved the site; the organization
+/// itself added the courier with that address; or the system chose the site and a public
+/// lookup of a requester's own number proved it (`site_secret_safe` no longer counts: its
+/// signals can be faked by whoever runs the site, review of Phase 9). Nobody is asked:
+/// otherwise the secret stays held and is never sent.
+macro_rules! site_trusted {
+    ($org:literal) => {
+        concat!(
+            "(p.site_approved_by = 'admin'
+              OR (p.site_approved_by = 'adder' AND p.added_by_organization = ",
+            $org,
+            ")
+              OR (p.site_approved_by = 'auto' AND p.site_proven_at IS NOT NULL))"
+        )
+    };
+}
+
 /// The access scope of the shipments looked up with login `c`: `public` for the platform's,
 /// `org:<id>` for an organization's (as `db::providers::scope_for` writes it).
 macro_rules! login_scope {
@@ -45,6 +63,7 @@ pub mod alerts;
 pub mod answers;
 pub mod api_keys;
 pub mod background;
+pub mod breaker;
 pub mod close_attempt;
 pub mod credentials;
 pub mod crypto;
@@ -58,6 +77,7 @@ pub mod interventions;
 pub mod mapping_proposals;
 pub mod mappings;
 pub mod onboarding;
+pub mod people;
 pub mod polling;
 pub mod psl;
 pub mod reaper;

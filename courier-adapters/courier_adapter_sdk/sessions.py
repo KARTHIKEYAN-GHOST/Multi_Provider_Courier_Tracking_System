@@ -52,6 +52,14 @@ LOGIN_REF_KEY = "courier-sdk:login-ref"
 #: (``Adapter.relogin_fields``): ``{RELOGIN_KEY: True}``. Seen by the adapter.
 RELOGIN_KEY = "courier-sdk:relogin"
 _LOGIN_REF_ROOM = 128
+#: Where the worker keeps, in a saved session, the cookies and local storage of the browser of a
+#: lookup that paused for a person (Phase 8.4), so ``resume`` finds the page signed in as it
+#: left it. Put there by the worker only (one an adapter wrote is dropped), taken out before the
+#: adapter sees the session, and given room of its own beside the adapter's limit.
+BROWSER_STATE_KEY = "_browser_state"
+#: The largest browser state kept (as JSON); a larger one is not kept at all.
+MAX_BROWSER_STATE_BYTES = 128 * 1024
+_BROWSER_STATE_ROOM = MAX_BROWSER_STATE_BYTES + 64
 _NONCE_BYTES = 12
 
 
@@ -114,7 +122,10 @@ class SessionCipher:
 
     def seal(self, session_ref: str, data: dict[str, Any]) -> bytes:
         plain = json.dumps(data, separators=(",", ":")).encode()
-        if len(plain) > MAX_SESSION_BYTES + (_LOGIN_REF_ROOM if LOGIN_REF_KEY in data else 0):
+        room = (_LOGIN_REF_ROOM if LOGIN_REF_KEY in data else 0) + (
+            _BROWSER_STATE_ROOM if BROWSER_STATE_KEY in data else 0
+        )
+        if len(plain) > MAX_SESSION_BYTES + room:
             raise ValueError(f"session of {len(plain)} bytes exceeds the limit of {MAX_SESSION_BYTES}")
         nonce = os.urandom(_NONCE_BYTES)
         return nonce + self._aead.encrypt(nonce, plain, session_ref.encode())

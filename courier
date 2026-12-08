@@ -12,18 +12,25 @@ Run `courier help` for the commands.
 from __future__ import annotations
 
 import base64
+import contextlib
+import datetime
 import getpass
 import ipaddress
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+import zlib
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -38,22 +45,41 @@ courier: track parcels with the courier tracking system.
 
   courier login
       Store your API key (asked for, hidden) in ~/.config/courier/key.
-  courier track <courier name> <number> [--ref TEXT] [--extra]
+  courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
       Look a parcel up:   courier track "Sky King" AB123456789
+      The name alone finds the courier (or starts finding it) and asks for a number:
+      courier track "Sky King"     (a number without any digit goes with --number)
+      A number with spaces or symbols goes in quotes: courier track "Azeem Transport" "IND-67101 (LR)"
+      (or --number "IND 67101/A"). A label word before or after it (LR, AWB, docket ...) is kept
+      apart from the number. --force sends a number that does not look like the courier's.
       --extra asks for anything else the courier gave you (an API key, a password, an
       account code, a link); secret values are typed hidden and stored encrypted.
   courier list [--all]
       Your requests:      courier list      (--all: your organization's, for its admin)
-  courier show <id>
+  courier show <id> [--detail]
       One request and its history:   courier show 0193a1b2
+      (--detail: the system's own step behind it, for platform admins)
+  courier update <id> "<what the courier said>" [--status S] [--place P] [--at TIME]
+      Record what a courier told you by phone or at its counter (seen only in your organization):
+      courier update 0193a1b2 "Reached Chennai hub" --status in_transit --place Chennai
+      Status: created, picked_up, in_transit, out_for_delivery, delivered, returned, exception
+      (left out: a note). --at: 2026-12-08T10:00:00Z, or "2026-12-08 15:30" in local time.
   courier challenges
-      Codes or picture checks a courier asks a person for.
+      Codes or picture checks a courier asks a person for, with the time left and what the
+      answer looks like.
   courier answer <id>
-      Answer one:         courier answer 0193a1b2-...
-  courier approve <courier> [--url URL] [--yes]     (platform admins)
-      Approve the website found for a courier:   courier approve skyking
-  courier reject <courier> [--reason TEXT] [--yes]  (platform admins)
-      Reject it; the search starts again:        courier reject skyking --reason "a shop"
+      Answer one:         courier answer 0193a1b2   (the first 6 characters are enough)
+      A picture is shown in the terminal when it can be (kitty, iTerm2, WezTerm, colours,
+      chafa/viu/img2sixel), else saved and opened. COURIER_GRAPHICS=kitty|iterm forces a protocol.
+  courier approve <courier> [--url URL] [--yes]     (platform admins, an override)
+      The system finds and proves a courier's site by itself. Approve the site it chose as
+      your own, or give the address yourself:    courier approve skyking --url https://...
+  courier reject <courier> [--reason TEXT] [--yes]  (platform admins, an override)
+      Reject the site the system chose; its next candidate is built, or the search starts
+      again (a live courier built on it is switched off):  courier reject skyking
+  courier candidates <courier>                      (platform admins)
+      The sites the system found for a courier, why others were dropped, and which failed
+      their proof:                               courier candidates skyking
   courier login-for <id>
       Give what a courier asks for (an API key, a password ...) for a request waiting for a
       login: courier login-for 0193a1b2. Secret values are typed hidden, stored encrypted.
@@ -62,13 +88,27 @@ courier: track parcels with the courier tracking system.
       and never sent a secret; api becomes one of its hosts, which may get its login.
   courier reject-host <courier> [--yes]                          (platform admins)
       Refuse the waiting host.
+  courier no-tracking <courier> [reason] [--yes]                 (platform admins)
+      Mark a courier as having no online tracking: its users are told, nothing is built, and
+      it is checked again after 60 days while somebody waits on it.
+  courier retry <courier> [--yes]                                (platform admins)
+      Build a failed courier again now, or check one without online tracking again now.
+  courier retire <courier> [--successor <courier>] [--reason TEXT] [--yes]   (platform admins)
+      A courier that closed its tracking: its requests say so and name the successor.
+  courier login <courier> [--expires 2027-01-31]                (an organization's admin)
+      Store your organization's login for a courier (typed hidden); a warning comes 7 days
+      before it expires.
+  courier disable-user <email> [--transfer-to <email>] [--yes]  (an organization's admin)
+      Someone left: their keys stop at once; their requests move to the colleague or end.
+  courier api-keys [--email E] [--org NAME]                     (admins)
+      The API keys (prefix, user, organization, last use), never the key itself.
   courier help
 
   --json (anywhere) prints the server's answer as JSON.
 
 Settings: COURIER_URL (default http://127.0.0.1:8080), COURIER_API_KEY. Plain http to another
 machine is refused (the key would travel readable) unless COURIER_ALLOW_HTTP=1.
-Exit codes: 0 done, 1 error, 2 wrong usage, 3 a choice is needed (did you mean ...?).
+Exit codes: 0 done, 1 error, 2 wrong usage, 3 a choice is needed (did you mean ...?, send anyway?).
 """
 
 # Text the server sends can hold what a courier's page said; a page can carry terminal escape
@@ -229,6 +269,379 @@ def out(text: str = "") -> None:
     print(text)
 
 
+# --------------------------------------------------------------------------- pictures
+# A CAPTCHA picture is shown inside the terminal when it can be (Phase 8.2): the kitty or
+# iTerm2 inline-image protocols, else the picture drawn with coloured half blocks (PNG only,
+# decoded here with the standard library), else chafa, viu or img2sixel if installed, else it is
+# saved and opened in the desktop's viewer, else only saved. The picture comes from a courier's
+# page and is untrusted: the protocols get only its bytes in base64, the decoder checks every
+# size before it allocates, and the half blocks are made of numbers this file computes.
+
+#: The biggest picture shown inside the terminal; a bigger one is only saved.
+MAX_PICTURE_BYTES = 2 * 1024 * 1024
+PICTURE_TOOLS = ("chafa", "viu", "img2sixel")
+PICTURE_TOOL_TIMEOUT_S = 10
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+#: Bytes per pixel of each PNG colour type at bit depth 8.
+_PNG_BPP = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+class PngError(ValueError):
+    """Not a PNG this file can read safely."""
+
+
+class PngUnsupported(PngError):
+    """A valid PNG of a kind the decoder does not handle (16-bit, interlaced ...)."""
+
+
+def terminal_graphics(env: Mapping[str, str], is_tty: bool) -> str | None:
+    """Which inline-image protocol the terminal speaks, judged from the environment only: no
+    escape sequence is sent to ask it (its answer would arrive as typed input)."""
+    term = env.get("TERM", "")
+    if not is_tty or term == "dumb":
+        return None
+    forced = env.get("COURIER_GRAPHICS", "")
+    if forced in ("kitty", "iterm"):
+        return forced
+    if env.get("TMUX") or env.get("STY"):
+        # tmux and screen swallow or garble these sequences unless set up for them.
+        return None
+    program = env.get("TERM_PROGRAM", "")
+    if env.get("KITTY_WINDOW_ID") or term == "xterm-kitty" or program in ("WezTerm", "ghostty"):
+        return "kitty"
+    if program in ("iTerm.app", "WezTerm") or env.get("LC_TERMINAL") == "iTerm2":
+        return "iterm"
+    return None
+
+
+def kitty_image(data: bytes) -> str:
+    """The kitty graphics protocol: the PNG in base64, in chunks of at most 4096 characters."""
+    encoded = base64.b64encode(data).decode("ascii")
+    chunks = [encoded[i : i + 4096] for i in range(0, len(encoded), 4096)] or [""]
+    parts = []
+    for index, chunk in enumerate(chunks):
+        more = 1 if index < len(chunks) - 1 else 0
+        control = f"f=100,a=T,m={more}" if index == 0 else f"m={more}"
+        parts.append(f"\x1b_G{control};{chunk}\x1b\\")
+    return "".join(parts)
+
+
+def iterm_image(data: bytes) -> str:
+    """iTerm2's inline image (also WezTerm's): any picture format, in base64."""
+    return f"\x1b]1337;File=inline=1;size={len(data)}:{base64.b64encode(data).decode('ascii')}\x07"
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def decode_png(data: bytes, max_pixels: int = 4_000_000) -> tuple[int, int, list[bytes]]:
+    """Width, height and the rows of RGB bytes (alpha blended on black) of an 8-bit,
+    non-interlaced PNG. Every chunk's CRC is checked; the image data is inflated with a cap of
+    exactly the size its header announces, so a small file that inflates to gigabytes (a zip
+    bomb) is refused before it is unpacked."""
+    if len(data) > MAX_PICTURE_BYTES:
+        raise PngError("the picture is too big")
+    if not data.startswith(_PNG_SIGNATURE):
+        raise PngError("not a PNG")
+    pos = len(_PNG_SIGNATURE)
+    header: tuple[int, int, int, int, int] | None = None
+    palette: bytes | None = None
+    idat: list[bytes] = []
+    ended = False
+    while pos < len(data):
+        if pos + 12 > len(data):
+            raise PngError("the PNG is cut short")
+        length = int.from_bytes(data[pos : pos + 4], "big")
+        kind = data[pos + 4 : pos + 8]
+        end = pos + 8 + length
+        if length > len(data) or end + 4 > len(data):
+            raise PngError("the PNG is cut short")
+        body = data[pos + 8 : end]
+        if zlib.crc32(kind + body) != int.from_bytes(data[end : end + 4], "big"):
+            raise PngError("a PNG chunk is damaged (CRC)")
+        pos = end + 4
+        if header is None and kind != b"IHDR":
+            raise PngError("the PNG does not start with its header")
+        if kind == b"IHDR":
+            if header is not None or length != 13:
+                raise PngError("the PNG header is malformed")
+            width, height = int.from_bytes(body[0:4], "big"), int.from_bytes(body[4:8], "big")
+            depth, color, compression, filtering, interlace = body[8], body[9], body[10], body[11], body[12]
+            if not (1 <= width <= 4096 and 1 <= height <= 4096) or width * height > max_pixels:
+                raise PngError("the picture is too large")
+            if compression != 0 or filtering != 0:
+                raise PngError("the PNG header is malformed")
+            if depth != 8 or color not in _PNG_BPP or interlace != 0:
+                raise PngUnsupported("this kind of PNG is not drawn in the terminal")
+            header = (width, height, depth, color, interlace)
+        elif kind == b"PLTE":
+            if length % 3 or not 3 <= length <= 768:
+                raise PngError("the PNG palette is malformed")
+            palette = body
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            ended = True
+            break
+    if header is None or not ended:
+        raise PngError("the PNG is cut short")
+    width, height, _, color, _ = header
+    if color == 3 and palette is None:
+        raise PngError("the PNG has no palette")
+    bpp = _PNG_BPP[color]
+    stride = width * bpp
+    expected = height * (1 + stride)
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(b"".join(idat), expected)
+        if inflater.unconsumed_tail and inflater.decompress(inflater.unconsumed_tail, 1):
+            raise PngError("the PNG holds more data than its size says")
+    except zlib.error:
+        raise PngError("the PNG data is damaged") from None
+    if len(raw) < expected:
+        raise PngError("the PNG data is cut short")
+    rows: list[bytes] = []
+    previous = bytearray(stride)
+    for y in range(height):
+        start = y * (1 + stride)
+        filter_type = raw[start]
+        line = bytearray(raw[start + 1 : start + 1 + stride])
+        if filter_type == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                line[i] = (line[i] + previous[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + previous[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                corner = previous[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + _paeth(left, previous[i], corner)) & 0xFF
+        elif filter_type != 0:
+            raise PngError("the PNG uses an unknown filter")
+        previous = line
+        rows.append(_to_rgb(bytes(line), color, palette))
+    return width, height, rows
+
+
+def _to_rgb(line: bytes, color: int, palette: bytes | None) -> bytes:
+    if color == 2:
+        return line
+    if color == 0:
+        return bytes(v for v in line for _ in range(3))
+    if color == 3:
+        assert palette is not None
+        out_line = bytearray()
+        for index in line:
+            if index * 3 + 3 > len(palette):
+                raise PngError("the PNG points past its palette")
+            out_line += palette[index * 3 : index * 3 + 3]
+        return bytes(out_line)
+    if color == 4:
+        return bytes(line[i] * line[i + 1] // 255 for i in range(0, len(line), 2) for _ in range(3))
+    # 6: RGBA, blended on black.
+    return bytes(line[i + c] * line[i + 3] // 255 for i in range(0, len(line), 4) for c in range(3))
+
+
+def half_blocks(image: tuple[int, int, list[bytes]], columns: int) -> list[str]:
+    """The picture as text lines: each character is two pixels, the upper one the foreground
+    colour of '▀' and the lower one the background. Scaled (nearest pixel) to at most
+    ``columns`` wide, keeping its proportions."""
+    width, height, rows = image
+    out_w = max(1, min(columns, width))
+    out_h = max(1, round(height * out_w / width))
+    lines = []
+    for top in range(0, out_h, 2):
+        cells = []
+        for x in range(out_w):
+            sx = x * width // out_w
+            upper = rows[top * height // out_h][sx * 3 : sx * 3 + 3]
+            lower = rows[(top + 1) * height // out_h][sx * 3 : sx * 3 + 3] if top + 1 < out_h else b"\0\0\0"
+            cells.append(
+                f"\x1b[38;2;{upper[0]};{upper[1]};{upper[2]}m\x1b[48;2;{lower[0]};{lower[1]};{lower[2]}m▀"
+            )
+        lines.append("".join(cells) + "\x1b[0m")
+    return lines
+
+
+def _true_colour(env: Mapping[str, str]) -> bool:
+    term = env.get("TERM", "")
+    return env.get("COLORTERM", "") in ("truecolor", "24bit") or "256color" in term or "direct" in term
+
+
+def save_picture(data: bytes, ext: str, challenge_id: str) -> Path:
+    """Saves the picture beside you as challenge-<id8>.<ext>, readable by you only, and never
+    over a file that is there (it may be yours, or a link planted to make it write elsewhere)."""
+    path = Path(f"challenge-{challenge_id[:8]}.{ext}")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Failure(f"{path} exists already; it is not overwritten (move it away first)") from None
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    return path
+
+
+def show_picture(
+    data: bytes,
+    ext: str,
+    challenge_id: str,
+    env: Mapping[str, str],
+    *,
+    is_tty: bool,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., Any] = subprocess.run,
+    popen: Callable[..., Any] = subprocess.Popen,
+    columns: int | None = None,
+) -> str:
+    """Shows a challenge's picture the best way this terminal allows and says which way it
+    took: kitty, iterm, half_blocks, the name of a picture program, viewer or saved."""
+    is_png = data.startswith(_PNG_SIGNATURE)
+    small = len(data) <= MAX_PICTURE_BYTES
+    protocol = terminal_graphics(env, is_tty) if small else None
+    if protocol == "kitty" and not is_png and env.get("TERM_PROGRAM") == "WezTerm":
+        protocol = "iterm"  # WezTerm speaks both; kitty's protocol here takes PNG only
+    if protocol == "kitty" and is_png:
+        sys.stdout.write(kitty_image(data) + "\n")
+        sys.stdout.flush()
+        return "kitty"
+    if protocol == "iterm":
+        sys.stdout.write(iterm_image(data) + "\n")
+        sys.stdout.flush()
+        return "iterm"
+    if is_tty and small and is_png and env.get("TERM", "") != "dumb" and _true_colour(env):
+        try:
+            image = decode_png(data)
+        except PngError:
+            pass
+        else:
+            width = columns or shutil.get_terminal_size().columns
+            for line in half_blocks(image, max(1, min(width - 1, 120))):
+                out(line)
+            return "half_blocks"
+    if is_tty and small:
+        for tool in PICTURE_TOOLS:
+            found = which(tool)
+            if not found:
+                continue
+            fd, name = tempfile.mkstemp(prefix="courier-challenge-", suffix=f".{ext}")
+            try:
+                os.write(fd, data)
+                os.close(fd)
+                fd = -1
+                # A list of arguments, never a shell: nothing of the picture reaches a command line.
+                done = run(
+                    [found, name], stdin=subprocess.DEVNULL, timeout=PICTURE_TOOL_TIMEOUT_S, check=False
+                )
+                if getattr(done, "returncode", 1) == 0:
+                    return tool
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(name)
+    path = save_picture(data, ext, challenge_id)
+    desktop = env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") or sys.platform == "darwin"
+    opener = which("open" if sys.platform == "darwin" else "xdg-open") if desktop else None
+    if opener:
+        try:
+            popen([opener, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+        except OSError:
+            opener = None
+    out(f"Picture saved: {path}" + (" (opened in your picture viewer)" if opener else ""))
+    return "viewer" if opener else "saved"
+
+
+# --------------------------------------------------------------------------- challenges
+
+#: Said under every question the AI asks while it builds a courier's adapter: the question was
+#: written from the courier's page, which anyone who controls that page could have changed.
+BUILD_WARNING = (
+    "Written by the AI from {courier}'s website, which anyone could have changed: "
+    "answer only what you expect."
+)
+ANSWER_TRIES = 3
+
+
+def _instant(value: Any) -> datetime.datetime | None:
+    if not isinstance(value, str):
+        return None
+    # Python 3.10 reads neither "Z" nor more than six digits of a second.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", value.strip()).replace("Z", "+00:00").replace("z", "+00:00")
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def deadline(item: Mapping[str, Any], now: datetime.datetime | None = None) -> tuple[str, bool]:
+    """The text "answer before HH:MM (in N min)" in local time, and whether the time is up."""
+    expires = _instant(item.get("expires_at"))
+    if expires is None:
+        return "", False
+    now = now or datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 (Python 3.10 has no UTC)
+    left = (expires - now).total_seconds()
+    if left <= 0:
+        return "expired", True
+    return f"answer before {expires.astimezone().strftime('%H:%M')} (in {max(1, int(left // 60))} min)", False
+
+
+def format_text(response_format: Any) -> str:
+    """What a typed answer must look like, from the challenge's response_format."""
+    if not isinstance(response_format, dict):
+        return ""
+    low, high = _bounds(response_format)
+    count = str(low) if low == high else f"{low}-{high}"
+    kind = {"digits": "digits", "alphanumeric": "letters or digits"}.get(
+        str(response_format.get("charset")), "characters"
+    )
+    return f"expects {count} {kind}"
+
+
+def _bounds(response_format: Mapping[str, Any]) -> tuple[int, int]:
+    def number(key: str, default: int) -> int:
+        value = response_format.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+    return number("min_length", 1), number("max_length", 64)
+
+
+def answer_problem(text: str, response_format: Any) -> str | None:
+    """Why the Engine would refuse this answer (the same rules), or None. Checked here so a
+    mistyped answer is asked again instead of spending one of the challenge's tries."""
+    text = text.strip()
+    if not text:
+        return "the answer is empty"
+    if len(text) > 64 or any(unicodedata.category(c) == "Cc" for c in text):
+        return "the answer is too long or holds control characters"
+    if not isinstance(response_format, dict):
+        return None
+    low, high = _bounds(response_format)
+    if not low <= len(text) <= high:
+        return f"the answer {format_text(response_format)}"
+    charset = response_format.get("charset")
+    if charset == "digits" and not all(c in "0123456789" for c in text):
+        return "the answer takes digits only"
+    if charset == "alphanumeric" and not all(c.isascii() and c.isalnum() for c in text):
+        return "the answer takes letters and digits only"
+    return None
+
+
 class Cli:
     def __init__(self, as_json: bool, env: Mapping[str, str] | None = None) -> None:
         self.as_json = as_json
@@ -248,7 +661,8 @@ class Cli:
 
     def login(self, args: list[str]) -> None:
         if args:
-            usage("courier login takes no arguments: the key is asked for, hidden")
+            self.courier_login(args)
+            return
         key = getpass.getpass("API key: ").strip()
         if not key:
             raise Failure("no key given")
@@ -266,12 +680,114 @@ class Cli:
             os.close(fd)
         out("Signed in. The key is stored in ~/.config/courier/key (only you can read it).")
 
+    def courier_login(self, args: list[str]) -> None:
+        """Stores the organization's own login for a courier (an organization's admin; a
+        platform admin's is the platform's), typed hidden, with when it expires (Phase 9, A22:
+        a warning comes 7 days before)."""
+        given, options = split_options(args, {"--expires": True})
+        if not given:
+            usage("courier login <courier> [--expires 2027-01-31] (the values are asked for)")
+        item = self.courier_of(given)
+        kinds = [str(k) for k in item.get("credential_kinds") or [] if str(k) in KIND_LABELS]
+        login: dict[str, Any] = {}
+        for kind in kinds or ["username", "password"]:
+            label, secret = KIND_LABELS[kind]
+            value = getpass.getpass(f"{label} (hidden): ") if secret else input(f"{label}: ").strip()
+            if value:
+                login[kind] = value
+        if not login:
+            raise Failure("nothing given")
+        body: dict[str, Any] = {"login": login}
+        if options.get("--expires"):
+            body["expires_at"] = when_day(str(options["--expires"]))
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        self.api.ok("PUT", f"/v1/providers/{code}/login", body)
+        if self.as_json:
+            self.dump({"code": item["code"], "stored": True, "expires_at": body.get("expires_at")})
+            return
+        expiry = f" (expires {clean(str(options['--expires']))})" if options.get("--expires") else ""
+        out(f"{clean(item.get('name', ''))}: login stored encrypted{expiry}.")
+
+    def retire(self, args: list[str]) -> None:
+        """A courier closed its tracking (platform admins, Phase 9 A17)."""
+        given, options = split_options(args, {"--successor": True, "--reason": True, "--yes": False})
+        if not given:
+            usage("courier retire <courier> [--successor <courier>] [--reason TEXT] [--yes]")
+        item = self.courier_of(given)
+        body: dict[str, Any] = {}
+        successor_name = ""
+        if options.get("--successor"):
+            successor = self.courier_of(str(options["--successor"]))
+            body["successor"] = successor["code"]
+            successor_name = f"; new parcels go to {clean(successor.get('name', ''))}"
+        if options.get("--reason"):
+            body["reason"] = str(options["--reason"])
+        name = clean(item.get("name", ""))
+        confirm(options, f"Retire {name} ({clean(item.get('code', ''))}){successor_name}? [y/N] ")
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        answer = self.api.ok("POST", f"/v1/providers/{code}/retire", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"{name}: retired; {clean(answer.get('requests_ended', 0))} request(s) told{successor_name}")
+
+    def disable_user(self, args: list[str]) -> None:
+        """A user who left (an organization's admin for its users, or a platform admin)."""
+        given, options = split_options(args, {"--transfer-to": True, "--yes": False})
+        if not given or "@" not in given:
+            usage("courier disable-user <email> [--transfer-to <email>] [--yes]")
+        body: dict[str, Any] = {}
+        if options.get("--transfer-to"):
+            body["transfer_to"] = str(options["--transfer-to"])
+        confirm(options, f"Disable {clean(given)}? Their keys stop working at once. [y/N] ")
+        answer = self.api.ok("POST", f"/v1/users/{urllib.parse.quote(given, safe='@')}/disable", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(
+            f"{clean(given)}: disabled; {clean(answer.get('keys_revoked', 0))} key(s) revoked, "
+            f"{clean(answer.get('requests_moved', 0))} request(s) moved, "
+            f"{clean(answer.get('requests_cancelled', 0))} ended"
+        )
+
+    def api_keys(self, args: list[str]) -> None:
+        """API keys, never their secret (an organization's admin: the organization's)."""
+        options: dict[str, str] = {}
+        rest = list(args)
+        while rest:
+            arg = rest.pop(0)
+            if arg not in ("--email", "--org") or not rest:
+                usage("courier api-keys [--email E] [--org NAME]")
+            options[arg] = rest.pop(0)
+        query = []
+        if options.get("--email"):
+            query.append("email=" + urllib.parse.quote(str(options["--email"]), safe=""))
+        if options.get("--org"):
+            query.append("organization=" + urllib.parse.quote(str(options["--org"]), safe=""))
+        answer = self.api.ok("GET", "/v1/api-keys" + ("?" + "&".join(query) if query else ""))
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or []
+        if not items:
+            out("No API keys.")
+            return
+        for key in items:
+            revoked = f"  revoked {clean(str(key['revoked_at'])[:10])}" if key.get("revoked_at") else ""
+            used = str(key.get("last_used_at") or "never")[:10]
+            out(
+                f"{clean(key.get('prefix', '')):<14} {clean(key.get('user_email', '')):<32} "
+                f"{clean(key.get('organization') or '-'):<20} last used {clean(used)}{revoked}"
+            )
+
     # ------------------------------------------------------------------------ track
 
     def track(self, args: list[str]) -> None:
         words: list[str] = []
         reference = None
+        number = None
         extra = False
+        force = False
         rest = list(args)
         while rest:
             arg = rest.pop(0)
@@ -279,17 +795,41 @@ class Cli:
                 if not rest:
                     usage("--ref needs a text")
                 reference = rest.pop(0)
+            elif arg == "--number":
+                if not rest:
+                    usage('--number needs the number: --number "IND 67101/A"')
+                number = rest.pop(0)
             elif arg == "--extra":
                 extra = True
+            elif arg == "--force":
+                force = True
             elif arg.startswith("-") and len(arg) > 1:
                 usage(f"unknown option {arg}")
             else:
                 words.append(arg)
-        if len(words) < 2:
+        name_only = (
+            number is None
+            and bool(words)
+            and not (reference or extra or force)
+            # What would be the number has no digit: perhaps none was given ("Sky King").
+            and not any(c.isdigit() for c in split_number(words)[1])
+            # Several words whose last has no digit may still be a name and a code of letters
+            # or symbols ("DHL ABCXYZ", Phase 7.3): the Engine is asked which (review).
+            and (len(words) == 1 or self.name_only(words))
+        )
+        if name_only:
+            # Phase 9 (0b): a name alone finds the courier and asks for a number.
+            self.find(" ".join(words))
+            return
+        if number is None:
+            words, number = split_number(words)
+        if not words or not number:
             usage('give the courier\'s name and the tracking number: courier track "Sky King" AB123')
-        body: dict[str, Any] = {"provider_name": " ".join(words[:-1]), "tracking_number": words[-1]}
+        body: dict[str, Any] = {"provider_name": " ".join(words), "tracking_number": number}
         if reference:
             body["reference"] = reference
+        if force:
+            body["force"] = True
         if extra:
             extras = ask_extras()
             if extras:
@@ -298,17 +838,24 @@ class Cli:
         if status == 409 and _code(answer) == "did_you_mean":
             body = self.choose(body, answer)
             status, answer = self.api.call("POST", "/v1/tracking-requests", body)
+        if status == 409 and _code(answer) == "number_format":
+            body = self.confirm_format(body, answer)
+            status, answer = self.api.call("POST", "/v1/tracking-requests", body)
         if status == 409 and _code(answer) == "needs_login":
             self.kept_for_login(answer)
             return
         if status >= 400:
             raise Failure(error_message(status, answer))
+        # A wrong check digit (Phase 9, A13) is a warning, never a refusal: said on stderr, so
+        # --json output stays one document.
+        for warning in answer.get("warnings") or []:
+            print(f"warning: {clean(warning.get('message', ''))}", file=sys.stderr)
         if self.as_json:
             self.dump(answer)
             return
         out(
             f"Request {clean(answer['id'])}  {clean(answer['provider_name'])}  "
-            f"{clean(answer['tracking_number'])}"
+            f"{clean(answer['tracking_number'])}{_type_of(answer)}"
         )
         out(clean(answer.get("message", "")))
         if answer.get("secrets_held"):
@@ -318,6 +865,77 @@ class Cli:
                 f"Request {clean(item['id'])}  {clean(answer['provider_name'])}  "
                 f"{clean(item['tracking_number'])}"
             )
+
+    def name_only(self, words: list[str]) -> bool:
+        """Whether unquoted words with no digit in the last are a courier's name alone, or a
+        name and a tracking code of letters or symbols. Asked read-only of the Engine: the
+        whole text naming a courier is a name; its leading words naming one make the last word
+        the number. When neither does, a last word that looks like a code (no small letters,
+        or symbols) is the number; anything else is a new courier's name."""
+        name, last = split_number(words)
+
+        def known(text: str) -> bool:
+            query = urllib.parse.urlencode({"name": text})
+            status, _ = self.api.call("GET", f"/v1/couriers/find?{query}")
+            return status == 200
+
+        if known(" ".join(words)):
+            return True
+        if name and known(" ".join(name)):
+            return False
+        looks_like_code = not any(c.islower() for c in last) or any(
+            not (c.isalnum() or c in " -") for c in last
+        )
+        if looks_like_code:
+            print(
+                f'note: "{clean(last)}" is taken as the tracking number; to look up a courier by '
+                f'its name only, quote the name: courier track "{clean(" ".join(words))}"',
+                file=sys.stderr,
+            )
+            return False
+        return True
+
+    #: How often and how long ``courier track "<name>"`` asks again while the courier is looked
+    #: for; ``sleep`` is replaced in the tests.
+    FIND_EVERY_S = 5.0
+    FIND_FOR_S = 180.0
+    sleep = staticmethod(time.sleep)
+
+    def find(self, name: str) -> None:
+        """A courier by its name alone (Phase 9, 0b): found, or found for you, and then a
+        number is asked for. In a terminal it waits while the courier is looked for (5 s
+        apart, 3 minutes at most) and says each change once."""
+        body: dict[str, Any] = {"provider_name": name}
+        status, answer = self.api.call("POST", "/v1/couriers/find", body)
+        if status == 409 and _code(answer) == "did_you_mean":
+            body = self.choose(body, answer)
+            if "provider_code" in body:
+                answer = self.api.ok(
+                    "GET", "/v1/couriers/find?" + urllib.parse.urlencode({"code": body["provider_code"]})
+                )
+                status = 200
+            else:
+                status, answer = self.api.call("POST", "/v1/couriers/find", body)
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(clean(answer.get("message", "")))
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+        said = answer.get("message")
+        code = str(answer.get("code", ""))
+        waited = 0.0
+        while answer.get("state") == "looking" and waited < self.FIND_FOR_S:
+            self.sleep(self.FIND_EVERY_S)
+            waited += self.FIND_EVERY_S
+            answer = self.api.ok("GET", "/v1/couriers/find?" + urllib.parse.urlencode({"code": code}))
+            if answer.get("message") != said:
+                said = answer.get("message")
+                out(clean(said or ""))
+        if answer.get("state") in ("ready", "found"):
+            out(f'Track a parcel with: courier track "{clean(name)}" <number>')
 
     def kept_for_login(self, answer: Any) -> None:
         """The courier needs a login the organization has not given (Phase 6): the request is
@@ -361,6 +979,16 @@ class Cli:
             self.dump(answer)
             return
         out(f"Stored encrypted. {clean(answer.get('message', ''))}")
+
+    def confirm_format(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
+        """The number does not look like the courier's (its examples' shape): a soft check.
+        In a terminal, ask; otherwise stop with exit 3, as for any other choice."""
+        out(clean(answer["error"].get("message", "")))
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise Failure("check the number, or send it anyway with --force", 3)
+        if input("Send it anyway? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise Failure("not sent", 3)
+        return {**body, "force": True}
 
     def choose(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
         candidates = answer["error"].get("details", {}).get("candidates", [])
@@ -445,8 +1073,10 @@ class Cli:
         return str(found.pop())
 
     def show(self, args: list[str]) -> None:
+        detail = "--detail" in args
+        args = [a for a in args if a != "--detail"]
         if len(args) != 1:
-            usage("courier show <id>")
+            usage("courier show <id> [--detail]")
         request_id = self.resolve_request(args[0])
         request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
         events: list[dict[str, Any]] = []
@@ -465,37 +1095,115 @@ class Cli:
         out(
             f"Courier   {clean(request.get('provider_name', ''))} ({clean(request.get('provider_code', ''))})"
         )
-        out(f"Number    {clean(request.get('tracking_number', ''))}")
+        out(f"Number    {clean(request.get('tracking_number', ''))}{_type_of(request)}")
+        if request.get("looked_up_as"):
+            out(f"Asked as  {clean(request['looked_up_as'])}")
         if request.get("reference"):
             out(f"Reference {clean(request['reference'])}")
         if request.get("requested_by"):
             out(f"By        {clean(request['requested_by'])}")
         out(f"Stage     {clean(request.get('stage', ''))}")
         out(f"          {clean(request.get('message', ''))}")
+        if detail and request.get("detail_stage"):
+            # Only a platform admin's view carries the system's own step (Phase 9).
+            out(f"Detail    {clean(request['detail_stage'])}")
+            out(f"          {clean(request.get('detail_message', ''))}")
         if request.get("credential_kinds"):
             names = ", ".join(
                 clean(KIND_LABELS.get(str(k), (str(k), True))[0]) for k in request["credential_kinds"]
             )
             out(f"Needs     {names} (courier login-for {clean(request['id'])})")
-        if request.get("pending_host"):
+        if detail and request.get("pending_host"):
             out(f"Waiting   for an administrator to allow {clean(request['pending_host'])}")
         out("History:" if events else "No history yet.")
         for event in events:
-            line = f"  {clean(event.get('occurred_at', ''))}  {clean(event.get('raw_status', ''))}"
+            line = f"  {event_time(event)}  {clean(event.get('raw_status', ''))}"
             if event.get("raw_description"):
                 line += f"  {clean(event['raw_description'])}"
+            if event.get("source") == "manual":
+                # Recorded by a person of the organization, not read from the courier.
+                line += f"  (manual, {clean(event.get('recorded_by') or 'unknown')})"
+            if event.get("withdrawn"):
+                line += "  (withdrawn by the courier)"
             out(line)
 
+    # ------------------------------------------------------------------------ update
+
+    def update(self, args: list[str]) -> None:
+        """Records what the courier said (Phase 7.2) for one of your requests (or, for an
+        organization's admin, one of its users')."""
+        positional: list[str] = []
+        options: dict[str, str] = {}
+        rest = list(args)
+        while rest:
+            arg = rest.pop(0)
+            if arg in ("--status", "--place", "--at"):
+                if not rest:
+                    usage(f"{arg} needs a value")
+                options[arg] = rest.pop(0)
+            elif arg.startswith("-") and len(arg) > 1:
+                usage(f"unknown option {arg}")
+            else:
+                positional.append(arg)
+        if len(positional) != 2 or not positional[1].strip():
+            usage('courier update <id> "<what the courier said>" [--status S] [--place P] [--at TIME]')
+        body: dict[str, Any] = {"description": positional[1].strip()}
+        if "--status" in options:
+            status = options["--status"].strip().upper().replace("-", "_").replace(" ", "_")
+            if status not in MANUAL_STATUSES:
+                usage("--status is one of " + ", ".join(s.lower() for s in MANUAL_STATUSES))
+            body["status"] = status
+        if options.get("--place", "").strip():
+            body["place"] = options["--place"].strip()
+        if "--at" in options:
+            body["occurred_at"] = when(options["--at"])
+        request_id = self.resolve_request(positional[0])
+        request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+        answer = self.api.ok("POST", f"/v1/tracking-requests/{request_id}/updates", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(
+            f"Recorded for {clean(request.get('provider_name', ''))} "
+            f"{clean(request.get('tracking_number', ''))}: "
+            f"{clean(answer.get('raw_status', ''))} {clean(answer.get('raw_description', ''))}"
+        )
+
     # ------------------------------------------------------------------------ challenges
+
+    def interventions(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        cursor = None
+        while len(items) < MAX_LIST:
+            query = {"limit": "100"}
+            if cursor:
+                query["cursor"] = cursor
+            page = self.api.ok("GET", "/v1/interventions?" + urllib.parse.urlencode(query))
+            items.extend(page.get("items") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        return items[:MAX_LIST]
+
+    def explain(self, item: Mapping[str, Any]) -> list[str]:
+        """The deadline, the expected format and, for a question of the AI, the warning."""
+        lines = []
+        when_text, _ = deadline(item)
+        shape = format_text(item.get("response_format"))
+        if when_text or shape:
+            lines.append("  " + "  ".join(t for t in (when_text, shape) if t))
+        if item.get("purpose") == "build":
+            courier = clean(item.get("provider_name") or item.get("provider_code") or "the courier")
+            lines.append("  " + BUILD_WARNING.format(courier=courier))
+        return lines
 
     def challenges(self, args: list[str]) -> None:
         if args:
             usage("courier challenges takes no arguments")
-        answer = self.api.ok("GET", "/v1/interventions")
         if self.as_json:
-            self.dump(answer)
+            self.dump(self.api.ok("GET", "/v1/interventions"))
             return
-        items = answer.get("items") or []
+        items = self.interventions()
         if not items:
             out("No challenge waits for you.")
         for item in items:
@@ -503,38 +1211,60 @@ class Cli:
             parts = [clean(item["id"]), clean(item.get("kind", "")), clean(item.get("provider_code", ""))]
             if item.get("tracking_number"):
                 parts.append(clean(item["tracking_number"]))
+            when_text, _ = deadline(item)
+            if when_text:
+                parts.append(when_text)
             if fields:
                 parts.append(f"asks for: {fields}")
             if item.get("has_image"):
                 parts.append("picture")
             out("  ".join(parts))
             out(f"  {clean(item.get('prompt', ''))}")
+            shape = format_text(item.get("response_format"))
+            if shape:
+                out(f"  {shape}")
+            if item.get("purpose") == "build":
+                courier = clean(item.get("provider_name") or item.get("provider_code") or "the courier")
+                out("  " + BUILD_WARNING.format(courier=courier))
         if items:
-            out("Answer one with: courier answer <id>")
+            out("Answer one with: courier answer <id>   (its first 6 characters are enough)")
+
+    def resolve_challenge(self, given: str) -> str:
+        given = given.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", given):
+            return given
+        if not re.fullmatch(r"[0-9a-f-]{6,36}", given):
+            usage("courier answer <id> (as courier challenges shows it, or at least its first 6 characters)")
+        found = {str(i["id"]) for i in self.interventions() if str(i.get("id", "")).startswith(given)}
+        if len(found) != 1:
+            raise Failure(
+                "no waiting challenge starts with that"
+                if not found
+                else "more than one challenge starts with that; give more of it"
+            )
+        return found.pop()
 
     def answer(self, args: list[str]) -> None:
-        if len(args) != 1 or not re.fullmatch(r"[0-9a-fA-F-]{36}", args[0]):
-            usage("courier answer <id> (the full id, as courier challenges shows it)")
-        challenge_id = args[0].lower()
+        if len(args) != 1:
+            usage("courier answer <id> (as courier challenges shows it, or at least its first 6 characters)")
+        challenge_id = self.resolve_challenge(args[0])
         item = self.api.ok("GET", f"/v1/interventions/{challenge_id}")
+        _, expired = deadline(item)
+        if expired:
+            raise Failure("This challenge has expired.")
         out(clean(item.get("prompt", "")))
+        for line in self.explain(item):
+            out(line)
         image = item.get("image")
         if isinstance(image, dict) and image.get("data"):
             ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}.get(
                 str(image.get("content_type")), "img"
             )
-            path = Path(f"challenge-{challenge_id[:8]}.{ext}")
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            except FileExistsError:
-                raise Failure(f"{path} exists already; it is not overwritten (move it away first)") from None
-            try:
-                os.write(fd, base64.b64decode(str(image["data"]), validate=True))
+                data = base64.b64decode(str(image["data"]), validate=True)
             except ValueError:
                 raise Failure("the picture could not be read") from None
-            finally:
-                os.close(fd)
-            out(f"Picture saved: {path}")
+            show_picture(data, ext, challenge_id, self.env, is_tty=sys.stdout.isatty())
         fields = item.get("fields") or []
         if fields:
             values: dict[str, str] = {}
@@ -547,8 +1277,20 @@ class Cli:
                     values[name] = value
             body: dict[str, Any] = {"answer": values}
         else:
-            body = {"response": input("Answer: ")}
+            response_format = item.get("response_format")
+            for _ in range(ANSWER_TRIES):
+                typed = input("Answer: ")
+                problem = answer_problem(typed, response_format)
+                if problem is None:
+                    break
+                out(f"Not sent: {problem}. Try again.")
+            else:
+                raise Failure("nothing was sent: the answer did not fit what the courier expects")
+            body = {"response": typed}
         status, answer = self.api.call("POST", f"/v1/interventions/{challenge_id}/response", body)
+        if status == 410:
+            raise Failure("This challenge has expired." if _code(answer) == "intervention_expired"
+                          else error_message(status, answer))  # fmt: skip
         if status >= 400:
             raise Failure(error_message(status, answer))
         out("Answer sent.")
@@ -565,13 +1307,51 @@ class Cli:
             if item.get("code") == given
             or wanted in (normalise(str(item.get("code", ""))), normalise(str(item.get("name", ""))))
         ]
+        if not found and re.fullmatch(r"[a-z][a-z0-9]{0,29}", given):
+            # A site the system chose and nobody needs to look at is not listed: by its code.
+            status, view = self.api.call("GET", f"/v1/providers/{given}/discovery")
+            if status == 200 and isinstance(view, dict):
+                found = [view]
         if len(found) != 1:
             raise Failure(
-                "no courier waits for approval by that name or code"
+                "no courier with a site to decide on by that name or code"
                 if not found
                 else "more than one courier matches; give its code"
             )
         return found[0]
+
+    def candidates(self, args: list[str]) -> None:
+        """The candidate sites the system found for a courier, those it dropped and why, and
+        those whose proof failed (Phase 9; platform admins)."""
+        if len(args) != 1:
+            usage("courier candidates <courier code>")
+        code = args[0].strip()
+        if not re.fullmatch(r"[a-z][a-z0-9]{0,29}", code):
+            usage("give the courier's code, as courier approve lists it")
+        view = self.api.ok("GET", f"/v1/providers/{code}/discovery")
+        if self.as_json:
+            self.dump(view)
+            return
+        raw = view.get("evidence")
+        evidence: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        out(f"Courier   {clean(view.get('name', ''))} ({clean(view.get('code', ''))})")
+        out(f"Site      {clean(view.get('tracking_url') or view.get('discovered_url') or '-')}")
+        proven = "proven " + clean(view["site_proven_at"]) if view.get("site_proven_at") else "not proven yet"
+        out(f"Chosen    by {clean(view.get('site_approved_by') or '-')}, {proven}")
+        out("Candidates:" if view.get("candidates") else "No candidates.")
+        for item in view.get("candidates") or []:
+            sources = ", ".join(clean(s) for s in item.get("sources") or [])
+            # A hint only: no login is sent to a chosen site before its proof (review of Phase 9).
+            safe = "  strong match" if item.get("secret_safe") else ""
+            out(f"  {clean(item.get('host', ''))}  score {clean(item.get('score', ''))}  ({sources}){safe}")
+        for title, key in (("Dropped:", "dropped"), ("Proof failed:", "proof_failed")):
+            listed = [d for d in evidence.get(key) or [] if isinstance(d, dict)]
+            if listed:
+                out(title)
+            for item in listed:
+                out(f"  {clean(item.get('host') or '-')}  {clean(item.get('why', ''))}")
+        if view.get("rejected_hosts"):
+            out("Rejected: " + ", ".join(clean(h) for h in view["rejected_hosts"]))
 
     def describe(self, item: dict[str, Any]) -> str:
         raw = item.get("evidence")
@@ -599,7 +1379,7 @@ class Cli:
         site = self.describe(item)
         url = options.get("--url")
         code = urllib.parse.quote(str(item["code"]), safe="")
-        if item.get("discovery") == "waiting":
+        if item.get("discovery") == "waiting" or item.get("site_approved_by") == "auto" or url:
             confirm(options, f"Approve {clean(url or site)} for {clean(item.get('name', ''))}? [y/N] ")
             body = {"tracking_url": url} if url else {}
             answer = self.api.ok("POST", f"/v1/providers/{code}/discovery/approve", body)
@@ -608,7 +1388,7 @@ class Cli:
                 if answer.get("domain")
                 else clean(answer.get("note") or "the exact host only")
             )
-            done = f"Approved: {clean(answer.get('host', ''))} ({reach}). The courier is built now."
+            done = f"Approved: {clean(answer.get('host', ''))} ({reach}). It is the courier's site now."
         elif item.get("confirm_needed"):
             if url:
                 usage("--url only applies to a site waiting for approval")
@@ -714,14 +1494,165 @@ class Cli:
             self.dump(answer)
         elif answer.get("status") == "failed":
             out("Rejected. The courier is marked failed: " + clean(answer.get("build_failure", "")))
+        elif answer.get("switched_off"):
+            out("Rejected. The courier had an adapter for that site and is switched off.")
+        elif answer.get("next_candidate"):
+            out("Rejected. The next site the system found is built now.")
         else:
             out("Rejected. The search starts again.")
+
+    # ------------------------------------------------------------------------ no tracking / retry
+
+    def courier_of(self, given: str) -> dict[str, Any]:
+        """A courier by its code or its exact name (compared as `normalise` does), among
+        those the caller sees; never a near match."""
+        wanted = normalise(given)
+        found: list[dict[str, Any]] = []
+        cursor = None
+        for _ in range(50):
+            query = "?limit=200" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+            page = self.api.ok("GET", f"/v1/providers{query}")
+            for item in page.get("items") or []:
+                code = str(item.get("code", ""))
+                if code == given or (
+                    wanted and wanted in (normalise(code), normalise(str(item.get("name", ""))))
+                ):
+                    found.append(item)
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        if len(found) != 1:
+            raise Failure("no such courier" if not found else "more than one courier matches; give its code")
+        return found[0]
+
+    def no_tracking(self, args: list[str]) -> None:
+        positional: list[str] = []
+        yes = False
+        for arg in args:
+            if arg == "--yes":
+                yes = True
+            elif arg.startswith("-") and len(arg) > 1:
+                usage(f"unknown option {arg}")
+            else:
+                positional.append(arg)
+        if len(positional) not in (1, 2):
+            usage("courier no-tracking <courier> [reason] [--yes]")
+        item = self.courier_of(positional[0])
+        name = clean(item.get("name", ""))
+        question = f"Mark {name} ({clean(item.get('code', ''))}) as having no online tracking? [y/N] "
+        confirm({"--yes": yes}, question)
+        body = {"reason": positional[1]} if len(positional) == 2 and positional[1].strip() else {}
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        answer = self.api.ok("POST", f"/v1/providers/{code}/no-tracking", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        recheck = str(answer.get("recheck_at") or "")[:10]
+        out(f"{name}: no online tracking (re-checked on {clean(recheck)})")
+
+    def retry(self, args: list[str]) -> None:
+        given, options = split_options(args, {"--yes": False})
+        item = self.courier_of(given)
+        name = clean(item.get("name", ""))
+        was = item.get("status")
+        confirm(options, f"Start {name} ({clean(item.get('code', ''))}) again? [y/N] ")
+        code = urllib.parse.quote(str(item["code"]), safe="")
+        answer = self.api.ok("POST", f"/v1/providers/{code}/retry")
+        if self.as_json:
+            self.dump(answer)
+        elif was == "no_online_tracking":
+            out(f"{name}: checking again whether it has online tracking")
+        else:
+            out(f"{name}: building again")
 
 
 def _code(answer: Any) -> str | None:
     if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
         return str(answer["error"].get("code"))
     return None
+
+
+#: Words couriers print beside a number to say what kind it is (the Engine takes them off).
+_LABELS = {"LR", "AWB", "DOCKET", "CONSIGNMENT", "CNOTE", "C-NOTE", "WAYBILL", "GR", "BILTY"}
+
+
+def _label_word(word: str) -> bool:
+    return word.upper().rstrip(":#") in _LABELS
+
+
+def split_number(words: list[str]) -> tuple[list[str], str]:
+    """(the courier's name words, the number) of unquoted words: the last word is the number,
+    with a label kept beside it when the shell split them ("IND-67101" "(LR)", "LR" "IND-67101",
+    "LR:" "IND-67101"). The name keeps at least one word."""
+    if len(words) < 2:
+        return words[:-1] if words else [], words[-1] if words else ""
+    last = words[-1]
+    # "LR No. 12345", "AWB Number 12345", "LR # 12345": the label with its word, as couriers
+    # print it (the Engine takes "No."/"Number" off with the label).
+    if len(words) >= 4 and _label_word(words[-3]) and words[-2].upper().rstrip(".:#") in ("NO", "NUMBER", ""):
+        return words[:-3], " ".join(words[-3:])
+    bracketed = len(last) > 2 and last[0] + last[-1] in ("()", "[]") and _label_word(last[1:-1])
+    if len(words) >= 3 and (bracketed or _label_word(words[-2])):
+        return words[:-2], f"{words[-2]} {last}"
+    return words[:-1], last
+
+
+def _type_of(view: Any) -> str:
+    """ " (LR)" when the number was given with a label, else nothing."""
+    kind = view.get("number_type") if isinstance(view, dict) else None
+    return f" ({clean(kind)})" if kind else ""
+
+
+#: What a person may record as a courier's status (UNKNOWN: leave --status out, a note).
+MANUAL_STATUSES = (
+    "CREATED",
+    "PICKED_UP",
+    "IN_TRANSIT",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+    "RETURNED",
+    "EXCEPTION",
+)
+
+
+def when(given: str) -> str:
+    """An RFC 3339 time for --at: one with its offset (2026-12-08T10:00:00Z) as given, or
+    "YYYY-MM-DD HH:MM" taken as this computer's local time and turned into UTC."""
+    text = given.strip()
+    try:
+        moment = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M").astimezone()
+    except ValueError:
+        try:
+            moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            usage('--at is 2026-12-08T10:00:00Z, or "2026-12-08 15:30" in local time')
+        if moment.tzinfo is None:
+            usage('--at needs its offset (2026-12-08T10:00:00+05:30), or "2026-12-08 15:30" for local time')
+    # timezone.utc, not datetime.UTC: the tool runs on Python 3.10, which has no UTC alias.
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: UP017
+
+
+def event_time(event: Mapping[str, Any]) -> str:
+    """An event's time as the courier gave it (Phase 9, A3 + A4): the day alone when it gave no
+    time, "undated" with when it was seen when it gave no date."""
+    at = clean(event.get("occurred_at", ""))
+    precision = event.get("time_precision")
+    if precision == "date":
+        # A date is the courier's local midnight: shown as the day it names.
+        instant = _instant(event.get("occurred_at"))
+        day = (instant + datetime.timedelta(hours=12)).date().isoformat() if instant else at[:10]
+        return f"{day} (time not given)"
+    if precision == "none":
+        return f"undated (seen {at[:16].replace('T', ' ')})"
+    return at
+
+
+def when_day(given: str) -> str:
+    """A login's expiry: a day (2027-01-31, its start in UTC) or an RFC 3339 time."""
+    text = given.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return f"{text}T00:00:00Z"
+    return when(text)
 
 
 def split_options(args: list[str], known: dict[str, bool]) -> tuple[str, dict[str, Any]]:
@@ -819,9 +1750,16 @@ COMMANDS = {
     "answer": "answer",
     "approve": "approve",
     "reject": "reject",
+    "candidates": "candidates",
     "login-for": "login_for",
     "approve-host": "approve_host",
     "reject-host": "reject_host",
+    "update": "update",
+    "no-tracking": "no_tracking",
+    "retry": "retry",
+    "retire": "retire",
+    "disable-user": "disable_user",
+    "api-keys": "api_keys",
 }
 
 
