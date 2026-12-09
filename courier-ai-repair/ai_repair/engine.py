@@ -411,8 +411,13 @@ class EngineClient:
         courier_unreachable: bool = False,
         bot_wall: bool = False,
         token_cap: bool = False,
+        network_unreachable: bool = False,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
+        if network_unreachable:
+            # 2026-12-09: nothing answered, not even the reference hosts. The Engine uses no
+            # try and asks again in a few minutes; nothing else of the report is taken.
+            body["network_unreachable"] = True
         if token_cap:
             # The day's AI token cap stopped the work: the Engine does not count the try.
             body["token_cap"] = True
@@ -477,7 +482,9 @@ class EngineClient:
             return f"the Engine refused the sites found: {problem}"
         raise EngineUnavailable(f"unexpected answer to a found site (HTTP {response.status_code})")
 
-    def first_result(self, task: Task, tracking_number: str, result: dict[str, Any]) -> bool:
+    def first_result(
+        self, task: Task, tracking_number: str, result: dict[str, Any], *, early: bool = False
+    ) -> bool:
         """The events the trial read for a requester's own number, shown to the user at once
         (Phase 9, 0b). ``result``: the SDK's own contract objects (``events``, ``shipment``).
         Returns whether the Engine stored them; a refusal is logged, never fatal (the user then
@@ -487,6 +494,11 @@ class EngineClient:
             "events": result.get("events") or [],
             "shipment": result.get("shipment"),
         }
+        if early:
+            # 2026-12-09: read while the site was explored, before the adapter was proven: shown
+            # only to the requesting party, removed if the proof fails, replaced by the trial's.
+            body["early"] = True
+            body.pop("shipment")
         response = self._post(
             f"/internal/v1/repairs/{task.id}/first-result", body, claim_token=task.claim_token
         )

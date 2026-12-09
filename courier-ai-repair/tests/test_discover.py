@@ -362,7 +362,8 @@ def test_a_site_that_answers_slowly_cannot_hold_the_service(monkeypatch: pytest.
     results = [{"url": "https://acmeship.example/", "title": "Acme Ship"}]
     slow = httpx.MockTransport(lambda request: httpx.Response(200, content=trickle()))
     started = time.monotonic()
-    with pytest.raises(DiscoveryFailed, match=r"acmeship\.example: unreachable"):
+    # It answered, slowly: said so, never "unreachable" (2026-12-09).
+    with pytest.raises(DiscoveryFailed, match=r"acmeship\.example: too slow"):
         Finder(
             KEY, SEARCH, wikidata_url=WIKI, transport=search(results), page_transport=slow, pause_s=0
         ).find(task())
@@ -742,7 +743,9 @@ def test_a_slow_wikidata_site_leaves_the_web_search_its_time(monkeypatch: pytest
         pause_s=0,
     ).find(task(name="Blue Dart"))
     assert found.url == "https://bluedartexpress.example/"
-    assert {"host": "www.bluedart.example", "outcome": "unreachable"} in found.evidence["tried"]
+    assert {"host": "www.bluedart.example", "outcome": "too slow: no whole answer in time"} in found.evidence[
+        "tried"
+    ]
 
 
 def test_when_the_search_fails_the_reason_still_says_what_wikidata_gave() -> None:
@@ -772,7 +775,7 @@ def test_when_the_search_fails_the_reason_still_says_what_wikidata_gave() -> Non
     with pytest.raises(DiscoveryFailed) as failed:
         found.find(task(name="Blue Dart"))
     assert "could not be reached (ReadTimeout)" in str(failed.value)
-    assert "www.bluedart.example: unreachable" in str(failed.value)
+    assert "www.bluedart.example: too slow" in str(failed.value)
 
 
 # ----------------------------------------------------------------------------- Phase 4

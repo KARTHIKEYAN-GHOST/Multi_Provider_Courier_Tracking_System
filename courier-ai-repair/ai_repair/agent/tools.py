@@ -616,8 +616,13 @@ class Toolbox:
         requester_numbers: Sequence[str] = (),
         proven: Callable[[], bool] | None = None,
         probe: str | None = None,
+        on_data: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: 2026-12-09: told (number, answer, content type) when an answer of the courier's own
+        #: hosts names a requester's number, so its scans can reach the user at once (an early
+        #: first result). Never what the model reads; failures there never reach the agent.
+        self._on_data = on_data
         #: A new courier's invented number of the users' numbers' shape (2026-12-09): the agent
         #: looks it up to see the courier's "not found" answer; whether it was sent yet.
         self._probe = probe.strip() if isinstance(probe, str) and probe.strip() else None
@@ -1010,6 +1015,27 @@ class Toolbox:
             return
         with contextlib.suppress(ValueError):
             self.data_seen_at = (urllib.parse.urlsplit(url).hostname or "")[:253] or None
+
+    def _note_early(self, text: str, url: str, content_type: str, *, sent: str = "") -> None:
+        """Hands an answer that names a requester's number to ``on_data`` (an early first
+        result, 2026-12-09). Only an answer of a host the fence lets the agent reach (the
+        courier's own domain or a host an admin approved: never a search page or a stranger's
+        host), never one sent with anyone's login."""
+        if self._on_data is None or not self._requester_numbers or self._login_sent:
+            return
+        try:
+            if not self._net.allowed(url):
+                return
+        except ValueError:
+            return
+        head = text[:600_000]
+        folded, asked = head.casefold(), sent.casefold()
+        for number in self._requester_numbers:
+            if number.casefold() in folded or number.casefold() in asked:
+                # The user's early result never stops the agent's work.
+                with contextlib.suppress(Exception):
+                    self._on_data(number, head, content_type)
+                return
 
     def _note_shown(self, text: str) -> None:
         """Remembers the runs a courier's answer held that look like numbers: one the agent
@@ -1469,6 +1495,9 @@ class Toolbox:
         self._files.leaks.add_seen_page(hidden, response.headers.get("content-type", ""))
         if response.status_code < 400 and not kinds & {"login", "answer", "link"}:
             self._note_data(text, str(response.request.url), sent=url)
+            self._note_early(
+                text, str(response.request.url), response.headers.get("content-type", ""), sent=url
+            )
         return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown_text)
 
     def _do_http_part(self, action: Action) -> str:
@@ -1547,6 +1576,7 @@ class Toolbox:
         # A request the page sent with a login filled in shows it as [filled]: not public.
         if entry is not None and entry.status < 400 and "[filled]" not in str(entry.request_headers):
             self._note_data(body, entry.url, sent=entry.url)
+            self._note_early(body, entry.url, kind, sent=entry.url)
 
     def _source(self, where: str) -> tuple[str, str | None]:
         """The text ``find`` and ``capture`` read, and its content type for the list of real

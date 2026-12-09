@@ -11,7 +11,9 @@ fixed rules, so nothing in it can steer what is done. The sources, in this order
    each checked by the same rules before it is fetched; one that does not exist costs a failed
    name lookup.
 3. A keyless web search (DuckDuckGo's HTML page, ``AI_REPAIR_KEYLESS_SEARCH_URL``; empty: off),
-   one request fenced to that one host.
+   one request fenced to that one host. It shows scripts a bot check (HTTP 202, or a page
+   without any link) most of the time: then it is "not available", skipped quietly and noted
+   once in the log, never a reason for a failure (2026-12-09).
 4. Tavily, only when ``TAVILY_API_KEY`` is set. No source is required: a missing key or a failed
    search only means fewer candidates.
 
@@ -31,6 +33,12 @@ Some couriers have no online tracking (Phase 7.1). Only two narrow cases say so
 (``NoOnlineTracking``): Wikidata answered, the guesses and at least one search worked and gave no
 site of the courier's own; or every own site a search found carries none of the tracking words.
 A missing key, failed searches or an unreachable site are never such a verdict.
+
+When nothing answered at all (every source and site failed to connect, their names could not
+be looked up, or they timed out) and the well-known reference hosts do not answer either, the
+internet is down (``NetworkUnreachable``, 2026-12-09): the Engine uses no try and asks again in
+a few minutes. Each candidate site gets its own time (30 s a request), and one that answers
+slowly is said to be slow, never unreachable.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
@@ -45,7 +54,7 @@ from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 import httpx
 import structlog
 
-from . import botwall, psl
+from . import botwall, outage, psl
 from .agent.net import Net, NetRefused, checked_transport
 from .engine import Task
 
@@ -88,7 +97,15 @@ MAX_PAGE_BYTES = 512 * 1024
 #: One request's time. 30 s: a real courier's site answered in 15-23 s from a slow network on
 #: 2026-12-07 and was taken for unreachable; the task's own deadline still bounds the whole.
 TIMEOUT_S = 30.0
-TASK_DEADLINE_S = 180.0
+#: The whole task's bound (2026-12-09: 3 minutes left the candidates of a slow network no time,
+#: and a site that answered in 10.6 s was taken for unreachable). Wikidata and the guesses get
+#: a sixth each at most; the candidates share the rest, each its own part (at least 30 s when
+#: all eight are fetched).
+TASK_DEADLINE_S = 360.0
+#: The part of the task's bound kept for the outage check (two reference hosts, 15 s each at
+#: the default bound): the check runs after the search and must not take the task past its
+#: bound (2026-12-09: it ran 30 s over).
+OUTAGE_SHARE = 1 / 12
 #: How much of a page is looked at for the name and the title.
 MAX_ANALYSED_BYTES = 128 * 1024
 #: The pages and the search API are asked for uncompressed bytes: a compressed answer could
@@ -142,6 +159,19 @@ TRACKING_WORDS = (
 
 class DiscoveryFailed(Exception):
     """No site could be found. The text is reported to the Engine and holds no secret."""
+
+
+class NetworkUnreachable(DiscoveryFailed):
+    """Nothing answered, not even the well-known reference hosts: this machine is offline. The
+    Engine uses no try and asks again in a few minutes (2026-12-09)."""
+
+
+class _SearchUnavailable(Exception):
+    """The keyless search showed a bot check instead of results: not a failure of anything."""
+
+
+#: Whether the keyless search's bot check was logged already (once a process).
+_keyless_unavailable_logged = False
 
 
 class NoOnlineTracking(DiscoveryFailed):
@@ -339,11 +369,20 @@ class Finder:
         transport: httpx.BaseTransport | None = None,
         page_transport: httpx.BaseTransport | None = None,
         pause_s: float = 1.0,
+        references: Sequence[str] | None = None,
     ) -> None:
         self._key, self._search_url, self._wikidata_url = api_key, search_url, wikidata_url
+        #: Hosts asked when nothing answered, to tell an outage from absent sites.
+        self._references = list(references or outage.reference_urls(wikidata_url, "https://api.github.com"))
+        #: Whether anything gave an HTTP answer in this task, and how many requests failed to
+        #: connect (no name, refused, timed out).
+        self._answered, self._unreached = False, 0
+        #: Why the last candidate page could not be read: "slow" or "unreachable".
+        self._fetch_problem = "unreachable"
         self._keyless_url = keyless_url.strip()
         self._transport, self._page_transport, self._pause_s = transport, page_transport, pause_s
-        self._deadline = time.monotonic() + TASK_DEADLINE_S
+        self._task_end = time.monotonic() + TASK_DEADLINE_S
+        self._deadline = self._task_end - TASK_DEADLINE_S * OUTAGE_SHARE
 
     # ------------------------------------------------------------------ asking an API
 
@@ -373,6 +412,7 @@ class Finder:
                 with client.stream(
                     "POST" if body is not None else "GET", url, params=params, json=body, headers=sent
                 ) as response:
+                    self._answered = True
                     if response.status_code in (401, 403):
                         raise DiscoveryFailed(
                             f"{what} refused the key ({key_name})"
@@ -389,8 +429,10 @@ class Finder:
             except _TooSlow:
                 raise DiscoveryFailed(f"{what} answered too slowly") from None
             except NetRefused as error:
+                self._count_unreached(error)
                 raise DiscoveryFailed(f"{what} could not be reached ({_refused_because(error)})") from None
             except httpx.HTTPError as error:
+                self._count_unreached(error)
                 # Only the kind: the text can carry the address with the query, or the key.
                 raise DiscoveryFailed(f"{what} could not be reached ({type(error).__name__})") from None
         try:
@@ -509,6 +551,11 @@ class Finder:
         with httpx.Client(transport=transport, timeout=self._timeout(), follow_redirects=False) as client:
             try:
                 with client.stream("GET", url, params={"q": query[:200]}, headers=headers) as response:
+                    self._answered = True
+                    if response.status_code in (202, 403, 429):
+                        # DuckDuckGo answers scripts with a bot check (HTTP 202): no results to
+                        # read, and nothing failed (2026-12-09).
+                        raise _SearchUnavailable
                     if response.status_code != 200:
                         raise DiscoveryFailed(f"the keyless search answered HTTP {response.status_code}")
                     if _compressed(response):
@@ -519,13 +566,18 @@ class Finder:
             except _TooSlow:
                 raise DiscoveryFailed("the keyless search answered too slowly") from None
             except NetRefused as error:
+                self._count_unreached(error)
                 raise DiscoveryFailed(
                     f"the keyless search could not be reached ({_refused_because(error)})"
                 ) from None
             except httpx.HTTPError as error:
+                self._count_unreached(error)
                 raise DiscoveryFailed(
                     f"the keyless search could not be reached ({type(error).__name__})"
                 ) from None
+        if b"<a" not in raw[:MAX_SEARCH_BYTES].lower():
+            # A page without a single link is a bot check too, not a search that found nothing.
+            raise _SearchUnavailable
         found: list[dict[str, Any]] = []
         for match in _RESULT_LINK.finditer(raw):
             href = match.group(1).decode("utf-8", "replace").replace("&amp;", "&")
@@ -590,7 +642,7 @@ class Finder:
                 transport = self._page_transport or checked_transport(net)
                 with (
                     httpx.Client(
-                        transport=transport, timeout=self._timeout(), follow_redirects=False
+                        transport=transport, timeout=self._timeout(deadline), follow_redirects=False
                     ) as client,
                     client.stream(
                         "GET",
@@ -598,6 +650,7 @@ class Finder:
                         headers={"Accept": "text/html,*/*;q=0.5", "User-Agent": USER_AGENT, **_PLAIN},
                     ) as response,
                 ):
+                    self._answered = True
                     if response.is_redirect:
                         location = response.headers.get("location", "")
                         url = str(httpx.URL(url).join(location))
@@ -608,16 +661,53 @@ class Finder:
                     body = _read_capped(response, MAX_PAGE_BYTES, deadline)
                     headers = {k.lower(): v[:300] for k, v in list(response.headers.items())[:50]}
                     return _Page(response.status_code, url, body, headers)
-            except (httpx.HTTPError, NetRefused, ValueError, _TooSlow):
+            except (httpx.TimeoutException, _TooSlow) as error:
+                # It may answer, slowly: said so, never "unreachable" (2026-12-09).
+                self._fetch_problem = "slow"
+                if isinstance(error, httpx.ConnectTimeout):
+                    self._count_unreached(error)
                 return None
+            except (httpx.HTTPError, NetRefused) as error:
+                self._count_unreached(error)
+                self._fetch_problem = "unreachable"
+                return None
+            except ValueError:
+                self._fetch_problem = "unreachable"
+                return None
+        self._fetch_problem = "unreachable"
         return None
 
-    def _timeout(self) -> httpx.Timeout:
-        left = max(0.1, min(TIMEOUT_S, self._deadline - time.monotonic()))
+    def _timeout(self, deadline: float | None = None) -> httpx.Timeout:
+        """One request's time: ``TIMEOUT_S``, or what is left before ``deadline`` (the task's
+        by default)."""
+        until = min(deadline or self._deadline, self._deadline)
+        left = max(0.1, min(TIMEOUT_S, until - time.monotonic()))
         return httpx.Timeout(left)
 
+    def _count_unreached(self, error: Exception) -> None:
+        """Counts a request that never reached its host: no connection, no name, or a timeout.
+        A fence refusal for any other reason (a private address, the allowance) is not one."""
+        if isinstance(error, NetRefused):
+            if "cannot be resolved" in str(error):
+                self._unreached += 1
+        elif isinstance(error, httpx.TransportError):
+            self._unreached += 1
+
+    def _offline(self) -> bool:
+        """Whether nothing answered in this task, something failed to connect, and the reference
+        hosts do not answer either: this machine is offline."""
+        if self._answered or not self._unreached:
+            return False
+        return outage.internet_down(
+            self._references,
+            transport=self._transport,
+            budget_s=self._task_end - time.monotonic(),
+        )
+
     def find(self, task: Task) -> Discovered:
-        self._deadline = time.monotonic() + TASK_DEADLINE_S
+        self._task_end = time.monotonic() + TASK_DEADLINE_S
+        self._deadline = self._task_end - TASK_DEADLINE_S * OUTAGE_SHARE
+        self._answered, self._unreached = False, 0
         name = str(task.request.get("name") or "").strip()
         if not name:
             raise DiscoveryFailed("the task names no courier")
@@ -657,10 +747,10 @@ class Finder:
             if known.get("rank") is not None:
                 site.rank = min(site.rank, int(known["rank"]))
 
-        # 1. Wikidata, with half the task's time at most: a slow site it names must not leave
-        # the others none.
+        # 1. Wikidata, with a sixth of the task's time at most: a slow site it names must not
+        # leave the others none.
         wikidata_answered, wikidata_named = False, False
-        deadline, self._deadline = self._deadline, min(self._deadline, time.monotonic() + TASK_DEADLINE_S / 2)
+        deadline, self._deadline = self._deadline, min(self._deadline, time.monotonic() + TASK_DEADLINE_S / 6)
         try:
             urls, item = self._wikidata(name)
             wikidata_answered, wikidata_named = True, bool(urls)
@@ -690,6 +780,11 @@ class Finder:
                 searched.append(results)
                 for candidate in self._rank(name, rejected, [results]):
                     add(candidate.url, "keyless", title=candidate.title, rank=candidate.rank)
+            except _SearchUnavailable:
+                global _keyless_unavailable_logged
+                if not _keyless_unavailable_logged:
+                    _keyless_unavailable_logged = True
+                    log.info("keyless_search_not_available", note="a bot check instead of results; skipped")
             except DiscoveryFailed as error:
                 tried.append({"host": "keyless search", "outcome": str(error)[:120]})
                 failures.append(str(error))
@@ -731,16 +826,27 @@ class Finder:
                 "its name answers, and the searches that worked gave no site with its name in the address",
                 "no_own_site",
             )
+        if self._offline():
+            outside = [t for t in tried if t["host"] != "wikidata"]
+            raise NetworkUnreachable(
+                "could not reach the internet: no site, search or reference host answered ("
+                + "; ".join(x for x in (_tried(outside), *_not_in(failures, outside)) if x)[:400]
+                + ")"
+            )
         # The sites' own outcomes first, then the sources' failures, then the guesses' count.
         shown = [t for t in tried if t["host"] not in ("guesses", "wikidata")]
         shown += [t for t in tried if t["host"] == "guesses"]
         if searched and not any(searched) and not sites:
             reason = "the searches gave no results at all; tried again later"
+        elif not sites and not searched and (self._key or self._keyless_url):
+            # No search gave an answer to read (a bot check, a failure): none was looked at
+            # (2026-12-09: "no search result was a possible courier site" was said then).
+            reason = "no web search could be used and no site of the courier's was found"
         elif not sites:
             reason = "no search result was a possible courier site"
         else:
             reason = "no candidate site answered and carried the courier's name"
-        details = "; ".join(x for x in (_tried(shown), *failures) if x)[:600]
+        details = "; ".join(x for x in (_tried(shown), *_not_in(failures, shown)) if x)[:600]
         if not self._key and not self._keyless_url:
             details = (
                 details + "; " if details else ""
@@ -762,7 +868,7 @@ class Finder:
         """Fetches the domains made from the name (``https://<d>/``, then ``https://www.<d>/``)
         and adds those that answer. Returns whether any answered with the courier's name on its
         page. A domain Wikidata named already is not fetched twice: it only gains the source."""
-        until = time.monotonic() + max(0.0, self._deadline - time.monotonic()) / 3
+        until = min(self._deadline, time.monotonic() + TASK_DEADLINE_S / 6)
         alive, missing = False, 0
         for domain_name in guessed_domains(name):
             if time.monotonic() >= until:
@@ -810,14 +916,20 @@ class Finder:
             bonus = max(0.0, 3 - site.rank * 0.3) if site.rank < 99 else 0.0
             return site.score + bonus + 6 * ("wikidata" in site.sources) + 3 * (len(site.sources) - 1)
 
-        fetched = 0
-        for site in sorted(sites.values(), key=lambda s: (-first_score(s), s.rank, s.domain)):
-            if site.fetched or fetched >= MAX_VERIFIED:
-                continue
-            fetched += 1
-            # Half of what is left at most: a slow site must not leave the next ones no time.
-            until = time.monotonic() + max(0.0, self._deadline - time.monotonic()) / 2
+        waiting = [
+            site
+            for site in sorted(sites.values(), key=lambda s: (-first_score(s), s.rank, s.domain))
+            if not site.fetched
+        ][:MAX_VERIFIED]
+        problems: dict[str, str] = {}
+        for number, site in enumerate(waiting):
+            # Each its own share of what is left (two requests' time at most, for a redirect):
+            # a slow site must not leave the next ones no time (2026-12-09).
+            left = max(0.0, self._deadline - time.monotonic())
+            until = time.monotonic() + min(2 * TIMEOUT_S, left / (len(waiting) - number))
             site.page, site.fetched = self._fetch(site.url, site.domain, until), True
+            if site.page is None:
+                problems[site.domain] = self._fetch_problem
         reported: list[_Site] = []
         without_tracking: list[_Site] = []
         for site in sites.values():
@@ -826,12 +938,13 @@ class Finder:
                 continue
             if page is None or page.status >= 400:
                 if "guess" not in site.sources or len(site.sources) > 1:
-                    tried.append(
-                        {
-                            "host": site.host,
-                            "outcome": "unreachable" if page is None else f"HTTP {page.status}",
-                        }
-                    )
+                    if page is not None:
+                        outcome = f"HTTP {page.status}"
+                    elif problems.get(site.domain) == "slow":
+                        outcome = "too slow: no whole answer in time"
+                    else:
+                        outcome = "unreachable"
+                    tried.append({"host": site.host, "outcome": outcome})
                 continue
             on_page = name_on_page(name, page.body)
             signals = tracking_signals(page.body)
@@ -924,6 +1037,13 @@ def _dict(value: Any) -> dict[str, Any]:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
+
+
+def _not_in(failures: list[str], tried: list[dict[str, Any]]) -> list[str]:
+    """The sources' failures not already given as an outcome in ``tried`` (a search's failure
+    is noted in both: said once, 2026-12-09)."""
+    outcomes = {str(t["outcome"]) for t in tried}
+    return [f for f in failures if f[:120] not in outcomes]
 
 
 def _tried(tried: list[dict[str, Any]]) -> str:

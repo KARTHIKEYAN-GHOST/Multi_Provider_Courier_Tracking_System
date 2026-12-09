@@ -178,6 +178,13 @@ pub struct TrackingRequestView {
     pub detail_stage: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail_message: Option<String>,
+    /// Whether the system is working on the request right now (a lookup, a site search or a
+    /// build running, or its next try within a few minutes). False while it waits a long time
+    /// (a later try, a person, a review): `courier track` stops waiting then (2026-12-09).
+    pub in_progress: bool,
+    /// When the next search or build try of the courier starts, after one that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_try_at: Option<Timestamp>,
     /// The user who asked: only in an organization admin's view of the organization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
@@ -320,7 +327,13 @@ impl TrackingRequestView {
         };
         let (detail, detail_message) = detail_stage(&r, latest_job.as_ref());
         let (stage, message) = user_stage(detail, &r, latest_job.as_ref());
+        let in_progress = in_progress(detail, &r, latest_job.as_ref());
+        let next_try_at = r
+            .retry_at
+            .or(r.next_round_at.filter(|_| detail == "retry_scheduled"));
         TrackingRequestView {
+            in_progress,
+            next_try_at,
             id: r.id,
             provider_code: r.provider_code,
             provider_name: r.provider_name,
@@ -365,6 +378,26 @@ impl TrackingRequestView {
                 _ => None,
             },
         }
+    }
+}
+
+/// A next try further away than this is a long wait: `courier track` stops waiting for it.
+pub const SOON_MINUTES: i64 = 3;
+
+/// Whether the system works on the request right now (2026-12-09): a lookup that is not
+/// finished, a site search or build that runs or starts within [`SOON_MINUTES`], or a merged
+/// adapter being installed. Waiting for a person, a review, an approval or a try hours or days
+/// away is not.
+pub fn in_progress(detail: &str, r: &RequestRow, latest_job: Option<&JobView>) -> bool {
+    let soon = |at: Option<Timestamp>| {
+        at.is_none_or(|at| at <= Timestamp::now() + time::Duration::minutes(SOON_MINUTES))
+    };
+    match detail {
+        "searching_site" | "building" => r.task_open || soon(r.retry_at),
+        "deploying" => true,
+        "under_repair" => r.task_open,
+        "looking_up" => latest_job.is_some_and(|j| !j.status.is_terminal()),
+        _ => false,
     }
 }
 
@@ -420,6 +453,17 @@ pub fn user_stage(
                         ),
                     );
                 }
+                if r.early_result && r.first_result_at.is_none() && detail != "under_repair" {
+                    // Read while the courier's site was explored (2026-12-09): shown at once,
+                    // and said to be confirmed still.
+                    return (
+                        "first_result",
+                        format!(
+                            "{status} Early result from {name}'s website; it is confirmed by \
+                             itself."
+                        ),
+                    );
+                }
                 return if r.first_result_at.is_some() && detail != "under_repair" {
                     (
                         "first_result",
@@ -453,6 +497,31 @@ pub fn user_stage(
                         "{name} does not know number {}: check it and try again.{}",
                         r.tracking_number,
                         looks_like(r)
+                    ),
+                );
+            }
+            // A failed try's next time is said only while a try is what the request waits
+            // for: waiting for an administrator's approval or a review says that instead
+            // (2026-12-09: a failed proof sends the courier to a site an admin must allow).
+            let retry_at = r
+                .retry_at
+                .filter(|_| matches!(detail, "searching_site" | "building"));
+            if let Some(at) = retry_at.filter(|_| r.retry_offline) {
+                // The last try could not reach the internet at all (2026-12-09).
+                return (
+                    "looking_up",
+                    format!(
+                        "{name}: couldn't reach the internet; trying again at {} UTC.",
+                        at.minute()
+                    ),
+                );
+            }
+            if let Some(at) = retry_at {
+                return (
+                    "looking_up",
+                    format!(
+                        "{looking} The last try did not work; the next is at {} UTC.",
+                        at.minute()
                     ),
                 );
             }
@@ -882,6 +951,10 @@ mod stage_tests {
             latest_raw_description: None,
             latest_occurred_at: None,
             latest_normalized: None,
+            retry_at: None,
+            retry_offline: false,
+            task_open: false,
+            early_result: false,
         }
     }
 
@@ -897,6 +970,85 @@ mod stage_tests {
             execution_count: 1,
             created_at: Timestamp::now(),
             completed_at: None,
+        }
+    }
+
+    #[test]
+    fn a_request_is_in_progress_only_while_the_system_works_on_it_now() {
+        let soon = Timestamp::now() + time::Duration::minutes(2);
+        let later = Timestamp::now() + time::Duration::minutes(10);
+        let building = |retry_at, task_open| RequestRow {
+            retry_at,
+            task_open,
+            ..row()
+        };
+        assert!(in_progress("building", &building(None, false), None));
+        assert!(in_progress(
+            "searching_site",
+            &building(Some(soon), false),
+            None
+        ));
+        assert!(!in_progress(
+            "searching_site",
+            &building(Some(later), false),
+            None
+        ));
+        assert!(in_progress("building", &building(Some(later), true), None));
+        for waiting in [
+            "waiting_review",
+            "waiting_site_approval",
+            "needs_host",
+            "retry_scheduled",
+        ] {
+            assert!(!in_progress(waiting, &row(), None), "{waiting}");
+        }
+        assert!(in_progress("looking_up", &row(), Some(&running_job())));
+        assert!(!in_progress("tracked", &row(), None));
+    }
+
+    #[test]
+    fn a_try_that_could_not_reach_the_internet_says_so_with_its_time() {
+        let at = Timestamp::now() + time::Duration::minutes(5);
+        let offline = RequestRow {
+            discovery: Some("searching".into()),
+            retry_at: Some(at),
+            retry_offline: true,
+            ..row()
+        };
+        let (word, message) = stage(&offline, None);
+        assert_eq!(word, "looking_up");
+        assert_eq!(
+            message,
+            format!(
+                "Sky King: couldn't reach the internet; trying again at {} UTC.",
+                at.minute()
+            )
+        );
+        assert!(!message.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn a_request_waiting_for_an_administrator_never_says_when_the_next_try_is() {
+        let at = Timestamp::now() + time::Duration::minutes(5);
+        for (discovery, pending_host) in
+            [(Some("waiting"), None), (None, Some("api.other.example"))]
+        {
+            let waiting = RequestRow {
+                discovery: discovery.map(Into::into),
+                pending_host: pending_host.map(Into::into),
+                retry_at: Some(at),
+                ..row()
+            };
+            let (word, message) = stage(&waiting, None);
+            assert_eq!(word, "looking_up");
+            assert!(!message.contains("next is at"), "{message}");
+            assert!(!message.contains("trying again at"), "{message}");
+            let (detail, _) = detail_stage(&waiting, None);
+            assert!(
+                ["waiting_site_approval", "needs_host"].contains(&detail),
+                "{detail}"
+            );
+            assert!(!in_progress(detail, &waiting, None), "{detail}");
         }
     }
 

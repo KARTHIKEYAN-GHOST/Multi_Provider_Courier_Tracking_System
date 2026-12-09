@@ -272,14 +272,19 @@ pub async fn record_failure(
                     -- held back the repair of the adapter a later try built (bug fixes
                     -- 2026-12-06).
                     OR (t.status = 'failed' AND t.kind = 'repair'
-                        AND t.finished_at > now() - make_interval(hours => $6))))
+                        AND t.finished_at > now() - make_interval(hours => $6)
+                        -- One that could not reach the internet holds the next back only
+                        -- for a few minutes (2026-12-09).
+                        AND (t.failure_reason IS DISTINCT FROM $12
+                             OR t.finished_at > now() - interval '5 minutes'))))
             AND (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $2 AND t.kind = 'repair'
                     AND t.created_at > now() - interval '24 hours'
                     -- A repair ended by an unreachable courier (A17), or by the day's AI token
                     -- cap, used up no try.
                     AND t.failure_reason IS DISTINCT FROM 'the courier could not be reached'
-                    AND t.failure_reason IS DISTINCT FROM $11) < $7
+                    AND t.failure_reason IS DISTINCT FROM $11
+                    AND t.failure_reason IS DISTINCT FROM $12) < $7
          ON CONFLICT DO NOTHING
          RETURNING id",
     ))
@@ -294,6 +299,7 @@ pub async fn record_failure(
     .bind(LOW_VOLUME_THRESHOLD)
     .bind(LOW_VOLUME_DAYS)
     .bind(TOKEN_CAP_FAILURE)
+    .bind(NETWORK_UNREACHABLE_FAILURE)
     .fetch_optional(&mut *conn)
     .await?;
     if opened.is_none() {
@@ -847,12 +853,76 @@ pub enum Finish {
         /// service does not say so for a task that had enough and still ran out.
         #[serde(default)]
         token_cap: bool,
+        /// The repair service could not reach the internet (2026-12-09): every site it tried
+        /// and the well-known hosts it checks failed to connect. The try is not counted, and
+        /// the next starts after a short wait (5 minutes, growing to 30). Nothing else of the
+        /// report is taken.
+        #[serde(default)]
+        network_unreachable: bool,
     },
 }
 
 /// What a task ended by an unreachable courier records (A17). Such tasks are not counted among
 /// the day's repairs.
 pub const COURIER_UNREACHABLE_FAILURE: &str = "the courier could not be reached";
+
+/// What a task records when the repair service could not reach the internet at all (2026-12-09:
+/// the laptop's connection dropped for a few minutes): neither the courier's site nor the
+/// well-known hosts it checks answered. Not the courier's fault, nor the adapter's: such a task
+/// uses up no try, and the next starts after a short wait ([`next_try_at!`]).
+#[macro_export]
+macro_rules! network_unreachable_failure {
+    () => {
+        "the repair service could not reach the internet"
+    };
+}
+pub const NETWORK_UNREACHABLE_FAILURE: &str = network_unreachable_failure!();
+
+/// Minutes before a courier's next build try or site search after an ordinary failed one (the
+/// site may be down for a moment). A macro, so SQL text can carry it as a literal.
+#[macro_export]
+macro_rules! retry_after_minutes {
+    () => {
+        10
+    };
+}
+
+/// The SQL time at which the next try may start after the failed task `$t` (a `repair_tasks`
+/// alias): `$mins` minutes after an ordinary failure; after the internet could not be reached,
+/// 5 minutes, then 10, 20 and at most 30 as such failures of the courier follow each other
+/// within three hours (2026-12-09: retried soon, but not every minute through a long outage).
+#[macro_export]
+macro_rules! next_try_at {
+    ($t:literal, $mins:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".finished_at + CASE WHEN ",
+            $t,
+            ".failure_reason = '",
+            $crate::network_unreachable_failure!(),
+            "' THEN make_interval(mins => LEAST(30, (5 * power(2.0::float8, (LEAST(4,
+                       (SELECT count(*) FROM repair_tasks o
+                         WHERE o.adapter_key = ",
+            $t,
+            ".adapter_key AND o.kind = ",
+            $t,
+            ".kind
+                           AND o.status = 'failed' AND o.failure_reason = ",
+            $t,
+            ".failure_reason
+                           AND o.finished_at <= ",
+            $t,
+            ".finished_at
+                           AND o.finished_at > ",
+            $t,
+            ".finished_at - interval '3 hours')) - 1)::float8))::int))
+                 ELSE make_interval(mins => ",
+            $mins,
+            ") END)"
+        )
+    };
+}
 
 /// What a task stopped by the day's AI token cap records. Such tasks use up no try.
 pub const TOKEN_CAP_FAILURE: &str =
@@ -951,6 +1021,15 @@ pub async fn finish(
             None,
         ),
         Finish::Failed {
+            network_unreachable: true,
+            ..
+        } => (
+            "failed",
+            None,
+            None,
+            Some(NETWORK_UNREACHABLE_FAILURE.to_string()),
+        ),
+        Finish::Failed {
             courier_unreachable: true,
             ..
         } => (
@@ -991,6 +1070,31 @@ pub async fn finish(
     let Some((adapter_key, kind)) = task else {
         return Ok(false);
     };
+    if let Finish::Failed {
+        network_unreachable: true,
+        ..
+    } = outcome
+    {
+        // Nothing else of the report is taken: the service saw no site at all. The try is not
+        // counted, and the next starts after a short wait (`next_try_at!`).
+        tracing::warn!(task_id = %id, adapter = %adapter_key, %kind,
+            "the repair service could not reach the internet; the task is tried again soon");
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "worker",
+                actor_id: Some("ai-repair".into()),
+                action: "repair.finished",
+                allowed: false,
+                reason: Some("network_unreachable"),
+                details: Some(json!({ "task_id": id, "adapter_key": adapter_key })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
     if let Finish::Failed {
         login_refused: true,
         ..
@@ -1128,6 +1232,32 @@ pub async fn finish(
         // The build passed its trial with the requester's number and the made-up one: the
         // site the system chose is proven (Phase 9). Nothing for a site a person approved.
         super::discovery::proven(&mut tx, id, &adapter_key).await?;
+    }
+    // An early first result (read while the site was explored) never stays on a site whose
+    // proof failed, or that the AI found without tracking or behind a bot wall: removed, and
+    // the user sees the plain stage again (2026-12-09).
+    if kind == "new_provider"
+        && (untrusted
+            || moved_on
+            || matches!(
+                outcome,
+                Finish::Failed { proof: Some(_), .. }
+                    | Finish::Failed {
+                        site_unverified: true,
+                        ..
+                    }
+                    | Finish::Failed {
+                        site_not_trusted: true,
+                        ..
+                    }
+                    | Finish::Failed {
+                        no_online_tracking: Some(_),
+                        ..
+                    }
+                    | Finish::Failed { bot_wall: true, .. }
+            ))
+    {
+        super::events::remove_early(&mut tx, &adapter_key).await?;
     }
     // A failed proof moved the courier to its next candidate: built at once, not after the
     // background loop's next pass (the user waits).
@@ -2305,6 +2435,77 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<TaskRow>, sqlx::Error
     .await
 }
 
+/// An early first result (2026-12-09): the scans the AI service read for a requester's number
+/// while it explored a new courier's site, from the site's own hosts, before the adapter is
+/// written and its site proven. Shown at once, but only to the party that asked: the
+/// organization (or the user of none) of each active request on the shipment, as an update
+/// recorded by hand is. Never on a shipment that has the courier's or the build's own events
+/// already; nothing else is touched (no shipment details, no status, no proof: the site is not
+/// proven by it). Removed when the proof fails ([`finish`]) and replaced by the build's own
+/// result.
+async fn early_result(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: Uuid,
+    code: &str,
+    shipments: &[(Uuid, Uuid)],
+    events: &[crate::messaging::contracts::ProviderEvent],
+) -> Result<FirstResult, sqlx::Error> {
+    let mut stored = 0;
+    let mut used = 0;
+    for (shipment_id, provider_id) in shipments {
+        let parties: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT DISTINCT u.organization_id,
+                    CASE WHEN u.organization_id IS NULL THEN u.id END
+               FROM tracking_requests r JOIN users u ON u.id = r.user_id
+               JOIN shipments s ON s.id = r.shipment_id
+              WHERE r.shipment_id = $1 AND r.status = 'active'
+                AND s.last_event_at IS NULL AND s.first_result_at IS NULL",
+        )
+        .bind(shipment_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !parties.is_empty() {
+            used += 1;
+        }
+        for (organization, user) in parties {
+            stored += super::events::store_early_events(
+                &mut tx,
+                *shipment_id,
+                *provider_id,
+                organization,
+                user,
+                events,
+            )
+            .await?;
+        }
+    }
+    if used == 0 {
+        // Every shipment shows the courier's or the build's own events already.
+        return Ok(FirstResult::Unknown);
+    }
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "worker",
+            actor_id: Some("ai-repair".into()),
+            action: "shipment.early_result",
+            allowed: true,
+            details: Some(json!({
+                "task_id": task_id, "adapter_key": code,
+                "shipment_ids": shipments.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                "new_events": stored,
+            })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(FirstResult::Stored {
+        shipments: used,
+        events: stored,
+    })
+}
+
 /// What became of a build's first result (Phase 9, 0b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirstResult {
@@ -2350,12 +2551,19 @@ pub async fn first_result(
     let Some(fields) = body.as_object() else {
         return invalid("the body must be an object");
     };
-    if fields
-        .keys()
-        .any(|k| !matches!(k.as_str(), "tracking_number" | "events" | "shipment"))
-    {
-        return invalid("only tracking_number, events and shipment");
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "tracking_number" | "events" | "shipment" | "early"
+        )
+    }) {
+        return invalid("only tracking_number, events, shipment and early");
     }
+    let early = match body.get("early") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(early)) => *early,
+        Some(_) => return invalid("early: true or false"),
+    };
     let Some(number) = body
         .get("tracking_number")
         .and_then(Value::as_str)
@@ -2415,6 +2623,9 @@ pub async fn first_result(
     if shipments.is_empty() {
         return Ok(FirstResult::Unknown);
     }
+    if early {
+        return early_result(tx, task_id, &code, &shipments, &events).await;
+    }
     let mut stored = 0;
     for (shipment_id, provider_id) in &shipments {
         stored += super::events::store_courier_events(
@@ -2430,6 +2641,11 @@ pub async fn first_result(
         if let Some(details) = shipment.filter(|d| d.is_object()) {
             super::events::store_details(&mut tx, *shipment_id, details).await?;
         }
+        // The build's own result replaces an early one (2026-12-09).
+        sqlx::query("DELETE FROM tracking_events WHERE shipment_id = $1 AND source = 'early'")
+            .bind(shipment_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "UPDATE shipments SET first_result_at = COALESCE(first_result_at, now()),
                                   not_found_checks = 0, number_not_found_at = NULL

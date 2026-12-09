@@ -367,6 +367,15 @@ pub struct RequestRow {
     pub latest_raw_description: Option<String>,
     pub latest_occurred_at: Option<Timestamp>,
     pub latest_normalized: Option<ShipmentStatus>,
+    /// The courier's last build try or site search failed and the next starts then
+    /// (2026-12-09); null while one runs, or when none failed. `retry_offline`: that try could
+    /// not reach the internet.
+    pub retry_at: Option<Timestamp>,
+    pub retry_offline: bool,
+    /// A task of the courier (search, build or repair) is waiting or running.
+    pub task_open: bool,
+    /// An early first result is shown to this request (2026-12-09).
+    pub early_result: bool,
 }
 
 // Whether the manual event `$e` may be seen through a request of user `$u` (a `users` row):
@@ -405,7 +414,7 @@ macro_rules! request_select {
                 CASE WHEN m.occurred_at IS NOT NULL
                           AND (s.last_event_at IS NULL OR m.occurred_at > s.last_event_at)
                      THEN m.normalized_status ELSE s.current_status END AS shipment_status,
-                GREATEST(s.last_event_at, m.occurred_at) AS last_event_at,
+                GREATEST(s.last_event_at, m.occurred_at, eb.occurred_at) AS last_event_at,
                 s.next_poll_at, s.archived_at,
                 r.created_at, s.eta, s.origin, s.destination, s.weight_value::float8 AS weight_value,
                 s.weight_unit,
@@ -470,6 +479,18 @@ macro_rules! request_select {
                 s.lookup_number, p.number_examples,
                 ce.raw_status AS latest_raw_status, ce.raw_description AS latest_raw_description,
                 ce.occurred_at AS latest_occurred_at, ce.normalized_status AS latest_normalized,
+                CASE WHEN p.status = 'building' AND lt.status = 'failed'
+                          AND lt.retry_at > clock_timestamp() THEN lt.retry_at END AS retry_at,
+                (lt.status = 'failed' AND lt.failure_reason = '",
+            crate::network_unreachable_failure!(),
+            "') IS TRUE AS retry_offline,
+                EXISTS (SELECT 1 FROM repair_tasks ot
+                         WHERE ot.status IN ('pending', 'running')
+                           AND (ot.adapter_key = p.code
+                                OR ot.adapter_key IN (SELECT a2.key FROM adapters a2
+                                                       WHERE a2.provider_id = p.id)))
+                    AS task_open,
+                eb.occurred_at IS NOT NULL AS early_result,
                 ",
             $by,
             " AS requested_by
@@ -507,11 +528,37 @@ macro_rules! request_select {
          LEFT JOIN LATERAL (
              SELECT ce.raw_status, ce.raw_description, ce.occurred_at, ce.normalized_status
                FROM tracking_events ce
-              WHERE ce.shipment_id = s.id AND ce.source = 'courier' AND ce.withdrawn_at IS NULL
+              WHERE ce.shipment_id = s.id AND ce.withdrawn_at IS NULL
+                AND (ce.source = 'courier'
+                     -- An early first result of this request's party (2026-12-09), while the
+                     -- courier showed nothing itself.
+                     OR (ce.source = 'early' AND s.last_event_at IS NULL AND ",
+            manual_seen_by!("ce", "u"),
+            "))
               ORDER BY event_rank_time(ce.occurred_at, ce.created_at, ce.time_precision) DESC,
                        ce.occurred_at DESC, ce.id DESC
               LIMIT 1
-         ) ce ON true"
+         ) ce ON true
+         -- The newest early first result this request's party may see (2026-12-09).
+         LEFT JOIN LATERAL (
+             SELECT max(event_rank_time(ee.occurred_at, ee.created_at, ee.time_precision))
+                        AS occurred_at
+               FROM tracking_events ee
+              WHERE ee.shipment_id = s.id AND ee.source = 'early' AND s.last_event_at IS NULL
+                AND ",
+            manual_seen_by!("ee", "u"),
+            "
+         ) eb ON true
+         -- The courier's newest search or build try, and when the next may start.
+         LEFT JOIN LATERAL (
+             SELECT lt.status, lt.failure_reason, ",
+            crate::next_try_at!("lt", 10),
+            " AS retry_at
+               FROM repair_tasks lt
+              WHERE lt.adapter_key = p.code AND lt.kind IN ('discover', 'new_provider')
+              ORDER BY lt.created_at DESC, lt.id DESC
+              LIMIT 1
+         ) lt ON true"
         )
     };
 }
@@ -672,10 +719,15 @@ pub async fn list_events(
          LEFT JOIN users ru ON ru.id = e.recorded_by
          WHERE e.shipment_id = $1
            AND (e.source = 'courier'
-                OR EXISTS (SELECT 1 FROM tracking_requests vr JOIN users vu ON vu.id = vr.user_id
-                            WHERE vr.id = $4 AND ",
+                OR (EXISTS (SELECT 1 FROM tracking_requests vr JOIN users vu ON vu.id = vr.user_id
+                             WHERE vr.id = $4 AND ",
         manual_seen_by!("e", "vu"),
-        "))
+        ")
+                    -- An early first result only while the courier showed nothing itself.
+                    AND (e.source = 'manual'
+                         OR NOT EXISTS (SELECT 1 FROM shipments es
+                                         WHERE es.id = e.shipment_id
+                                           AND es.last_event_at IS NOT NULL))))
            AND ($2::uuid IS NULL OR (",
         event_order!("e"),
         ") > (SELECT ",

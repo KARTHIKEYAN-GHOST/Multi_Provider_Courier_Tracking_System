@@ -273,6 +273,7 @@ async fn a_failed_repair_is_retried_only_after_a_pause_and_a_silent_claim_is_han
         courier_unreachable: false,
         bot_wall: false,
         token_cap: false,
+        network_unreachable: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)
@@ -545,6 +546,7 @@ async fn one_shipment_failing_again_and_again_keeps_one_sample(pool: PgPool) {
         courier_unreachable: false,
         bot_wall: false,
         token_cap: false,
+        network_unreachable: false,
     };
     assert!(
         repairs::finish(&pool, task.id, task.claim_token, &failed)

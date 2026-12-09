@@ -12,8 +12,9 @@ from pathlib import Path
 
 import structlog
 
+from . import outage
 from .config import Settings
-from .discover import DiscoveryFailed, Finder, NoOnlineTracking
+from .discover import DiscoveryFailed, Finder, NetworkUnreachable, NoOnlineTracking
 from .engine import AwaitingReview, EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError, Reviewed
 from .llm import Model, build_model
@@ -62,6 +63,11 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
         with contextlib.suppress(EngineUnavailable):
             engine.failed(task, "the repair service was stopped while working on this task")
         raise
+    except NetworkUnreachable as error:
+        # 2026-12-09: the internet could not be reached; the Engine uses no try for it.
+        log.warning("network_unreachable", task=task.id, adapter=task.adapter_key, reason=str(error)[:300])
+        engine.failed(task, str(error), network_unreachable=True)
+        return
     except NoOnlineTracking as error:
         # Phase 7.1: the courier has no online tracking; the Engine tells its users plainly.
         log.warning("no_online_tracking", task=task.id, adapter=task.adapter_key, kind=error.kind)
@@ -94,8 +100,17 @@ def _report_usage(engine: EngineClient, repairer: Repairer, task: Task) -> None:
         log.warning("usage_not_reported", task=task.id, reason=str(error)[:200])
 
 
-def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = None) -> bool:
-    """Claims and does one task. Returns False when there was none."""
+#: Says whether a failed build or repair failed only because this machine is offline: the
+#: courier's hosts and the reference hosts all unanswered (``Repairer.offline``).
+Offline = Callable[[Task, Repairer], bool]
+
+
+def run_once(
+    engine: EngineClient, repairer: Repairer, finder: Finder | None = None, offline: Offline | None = None
+) -> bool:
+    """Claims and does one task. Returns False when there was none. ``offline`` (the service
+    passes ``Repairer.offline``; tests may leave it out): asked before an ordinary failure is
+    reported, so that an outage uses no try (2026-12-09)."""
     task = engine.claim()
     if task is None:
         return False
@@ -132,6 +147,10 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
     except TaskFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
         _report_usage(engine, repairer, task)
+        if error.plain and offline is not None and offline(task, repairer):
+            log.warning("network_unreachable", task=task.id, adapter=task.adapter_key)
+            engine.failed(task, f"could not reach the internet: {error}", network_unreachable=True)
+            return True
         engine.failed(
             task,
             str(error),
@@ -146,11 +165,18 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
             courier_unreachable=error.courier_unreachable,
             bot_wall=error.bot_wall,
             token_cap=error.token_cap,
+            # Only when set: an Engine client from before 2026-12-09 knows no such flag.
+            **({"network_unreachable": True} if error.network_unreachable else {}),
         )
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
         log.error("task_crashed", task=task.id, error=type(error).__name__)
         _report_usage(engine, repairer, task)
+        if offline is not None and offline(task, repairer):
+            engine.failed(
+                task, f"could not reach the internet ({type(error).__name__})", network_unreachable=True
+            )
+            return True
         engine.failed(task, f"unexpected error in the repair service ({type(error).__name__})")
     else:
         _report_usage(engine, repairer, task)
@@ -311,6 +337,9 @@ def main() -> int:
     engine = EngineClient(settings.ai_repair_engine_url, settings.engine_repair_token.get_secret_value())
     # The engine also lets the agent ask a person (a code, a CAPTCHA, a login) while it works.
     repairer = Repairer(settings, model, sandbox, engine=engine)
+    references = outage.reference_urls(settings.ai_repair_wikidata_url, settings.ai_repair_github_api_url)
+    # A timeout repair whose courier does not answer asks these too: offline is no courier fault.
+    repairer.references = references
     # No key is needed (Phase 9): Wikidata, domains made from the name and the keyless search;
     # TAVILY_API_KEY only adds one more search.
     finder = Finder(
@@ -318,6 +347,7 @@ def main() -> int:
         settings.ai_repair_search_url,
         wikidata_url=settings.ai_repair_wikidata_url,
         keyless_url=settings.ai_repair_keyless_search_url,
+        references=references,
     )
     log.info(
         "web_search",
@@ -363,7 +393,11 @@ def serve(
     """Claims tasks until stopped. After a task ends the next claim is made at once (Phase
     8.6.7: a person waiting for a new courier is not kept waiting); only when the Engine had
     none does it wait ``ai_repair_poll_s``. ``sleep`` and ``work`` are for the tests."""
-    do = work or run_once
+
+    def default_work(engine: EngineClient, repairer: Repairer, finder: Finder | None) -> bool:
+        return run_once(engine, repairer, finder, offline=Repairer.offline)
+
+    do = work or default_work
     idle_reported = False
     reviews_checked = 0.0
     mappings_checked = 0.0
