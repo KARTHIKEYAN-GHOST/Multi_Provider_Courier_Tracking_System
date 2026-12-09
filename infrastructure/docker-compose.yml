@@ -454,6 +454,31 @@ services:
       redis:
         condition: service_healthy
 
+  # SkyKing (adapter written by the AI repair service). Started only on request.
+  adapter-skyking:
+    profiles: ["couriers", "skyking"]
+    build: *worker-build
+    image: *worker-image
+    <<: *worker-hardening
+    command: ["-m", "adapters.skyking"]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file:
+      - path: ./worker-accounts/skyking.env   # its own accounts (make worker-accounts)
+        required: false   # without it the worker does not start
+      - path: ./worker-tokens/skyking.env
+        required: false
+    environment:
+      WORKER_CONCURRENCY: ${SKYKING_WORKER_CONCURRENCY:-2}
+      SKYKING_BASE_URL: ${SKYKING_BASE_URL:-}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   rabbitmq-data:
