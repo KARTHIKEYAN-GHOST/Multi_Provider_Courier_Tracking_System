@@ -108,12 +108,20 @@ _MAX_BODY_CHARS = 100_000
 #: Redirects the http action follows by hand, at most (M4).
 _MAX_REDIRECTS = 3
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-#: Untrusted text (a courier's answers, pages) one step shows the model, at most (M5).
-_MAX_STEP_UNTRUSTED = 20_000
+#: Untrusted text (a courier's answers, pages) one step shows the model, at most (M5). Every
+#: step sends the conversation again, so this is kept small: the rest is read with an offset or
+#: ``find`` (token use, 2026-12-09).
+_MAX_STEP_UNTRUSTED = 12_000
 _CUT = "\n[... cut: use offset/find ...]"
 #: An answer shown per step, and the ``find`` action's bounds.
-_SHOWN_ANSWER = 15_000
-_MAX_FIND_INPUT, _MAX_FIND_HITS, _MAX_AROUND = 5_000_000, 20, 300
+_SHOWN_ANSWER = 10_000
+#: page_html: characters of the page's HTML per step; read_local: of a kept page.
+_PAGE_HTML = 11_000
+_LOCAL_PART = 11_000
+#: The list of the page's own requests: the start of each answer, shown once (afterwards the
+#: answer is named only: ``requests`` with n shows it again).
+_LISTED_ANSWER = 800
+_MAX_FIND_INPUT, _MAX_FIND_HITS, _MAX_AROUND = 5_000_000, 20, 250
 #: Captured values (``capture``, M2): a name, how many per task, how long a value is.
 _CAPTURE_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _MAX_CAPTURES = 10
@@ -178,15 +186,15 @@ click        {"selector": "<CSS selector>"}       click a button or link on the 
 type         {"selector": "...", "text": "..."}   fill an input of the open page
 select       {"selector": "...", "value": "..."}  choose an option of a select box
 look         {}                                   describe the open page again, with new requests
-page_html    {"selector": "...", "offset": 0}     HTML of the open page, 20,000 characters from offset
+page_html    {"selector": "...", "offset": 0}     HTML of the open page, 11,000 characters from offset
 find         {"in": "page|http|script:<n>|request:<n>", "text": "...", "around": 120}
                                                   where a plain text occurs (at most 20 places, each with
-                                                  up to 300 characters around it)
+                                                  up to 250 characters around it)
 scripts      {}                                   the open page's scripts (address or inline size)
 requests     {"n": <number, optional>}            the page's own data requests (method, address, status,
                                                   request headers, type, start of the answer);
-                                                  with n: that answer, up to 15,000 characters
-http_part    {"offset": 15000}                    more of the last http answer
+                                                  with n: that answer, up to 10,000 characters
+http_part    {"offset": 10000}                    more of the last http answer
 capture      {"name": "k", "from": "http|request:<n>", "json_path": "a.b[0].c"}  or
              {"name": "k", "from": "...", "after": "...", "before": "..."}
                                                   keep a value the courier gave (a short-lived key) as
@@ -206,6 +214,9 @@ write_fixture {"name": "delivered", "ext": "html|json|txt|xml", "content": "..."
 list_files   {}                                   the adapter's files, invented fixtures, kept pages
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
+edit_file    {"path": "...", "old": "...", "new": "..."}
+                                                  change one of the adapter's files: "old" (a part that occurs
+                                                  exactly once) becomes "new"; cheaper than writing it whole
 run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
 ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": "...", "label": "...",
               "secret": true}], "selector": "..."}
@@ -604,8 +615,13 @@ class Toolbox:
         new_courier: bool = False,
         requester_numbers: Sequence[str] = (),
         proven: Callable[[], bool] | None = None,
+        probe: str | None = None,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: A new courier's invented number of the users' numbers' shape (2026-12-09): the agent
+        #: looks it up to see the courier's "not found" answer; whether it was sent yet.
+        self._probe = probe.strip() if isinstance(probe, str) and probe.strip() else None
+        self._probed = False
         #: Phase 10 (B1): the requester's own numbers, and whether a trial already proved the
         #: site with one of them. An answer of the courier that held one of these numbers' data
         #: without anyone's login (``data_seen_at``) shows a login is not needed: the values the
@@ -681,6 +697,8 @@ class Toolbox:
         self._last_http: tuple[str, str, str] | None = None  # content type, body, address
         #: Answers of the page's own requests already added to the list of real data.
         self._seen_requests: set[int] = set()
+        #: Answers the list of requests showed already (number, method, address, length).
+        self._listed_requests: set[tuple[int, str, str, int]] = set()
         #: Numbers the agent sent to the courier (``_sent``): real or not, nothing committed
         #: may hold them, and the last one is what a page kept without a number is about.
         self._sent: list[str] = []
@@ -733,6 +751,11 @@ class Toolbox:
         return self.hide(result), False
 
     # ------------------------------------------------------------------ the login
+
+    @property
+    def probed(self) -> bool | None:
+        """Whether the invented number (``probe``) was sent to the courier yet; None without one."""
+        return None if self._probe is None else self._probed
 
     @property
     def login_fields(self) -> list[str]:
@@ -1008,6 +1031,7 @@ class Toolbox:
         before (a child or return AWB the result listed is looked up next), except the last
         part, which is only a guess: not what the courier's answers showed (``_note_shown``)."""
         texts: list[str] = []
+        self._note_probe(url, typed, fields)
         if typed:
             self._remember_sent(typed, guess=False)
         if url:
@@ -1035,6 +1059,13 @@ class Toolbox:
                 texts.append(str(value)[:2000])
         for text in texts:
             self._remember_sent(text, guess=False)
+
+    def _note_probe(self, *parts: Any) -> None:
+        """Notes whether what the agent sends carries the invented number (``probe``)."""
+        if self._probe is None or self._probed:
+            return
+        sent = " ".join(part if isinstance(part, str) else repr(part) for part in parts if part)[:400_000]
+        self._probed = self._probe.casefold() in urllib.parse.unquote_plus(sent).casefold()
 
     def _remember_sent(self, text: str, *, guess: bool) -> None:
         """``guess``: an address's last part, named by nothing; not a run the courier's answers
@@ -1252,7 +1283,9 @@ class Toolbox:
         selector = action.args.get("selector")
         offset = _offset(action)
         html = self._need_browser().html(
-            selector if isinstance(selector, str) and selector.strip() else None, offset=offset
+            selector if isinstance(selector, str) and selector.strip() else None,
+            offset=offset,
+            limit=_PAGE_HTML,
         )
         return self._untrusted("HTML of the page", html, seen="text/html")
 
@@ -1356,6 +1389,7 @@ class Toolbox:
         if not isinstance(follow, bool):
             raise BadAction('"follow" is true or false')
         self._note_sent(url=url, fields=[action.args.get("form"), action.args.get("json")])
+        self._note_probe(action.args.get("text"), action.args.get("xml"))
         url, kinds, origins = self._fill_url(url)
         sent, filled_from = self._headers(action.args.get("headers"))
         body, body_kinds, body_origins = self._body(action, sent)
@@ -1480,10 +1514,21 @@ class Toolbox:
                 )
             if entry.body is None:
                 lines.append(f"   answer {entry.body_note}")
-            else:
-                self._seen_request(entry.n, entry.body, entry.content_type, entry)
-                excerpt = entry.body[:2_000] + (" [...]" if len(entry.body) > 2_000 else "")
-                lines.append(f"   answer: {excerpt}")
+                continue
+            self._seen_request(entry.n, entry.body, entry.content_type, entry)
+            listed = (entry.n, entry.method, entry.url, len(entry.body))
+            if listed in self._listed_requests:
+                # Shown in an earlier list: not sent again unless asked for (token use).
+                lines.append(f"   answer: {len(entry.body)} characters, shown before (requests n={entry.n})")
+                continue
+            self._listed_requests.add(listed)
+            excerpt = entry.body[:_LISTED_ANSWER]
+            more = (
+                f" [... {len(entry.body)} characters: requests n={entry.n}]"
+                if len(entry.body) > _LISTED_ANSWER
+                else ""
+            )
+            lines.append(f"   answer: {excerpt}{more}")
         return self._untrusted("the page's own requests", "\n".join(lines))
 
     def _page_request(self, n: Any, requests: Sequence[Any]) -> Any:
@@ -1707,7 +1752,9 @@ class Toolbox:
         text = page.file.read_text(encoding="utf-8")
         offset = _offset(action)
         # One step shows at most _MAX_STEP_UNTRUSTED characters: a longer page is read in parts.
-        shown = text if offset == 0 and len(text) <= _MAX_STEP_UNTRUSTED else window(text, offset, 19_000)
+        shown = (
+            text if offset == 0 and len(text) <= _MAX_STEP_UNTRUSTED else window(text, offset, _LOCAL_PART)
+        )
         return self._untrusted(f"kept page {name}", shown)
 
     def _do_write_fixture(self, action: Action) -> str:
@@ -1803,9 +1850,45 @@ class Toolbox:
     def _do_write_file(self, action: Action) -> str:
         path = action.text("path", limit=300).strip().lstrip("/")
         content = action.text("content", default="", limit=_MAX_FILE_CHARS)
-        if guard.kind_of(path, self._key) is None:
-            allowed = f"{guard.ADAPTERS}/{self._key}/*.py, " + ", ".join(guard.test_paths(self._key))
-            return f"Not written: only these files may be written: {allowed}"
+        return self._write(path, content)
+
+    def _do_edit_file(self, action: Action) -> str:
+        """One part of an adapter's file replaced (token use, 2026-12-09: a build rewrote and
+        re-read its whole files over and over). Only the files write_file may write, and the
+        result goes through the same checks."""
+        path = action.text("path", limit=300).strip().lstrip("/")
+        old = action.text("old", limit=_MAX_FILE_CHARS)
+        new = action.text("new", default="", limit=_MAX_FILE_CHARS)
+        refused = self._not_writable(path)
+        if refused is not None:
+            return refused
+        content = self._files.read(path)
+        if content is None:
+            return f"Not changed: there is no file {path} yet (write it with write_file)."
+        found = content.count(old)
+        if found != 1:
+            where = "does not occur" if found == 0 else f"occurs {found} times"
+            return (
+                f"Not changed: the old part {where} in {path}. Give a part that occurs exactly "
+                "once (read_file shows the file as it is now)."
+            )
+        changed = content.replace(old, new, 1)
+        if len(changed) > _MAX_FILE_CHARS:
+            return "Not changed: the file would be too long."
+        return self._write(path, changed)
+
+    def _not_writable(self, path: str) -> str | None:
+        """Why the agent may not write ``path``; None for the adapter's own files and tests."""
+        if guard.kind_of(path, self._key) is not None:
+            return None
+        allowed = f"{guard.ADAPTERS}/{self._key}/*.py, " + ", ".join(guard.test_paths(self._key))
+        return f"Not written: only these files may be written: {allowed}"
+
+    def _write(self, path: str, content: str) -> str:
+        """Writes one of the adapter's files after the checks every written file passes."""
+        refused = self._not_writable(path)
+        if refused is not None:
+            return refused
         try:
             ast.parse(content)
         except SyntaxError as error:
@@ -2076,7 +2159,14 @@ class Toolbox:
 
     def _do_run_checks(self, action: Action) -> str:
         problem = self._verify(sorted(self.fixtures))
-        return "All checks passed. Use finish to hand the work in." if problem is None else problem
+        result = "All checks passed. Use finish to hand the work in." if problem is None else problem
+        if self._probe is not None and not self._probed:
+            result += (
+                f"\n\nNote: the invented number {self._probe} was not looked up yet. Ask the "
+                "courier about it with the same request the adapter makes, and make the adapter raise "
+                "ShipmentNotFound for that answer: the trial looks up a made-up number too."
+            )
+        return result
 
     def _do_login_refused(self, action: Action) -> str:
         """The courier refuses the stored login: the work stops and the user is asked for a new

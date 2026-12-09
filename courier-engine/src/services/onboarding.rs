@@ -638,6 +638,8 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
                     AND NOT t.no_online_tracking
+                    -- A build stopped by the day's AI token cap is not the courier's failure.
+                    AND t.failure_reason IS DISTINCT FROM $2
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
                 (SELECT t.failure_reason FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
@@ -692,6 +694,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                                         AND t.created_at >= COALESCE(p.build_started_at, p.created_at))))",
     )
     .bind(RETRY_AFTER_MINUTES)
+    .bind(repairs::TOKEN_CAP_FAILURE)
     .fetch_all(pool)
     .await?;
 

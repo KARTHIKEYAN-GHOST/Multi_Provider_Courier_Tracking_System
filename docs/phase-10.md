@@ -96,7 +96,8 @@ one the agent only sees the site's "not found" answer and has to guess how a res
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `AI_REPAIR_AGENT_MAX_STEPS` | 40 | Actions per task |
+| `AI_REPAIR_AGENT_MAX_STEPS` | 80 | Actions per task |
+| `AI_REPAIR_AGENT_STEP_CEILING` | 120 | The most actions per task: 20 more at a time while each trial run reads more numbers right than the one before |
 | `AI_REPAIR_AGENT_MAX_REQUESTS` | 60 | Requests to the courier's site per task |
 | `AI_REPAIR_AGENT_BROWSER` | `true` | `false`: plain HTTP only |
 

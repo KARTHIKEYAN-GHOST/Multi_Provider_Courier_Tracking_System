@@ -461,7 +461,9 @@ pub fn user_stage(
             {
                 return (
                     "looking_up",
-                    format!("{looking} The next try is on {}.", at.date()),
+                    // With its time and zone: a date alone is UTC's, and read in India the
+                    // evening before it is "today" (2026-12-09).
+                    format!("{looking} The next try is after {} UTC.", at.minute()),
                 );
             }
             ("looking_up", looking)

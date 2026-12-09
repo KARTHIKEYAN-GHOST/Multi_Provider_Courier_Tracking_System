@@ -252,7 +252,7 @@ def test_a_setting_passed_empty_counts_as_not_set(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("AI_REPAIR_AGENT_MAX_STEPS", "")
     settings = Settings(_env_file=None)
     assert settings.openrouter_model.startswith("baidu/")
-    assert settings.ai_repair_agent_max_steps == 40
+    assert settings.ai_repair_agent_max_steps == 80
 
 
 def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
@@ -284,6 +284,7 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             no_online_tracking: object = None,
             courier_unreachable: bool = False,
             bot_wall: bool = False,
+            token_cap: bool = False,
         ) -> None:
             self.reported.append((task.id, reason))
 
@@ -343,6 +344,7 @@ def test_a_refused_login_is_reported_as_such() -> None:
             no_online_tracking: object = None,
             courier_unreachable: bool = False,
             bot_wall: bool = False,
+            token_cap: bool = False,
         ) -> None:
             self.reported.append((reason, login_refused, login_missing))
 
@@ -445,6 +447,7 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
             no_online_tracking: object = None,
             courier_unreachable: bool = False,
             bot_wall: bool = False,
+            token_cap: bool = False,
         ) -> None:
             self.reported.append(reason)
 
@@ -494,6 +497,7 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
             no_online_tracking: object = None,
             courier_unreachable: bool = False,
             bot_wall: bool = False,
+            token_cap: bool = False,
         ) -> None:
             self.reported.append(reason)
 

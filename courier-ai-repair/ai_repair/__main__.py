@@ -145,6 +145,7 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
             no_online_tracking=error.no_online_tracking,
             courier_unreachable=error.courier_unreachable,
             bot_wall=error.bot_wall,
+            token_cap=error.token_cap,
         )
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.

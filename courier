@@ -47,7 +47,7 @@ courier: track parcels with the courier tracking system.
       Store your API key (asked for, hidden) in ~/.config/courier/key.
   courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
       Look a parcel up:   courier track "Sky King" AB123456789
-      In a terminal it waits for the answer and prints it (10 minutes at most; Ctrl+C stops
+      In a terminal it waits for the answer and prints it (30 minutes at most; Ctrl+C stops
       only the waiting).
       The name alone finds the courier (or starts finding it) and asks for a number:
       courier track "Sky King"     (a number without any digit goes with --number)
@@ -873,13 +873,14 @@ class Cli:
             self.wait_for_answer(str(answer["id"]), answer)
 
     #: How often and how long ``courier track`` waits in a terminal for the first answer: a
-    #: courier the system is still learning to read can take several minutes.
+    #: courier the system is still learning to read can take several minutes (2026-12-09: a
+    #: build took 11, longer than the 10 waited then, so the user saw nothing).
     TRACK_EVERY_S = 5.0
-    TRACK_FOR_S = 600.0
+    TRACK_FOR_S = 1800.0
 
     def wait_for_answer(self, request_id: str, answer: Mapping[str, Any]) -> None:
         """In a terminal, the result is shown straight away (Phase 10, B6): the request is asked
-        about again (5 s apart, 10 minutes at most) while its parcel is being looked up, each new
+        about again (5 s apart, 30 minutes at most) while its parcel is being looked up, each new
         message is said once, and the history is printed when it comes. Ctrl+C stops waiting
         only; the lookup goes on."""
         if not re.fullmatch(r"[0-9a-f-]{36}", request_id):

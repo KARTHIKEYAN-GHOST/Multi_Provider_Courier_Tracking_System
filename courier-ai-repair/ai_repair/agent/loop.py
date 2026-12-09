@@ -1,12 +1,27 @@
 """The agent's loop: ask the model for one action, do it, show the result, repeat.
 
-The conversation is kept short on purpose. Old results are cut down to their beginning:
-the model needs the last few in full, and a free model's context is small.
+The conversation is kept short on purpose: every step sends it whole again, so what it
+holds is paid for at every step (a SkyKing build of 2026-12-08 used 1.56M tokens). The
+task's long parts (the reference files, a recorded answer) are shown in full only for the
+first few steps and then replaced by a pointer to read them again. Only the last exchange is
+shown whole; in the two before it a long result is cut to its beginning and a long reply (a
+file written) becomes a line, and older ones are a line each: the action without its long
+arguments, the agent's own note, and the start of the result. Beyond the latest eight, older
+exchanges are summed up in one message, eight at a time: a short line each (the action, what it
+acted on, the start of its note and of its result's first line), so a long task's steps no
+longer grow by a thousand characters each (2026-12-09: 80 steps sent 2.1M tokens). Each message
+is shortened the same way whenever it is shown, so the start of the conversation stays the same
+from step to step, the summary changing once per eight steps (a supplier's prompt cache can
+reuse it).
 """
 
 from __future__ import annotations
 
-from typing import Protocol
+import json
+import re
+import urllib.parse
+from collections.abc import Callable
+from typing import Any, Protocol
 
 import structlog
 
@@ -16,9 +31,52 @@ from .tools import Toolbox
 
 log = structlog.get_logger()
 
-_KEEP_FULL = 6  # the most recent exchanges stay as they are
-_STUB = 400
+#: How many of the latest exchanges are kept: the last one whole, the ones before it cut.
+_KEEP_RECENT = 3
+#: A result of the second or third latest exchange keeps this much of its beginning.
+_RECENT_RESULT = 2_500
+#: An older exchange: the start of its result, its action's arguments, and the agent's note.
+_OLD_RESULT = 300
+_OLD_ARGUMENT = 160
+_NOTE = 400
+#: Old exchanges shown as a line each, at most; the ones before are summed up, this many at a
+#: time, each in a short line: what it acted on and the first line of its result, cut.
+_OLD_LINES = 8
+_SUMMARY_BLOCK = 8
+_SUMMARY_TARGET = 100
+_SUMMARY_RESULT = 60
+_SUMMARY_NOTE = 200
+#: The arguments that say what an action acted on, in the order they are looked for.
+_TARGETS = ("path", "url", "name", "selector", "from", "in", "n", "kind")
+#: The task is shown with its long parts for this many steps, then in brief.
+_TASK_FULL_STEPS = 3
+#: What one step's result may add to the conversation at most.
+_MAX_RESULT = 24_000
+_MAX_REPLY = 60_000
 _SILENT_STEPS = 3  # this many steps in a row without an answer: the model cannot be used now
+#: Steps added when the work is still improving at the limit (the trial read more numbers).
+_EXTENSION = 20
+_UNTRUSTED_OPEN, _UNTRUSTED_CLOSE = "<<<UNTRUSTED DATA:", "<<<END OF UNTRUSTED DATA>>>"
+
+
+def _logged_target(action: Any) -> str:
+    """What an action acted on, for the log (2026-12-09: the log named the action only, so
+    repeated reads could not be told apart): a file's path or a kept page's name as it is; an
+    address as its host and path only (no query), with every run of four or more digits shown
+    as "#", so neither a tracking number nor a value sent ends up in the log."""
+    shown = ""
+    path, name, url = (action.args.get(arg) for arg in ("path", "name", "url"))
+    if action.name in ("read_file", "write_file", "edit_file") and isinstance(path, str):
+        shown = path
+    elif action.name in ("read_local", "save_page", "write_fixture") and isinstance(name, str):
+        shown = name
+    elif action.name in ("open_page", "http", "read_doc") and isinstance(url, str):
+        try:
+            parts = urllib.parse.urlsplit(url.strip())
+            shown = f"{parts.hostname or ''}{parts.path}"
+        except ValueError:
+            return "(an address that is not valid)"
+    return re.sub(r"\d{4,}", "#", re.sub(r"[^\w./{}:-]", "?", shown))[:200]
 
 
 class AgentGaveUp(Exception):
@@ -31,32 +89,165 @@ class Model(Protocol):
     def complete(self, system: str, messages: list[dict[str, str]]) -> str: ...
 
 
-def _shortened(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-    """The task, old exchanges cut to their beginning, the recent ones in full."""
-    head, tail = messages[:1], messages[1:]
-    old, recent = tail[: -2 * _KEEP_FULL], tail[-2 * _KEEP_FULL :]
-    cut = [
-        m if len(m["content"]) <= _STUB else {**m, "content": m["content"][:_STUB] + "\n[... shortened ...]"}
-        for m in old
+def _cut(text: str, limit: int, marker: str) -> str:
+    """The beginning of ``text``; an untrusted block cut open is closed again, so what
+    follows is never read as part of it."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    if head.rfind(_UNTRUSTED_OPEN) > head.rfind(_UNTRUSTED_CLOSE):
+        head += "\n" + _UNTRUSTED_CLOSE
+    return head + marker
+
+
+def _action_line(reply: str) -> str:
+    """An old reply as one line: the action with its long arguments replaced by their size,
+    and the agent's own note whole (bounded)."""
+    try:
+        action = parse_action(reply)
+    except BadAction:
+        return _cut(reply, _OLD_ARGUMENT, " [...]")
+    shown: dict[str, Any] = {"action": action.name}
+    for name, value in action.args.items():
+        if name == "note" and isinstance(value, str):
+            shown[name] = value[:_NOTE]
+            continue
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        shown[name] = value if len(text) <= _OLD_ARGUMENT else f"[{len(text)} characters]"
+    return json.dumps(shown, ensure_ascii=False)
+
+
+def _target(action: Any) -> str:
+    """What an action acted on (a file, an address, a kept page), cut short; "" for none."""
+    for name in _TARGETS:
+        value = action.args.get(name)
+        if isinstance(value, str | int) and not isinstance(value, bool) and str(value).strip():
+            return str(value)[:_SUMMARY_TARGET]
+    return ""
+
+
+def _summary_line(number: int, reply: str, result: str) -> str:
+    """One old exchange in a short line: the action, what it acted on, the agent's note, and
+    the first line of the result. A courier's data is never repeated here: a result that starts
+    with an untrusted block is named by that block's title only."""
+    try:
+        action = parse_action(reply)
+    except BadAction:
+        return f"{number}. (a reply that was not a usable action)"
+    line = f"{number}. {action.name}"
+    target = _target(action)
+    if target:
+        line += f" {json.dumps(target, ensure_ascii=False)}"
+    first = result.strip().split("\n", 1)[0]
+    if first.startswith(_UNTRUSTED_OPEN):
+        first = "(the courier's data: " + first[len(_UNTRUSTED_OPEN) :].strip(" >")[:60] + ")"
+    elif _UNTRUSTED_OPEN in first or _UNTRUSTED_CLOSE in first:
+        first = first.split("<<<", 1)[0].strip() + " (...)"
+    if first:
+        line += " -> " + first[:_SUMMARY_RESULT] + (" [...]" if len(first) > _SUMMARY_RESULT else "")
+    note = action.args.get("note")
+    if isinstance(note, str) and note.strip():
+        line += " | note: " + note.strip()[:_SUMMARY_NOTE]
+    return line
+
+
+def _summed_up(old: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """The old exchanges beyond the latest ``_OLD_LINES``, summed up in whole blocks of
+    ``_SUMMARY_BLOCK`` (so the summary changes once per block), and the rest. The summary is
+    the agent's own turn followed by a short user turn, so the turns still alternate and the
+    agent's words never read as the task's."""
+    pairs = len(old) // 2
+    if pairs <= _OLD_LINES:
+        return [], old
+    folded = -(-(pairs - _OLD_LINES) // _SUMMARY_BLOCK) * _SUMMARY_BLOCK
+    lines = [_summary_line(n + 1, old[2 * n]["content"], old[2 * n + 1]["content"]) for n in range(folded)]
+    summary = [
+        {
+            "role": "assistant",
+            "content": f"My first {folded} steps, summed up (with the start of my notes):\n"
+            + "\n".join(lines),
+        },
+        {"role": "user", "content": "(Go on. Repeat an action to see its result again.)"},
     ]
-    return head + cut + recent
+    return summary, old[2 * folded :]
+
+
+def _shortened(
+    messages: list[dict[str, str]], *, brief: str | None = None, step: int = 1
+) -> list[dict[str, str]]:
+    """The conversation as it is sent: the task (in brief after the first steps), the oldest
+    exchanges summed up, the next ones as one line each, the two before the last cut, the last
+    one whole."""
+    task = messages[0]
+    if brief is not None and step > _TASK_FULL_STEPS:
+        task = {**task, "content": brief}
+    tail = messages[1:]
+    keep = 2 * _KEEP_RECENT
+    old, recent = tail[:-keep] if len(tail) > keep else [], tail[-keep:]
+    summary, old = _summed_up(old)
+    shown = [task, *summary]
+    for message in old:
+        if message["role"] == "assistant":
+            shown.append({**message, "content": _action_line(message["content"])})
+        else:
+            marker = "\n[... shortened: repeat the action to see it again ...]"
+            shown.append({**message, "content": _cut(message["content"], _OLD_RESULT, marker)})
+    for at, message in enumerate(recent):
+        if at < len(recent) - 2 and len(message["content"]) > _RECENT_RESULT:
+            if message["role"] == "assistant":
+                # A file it wrote two steps ago: read_file shows it again.
+                message = {**message, "content": _action_line(message["content"])}
+            else:
+                message = {**message, "content": _cut(message["content"], _RECENT_RESULT, "\n[... cut ...]")}
+        shown.append(message)
+    return shown
+
+
+def sent_size(system: str, messages: list[dict[str, str]]) -> int:
+    """Characters one step sends to the model. Claude counts about 2.5 characters per token
+    for this mix of code, JSON and English (2026-12-09: 77,618 characters were 29,617 tokens),
+    not the four often assumed."""
+    return len(system) + sum(len(message["content"]) for message in messages)
 
 
 class Agent:
-    def __init__(self, model: Model, system: str, *, max_steps: int = 40) -> None:
+    """``max_steps``: the steps the agent has. ``ceiling``: at most this many when the work is
+    still improving at the limit (``improving``, asked once at the limit: true when a trial
+    run since the last such question read more numbers than the one before); 20 steps are
+    added each time, never beyond the ceiling."""
+
+    def __init__(
+        self,
+        model: Model,
+        system: str,
+        *,
+        max_steps: int = 80,
+        ceiling: int | None = None,
+        improving: Callable[[], bool] | None = None,
+    ) -> None:
         self._model, self._system, self._max_steps = model, system, max_steps
+        self._ceiling = max(max_steps, ceiling if ceiling is not None else max_steps)
+        self._improving = improving or (lambda: False)
         self.used = model.name
         self.steps = 0
+        #: Characters sent at each step (the measure of what a task costs).
+        self.sent: list[int] = []
 
-    def run(self, task: str, tools: Toolbox, *, label: str = "") -> str:
-        """Works on the task until ``finish`` is accepted. Returns the summary."""
+    def run(self, task: str, tools: Toolbox, *, label: str = "", brief: str | None = None) -> str:
+        """Works on the task until ``finish`` is accepted. Returns the summary. ``brief``: the
+        task without its long parts, sent after the first steps."""
         messages = [{"role": "user", "content": task}]
         last = "no step was made"
         silent = 0
-        for step in range(1, self._max_steps + 1):
+        limit = self._max_steps
+        step = 0
+        while step < limit:
+            step += 1
             self.steps = step
+            shown = _shortened(messages, brief=brief, step=step)
+            self.sent.append(sent_size(self._system, shown))
             try:
-                reply = self._model.complete(self._system, _shortened(messages))
+                reply = self._model.complete(self._system, shown)
             except ModelError as error:
                 if not error.retryable:
                     raise
@@ -74,8 +265,10 @@ class Agent:
                 continue
             silent = 0
             self.used = str(getattr(self._model, "last_model", self._model.name))
+            target = ""
             try:
                 action = parse_action(reply)
+                target = _logged_target(action)
                 result, done = tools.run(action)
                 name = action.name
             except BadAction as error:
@@ -84,15 +277,27 @@ class Agent:
                     f"That was not a usable action: {error}. Answer with exactly one JSON object, "
                     'for example {"action": "list_files"}.'
                 )
-            log.info("agent_step", adapter=label, step=step, action=name, model=self.used)
+            usage = getattr(self._model, "usage", None)
+            log.info(
+                "agent_step", adapter=label, step=step, action=name, target=target, model=self.used,
+                sent_chars=self.sent[-1], tokens=getattr(usage, "total", None),
+                probe_sent=getattr(tools, "probed", None),
+            )  # fmt: skip
             if done:
                 return tools.summary
             last = f"{name}: {result[:600]}"
-            left = self._max_steps - step
+            if step == limit and limit < self._ceiling and self._improving():
+                limit = min(limit + _EXTENSION, self._ceiling)
+                log.info("agent_steps_extended", adapter=label, steps=limit)
+                result += (
+                    f"\n\n(The trial reads more numbers than before: you get {limit - step} more "
+                    "steps. Get the checks to pass and use finish.)"
+                )
+            left = limit - step
             if left in (10, 5, 2):
                 result += f"\n\n({left} steps are left. Get the checks to pass and use finish.)"
             messages += [
-                {"role": "assistant", "content": reply[:60_000]},
-                {"role": "user", "content": result[:40_000]},
+                {"role": "assistant", "content": reply[:_MAX_REPLY]},
+                {"role": "user", "content": result[:_MAX_RESULT]},
             ]
-        raise AgentGaveUp(f"not finished after {self._max_steps} steps; the last step was {last[:1000]}")
+        raise AgentGaveUp(f"not finished after {limit} steps; the last step was {last[:1000]}")

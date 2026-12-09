@@ -12,7 +12,9 @@ use courier_engine::{
         credentials::{self, PgSecretStore, ResolveRequest, Resolved},
         crypto::MasterKey,
         onboarding::{self, code_from_name, host_of},
-        polling, worker_tokens,
+        polling,
+        repairs::{self, Finish},
+        worker_tokens,
     },
     state::AppState,
 };
@@ -420,7 +422,7 @@ async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(p
         kept.body["message"]
             .as_str()
             .unwrap()
-            .contains("The next try is on "),
+            .contains("The next try is after "),
         "{:?}",
         kept.body
     );
@@ -449,6 +451,70 @@ async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(p
     assert_eq!(tasks.len(), 4);
     assert_eq!(tasks[3].1, "pending");
     assert!(!onboarding::retry(&pool, "hardcourier").await.unwrap());
+}
+
+/// Claims the courier's open build task and ends it as the repair service reports `outcome`;
+/// then the try is an hour old, and the next is opened.
+async fn finish_build(pool: &PgPool, code: &str, outcome: Value) {
+    let task = repairs::claim(pool)
+        .await
+        .unwrap()
+        .expect("a build task to claim");
+    let outcome: Finish = serde_json::from_value(outcome).unwrap();
+    assert!(
+        repairs::finish(pool, task.id, task.claim_token, &outcome)
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "UPDATE repair_tasks SET finished_at = now() - interval '1 hour' WHERE adapter_key = $1",
+    )
+    .bind(code)
+    .execute(pool)
+    .await
+    .unwrap();
+    onboarding::open_build_tasks(pool).await.unwrap();
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_build_stopped_by_the_days_token_cap_uses_up_no_try(pool: PgPool) {
+    let (_, key) = common::org_admin(&pool, "a@example.com").await;
+    let app = app(&pool);
+    assert_eq!(add(&app, &key, courier("Capped Courier")).await.status, 202);
+    track(&app, &key, "cappedcourier", "C1").await;
+    let capped = json!({
+        "status": "failed",
+        "reason": "the AI model could not be used: the task used its 100 tokens",
+        "token_cap": true,
+    });
+    for _ in 0..=onboarding::MAX_BUILD_TRIES {
+        finish_build(&pool, "cappedcourier", capped.clone()).await;
+    }
+    assert_eq!(status(&pool, "cappedcourier").await, "building");
+    let tasks = tasks(&pool, "cappedcourier").await;
+    assert_eq!(
+        tasks.len(),
+        5,
+        "four stopped tries, and a fifth waiting for tokens"
+    );
+    assert_eq!(tasks[4].1, "pending");
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT failure_reason FROM repair_tasks WHERE adapter_key = 'cappedcourier' AND status = 'failed'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        reasons.iter().all(|r| r == repairs::TOKEN_CAP_FAILURE),
+        "{reasons:?}"
+    );
+
+    // An ordinary failure still counts: three of them fail the courier.
+    let failed = json!({ "status": "failed", "reason": "tests did not pass" });
+    for _ in 0..onboarding::MAX_BUILD_TRIES {
+        finish_build(&pool, "cappedcourier", failed.clone()).await;
+    }
+    assert_eq!(status(&pool, "cappedcourier").await, "failed");
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

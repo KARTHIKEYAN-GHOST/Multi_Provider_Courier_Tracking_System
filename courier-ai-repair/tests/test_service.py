@@ -17,9 +17,9 @@ from ai_repair.agent import AgentGaveUp
 from ai_repair.config import Settings
 from ai_repair.engine import Sample, Task, TrialNumber
 from ai_repair.guard import ADAPTERS, TESTS
-from ai_repair.llm import ModelError
+from ai_repair.llm import BudgetUsedUp, ModelError
 from ai_repair.sandbox import Bubblewrap, Run
-from ai_repair.service import Repairer, TaskFailed
+from ai_repair.service import ENOUGH_FOR_A_BUILD, Repairer, TaskFailed
 from ai_repair.trial import Case, Report
 from ai_repair.workspace import _NETWORK_TROUBLE, GitError, Workspace
 
@@ -284,6 +284,66 @@ def test_an_empty_answer_costs_a_step_and_the_commit_names_the_model_that_finish
     refused.complete = lambda system, messages: (_ for _ in ()).throw(ModelError("refused the API key"))  # type: ignore[method-assign]
     with pytest.raises(TaskFailed, match="refused the API key"):
         Repairer(settings, refused, sandbox).process(repair_task())
+
+
+class CappedModel(ScriptedModel):
+    """Remembers what it was asked, then says the day's token cap is reached."""
+
+    def complete(self, system: str, messages: list[dict[str, str]]) -> str:
+        self.system = system
+        self.asked.append([dict(m) for m in messages])
+        raise BudgetUsedUp("the task used its 100 tokens: the day's AI token cap is reached")
+
+
+def a_new_courier_task(budget: int | None = None) -> Task:
+    request = {
+        "code": "fastship", "name": "FastShip Express", "method": None, "hosts": ["api.fastship.example"],
+        "needs_credential": False, "notes": "GET /track?awb=<number>",
+    }  # fmt: skip
+    return Task("task-cap", "new_provider", "fastship", None, 1, request, token_budget=budget)
+
+
+def test_a_task_stopped_by_the_token_cap_says_so_and_another_model_error_does_not(
+    settings: Settings, sandbox: Bubblewrap
+) -> None:
+    with pytest.raises(TaskFailed, match="token cap") as capped:
+        Repairer(settings, CappedModel([]), sandbox).process(a_new_courier_task(budget=800_000))
+    assert capped.value.token_cap
+    # A task that had enough for a whole build and still ran out is an ordinary try: else a
+    # courier whose builds never finish would take the whole cap every day.
+    with pytest.raises(TaskFailed, match="token cap") as spent:
+        Repairer(settings, CappedModel([]), sandbox).process(a_new_courier_task(budget=ENOUGH_FOR_A_BUILD))
+    assert not spent.value.token_cap
+    refused = FlakyModel([])
+    refused.complete = lambda system, messages: (_ for _ in ()).throw(ModelError("refused the API key"))  # type: ignore[method-assign]
+    with pytest.raises(TaskFailed, match="refused the API key") as other:
+        Repairer(settings, refused, sandbox).process(a_new_courier_task())
+    assert not other.value.token_cap
+
+
+def test_the_trial_address_for_every_adapter_never_reaches_a_new_courier(
+    settings: Settings, sandbox: Bubblewrap, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-09: a test stack's demo site address (AI_REPAIR_TRIAL_BASE_URL) was used for
+    SkyKing's trial, so its correct adapter was tried against the demo site and failed."""
+    monkeypatch.delenv("FASTSHIP_BASE_URL", raising=False)
+    demo = settings.model_copy(update={"ai_repair_trial_base_url": "http://127.0.0.1:18090"})
+    repairer = Repairer(demo, CappedModel([]), sandbox)
+    assert repairer._operator_address("fastship", existing=False) == ""
+    assert repairer._operator_address("demosite", existing=True) == "http://127.0.0.1:18090"
+    model = CappedModel([])
+    with pytest.raises(TaskFailed):
+        Repairer(demo, model, sandbox).process(a_new_courier_task())
+    assert "127.0.0.1:18090" not in model.asked[0][0]["content"]
+    assert "The trial run reaches this courier at" not in model.asked[0][0]["content"]
+    # The operator's own address for this courier still counts, and the agent is told of it.
+    monkeypatch.setenv("FASTSHIP_BASE_URL", "http://127.0.0.1:18095")
+    assert repairer._operator_address("fastship", existing=False) == "http://127.0.0.1:18095"
+    model = CappedModel([])
+    with pytest.raises(TaskFailed):
+        Repairer(demo, model, sandbox).process(a_new_courier_task())
+    task_text = model.asked[0][0]["content"]
+    assert "The trial run reaches this courier at http://127.0.0.1:18095 (FASTSHIP_BASE_URL" in task_text
 
 
 def test_generated_tests_run_without_network_secrets_or_the_rest_of_the_disk(
@@ -1641,3 +1701,37 @@ def test_the_engine_client_sends_the_unreachable_and_bot_wall_flags() -> None:
     assert "courier_unreachable" not in sent[1]
     assert "bot_wall" not in sent[2]
     assert "courier_unreachable" not in sent[2]
+
+
+# ----------------------------------------------------------------------------- 2026-12-09: SkyKing
+
+
+def test_the_steps_are_extended_once_per_trial_that_reads_more_than_the_one_before() -> None:
+    progress = service.TrialProgress()
+    assert not progress.improving(), "no trial yet"
+    progress.record(0)
+    assert not progress.improving(), "a trial that read nothing"
+    progress.record(2)
+    assert progress.improving()
+    assert not progress.improving(), "the same trial counts once"
+    progress.record(2)
+    assert not progress.improving(), "as many as before is no progress"
+    progress.record(1)
+    assert not progress.improving()
+    progress.record(3)
+    assert progress.improving()
+
+
+def test_a_new_courier_gets_an_invented_number_of_its_users_numbers_shape() -> None:
+    """Invented numbers only (never a real customer's)."""
+    cases = [Case("990012345", "requester"), Case("990012388", "requester"), Case("SK777777", "agent")]
+    probe = service.probe_number(cases)
+    assert probe is not None
+    assert len(probe) == 9
+    assert probe.isdigit()
+    assert probe not in {case.number for case in cases}
+    assert service.probe_number([Case("SK777777", "agent")]) is None, "no number users wait for"
+    assert service.probe_number([Case("--", "requester")]) is None
+    note = service.NOT_FOUND_PROBE_NOTE.format(number=probe)
+    assert probe in note
+    assert "ShipmentNotFound" in note

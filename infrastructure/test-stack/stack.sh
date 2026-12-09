@@ -58,16 +58,33 @@ stop_part() {
     echo "the $1 did not stop in 20 s"; return 1
 }
 
+# Whether an adapter's worker uses this stack's demo site: a demo courier, whose own address is
+# a local or demo-site one. A real courier's adapter keeps its own address (2026-12-09: the
+# demo site's address for every adapter sent SkyKing's trial to the demo site).
+on_demo_site() {  # key
+    grep -Eqs '^DEFAULT_BASE_URL = "http://(127\.0\.0\.1|localhost|demo-site)[:/"]' \
+        "$REPO/courier-adapters/adapters/$1/adapter.py"
+}
+# NAME_BASE_URL=<demo site> for each adapter that uses it.
+demo_site_env() {
+    local dir key
+    for dir in "$REPO"/courier-adapters/adapters/*/; do
+        key=$(basename "$dir")
+        on_demo_site "$key" && echo "$(echo "$key" | tr a-z A-Z)_BASE_URL=$SITE"
+    done
+    return 0
+}
+
 case ${1:-} in
     # These two run without the Engine's settings: the AI service reads its own (model,
     # GitHub) from .env and gets only the Engine's address and its repair token.
     ai)
         cd "$REPO/courier-ai-repair"
-        env TEST_STACK="$NAME-ai" \
+        mapfile -t site_env < <(demo_site_env)
+        env TEST_STACK="$NAME-ai" "${site_env[@]}" \
             AI_REPAIR_ENGINE_URL="http://127.0.0.1:$INTERNAL_PORT" ENGINE_REPAIR_TOKEN="$REPAIR" \
             AI_REPAIR_DRY_RUN="${TEST_STACK_AI_DRY_RUN:-false}" AI_REPAIR_POLL_S=10 \
             AI_REPAIR_WORK_DIR="$RUN/ai-work" \
-            AI_REPAIR_TRIAL_BASE_URL="$SITE" \
             AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
             uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"
         exit ;;
@@ -143,11 +160,13 @@ start_workers() {
                 | sed -n 's/^worker_token: //p' >"$RUN/$key.token")
         fi
         upper=$(echo "$key" | tr a-z A-Z)
+        site=()
+        on_demo_site "$key" && site=("${upper}_BASE_URL=$SITE")
         launch "$REPO/courier-adapters" worker "$LOGS/worker-$key.log" \
             WORKER_AMQP_URL="$ENGINE_AMQP_URL" WORKER_TOPOLOGY_PREFIX="$NAME." WORKER_ID="$NAME-$key" \
             WORKER_CONCURRENCY=2 WORKER_ENGINE_INTERNAL_URL="http://127.0.0.1:$INTERNAL_PORT" \
             WORKER_TOKEN="$(cat "$RUN/$key.token")" WORKER_SESSION_STORE_URL="$REDIS_URL" \
-            WORKER_SESSION_KEY="$SESSION" "${upper}_BASE_URL=$SITE" LOG_FORMAT=json \
+            WORKER_SESSION_KEY="$SESSION" "${site[@]}" LOG_FORMAT=json \
             "$PY" -m "adapters.$key"
         echo "worker $key started"
     done

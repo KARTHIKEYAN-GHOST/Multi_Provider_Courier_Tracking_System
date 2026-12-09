@@ -801,7 +801,7 @@ async fn a_request_to_a_courier_with_a_scheduled_round_is_kept_and_says_when(poo
     let (code, key) = added_with_address(&pool, &app, "Busy Freight").await;
     fail_round(&pool, &code).await;
     let date: String = sqlx::query_scalar(
-        "SELECT to_char(next_round_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') FROM providers
+        "SELECT to_char(next_round_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') FROM providers
           WHERE code = $1",
     )
     .bind(&code)
@@ -815,12 +815,12 @@ async fn a_request_to_a_courier_with_a_scheduled_round_is_kept_and_says_when(poo
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
-    // Phase 9: plain for the user, with the day of the next try; the backend stage is the
+    // Phase 9: plain for the user, with the time of the next try; the backend stage is the
     // platform admins' (dto unit tests).
     assert_eq!(reply.body["stage"], "looking_up");
     assert_eq!(
         reply.body["message"],
-        format!("Looking up your parcel at Busy Freight. The next try is on {date}.")
+        format!("Looking up your parcel at Busy Freight. The next try is after {date} UTC.")
     );
 }
 

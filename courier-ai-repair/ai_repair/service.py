@@ -43,7 +43,7 @@ from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
 from .github import GitHub, GitHubError, PullRequest
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
-from .llm import Metered, Model, ModelError
+from .llm import BudgetUsedUp, Metered, Model, ModelError
 from .sandbox import Sandbox
 from .scaffold import (
     COMPOSE,
@@ -101,6 +101,66 @@ CONTROL_DATA_NOTE = (
     "fix that. If the courier's own page really shows data for any number, this site is not the "
     "courier's tracking: give up (never single out numbers in the code)."
 )
+
+
+class TrialProgress:
+    """How many lookups each trial run read right (``Report.read``), for the agent's step
+    budget: it gets more steps while the work is getting somewhere."""
+
+    def __init__(self) -> None:
+        self.reads: list[int] = []
+        self._asked_at = 0
+
+    def record(self, read: int) -> None:
+        self.reads.append(read)
+
+    def improving(self) -> bool:
+        """Whether a trial since the last time this said yes read more lookups right than the
+        trial before it (no trial before counts as 0). Each improvement says yes once."""
+        if len(self.reads) <= self._asked_at:
+            return False
+        before = self.reads[-2] if len(self.reads) >= 2 else 0
+        if self.reads[-1] <= before:
+            return False
+        self._asked_at = len(self.reads)
+        return True
+
+
+def probe_number(cases: list[Case]) -> str | None:
+    """A new courier's invented number of the shape of a number users wait for (2026-12-09):
+    the agent looks it up to see how the courier answers a number it does not know. Never one
+    of the task's numbers; None without a number to take the shape of."""
+    shaped = [case.number for case in cases if case.expect in ("requester", "any")]
+    if not shaped:
+        return None
+    try:
+        return invented_like(shaped[0], [case.number for case in cases])
+    except ValueError:
+        return None
+
+
+#: A new courier (2026-12-09, SkyKing): the draft read the courier's answer for an unknown
+#: number (an empty list) as tracking data, and the trial's made-up number rightly failed it.
+NOT_FOUND_PROBE_NOTE = (
+    "An invented number of the same shape, for the courier's answer to a number it does not "
+    "know: {number}. Look it up once, with the same request the courier's page uses for the "
+    "users' numbers, before you write the adapter, and make the adapter raise ShipmentNotFound "
+    "for that answer. Never write this number into a file. If the courier answers it with a real "
+    "shipment (places, dates, scans), it is a stranger's parcel: do not keep that answer "
+    "(save_page), copy none of it, and do not make the adapter raise ShipmentNotFound for it; "
+    "learn the 'not found' answer from the trial's made-up number instead."
+)
+#: Tokens a whole build of a new courier needs, about (2026-12-09: 80 steps were about 1-2M). A
+#: task stopped by the day's token cap with less than this to spend is not counted as one of the
+#: courier's tries; one that had this much and still ran out is.
+ENOUGH_FOR_A_BUILD = 2_000_000
+
+#: The trial reaches the courier where the operator points its workers, not at its own site.
+TRIAL_ADDRESS_NOTE = (
+    "The trial run reaches this courier at {address} ({variable}, set by the operator), not at "
+    'the courier\'s own address: the adapter takes its address from os.environ.get("{variable}") '
+    "with the courier's own address as the default."
+)
 NUMBER_UNKNOWN_NOTE = (
     "Every number a user is waiting for came back 'not found'. Check that the adapter asks the "
     "way the courier's own page does (the form's fields, method and address). If the courier's "
@@ -143,8 +203,12 @@ class TaskFailed(Exception):
         no_online_tracking: str | None = None,
         courier_unreachable: bool = False,
         bot_wall: bool = False,
+        token_cap: bool = False,
     ) -> None:
         super().__init__(reason)
+        #: The day's AI token cap stopped the work (2026-12-09): not the courier's fault, so the
+        #: Engine does not count it as one of the courier's tries.
+        self.token_cap = token_cap
         #: Phase 9: the courier's site did not answer the probe before a timeout repair (A17),
         #: or showed a bot-protection page to every number users wait for (A19). Nothing for
         #: the AI to fix: the Engine pauses the courier instead of counting a try.
@@ -424,6 +488,15 @@ class Repairer:
         )
         return self._count_check()
 
+    def _operator_address(self, key: str, *, existing: bool) -> str:
+        """Where the operator points adapter ``key``'s workers, and so its trial run:
+        ``<KEY>_BASE_URL`` in this service's environment, else ``AI_REPAIR_TRIAL_BASE_URL``,
+        which applies only to an adapter already in the repository (2026-12-09: a test stack's
+        demo site address reached a new courier's trial, so SkyKing's correct adapter was tried
+        against the demo site and failed). Empty: the adapter's own address."""
+        own = os.environ.get(f"{key.upper()}_BASE_URL", "")
+        return own or (self._settings.ai_repair_trial_base_url if existing else "")
+
     def _count_check(self) -> str | None:
         """As many events in each invented fixture as the trial counted for its page's number."""
         for file, page, real, invented in self._shapes:
@@ -466,7 +539,7 @@ class Repairer:
         that must be answered "not found" (the negative control)."""
         settings = self._settings
         # The address the trial and the workers use may be set by the operator (below).
-        operator = os.environ.get(f"{key.upper()}_BASE_URL") or settings.ai_repair_trial_base_url
+        operator = self._operator_address(key, existing=bool(before))
         reached = set(hosts) | {host for host, _ in origins_in(operator)}
         # No address known counts as real too: the check then blocks rather than lets through.
         self._real_courier = not reached or any(not _on_this_machine(host) for host in reached)
@@ -486,6 +559,11 @@ class Repairer:
         accepted: list[str] = []
         self._trial_counts, self._shapes = {}, []
         ws.leaks.add_numbers(case.number for case in cases or [])
+        progress = TrialProgress()
+        probe = probe_number(cases or []) if ask_method else None
+        if probe is not None:
+            # Real to the courier's eyes as any number sent: never in what is committed.
+            ws.leaks.add_numbers([probe])
         # The key and the hosts are in every path and address of the work: no leak in them.
         ws.leaks.add_hosts({key} | reached | {host for host, _ in origins or set()})
 
@@ -561,7 +639,7 @@ class Repairer:
             # The address the workers use, if the operator points them elsewhere: the trial
             # goes there too. Set by the operator, so it counts as approved.
             variable = f"{key.upper()}_BASE_URL"
-            base = os.environ.get(variable) or settings.ai_repair_trial_base_url
+            base = operator
             extra = origins_in(base)
             reach, reach_origins = (
                 hosts | {host for host, _ in extra},
@@ -574,7 +652,7 @@ class Repairer:
             if verify_site:
                 # The negative control: a number of the same shape nobody sent, which the site
                 # must answer "not found" (an echo site answers anything with data).
-                invented = invented_like(tried[0].number, [case.number for case in tried])
+                invented = invented_like(tried[0].number, [case.number for case in tried] + [probe or ""])
                 ws.leaks.add_numbers([invented])
                 tried = with_negative_control(tried, invented)
             # Secrets go where the agent saw the courier's own page send them (``secret_hosts``,
@@ -596,6 +674,7 @@ class Repairer:
                 ws.repo, key, tried, tools.login_fields, new=not before, login_needed=self._login_needed
             )
             self._trial_problems = list(report.problems)
+            progress.record(report.read)
             # The first result's strings are real data too: never committed (as the report's).
             ws.leaks.add_result_strings(report.strings)
             if report.behind_bot_wall:
@@ -627,7 +706,7 @@ class Repairer:
             asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
             new_courier=ask_method,
             requester_numbers=[case.number for case in cases or [] if case.expect == "requester"],
-            proven=lambda: self._proven,
+            proven=lambda: self._proven, probe=probe,
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:
@@ -636,7 +715,10 @@ class Repairer:
             tools.close()
             raise TaskFailed(f"the task's sample could not be kept: {error}") from None
         model = self.metered if self.metered is not None else self._model
-        agent = Agent(model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps)
+        agent = Agent(
+            model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps,
+            ceiling=settings.ai_repair_agent_step_ceiling, improving=progress.improving,
+        )  # fmt: skip
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None, domain=domain)
         if tools.login_fields:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
@@ -644,8 +726,16 @@ class Repairer:
             task_text += "\n\n" + ASK_NOTE
         if self._real_courier:
             task_text += "\n\n" + REAL_COURIER_NOTE
+        if probe is not None:
+            task_text += "\n\n" + NOT_FOUND_PROBE_NOTE.format(number=probe)
+        if operator and not {host for host, _ in origins_in(operator)} <= set(hosts):
+            task_text += "\n\n" + TRIAL_ADDRESS_NOTE.format(
+                address=operator, variable=f"{key.upper()}_BASE_URL"
+            )
         try:
-            summary = agent.run(tools.hide(task_text), tools, label=key)
+            summary = agent.run(
+                tools.hide(task_text), tools, label=key, brief=tools.hide(prompts.brief(task_text))
+            )
         except AgentGaveUp as error:
             raise self._gave_up(error, verify_site=verify_site, ask_method=ask_method) from None
         finally:
@@ -815,7 +905,7 @@ class Repairer:
         # Only timeouts (A17): first ask whether the courier's site answers at all. One that
         # does not is down or blocking us; the adapter is not what is wrong.
         if all(sample.body is None and (sample.signal or "timeout") == "timeout" for sample in task.samples):
-            operator = os.environ.get(f"{key.upper()}_BASE_URL") or self._settings.ai_repair_trial_base_url
+            operator = self._operator_address(key, existing=True)
             targets = sorted({host for host, _ in origins_in(operator)} or hosts)
             if targets and not probe(targets, transport=self.probe_transport):
                 log.warning("courier_unreachable", adapter=key)
@@ -1162,7 +1252,14 @@ class Repairer:
         except GitError as error:
             raise TaskFailed(str(error)) from None
         except ModelError as error:
-            raise TaskFailed(f"the AI model could not be used: {error}") from None
+            # Stopped by the cap with less left than a whole build needs: not the courier's
+            # try. A task that had that much and spent it all counts, or a courier whose builds
+            # always run out would take the whole day's cap every day.
+            short = (task.token_budget or 0) < ENOUGH_FOR_A_BUILD
+            raise TaskFailed(
+                f"the AI model could not be used: {error}",
+                token_cap=isinstance(error, BudgetUsedUp) and short,
+            ) from None
         except Rejected as error:
             raise TaskFailed(f"the result broke a rule after formatting: {error}") from None
         finally:
