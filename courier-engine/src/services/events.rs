@@ -730,6 +730,105 @@ pub(crate) async fn store_courier_events(
     Ok(stored)
 }
 
+/// Stores an early first result (2026-12-09): the scans the AI service read while it explored
+/// a new courier's site, before the adapter is written and proven. They belong to one party,
+/// the organization `organization` (or, for a user of none, the user `user`), as an update
+/// recorded by hand does: only that party's requests show them, and they never move the shared
+/// shipment's status. The party's earlier early events of the shipment are replaced. Personal
+/// data is masked as for a courier's events. Returns how many were stored.
+pub(crate) async fn store_early_events(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    provider_id: Uuid,
+    organization: Option<Uuid>,
+    user: Option<Uuid>,
+    events: &[crate::messaging::contracts::ProviderEvent],
+) -> Result<u64, sqlx::Error> {
+    let (scope, number): (String, String) =
+        sqlx::query_as("SELECT access_scope, tracking_number FROM shipments WHERE id = $1")
+            .bind(shipment_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let shared = !crate::db::providers::scope_is_private(&scope);
+    sqlx::query(
+        "DELETE FROM tracking_events
+          WHERE shipment_id = $1 AND source = 'early'
+            AND organization_id IS NOT DISTINCT FROM $2
+            AND (organization_id IS NOT NULL OR recorded_by IS NOT DISTINCT FROM $3)",
+    )
+    .bind(shipment_id)
+    .bind(organization)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    let mut stored = 0;
+    for event in events {
+        let mask = |text: &str| crate::text::mask_personal(text, Some(&number)).into_owned();
+        let raw_status = mask(&event.raw_status);
+        let (raw_description, location) = if shared {
+            (
+                event.raw_description.as_deref().map(mask),
+                event.location.clone().map(|mut place| {
+                    if let Some(raw) = place.get("raw").and_then(|r| r.as_str()).map(mask) {
+                        place["raw"] = serde_json::Value::String(raw);
+                    }
+                    place
+                }),
+            )
+        } else {
+            (event.raw_description.clone(), event.location.clone())
+        };
+        stored += sqlx::query(
+            "INSERT INTO tracking_events
+                 (id, shipment_id, raw_status, raw_description, normalized_status, occurred_at,
+                  location, dedupe_key, source, organization_id, recorded_by, time_precision,
+                  last_seen_at, masked_version)
+             VALUES ($1, $2, $3, $4,
+                     COALESCE((SELECT m.normalized_status FROM provider_status_mappings m
+                               WHERE m.provider_id = $5 AND m.raw_status = $3), 'UNKNOWN'),
+                     $6, $7,
+                     'early:' || COALESCE($8::text, 'user:' || $9::text) || ':'
+                         || tracking_event_key_v2($3, $6, $4, $7, $10),
+                     'early', $8, CASE WHEN $8::uuid IS NULL THEN $9::uuid END, $10,
+                     clock_timestamp(), 1)
+             ON CONFLICT (shipment_id, dedupe_key) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(shipment_id)
+        .bind(&raw_status)
+        .bind(&raw_description)
+        .bind(provider_id)
+        .bind(event.occurred_at)
+        .bind(&location)
+        .bind(organization)
+        .bind(user)
+        .bind(event.time_precision.word())
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    }
+    Ok(stored)
+}
+
+/// Removes every early first result of the courier `code`'s shipments (2026-12-09): its site's
+/// proof failed, the courier failed, or the build's own result replaced them. Returns how many.
+pub(crate) async fn remove_early(conn: &mut PgConnection, code: &str) -> Result<u64, sqlx::Error> {
+    let removed = sqlx::query(
+        "DELETE FROM tracking_events e
+          USING shipments s, providers p
+          WHERE e.shipment_id = s.id AND s.provider_id = p.id AND p.code = $1
+            AND e.source = 'early'",
+    )
+    .bind(code)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if removed > 0 {
+        tracing::info!(courier = %code, removed, "early first results removed");
+    }
+    Ok(removed)
+}
+
 /// A6: after a worker's answer with events, a courier event it did not show is counted missing;
 /// missing from two answers in a row, it is withdrawn (kept, marked, no longer the status). An
 /// event older than the oldest the answer shows is never touched: a courier that shows only its

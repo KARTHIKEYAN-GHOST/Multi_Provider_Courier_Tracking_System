@@ -46,7 +46,7 @@ pub const DEPLOY_WAIT_HOURS: i32 = 6;
 /// After a failed try the next one waits this long (the site may be down for a moment).
 /// There is no daily limit on new couriers (the owner's decision, Phase 3): the cost of
 /// building them is bounded by the optional AI token caps (`services::spend`).
-pub const RETRY_AFTER_MINUTES: i32 = 10;
+pub const RETRY_AFTER_MINUTES: i32 = crate::retry_after_minutes!();
 /// A build round that failed starts again by itself after these many days (rounds 2, 3 and 4;
 /// Phase 7.4): a courier's site may be down for a day, a model may do better next time. After
 /// the last the courier stays failed until an admin retries it. Each round spends its normal
@@ -631,15 +631,19 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     }
     open_discovery_tasks(pool).await?;
 
-    let due = sqlx::query_as::<_, Building>(
+    let due = sqlx::query_as::<_, Building>(concat!(
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,
                 p.notes, p.requires_credential, p.build_sample AS sample, p.domain,
                 p.site_approved_by IS NOT DISTINCT FROM 'auto' AS verify_site,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
                     AND NOT t.no_online_tracking
-                    -- A build stopped by the day's AI token cap is not the courier's failure.
+                    -- A build stopped by the day's AI token cap, or by the repair service
+                    -- not reaching the internet, is not the courier's failure.
                     AND t.failure_reason IS DISTINCT FROM $2
+                    AND t.failure_reason IS DISTINCT FROM '",
+        crate::network_unreachable_failure!(),
+        "'
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
                 (SELECT t.failure_reason FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
@@ -648,7 +652,9 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                          WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                            AND t.status = 'failed'
                            AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
-                           AND t.finished_at > now() - make_interval(mins => $1)) AS waiting,
+                           AND ",
+        crate::next_try_at!("t", "$1"),
+        " > now()) AS waiting,
                 EXISTS (SELECT 1 FROM provider_credentials c
                          WHERE c.provider_id = p.id AND c.revoked_at IS NULL
                            AND c.refused_at IS NULL AND c.held_at IS NULL
@@ -691,8 +697,8 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                              WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                                AND (t.status IN ('pending', 'running')
                                     OR (t.status = 'published'
-                                        AND t.created_at >= COALESCE(p.build_started_at, p.created_at))))",
-    )
+                                        AND t.created_at >= COALESCE(p.build_started_at, p.created_at))))"
+    ))
     .bind(RETRY_AFTER_MINUTES)
     .bind(repairs::TOKEN_CAP_FAILURE)
     .fetch_all(pool)
@@ -809,11 +815,15 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    let due = sqlx::query_as::<_, Searching>(
+    let due = sqlx::query_as::<_, Searching>(concat!(
         "SELECT p.id, p.code, p.name, p.discovery_rejected AS rejected,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
                     AND NOT t.no_online_tracking
+                    -- A search that could not reach the internet is no failed try (2026-12-09).
+                    AND t.failure_reason IS DISTINCT FROM '",
+        crate::network_unreachable_failure!(),
+        "'
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
                 (SELECT t.failure_reason FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
@@ -822,12 +832,14 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
                          WHERE t.adapter_key = p.code AND t.kind = 'discover'
                            AND t.status = 'failed'
                            AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
-                           AND t.finished_at > now() - make_interval(mins => $1)) AS waiting
+                           AND ",
+        crate::next_try_at!("t", "$1"),
+        " > now()) AS waiting
            FROM providers p
           WHERE p.status = 'building' AND p.enabled AND p.discovery = 'searching'
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
-                             WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))",
-    )
+                             WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))"
+    ))
     .bind(RETRY_AFTER_MINUTES)
     .fetch_all(pool)
     .await?;
@@ -928,6 +940,17 @@ pub(crate) async fn give_up_in(
     .bind(ADMIN_NO_TRACKING)
     .fetch_optional(&mut *conn)
     .await?;
+    if rechecked.is_some() {
+        // The courier failed, or went back to "no online tracking": an early first result
+        // read while its site was explored is not kept (2026-12-09).
+        sqlx::query(
+            "DELETE FROM tracking_events e USING shipments s
+              WHERE e.shipment_id = s.id AND s.provider_id = $1 AND e.source = 'early'",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
     match rechecked {
         Some(true) => tracing::info!(provider_id = %id,
             "the re-check found no tracking again; looked at again later"),

@@ -1407,7 +1407,9 @@ def test_show_marks_dates_without_a_time_undated_and_withdrawn_events(engine: An
 
 
 def test_a_check_digit_warning_goes_to_stderr_and_the_request_is_made(engine: Any, capsys: Any) -> None:
-    warned = view(warnings=[{"code": "check_digit", "message": "the check digit of this UPS number does not match"}])
+    warned = view(
+        warnings=[{"code": "check_digit", "message": "the check digit of this UPS number does not match"}]
+    )
     fake = engine(lambda m, p, b: (201, warned, {}))
     assert cli.main(["track", "--json", "Sky King", "1Z999AA10123456785"], env(fake)) == 0
     captured = capsys.readouterr()
@@ -1431,7 +1433,10 @@ def _courier_route(method: str, path: str, body: Any) -> Reply:
 
 def test_retire_names_the_successor_and_sends_its_code(engine: Any, capsys: Any) -> None:
     fake = engine(_courier_route)
-    assert cli.main(["retire", "Sky King", "--successor", "skyqueen", "--reason", "closed", "--yes"], env(fake)) == 0
+    assert (
+        cli.main(["retire", "Sky King", "--successor", "skyqueen", "--reason", "closed", "--yes"], env(fake))
+        == 0
+    )
     sent = fake.requests[-1]
     assert (sent["method"], sent["path"]) == ("POST", "/v1/providers/skyking/retire")
     assert sent["body"] == {"successor": "skyqueen", "reason": "closed"}
@@ -1462,7 +1467,11 @@ def test_courier_login_without_a_courier_still_signs_in(engine: Any, monkeypatch
 def test_disable_user_moves_the_requests_and_api_keys_never_shows_a_key(engine: Any, capsys: Any) -> None:
     def route(method: str, path: str, body: Any) -> Reply:
         if path.startswith("/v1/users/"):
-            return 200, {"status": "disabled", "keys_revoked": 1, "requests_moved": 3, "requests_cancelled": 0}, {}
+            return (
+                200,
+                {"status": "disabled", "keys_revoked": 1, "requests_moved": 3, "requests_cancelled": 0},
+                {},
+            )
         keys = [{"prefix": "ctk_0123", "user_email": "a@one.example.com", "organization": "One",
                  "last_used_at": None, "revoked_at": "2026-12-08T10:00:00Z"}]  # fmt: skip
         return 200, {"items": keys}, {}
@@ -1477,7 +1486,8 @@ def test_disable_user_moves_the_requests_and_api_keys_never_shows_a_key(engine: 
     assert cli.main(["api-keys", "--org", "One"], env(fake)) == 0
     assert fake.requests[-1]["path"] == "/v1/api-keys?organization=One"
     listed = capsys.readouterr().out
-    assert "ctk_0123" in listed and "revoked 2026-12-08" in listed
+    assert "ctk_0123" in listed
+    assert "revoked 2026-12-08" in listed
     assert cli.main(["disable-user", "not-an-email", "--yes"], env(fake)) == 2
 
 
@@ -1518,9 +1528,7 @@ def test_a_two_word_name_that_names_a_courier_is_a_name_alone(engine: Any) -> No
     assert made == [{"find": {"provider_name": "Sky King"}}]
 
 
-def test_an_unknown_name_and_a_code_send_the_code_as_the_number_and_say_so(
-    engine: Any, capsys: Any
-) -> None:
+def test_an_unknown_name_and_a_code_send_the_code_as_the_number_and_say_so(engine: Any, capsys: Any) -> None:
     made: list[dict[str, Any]] = []
     fake = engine(_finder(set(), made))
     assert cli.main(["track", "Swift", "Cargo", "AB#XY"], env(fake)) == 0
@@ -1597,7 +1605,7 @@ def test_track_in_a_terminal_waits_for_the_first_answer_and_prints_the_history(
     assert "\x1b" not in printed
 
 
-def test_track_stops_waiting_after_ten_minutes_and_never_waits_outside_a_terminal(
+def test_track_stops_waiting_after_thirty_minutes_and_never_waits_outside_a_terminal(
     engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     looking = view(stage="looking_up", message="Looking up your parcel at Sky King.")
@@ -1606,7 +1614,8 @@ def test_track_stops_waiting_after_ten_minutes_and_never_waits_outside_a_termina
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
-    assert len(fake.requests) == 1 + 120
+    # Every 5 s for 30 minutes (2026-12-09: a build took 11; the old 10 were too few).
+    assert len(fake.requests) == 1 + int(cli.Cli.TRACK_FOR_S / cli.Cli.TRACK_EVERY_S) == 1 + 360
     assert f"courier show {REQUEST_ID}" in capsys.readouterr().out
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
     fake = engine(lambda m, p, b: (201, looking, {}))
@@ -1655,3 +1664,67 @@ def test_the_picture_file_carries_the_whole_challenge_id(tmp_path: Path) -> None
     two = cli.save_picture(b"b", "png", "01a2574c-1112-7000-8000-000000000002")
     assert one != two
     assert one.name == "challenge-01a2574c-1111-7000-8000-000000000001.png"
+
+
+def test_track_stops_waiting_once_nothing_runs_and_says_when_the_next_try_is(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """2026-12-09: the internet dropped, the search failed, and `courier track` waited 30
+    minutes printing nothing. Now it stops at the first answer that is no longer in progress."""
+    offline = "Sky King: couldn't reach the internet; trying again at 2026-12-09 10:10 UTC."
+    stages = iter([view(stage="looking_up", message=offline, in_progress=False)])
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST":
+            return (
+                201,
+                view(stage="looking_up", message="Looking for Sky King's website.", in_progress=True),
+                {},
+            )
+        return 200, next(stages), {}
+
+    fake = engine(route)
+    slept: list[float] = []
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert slept == [5.0]
+    printed = capsys.readouterr().out
+    assert offline in printed
+    assert f"It goes on by itself. See it later with: courier show {REQUEST_ID}" in printed
+    # Already not in progress when the request is made: no waiting at all.
+    fake = engine(lambda m, p, b: (201, view(stage="looking_up", message=offline, in_progress=False), {}))
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert len(fake.requests) == 1
+
+
+def test_track_prints_an_early_first_result_the_moment_it_arrives(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    early = view(
+        stage="first_result", in_progress=True, last_event_at="2026-12-07T09:05:00Z",
+        message="Status: unknown. Early result from Sky King's website; it is confirmed by itself.",
+    )  # fmt: skip
+    events = [{"occurred_at": "2026-12-07T03:35:00Z", "raw_status": "Out For Delivery", "source": "early",
+               "location": {"raw": "AMBALA"}}]  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST":
+            return (
+                201,
+                view(stage="looking_up", message="Looking up your parcel at Sky King.", in_progress=True),
+                {},
+            )
+        if "/events" in path:
+            return 200, {"items": events, "next_cursor": None}, {}
+        return 200, early, {}
+
+    fake = engine(route)
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "Early result from Sky King's website" in printed
+    assert "Out For Delivery  at AMBALA  (early result)" in printed

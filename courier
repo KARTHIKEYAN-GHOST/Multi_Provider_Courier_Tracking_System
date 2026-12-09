@@ -881,14 +881,21 @@ class Cli:
     def wait_for_answer(self, request_id: str, answer: Mapping[str, Any]) -> None:
         """In a terminal, the result is shown straight away (Phase 10, B6): the request is asked
         about again (5 s apart, 30 minutes at most) while its parcel is being looked up, each new
-        message is said once, and the history is printed when it comes. Ctrl+C stops waiting
-        only; the lookup goes on."""
+        message is said once, and the history is printed when it comes (an early first result
+        too, the moment it arrives). Waiting stops as soon as nothing runs for it right now (the
+        Engine's ``in_progress``, 2026-12-09: a try minutes away, no internet, a person or a
+        review to wait for): its message says what happens next. Ctrl+C stops waiting only; the
+        lookup goes on."""
         if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
             return
         said = answer.get("message")
         waited = 0.0
         try:
-            while answer.get("stage") == "looking_up" and waited < self.TRACK_FOR_S:
+            while (
+                answer.get("stage") == "looking_up"
+                and answer.get("in_progress", True) is not False
+                and waited < self.TRACK_FOR_S
+            ):
                 self.sleep(self.TRACK_EVERY_S)
                 waited += self.TRACK_EVERY_S
                 answer = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
@@ -898,7 +905,10 @@ class Cli:
         except KeyboardInterrupt:
             out()
         if answer.get("stage") == "looking_up":
-            out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
+            if answer.get("in_progress", True) is False:
+                out(f"It goes on by itself. See it later with: courier show {clean(request_id)}")
+            else:
+                out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
             return
         if answer.get("last_event_at"):
             events = self.api.ok("GET", f"/v1/tracking-requests/{request_id}/events?limit=200")
@@ -1739,6 +1749,9 @@ def print_history(events: list[dict[str, Any]]) -> None:
         if event.get("source") == "manual":
             # Recorded by a person of the organization, not read from the courier.
             line += f"  (manual, {clean(event.get('recorded_by') or 'unknown')})"
+        if event.get("source") == "early":
+            # Read while the courier was being set up; confirmed by itself (2026-12-09).
+            line += "  (early result)"
         if event.get("withdrawn"):
             line += "  (withdrawn by the courier)"
         out(line)

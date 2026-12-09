@@ -34,7 +34,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import guard, prompts, psl
+from . import early, guard, outage, prompts, psl
 from .agent import Agent, AgentGaveUp, BadAction, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import NetRefused, checked_transport, origins_in
@@ -204,8 +204,12 @@ class TaskFailed(Exception):
         courier_unreachable: bool = False,
         bot_wall: bool = False,
         token_cap: bool = False,
+        network_unreachable: bool = False,
     ) -> None:
         super().__init__(reason)
+        #: 2026-12-09: neither the courier's site nor the reference hosts answered: this
+        #: machine is offline. The Engine uses no try and asks again in a few minutes.
+        self.network_unreachable = network_unreachable
         #: The day's AI token cap stopped the work (2026-12-09): not the courier's fault, so the
         #: Engine does not count it as one of the courier's tries.
         self.token_cap = token_cap
@@ -226,6 +230,16 @@ class TaskFailed(Exception):
         self.needs_host = needs_host
         #: Phase 7.1: the agent found no tracking on a new courier's site ("agent").
         self.no_online_tracking = no_online_tracking
+
+    @property
+    def plain(self) -> bool:
+        """An ordinary failure: none of the outcomes the Engine treats in its own way. Only such
+        a failure may turn out to be an outage (2026-12-09)."""
+        return not (
+            self.token_cap or self.courier_unreachable or self.bot_wall or self.login_refused
+            or self.login_missing or self.proof or self.site_not_trusted or self.needs_login
+            or self.needs_host or self.no_online_tracking or self.network_unreachable
+        )  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -333,6 +347,7 @@ class Repairer:
         self._proof_verdict: tuple[str, list[str]] | None = None
         self._answered_without_data = False
         self._first_sent: set[str] = set()
+        self._early_sent: set[str] = set()
         self._asker: Asker | None = None
         self._deadline: float | None = None
         #: Opens the pull requests; made from the settings when not given (the tests give one).
@@ -354,6 +369,12 @@ class Repairer:
         self.trial_transport: httpx.BaseTransport | None = None
         #: How the probe before a timeout repair reaches the courier (tests set a fake).
         self.probe_transport: httpx.BaseTransport | None = None
+        #: 2026-12-09: the well-known hosts asked when the courier does not answer (none: not
+        #: asked, as in most tests), how they are reached (tests set a fake), and the courier's
+        #: hosts of the task being worked on.
+        self.references: list[str] | None = None
+        self.reference_transport: httpx.BaseTransport | None = None
+        self.courier_hosts: list[str] = []
         #: For a new courier: "api", "scrape" or "browser", as the agent said when its work was
         #: accepted, and the login kinds it named (Phase 6).
         self._built_method: str | None = None
@@ -706,7 +727,7 @@ class Repairer:
             asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
             new_courier=ask_method,
             requester_numbers=[case.number for case in cases or [] if case.expect == "requester"],
-            proven=lambda: self._proven, probe=probe,
+            proven=lambda: self._proven, probe=probe, on_data=self._send_early_result,
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:
@@ -840,6 +861,37 @@ class Repairer:
         self._answered_without_data = bool(requester) and all(o in ("not_found", "events") for o in outcomes)
         return None
 
+    @staticmethod
+    def offline(task: Task, repairer: Repairer) -> bool:
+        """Whether a failed build or repair failed only because this machine is offline: the
+        courier's hosts (when known) and the reference hosts all unanswered (2026-12-09)."""
+        try:
+            return _offline(repairer)
+        except Exception as error:  # never turns a failure into a crash
+            log.warning("offline_check_failed", task=task.id, error=type(error).__name__)
+            return False
+
+    def _send_early_result(self, number: str, body: str, content_type: str) -> None:
+        """An early first result (2026-12-09): the agent's own request, or the page's request to
+        the courier's data source, answered with scans for a requester's number while the site
+        was explored. Read by fixed rules (``early``); sent once per number, through the Engine's
+        first-result route marked early. Only for a new courier (never a repair of a live one),
+        never once a trial's own result went, never shown to the model. Failures are logged."""
+        task = self._task
+        if self._engine is None or task is None or task.kind != "new_provider":
+            return
+        if number in self._early_sent or number in self._first_sent:
+            return
+        events = early.events_from_answer(body, content_type, number)
+        if not events:
+            return
+        self._early_sent.add(number)
+        try:
+            if self._engine.first_result(task, number, {"events": events}, early=True):
+                log.info("early_result_sent", task=task.id, events=len(events))
+        except Exception as error:  # a lost early result only means the user waits longer
+            log.warning("early_result_not_sent", task=task.id, error=type(error).__name__)
+
     def _send_first_results(self, report: Report, requester: set[str]) -> None:
         """Each requester's first result, once, to the Engine (failures logged, never fatal).
         Only the numbers the Engine sent as the requester's: never the made-up one or one the
@@ -900,6 +952,7 @@ class Repairer:
         hosts = set().union(
             *(guard.hosts_in(text) for path, text in before.items() if path.startswith(ADAPTERS))
         )
+        self.courier_hosts = sorted(hosts)
         failures, samples = [], list[Sample]()
         signals: list[tuple[str, str, str]] = []
         # Only timeouts (A17): first ask whether the courier's site answers at all. One that
@@ -908,6 +961,14 @@ class Repairer:
             operator = self._operator_address(key, existing=True)
             targets = sorted({host for host, _ in origins_in(operator)} or hosts)
             if targets and not probe(targets, transport=self.probe_transport):
+                if self.references and outage.internet_down(
+                    self.references, transport=self.reference_transport
+                ):
+                    # Not the courier: nothing answers (2026-12-09). Its breaker stays shut.
+                    raise TaskFailed(
+                        "the courier and the reference hosts could not be reached",
+                        network_unreachable=True,
+                    )
                 log.warning("courier_unreachable", adapter=key)
                 raise TaskFailed("the courier could not be reached", courier_unreachable=True)
         for sample in task.samples:
@@ -1187,6 +1248,13 @@ class Repairer:
         self._proven = False
         self._proof_verdict, self._answered_without_data = None, False
         self._first_sent = set()
+        self._early_sent = set()
+        requested_hosts = task.request.get("hosts") if task.kind == "new_provider" else None
+        self.courier_hosts = (
+            [str(h) for h in requested_hosts if isinstance(h, str)][:5]
+            if isinstance(requested_hosts, list)
+            else []
+        )
         self._asker = TaskQuestions(self._engine, task) if self._engine is not None else None
         self._deadline = time.monotonic() + TASK_DEADLINE_S
         self.metered = Metered(self._model, task.token_budget)
@@ -1264,6 +1332,15 @@ class Repairer:
             raise TaskFailed(f"the result broke a rule after formatting: {error}") from None
         finally:
             ws.remove()
+
+
+def _offline(repairer: Repairer) -> bool:
+    """Whether the courier's hosts and the reference hosts all leave the machine unanswered."""
+    references = repairer.references or list(outage.DEFAULT_REFERENCES)
+    hosts = [h for h in repairer.courier_hosts if h and "/" not in h and ":" not in h]
+    if hosts and probe(hosts, transport=repairer.probe_transport):
+        return False
+    return outage.internet_down(references, transport=repairer.reference_transport)
 
 
 #: How long the probe before a timeout repair waits for each answer (A17).
