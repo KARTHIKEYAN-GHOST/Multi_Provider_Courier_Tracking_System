@@ -4,6 +4,9 @@ PATH that plays Docker, Compose, the registry, RabbitMQ, Redis and the Engine's 
 What it must hold to: a second run changes nothing (.env, the images, the workers' accounts and
 tokens), no secret is ever printed, the first platform admin is made once and its key is shown
 once and stored nowhere, and it never runs sudo or removes anything.
+
+The automatic update's user service (Phase 8.1) is set up against stand-in ``systemctl`` and
+``loginctl`` scripts and a throwaway HOME: the tests never touch this machine's real systemd.
 """
 
 from __future__ import annotations
@@ -98,13 +101,32 @@ esac
 """
 
 
+#: The stand-in systemctl: records every call; "$STATE/no-user-manager" makes it act as if this
+#: user had no systemd user manager.
+SYSTEMCTL = r"""#!/usr/bin/env bash
+echo "systemctl $*" >>"$STATE/systemctl"
+if [ "$1 $2" = "--user show-environment" ] && [ -e "$STATE/no-user-manager" ]; then
+    echo "Failed to connect to bus" >&2; exit 1
+fi
+exit 0
+"""
+
+#: The stand-in loginctl: lingering as "$STATE/linger" says (yes when the file is missing).
+LOGINCTL = r"""#!/usr/bin/env bash
+echo "loginctl $*" >>"$STATE/loginctl"
+printf 'Linger=%s\n' "$(cat "$STATE/linger" 2>/dev/null || echo yes)"
+"""
+
+
 class Server:
-    def __init__(self, tmp: Path) -> None:
-        self.repo = tmp / "server"
+    def __init__(self, tmp: Path, folder: str = "server") -> None:
+        self.repo = tmp / folder
         self.state = tmp / "state"
         self.bin = tmp / "bin"
-        for folder in (self.repo / "infrastructure" / "lib", self.state, self.bin):
-            folder.mkdir(parents=True)
+        # Where the user service goes: a throwaway HOME, never the real one.
+        self.home = tmp / "home"
+        for folder_path in (self.repo / "infrastructure" / "lib", self.state, self.bin, self.home):
+            folder_path.mkdir(parents=True)
         shutil.copy(ROOT / "install.sh", self.repo)
         for script in SCRIPTS:
             shutil.copy(INFRA / script, self.repo / "infrastructure")
@@ -124,7 +146,9 @@ class Server:
                            cwd=self.repo, check=True, capture_output=True)  # fmt: skip
         (self.bin / "docker").write_text(DOCKER)
         (self.bin / "sudo").write_text(f'#!/bin/sh\necho "sudo $*" >>"{self.state}/sudo"\nexit 1\n')
-        for shim in ("docker", "sudo"):
+        (self.bin / "systemctl").write_text(SYSTEMCTL)
+        (self.bin / "loginctl").write_text(LOGINCTL)
+        for shim in ("docker", "sudo", "systemctl", "loginctl"):
             (self.bin / shim).chmod(0o755)
         (self.state / "compose-version").write_text("2.29.1\n")
 
@@ -133,10 +157,13 @@ class Server:
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "STATE": str(self.state),
+            "HOME": str(self.home),
+            "USER": "owner",
             "DEPLOY_WATCH_S": "0",
             "COURIER_IMAGE_POLL_S": "0",
         }
-        for leaked in ("COURIER_IMAGES", "COURIER_ADMIN_EMAIL", "COMPOSE", "DOCKER"):
+        for leaked in ("COURIER_IMAGES", "COURIER_ADMIN_EMAIL", "COMPOSE", "DOCKER", "XDG_CONFIG_HOME",
+                       "COURIER_NO_SERVICE"):  # fmt: skip
             env.pop(leaked, None)
         return subprocess.run(["./install.sh", *arguments], cwd=self.repo, env=env,
                               capture_output=True, text=True, timeout=120)  # fmt: skip
@@ -148,6 +175,10 @@ class Server:
             for path in sorted(self.repo.rglob("*"))
             if path.is_file() and ".git" not in path.relative_to(self.repo).parts
         }
+
+    @property
+    def unit(self) -> Path:
+        return self.home / ".config" / "systemd" / "user" / "courier-auto-update.service"
 
     def lines(self, name: str) -> list[str]:
         path = self.state / name
@@ -312,3 +343,120 @@ def test_make_deploy_building_locally_builds_the_working_tree(tmp_path: Path) ->
     ups = make_dry_run(tmp_path, "deploy", "COURIER_BUILD_LOCALLY=true")
     assert ups
     assert not any("images.env" in line or "--no-build" in line for line in ups), ups
+
+
+# ------------------------------------------------------------- the automatic update service
+
+
+def test_the_unit_file_names_this_checkouts_auto_update_and_is_started_as_a_user_service(
+    server: Server,
+) -> None:
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    unit = server.unit.read_text()
+    repo = str(server.repo)
+    assert f"WorkingDirectory={repo}\n" in unit
+    assert f'ExecStart="{repo}/infrastructure/auto-update.sh"\n' in unit
+    assert "Restart=on-failure" in unit
+    assert "WantedBy=default.target" in unit
+    assert stat.S_IMODE(server.unit.stat().st_mode) == 0o600, "written under umask 077"
+    calls = (server.state / "systemctl").read_text()
+    assert "systemctl --user daemon-reload" in calls
+    assert "systemctl --user enable --now courier-auto-update.service" in calls
+    assert all(" --user " in f" {line} " for line in calls.splitlines()), "never the system manager"
+    assert "systemctl --user start|stop|status courier-auto-update" in done.stdout
+    assert "journalctl --user -u courier-auto-update -f" in done.stdout
+    assert "enable-linger" not in done.stdout, "lingering is on: nothing to ask"
+    assert not (server.state / "sudo").exists(), "it never runs sudo"
+
+    again = server.install("--admin-email", "owner@example.com")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert server.unit.read_text() == unit
+    assert not server.unit.with_suffix(".service.new").exists(), "its own unit is not seen as changed"
+
+
+def test_an_existing_different_unit_is_not_overwritten(server: Server) -> None:
+    server.unit.parent.mkdir(parents=True)
+    mine = "[Service]\nExecStart=/opt/my-own-updater\n"
+    server.unit.write_text(mine)
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert server.unit.read_text() == mine
+    new = server.unit.parent / "courier-auto-update.service.new"
+    assert "auto-update.sh" in new.read_text()
+    assert ".service.new" in done.stdout
+    calls = (server.state / "systemctl").read_text()
+    assert "enable" not in calls, "the owner's own unit is not started over"
+    assert "restart" not in calls
+
+
+def test_lingering_off_prints_the_one_enable_linger_line(server: Server) -> None:
+    (server.state / "linger").write_text("no\n")
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = [line for line in done.stdout.splitlines() if "enable-linger" in line]
+    assert lines == [
+        "install: Run once so it keeps running after you log out: sudo loginctl enable-linger owner"
+    ]
+    assert not (server.state / "sudo").exists(), "printed, never run"
+
+
+def test_no_user_manager_prints_the_manual_commands_and_the_install_goes_on(server: Server) -> None:
+    (server.state / "no-user-manager").touch()
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "no systemd user manager" in done.stdout
+    assert "make auto-update" in done.stdout
+    assert not server.unit.exists()
+    assert "enable" not in (server.state / "systemctl").read_text()
+    assert server.lines("api-keys"), "the first admin is still made"
+
+
+def test_the_service_step_is_skipped_when_asked(server: Server) -> None:
+    env_done = subprocess.run(
+        ["./install.sh", "--admin-email", "owner@example.com"],
+        cwd=server.repo,
+        env={
+            **os.environ,
+            "PATH": f"{server.bin}:{os.environ['PATH']}",
+            "STATE": str(server.state),
+            "HOME": str(server.home),
+            "DEPLOY_WATCH_S": "0",
+            "COURIER_IMAGE_POLL_S": "0",
+            "COURIER_NO_SERVICE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert env_done.returncode == 0, env_done.stdout + env_done.stderr
+    assert "COURIER_NO_SERVICE=1" in env_done.stdout
+    assert not (server.state / "systemctl").exists()
+    assert not server.unit.exists()
+
+
+def test_as_root_no_service_is_set_up(server: Server) -> None:
+    """Hostile: a user service of root would run merged code with every right on the machine."""
+    real_id = shutil.which("id")
+    assert real_id
+    (server.bin / "id").write_text(
+        f'#!/bin/sh\n[ "$1" = -u ] && {{ echo 0; exit 0; }}\nexec {real_id} "$@"\n'
+    )
+    (server.bin / "id").chmod(0o755)
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "runs as root" in done.stdout
+    assert not server.unit.exists()
+    assert not (server.state / "systemctl").exists()
+
+
+@pytest.mark.parametrize("folder", ["ser\nver", "ser%ver", 'ser"ver', "ser$ver"])
+def test_a_path_with_a_newline_or_a_unit_specifier_is_refused(tmp_path: Path, folder: str) -> None:
+    """Hostile: the path is written into the unit file; a newline there would add a line of the
+    path's own choosing (an ExecStartPre=, say)."""
+    server = Server(tmp_path, folder)
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "cannot carry" in done.stdout
+    assert not server.unit.exists()
+    assert "enable" not in (server.state / "systemctl").read_text()

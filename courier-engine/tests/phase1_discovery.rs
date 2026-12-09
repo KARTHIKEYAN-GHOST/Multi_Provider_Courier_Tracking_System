@@ -1,6 +1,8 @@
 //! Phase 1 (Review_1 features): a courier added by its name only, its site found by the repair
-//! service and approved by a platform admin; an unknown courier asked for by an
-//! organization's admin is added that way.
+//! service (since Phase 9 chosen by the Engine's checks and proved by the build, with a
+//! platform admin's approval or rejection as an override); an unknown courier asked for by an
+//! organization's admin is added that way. The Phase 9 rules themselves are in
+//! phase9_site_proof.rs.
 
 mod common;
 
@@ -301,7 +303,8 @@ async fn only_a_public_https_site_with_bounded_evidence_is_taken(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 204, "{:?}", reply.body);
-    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("waiting"));
+    // Chosen by the checks at once (Phase 9): nobody is asked.
+    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("approved"));
     assert_eq!(tasks(&pool, &code).await[0].1, "done");
     // Told again: the task is no longer running.
     let reply = found(
@@ -313,16 +316,13 @@ async fn only_a_public_https_site_with_bounded_evidence_is_taken(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 404);
-    // An alert with the host only (no path or query), and nothing is built yet.
-    let alert: (String, Value) =
-        sqlx::query_as("SELECT provider_code, details FROM alerts WHERE kind = 'domain_waiting'")
+    // No admin is asked, and nothing is built until a requester's number can prove the site.
+    let alerts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'domain_waiting'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(
-        alert,
-        (code.clone(), json!({ "host": "track.acmeship.example" }))
-    );
+    assert_eq!(alerts, 0);
     assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
     assert_eq!(tasks(&pool, &code).await.len(), 1);
 }
@@ -404,17 +404,24 @@ async fn only_a_platform_admin_sees_and_decides(pool: PgPool) {
             assert_eq!(reply.status, 403, "{decision}");
         }
     }
-    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("waiting"));
+    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("approved"));
 
     let (_, admin) = common::admin(&pool, "ops@example.com").await;
     let view = get(&app, &format!("/v1/providers/{code}/discovery"), &admin).await;
     assert_eq!(view.status, 200);
-    assert_eq!(view.body["discovery"], "waiting");
+    assert_eq!(view.body["discovery"], "approved");
+    assert_eq!(view.body["site_approved_by"], "auto");
     assert_eq!(
         view.body["discovered_url"],
         "https://track.acmeship.example/"
     );
-    assert_eq!(view.body["evidence"], evidence());
+    // The service's evidence as it came, with what the checks dropped; the candidates kept.
+    assert_eq!(
+        view.body["evidence"]["candidates"],
+        evidence()["candidates"]
+    );
+    assert_eq!(view.body["evidence"]["dropped"], json!([]));
+    assert_eq!(view.body["candidates"][0]["host"], "track.acmeship.example");
     let missing = get(&app, "/v1/providers/nosuch/discovery", &admin).await;
     assert_eq!(missing.status, 404);
 }
@@ -569,14 +576,14 @@ async fn a_rejected_host_is_never_taken_again_and_three_rejections_fail_the_cour
     let view = discovery::view(&pool, &code).await.unwrap().unwrap();
     assert_eq!(view.rejected_hosts.len(), MAX_REJECTIONS);
     assert_eq!(view.build_failure.as_deref(), Some(REJECTED_FAILURE));
-    // A long reason is refused; nothing waits any more.
+    // Nothing is left to reject; no admin was ever asked to approve.
     assert_eq!(reject("no").await.status, 409);
     let alerts: i64 =
         sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'domain_waiting'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(alerts, 3);
+    assert_eq!(alerts, 0);
     let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'build_failed'")
         .fetch_one(&pool)
         .await
@@ -599,7 +606,7 @@ async fn a_rejection_reason_is_bounded(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 422);
-    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("waiting"));
+    assert_eq!(courier(&pool, &code).await.1.as_deref(), Some("approved"));
 }
 
 // ----------------------------------------------------------------------------- an unknown courier asked for
@@ -919,12 +926,6 @@ async fn a_search_neither_counts_toward_nor_waits_for_the_days_ai_tasks(pool: Pg
 
 // ----------------------------------------------------------------------------- Phase 4: domains
 
-/// The app with a secret store, as a requester giving secrets needs.
-fn app_with_secrets(pool: &PgPool) -> Router {
-    let store = PgSecretStore::new(MasterKey::from_hex(&"5a".repeat(32), 1).unwrap());
-    api::router(AppState::new(pool.clone(), Config::for_tests()).with_secrets(store))
-}
-
 /// Adds a courier by its name as an organization's admin; returns its code.
 async fn added_named(pool: &PgPool, app: &Router, name: &str) -> String {
     let email = format!("{}@acme.example.com", name.to_lowercase().replace(' ', ""));
@@ -932,12 +933,6 @@ async fn added_named(pool: &PgPool, app: &Router, name: &str) -> String {
     let reply = add(app, &key, json!({ "name": name })).await;
     assert_eq!(reply.status, 202, "{:?}", reply.body);
     reply.body["code"].as_str().unwrap().to_string()
-}
-
-/// Wikidata evidence naming `official` as the courier's official website.
-fn wikidata(official: &str) -> Value {
-    json!({ "source": "wikidata", "official_website": official, "status": 200,
-            "wikidata": { "id": "Q7", "label": "Sky King" } })
 }
 
 /// Claims the open discovery task and reports `url` with `evidence`.
@@ -981,14 +976,14 @@ async fn approve_as_admin(pool: &PgPool, app: &Router, code: &str, body: Value) 
 async fn approving_sets_the_registrable_domain(pool: PgPool) {
     let app = app(&pool);
     let code = added_named(&pool, &app, "Sky King").await;
-    // Search evidence: never approved by itself.
+    // Chosen by the checks (Phase 9); an admin's approval makes it theirs.
     report(
         &internal(&pool),
         "https://live.skyking.co/track",
         evidence(),
     )
     .await;
-    assert_eq!(site(&pool, &code).await.0.as_deref(), Some("waiting"));
+    assert_eq!(site(&pool, &code).await.1.as_deref(), Some("auto"));
     let reply = approve_as_admin(&pool, &app, &code, json!({})).await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["host"], "live.skyking.co");
@@ -1010,8 +1005,14 @@ async fn approving_sets_the_registrable_domain(pool: PgPool) {
 async fn approving_a_shared_host_keeps_only_the_exact_host(pool: PgPool) {
     let app = app(&pool);
     let internal = internal(&pool);
+    // A shared host is dropped by the checks (the courier waits for its next round); an admin
+    // may still approve it as the courier's address.
     let couriers = [
-        ("Acme Vercel", "https://acme.vercel.app/track", None),
+        (
+            "Acme Vercel",
+            "https://acme.vercel.app/track",
+            Some("https://acme.vercel.app/track"),
+        ),
         (
             "Foo Wix",
             "https://live.foowix.example/",
@@ -1037,207 +1038,6 @@ async fn approving_a_shared_host_keeps_only_the_exact_host(pool: PgPool) {
     }
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_wikidata_match_is_approved_automatically_and_built_with_verify_site(pool: PgPool) {
-    let app = app(&pool);
-    let code = added_named(&pool, &app, "Sky King").await;
-    report(
-        &internal(&pool),
-        "https://live.skyking.co/track",
-        wikidata("http://www.skyking.co/"),
-    )
-    .await;
-    let (discovery, by, domain, why) = site(&pool, &code).await;
-    assert_eq!(discovery.as_deref(), Some("approved"));
-    assert_eq!(by.as_deref(), Some("auto"));
-    assert_eq!(domain.as_deref(), Some("skyking.co"), "{why}");
-    let (_, _, url, hosts) = courier(&pool, &code).await;
-    assert_eq!(url.as_deref(), Some("https://live.skyking.co/track"));
-    assert_eq!(hosts, ["live.skyking.co"]);
-    // Built at once, with the domain and the negative control.
-    let build = tasks(&pool, &code).await.pop().unwrap();
-    assert_eq!(
-        (build.0.as_str(), build.1.as_str()),
-        ("new_provider", "pending")
-    );
-    assert_eq!(build.2["domain"], "skyking.co");
-    assert_eq!(build.2["verify_site"], true);
-    let audited: Value = sqlx::query_scalar(
-        "SELECT details FROM audit_log WHERE action = 'provider.site_auto_approved'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(audited["domain"], "skyking.co");
-    assert_eq!(audited["official_website"], "http://www.skyking.co/");
-    // Nobody is asked: no domain_waiting alert.
-    let alerts: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'domain_waiting'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(alerts, 0);
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn no_auto_approval_when_a_requester_gave_secrets(pool: PgPool) {
-    let app = app_with_secrets(&pool);
-    let internal = internal(&pool);
-    let (_, user) = common::user_of(&pool, "u@acme.example.com", "Acme").await;
-    // One courier whose requester's secret is held, one whose was revoked since.
-    for (name, revoke) in [("Sky King", false), ("Blue Kite", true)] {
-        let reply = call(
-            &app,
-            Method::POST,
-            "/v1/tracking-requests",
-            Some(&user),
-            Some(
-                json!({ "provider_name": name, "tracking_number": "SK123456",
-                         "extras": { "api_key": "requester-key-12345" } }),
-            ),
-        )
-        .await;
-        assert_eq!(reply.status, 201, "{:?}", reply.body);
-        let code = reply.body["provider_code"].as_str().unwrap().to_string();
-        if revoke {
-            sqlx::query(
-                "UPDATE provider_credentials SET revoked_at = now()
-                  WHERE provider_id = (SELECT id FROM providers WHERE code = $1)",
-            )
-            .bind(&code)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        let host = format!("{code}.co");
-        report(
-            &internal,
-            &format!("https://{host}/"),
-            wikidata(&format!("https://{host}/")),
-        )
-        .await;
-        let (discovery, by, domain, why) = site(&pool, &code).await;
-        assert_eq!(discovery.as_deref(), Some("waiting"), "{name}");
-        assert_eq!(by, None);
-        assert_eq!(domain, None);
-        assert_eq!(why, "a requester gave secrets for this courier");
-    }
-}
-
-/// A live courier reached at `host` (its domain not recorded: an older row).
-async fn live_at(pool: &PgPool, code: &str, host: &str) {
-    sqlx::query(
-        "INSERT INTO providers (id, code, name, tracking_method, status, tracking_url, hosts)
-         VALUES ($1, $2, $2, 'scrape', 'live', 'https://' || $3 || '/track', ARRAY[$3])",
-    )
-    .bind(Uuid::now_v7())
-    .bind(code)
-    .bind(host)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn no_auto_approval_for_a_domain_two_edits_from_a_live_courier(pool: PgPool) {
-    live_at(&pool, "skyking", "track.skyking.co").await;
-    let app = app(&pool);
-    let internal = internal(&pool);
-    let code = added_named(&pool, &app, "Sky Klng").await;
-    report(
-        &internal,
-        "https://skyklng.co/",
-        wikidata("https://skyklng.co/"),
-    )
-    .await;
-    let (discovery, _, _, why) = site(&pool, &code).await;
-    assert_eq!(discovery.as_deref(), Some("waiting"));
-    assert_eq!(why, "its domain is a near miss of a live courier's domain");
-    // Two edits away is a near miss too; the same domain or a far one is not.
-    let code = added_named(&pool, &app, "Skyy Kinh").await;
-    report(
-        &internal,
-        "https://skyykinh.co/",
-        wikidata("https://skyykinh.co/"),
-    )
-    .await;
-    assert_eq!(site(&pool, &code).await.0.as_deref(), Some("waiting"));
-    let code = added_named(&pool, &app, "Zephyr Post").await;
-    report(
-        &internal,
-        "https://zephyrpost.co/",
-        wikidata("https://zephyrpost.co/"),
-    )
-    .await;
-    assert_eq!(site(&pool, &code).await.0.as_deref(), Some("approved"));
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn no_auto_approval_when_the_found_site_differs_from_wikidatas(pool: PgPool) {
-    let app = app(&pool);
-    let internal = internal(&pool);
-    for (name, url, official, why) in [
-        (
-            "Sky King",
-            "https://skyking.co/",
-            "https://skyking-cargo.com/",
-            "the site's domain is not the official website's on Wikidata",
-        ),
-        // The same name under someone else's domain.
-        (
-            "Sky Kingz",
-            "https://skykingz.co.evil.example/",
-            "https://skykingz.co/",
-            "the site's domain is not the official website's on Wikidata",
-        ),
-        // Both on shared hosting: one tenant's page is no company's domain.
-        (
-            "Sky Kinga",
-            "https://skykinga.vercel.app/",
-            "https://skykinga.vercel.app/",
-            "shared hosting or a public suffix, not a courier's own domain",
-        ),
-    ] {
-        let code = added_named(&pool, &app, name).await;
-        report(&internal, url, wikidata(official)).await;
-        let (discovery, by, _, got) = site(&pool, &code).await;
-        assert_eq!(discovery.as_deref(), Some("waiting"), "{name}");
-        assert_eq!(by, None);
-        assert_eq!(got, why, "{name}");
-    }
-    // Search results are never approved by themselves, whatever they say.
-    let code = added_named(&pool, &app, "Sky Kingo").await;
-    let mut searched = wikidata("https://skykingo.co/");
-    searched["source"] = json!("web search");
-    report(&internal, "https://skykingo.co/", searched).await;
-    let (discovery, _, _, why) = site(&pool, &code).await;
-    assert_eq!(discovery.as_deref(), Some("waiting"));
-    assert_eq!(
-        why,
-        Value::Null,
-        "a search result's evidence is left as it came"
-    );
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn forged_evidence_domain_strings_are_ignored(pool: PgPool) {
-    let app = app(&pool);
-    let code = added_named(&pool, &app, "Sky King").await;
-    // The evidence claims the domains match; the addresses say otherwise.
-    let mut forged = wikidata("https://evil.com/");
-    forged["official_domain"] = json!("skyking.co");
-    forged["domain"] = json!("skyking.co");
-    forged["auto_approval"] = json!("ok");
-    report(&internal(&pool), "https://skyking.co/", forged).await;
-    let (discovery, by, domain, why) = site(&pool, &code).await;
-    assert_eq!(discovery.as_deref(), Some("waiting"));
-    assert_eq!((by, domain), (None, None));
-    assert_eq!(
-        why,
-        "the site's domain is not the official website's on Wikidata"
-    );
-}
-
 /// Claims the build task and reports it failed with `site_unverified`.
 async fn fail_unverified(internal: &Router) {
     let (task, token, body) = claim(internal).await;
@@ -1255,54 +1055,6 @@ async fn fail_unverified(internal: &Router) {
     )
     .await;
     assert_eq!(reply.status, 204, "{:?}", reply.body);
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_failed_negative_control_sends_an_auto_approved_site_back_to_waiting(pool: PgPool) {
-    let app = app(&pool);
-    let internal = internal(&pool);
-    let code = added_named(&pool, &app, "Sky King").await;
-    report(
-        &internal,
-        "https://live.skyking.co/track",
-        wikidata("https://skyking.co/"),
-    )
-    .await;
-    assert_eq!(site(&pool, &code).await.1.as_deref(), Some("auto"));
-    fail_unverified(&internal).await;
-    let (discovery, by, domain, why) = site(&pool, &code).await;
-    assert_eq!(discovery.as_deref(), Some("waiting"));
-    assert_eq!((by, domain), (None, None));
-    assert_eq!(why, courier_engine::services::repairs::SITE_UNVERIFIED);
-    let (status, _, url, hosts) = courier(&pool, &code).await;
-    assert_eq!(status, "building");
-    assert_eq!(url, None);
-    assert!(hosts.is_empty());
-    let discovered: Option<String> =
-        sqlx::query_scalar("SELECT discovered_url FROM providers WHERE code = $1")
-            .bind(&code)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(discovered.as_deref(), Some("https://live.skyking.co/track"));
-    // A person is told, and nothing is built until they decide.
-    let alerts: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'domain_waiting'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(alerts, 1);
-    onboarding::open_build_tasks(&pool).await.unwrap();
-    assert!(tasks(&pool, &code).await.iter().all(|t| t.1 != "pending"));
-    // The failed try is not counted: approved by a person, it is built again at once.
-    let reply = approve_as_admin(&pool, &app, &code, json!({})).await;
-    assert_eq!(reply.status, 200, "{:?}", reply.body);
-    let build = tasks(&pool, &code).await.pop().unwrap();
-    assert_eq!(
-        (build.0.as_str(), build.1.as_str()),
-        ("new_provider", "pending")
-    );
-    assert_eq!(build.2["verify_site"], false);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -1384,4 +1136,56 @@ async fn an_added_address_opens_its_domain_only_for_a_platform_admin(pool: PgPoo
         assert_eq!(got.as_deref(), domain, "{name}");
         assert_eq!(approved_by.as_deref(), Some(by));
     }
+}
+
+// ----------------------------------------------------------------------------- Phase 8.6
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_host_under_a_rejected_domain_is_refused(pool: PgPool) {
+    let app = app(&pool);
+    let (code, _) = added_by_name(&pool, &app).await;
+    let (_, admin) = common::admin(&pool, "ops@example.com").await;
+    let internal = internal(&pool);
+    find(&pool, &internal, "https://www.acmeship-parcels.com/").await;
+    let path = format!("/v1/providers/{code}/discovery/reject");
+    let reply = call(
+        &app,
+        Method::POST,
+        &path,
+        Some(&admin),
+        Some(json!({ "reason": "a shop" })),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let (task, token, _) = claim(&internal).await;
+    // The same site under another name of its domain is the rejected site.
+    for url in [
+        "https://shop.acmeship-parcels.com/",
+        "https://acmeship-parcels.com/track",
+    ] {
+        let reply = found(&internal, task, &token, url, evidence()).await;
+        assert_eq!(reply.status, 422, "{url}: {:?}", reply.body);
+    }
+    // Another domain that merely shares the suffix is not.
+    let reply = found(&internal, task, &token, "https://acmeship.com/", evidence()).await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_hand_inserted_courier_with_an_empty_address_is_searched_for(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO providers (id, code, name, status, tracking_url)
+         VALUES ($1, 'handblank', 'Hand Blank', 'building', '  ')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
+    let (_, discovery, tracking_url, _) = courier(&pool, "handblank").await;
+    assert_eq!(discovery.as_deref(), Some("searching"));
+    assert_eq!(tracking_url, None, "an empty address is no address");
+    let tasks = tasks(&pool, "handblank").await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].0, "discover");
 }

@@ -977,3 +977,182 @@ def test_trial_without_a_login_never_fills_placeholders(sandbox: Bubblewrap, sou
         assert PASSWORD.encode() not in body
         assert b"ops%40acme" not in body
         assert EMAIL.encode() not in body
+
+
+# ----------------------------------------------------------------------------- Phase 8.3: kept sign-ins
+
+KEEPS_SIGN_IN = '''\
+"""A courier behind a sign-in that gives a token; the adapter keeps it across lookups.
+
+Login fields: email, password."""
+
+from __future__ import annotations
+
+import os
+from typing import ClassVar
+
+from courier_adapter_sdk import (
+    Adapter,
+    AuthExpired,
+    JobContext,
+    RawResponse,
+    ShipmentNotFound,
+    TrackingEvent,
+    TrackingResult,
+    TrackRequest,
+)
+from courier_adapter_sdk.contracts import utc_now
+from courier_adapter_sdk.http import check_status
+from courier_adapter_sdk.interventions import Field
+
+URL = "http://127.0.0.1:9999"
+
+
+class KeepsAdapter(Adapter):
+    key: ClassVar[str] = "keepslogin"
+    version: ClassVar[str] = "0.1.0"
+    relogin_fields: ClassVar[tuple[Field, ...]] = ()
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        base = os.environ.get("KEEPSLOGIN_BASE_URL") or URL
+        client = ctx.http()
+        kept = await ctx.saved_login.load()
+        if kept is None:
+            secret = await ctx.credentials()
+            signed = await client.post(
+                base + "/login", data={"email": secret["email"], "password": secret["password"]}
+            )
+            check_status(signed)
+            kept = {"token": signed.json()["token"]}
+            await ctx.saved_login.save(kept, ttl_s=3600)
+        answer = await client.get(
+            base + "/track",
+            params={"n": request.tracking_number},
+            headers={"Authorization": "Bearer " + kept["token"]},
+        )
+        if answer.status_code == 401:
+            await ctx.saved_login.forget()
+            raise AuthExpired("the session ended")
+        if answer.status_code == 404:
+            raise ShipmentNotFound("no such shipment")
+        check_status(answer)
+        ctx.keep_evidence(answer)
+        event = TrackingEvent(raw_status="In transit", occurred_at=utc_now())
+        return TrackingResult(RawResponse(content_type="text/plain", body=answer.text), [event])
+'''
+
+
+def test_an_adapter_that_saves_and_reuses_its_sign_in_passes_the_guard_and_the_trial_and_signs_in_once(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    from ai_repair.guard import ProposedFile, check_python
+
+    # The guard takes the code (saved_login, relogin_fields, Field from the interventions module).
+    check_python(
+        ProposedFile("courier-adapters/adapters/keepslogin/__init__.py", KEEPS_SIGN_IN),
+        "keepslogin",
+        {"127.0.0.1"},
+        allowed_origins={("127.0.0.1", 9999)},
+    )
+    adapter = source / "courier-adapters" / "adapters" / "keepslogin"
+    adapter.mkdir()
+    (adapter / "__init__.py").write_text(KEEPS_SIGN_IN)
+    seen: list[str] = []
+
+    def courier(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/login":
+            return httpx.Response(200, json={"token": "TOKEN-made-up-1"})
+        if request.headers.get("authorization") != "Bearer TOKEN-made-up-1":
+            return httpx.Response(401, text="sign in first")
+        return httpx.Response(200, text=f"shipment {request.url.params['n']} in transit")
+
+    report = trial(sandbox, courier, login={"email": EMAIL, "password": PASSWORD}).run(
+        source, "keepslogin", [Case(NUMBER), Case("ANY-1")], ["email", "password"], new=False,
+        login_needed=True,
+    )  # fmt: skip
+    assert report.ok, report.problems
+    assert seen == ["/login", "/track", "/track"], "signed in once for the two numbers"
+
+
+# ----------------------------------------------------------------------------- Phase 8.5: failed numbers live
+
+
+def test_a_failed_number_that_still_crashes_fails_the_trial(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "failed")], page("baddate.html"))
+    assert not report.ok
+    assert report.problems[0].startswith("trial number 1 (a shipment the adapter failed on): ")
+    assert "the adapter still cannot read a shipment it failed on (ParseError" in report.problems[0]
+    assert NUMBER not in " ".join(report.problems)
+
+
+def test_a_failed_number_answered_not_found_passes(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "failed")], page("notfound.html"))
+    assert report.ok, report.problems
+    assert report.note() == "trial number 1: not found"
+
+
+def test_a_failed_number_read_now_passes(sandbox: Bubblewrap, source: Path) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "failed")], page("ok.html"))
+    assert report.ok, report.problems
+
+
+def test_a_failed_number_on_a_courier_that_is_down_stays_inconclusive() -> None:
+    assert trial_module._judge(Case("X", "failed"), {"outcome": "error", "class": "ProviderServerError"})[2]
+    crashed = trial_module._judge(
+        Case("X", "failed"), {"outcome": "crash", "class": "KeyError", "message": "m"}
+    )
+    assert crashed[1] == "the adapter still cannot read a shipment it failed on (KeyError: m)"
+
+
+def test_the_engine_s_failed_numbers_keep_their_expectation() -> None:
+    from ai_repair.engine import EngineClient
+
+    data = {
+        "id": "t", "kind": "repair", "adapter_key": "demosite", "trial_numbers": [
+            {"tracking_number": "A1", "expect": "found", "events": 2},
+            {"tracking_number": "B2", "expect": "failed"},
+            {"tracking_number": "C3", "expect": "<script>"},
+        ],
+    }  # fmt: skip
+    task = EngineClient._task(data)
+    assert [(n.tracking_number, n.expect) for n in task.trial_numbers] == [
+        ("A1", "found"),
+        ("B2", "failed"),
+        ("C3", "any"),
+    ]
+
+
+# ----------------------------------------------------------------------------- Phase 9: first results
+
+
+def test_a_requesters_first_result_comes_back_for_its_own_number_only(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    made_up = trial_module.invented_like(NUMBER, [NUMBER, "ANY-1"])
+    cases = trial_module.with_negative_control([Case(NUMBER, "requester"), Case("ANY-1", "agent")], made_up)
+    report = demo(sandbox, source, cases, by_number("ok.html", "notfound.html"))
+    assert report.ok, report.problems
+    assert not report.control_data
+    assert set(report.first_results) == {NUMBER}
+    first = report.first_results[NUMBER]
+    assert len(first["events"]) == 5
+    assert all(event["occurred_at"].endswith("Z") for event in first["events"])
+    assert report.requester_outcomes == {NUMBER: "events"}
+    # Never in what the model or the commit sees.
+    shown = report.note() + " ".join(report.problems)
+    for event in first["events"]:
+        assert event["raw_status"] not in shown
+
+
+def test_the_made_up_number_is_asked_first_and_last_and_its_data_marks_the_site(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    made_up = trial_module.invented_like(NUMBER, [NUMBER])
+    cases = trial_module.with_negative_control([Case(NUMBER, "requester")], made_up)
+    assert [case.number for case in cases] == [made_up, NUMBER, made_up]
+    echo = demo(sandbox, source, cases, page("ok.html"))
+    assert echo.control_data
+    assert echo.site_unverified
+    # The echo's answer for the made-up number never comes back as a result.
+    assert made_up not in echo.first_results

@@ -103,9 +103,30 @@ pub struct Config {
     /// added); 0: no cap.
     #[serde(default = "default_ai_tokens_per_organization_per_day")]
     pub ai_tokens_per_organization_per_day: u32,
+    /// Days after which a courier found to have no online tracking is looked at again, while
+    /// somebody waits on it (Phase 7.1). 30 to 365; the Engine refuses to start otherwise.
+    #[serde(default = "default_no_tracking_recheck_days")]
+    pub engine_no_tracking_recheck_days: i32,
+}
+
+fn default_no_tracking_recheck_days() -> i32 {
+    60
 }
 
 impl Config {
+    /// The re-check wait for couriers with no online tracking, checked: a typo (6, 6000) must
+    /// not re-run the AI every few days nor never again.
+    pub fn no_tracking_recheck_days(&self) -> Result<i32, String> {
+        let days = self.engine_no_tracking_recheck_days;
+        if (30..=365).contains(&days) {
+            Ok(days)
+        } else {
+            Err(format!(
+                "ENGINE_NO_TRACKING_RECHECK_DAYS is {days}; give 30 to 365 (days)"
+            ))
+        }
+    }
+
     /// The day's limits on the AI's work.
     pub fn ai_limits(&self) -> crate::services::spend::Limits {
         crate::services::spend::Limits {
@@ -250,6 +271,10 @@ impl std::fmt::Debug for Config {
                 "ai_tokens_per_organization_per_day",
                 &self.ai_tokens_per_organization_per_day,
             )
+            .field(
+                "engine_no_tracking_recheck_days",
+                &self.engine_no_tracking_recheck_days,
+            )
             .finish()
     }
 }
@@ -370,6 +395,7 @@ impl Config {
             ai_tasks_per_day: 0,
             ai_tokens_per_day: 0,
             ai_tokens_per_organization_per_day: 0,
+            engine_no_tracking_recheck_days: default_no_tracking_recheck_days(),
         }
     }
 }
@@ -418,8 +444,29 @@ mod tests {
         assert_eq!(config.api_rate_limit_per_minute, 120);
         assert_eq!(config.api_refused_limit_per_minute, 30);
         assert_eq!(config.ai_tasks_per_day, 20);
+        assert_eq!(config.no_tracking_recheck_days(), Ok(60));
         assert_eq!(config.ai_tokens_per_day, 20_000_000);
         assert_eq!(config.ai_tokens_per_organization_per_day, 5_000_000);
+    }
+
+    #[test]
+    fn a_re_check_wait_outside_30_to_365_days_is_refused() {
+        let read = |days: &str| {
+            envy::from_iter::<_, Config>(vec![
+                ("DATABASE_URL".to_string(), "postgres://h/d".to_string()),
+                (
+                    "ENGINE_NO_TRACKING_RECHECK_DAYS".to_string(),
+                    days.to_string(),
+                ),
+            ])
+            .unwrap()
+            .no_tracking_recheck_days()
+        };
+        assert_eq!(read("30"), Ok(30));
+        assert_eq!(read("365"), Ok(365));
+        for days in ["29", "0", "-1", "366", "6000"] {
+            assert!(read(days).is_err(), "{days}");
+        }
     }
 
     #[test]

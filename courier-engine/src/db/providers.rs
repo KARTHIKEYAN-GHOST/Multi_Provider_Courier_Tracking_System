@@ -11,12 +11,22 @@ pub struct ProviderView {
     pub name: String,
     /// `None` while the AI has not built the adapter yet (Phase 13).
     pub tracking_method: Option<TrackingMethod>,
-    /// building, live or failed (Phase 12).
+    /// building, live, failed (Phase 12) or no_online_tracking (Phase 7.1).
     pub status: String,
     /// For a courier added by its name only (Phase 1): searching (its site is searched for),
     /// waiting (a platform admin approves the site found) or approved. Left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery: Option<String>,
+    // Platform admins only (NULL for everybody else, and then left out): why a courier has no
+    // online tracking and when it is looked at again, and the automatic build rounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_tracking_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_round: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_round_at: Option<Timestamp>,
 }
 
 // Who sees a courier (bug fixes 4c4): a switched-off one, nobody (it is as unknown as one that
@@ -40,7 +50,12 @@ pub async fn list_visible(
     limit: i64,
 ) -> Result<Vec<ProviderView>, sqlx::Error> {
     sqlx::query_as::<_, ProviderView>(concat!(
-        "SELECT p.code, p.name, p.tracking_method, p.status, p.discovery FROM providers p
+        "SELECT p.code, p.name, p.tracking_method, p.status, p.discovery,
+                CASE WHEN $4 THEN p.no_tracking_reason END AS no_tracking_reason,
+                CASE WHEN $4 THEN p.recheck_at END AS recheck_at,
+                CASE WHEN $4 THEN p.build_round END AS build_round,
+                CASE WHEN $4 THEN p.next_round_at END AS next_round_at
+           FROM providers p
           WHERE (($4 AND p.enabled) OR ",
         visible_to!(),
         ") AND ($2::text IS NULL OR p.code > $2) ORDER BY p.code LIMIT $3"
@@ -167,6 +182,14 @@ pub fn scope_organization(scope: &str) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+/// Whether a shipment's scope keeps its data to one organization or user: its own login's
+/// shipment (`org:`) or a phone number or e-mail given as the number (`priv:`, Phase 9 A16).
+/// A `priv:` scope is never an organization's login scope (`scope_organization` gives None):
+/// its lookups use the platform's login, as a public shipment's do.
+pub fn scope_is_private(scope: &str) -> bool {
+    scope.starts_with("org:") || scope.starts_with("priv:")
+}
+
 /// Points the target at the login of the shipment's organization when the shipment's lookups
 /// are made with that organization's own login. Without one in use, the target has no
 /// credential, so a provider that needs one is blocked rather than using someone else's.
@@ -208,6 +231,11 @@ pub struct ProviderState {
     pub added_by_organization: Option<Uuid>,
     /// What its build asked for when it paused for a login (Phase 6).
     pub credential_kinds: Vec<String>,
+    /// Some adapter row exists for it (switched on or off): a live courier without one is
+    /// built when a request names it (Phase 7.5).
+    pub has_adapter: bool,
+    /// Its failed build starts again by itself then (Phase 7.4).
+    pub next_round_at: Option<Timestamp>,
 }
 
 impl ProviderState {
@@ -226,7 +254,9 @@ pub async fn state_by_code(
 ) -> Result<Option<ProviderState>, sqlx::Error> {
     sqlx::query_as::<_, ProviderState>(
         "SELECT id, status, enabled, build_failure, waiting_for_login, added_by_organization,
-                credential_kinds
+                credential_kinds,
+                EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id) AS has_adapter,
+                next_round_at
            FROM providers WHERE code = $1",
     )
     .bind(code)

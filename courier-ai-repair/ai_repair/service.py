@@ -37,7 +37,7 @@ import structlog
 from . import guard, prompts, psl
 from .agent import Agent, AgentGaveUp, BadAction, Net, Toolbox
 from .agent.browser import Browser
-from .agent.net import origins_in
+from .agent.net import NetRefused, checked_transport, origins_in
 from .agent.tools import ASK_NOTE, LOGIN_NOTE, REAL_COURIER_NOTE, Asker, LocalPage
 from .config import Settings
 from .engine import EngineClient, Task, TaskQuestions
@@ -49,6 +49,7 @@ from .scaffold import (
     COMPOSE,
     ProviderSpec,
     ScaffoldError,
+    adapter_number_examples,
     scaffold,
     tracking_origin,
     use_browser_worker,
@@ -92,6 +93,20 @@ def _on_this_machine(host: str) -> bool:
     return "." not in name or name.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))
 
 
+#: What the agent is told when a trial speaks against a site the system chose (Phase 9). The
+#: verdict is taken only if it gives up: a draft's own bug must not decide about the site.
+CONTROL_DATA_NOTE = (
+    "The adapter returned tracking data for a made-up number of the same shape. If it reads an "
+    "empty or template part of the page as an event, or misses the courier's 'no record' answer, "
+    "fix that. If the courier's own page really shows data for any number, this site is not the "
+    "courier's tracking: give up (never single out numbers in the code)."
+)
+NUMBER_UNKNOWN_NOTE = (
+    "Every number a user is waiting for came back 'not found'. Check that the adapter asks the "
+    "way the courier's own page does (the form's fields, method and address). If the courier's "
+    "own page says it has no record of these numbers either, give up."
+)
+
 #: Why a new courier that needs a login is not built yet (shown to its users by the Engine).
 LOGIN_MISSING = (
     "the courier needs a login, and none this build may use is stored: the platform's, or that of "
@@ -107,8 +122,12 @@ class TaskFailed(Exception):
     ``login_missing``: a new courier needs a login and none this build may use is stored. The
     Engine lets the courier wait for one (storing it starts the build again) instead of spending
     its tries: without a stored login the trial run can never pass (bug fixes 2026-12-06).
-    ``site_unverified``: the negative control of an automatically approved site failed (Phase
-    4): the site goes back to a platform admin, and no pull request is opened."""
+    ``proof`` (Phase 9): the proof of a site the system chose failed, and no pull request is
+    opened: ``site_answers_anything`` (it gave data for the made-up number) or ``no_events``
+    (the requester's numbers never gave events) makes the Engine try its next candidate;
+    ``number_unknown`` (every requester's number answered "not found") keeps the site and marks
+    ``proof_numbers`` unknown there. ``site_not_trusted``: the courier answers only with a login
+    and its site is not confirmed well enough to send one to it."""
 
     def __init__(
         self,
@@ -116,19 +135,33 @@ class TaskFailed(Exception):
         *,
         login_refused: bool = False,
         login_missing: bool = False,
-        site_unverified: bool = False,
+        proof: str | None = None,
+        proof_numbers: list[str] | None = None,
+        site_not_trusted: bool = False,
         needs_login: list[str] | None = None,
         needs_host: str | None = None,
+        no_online_tracking: str | None = None,
+        courier_unreachable: bool = False,
+        bot_wall: bool = False,
     ) -> None:
         super().__init__(reason)
+        #: Phase 9: the courier's site did not answer the probe before a timeout repair (A17),
+        #: or showed a bot-protection page to every number users wait for (A19). Nothing for
+        #: the AI to fix: the Engine pauses the courier instead of counting a try.
+        self.courier_unreachable = courier_unreachable
+        self.bot_wall = bot_wall
         self.login_refused = login_refused
         self.login_missing = login_missing
-        self.site_unverified = site_unverified
+        self.proof = proof
+        self.proof_numbers = list(proof_numbers or [])
+        self.site_not_trusted = site_not_trusted
         #: Phase 6: the courier answers only with a login of these kinds, and none is stored
         #: (the build pauses for it); or it is reached on a host outside its domain (a
         #: platform admin decides).
         self.needs_login = needs_login
         self.needs_host = needs_host
+        #: Phase 7.1: the agent found no tracking on a new courier's site ("agent").
+        self.no_online_tracking = no_online_tracking
 
 
 @dataclass(frozen=True)
@@ -139,6 +172,10 @@ class Published:
     pushed: bool
     #: The pull request that proposes the work (empty in a dry run).
     pull_request: str = ""
+    #: A site the system chose was proven by this build's trial: a requester's own number gave
+    #: events and the made-up one was "not found" (Phase 9). Only then may the Engine mark it
+    #: proven; a build that published without trying a requester's number proves nothing.
+    proven: bool = False
 
 
 def _adapter_files(ws: Workspace, key: str) -> dict[str, str]:
@@ -159,6 +196,16 @@ def _adapter_files(ws: Workspace, key: str) -> dict[str, str]:
 #: A task's sample, kept on this machine for the agent: (name, scrubbed answer, content
 #: type, its real tracking number or None).
 Sample = tuple[str, Any, str, str | None]
+
+
+def _number_examples(repo: Path, key: str) -> tuple[str, ...]:
+    """The invented numbers the adapter declares (Phase 7), read without importing the AI's
+    code; an example that could change the migration's SQL (a quote) is dropped."""
+    try:
+        source = (repo / ADAPTERS / key / "adapter.py").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ()
+    return adapter_number_examples(source)
 
 
 def _browser_worker(ws: Workspace, key: str) -> list[str]:
@@ -217,6 +264,11 @@ class Repairer:
         self._settings, self._model, self._sandbox = settings, model, sandbox
         #: Asks people on the agent's behalf (``ask_person``); none: the agent cannot ask.
         self._engine = engine
+        self._task: Task | None = None
+        self._proven = False
+        self._proof_verdict: tuple[str, list[str]] | None = None
+        self._answered_without_data = False
+        self._first_sent: set[str] = set()
         self._asker: Asker | None = None
         self._deadline: float | None = None
         #: Opens the pull requests; made from the settings when not given (the tests give one).
@@ -236,6 +288,8 @@ class Repairer:
         self._login_needed = False
         #: Where the trial run's requests go; set by the tests (None: the courier itself).
         self.trial_transport: httpx.BaseTransport | None = None
+        #: How the probe before a timeout repair reaches the courier (tests set a fake).
+        self.probe_transport: httpx.BaseTransport | None = None
         #: For a new courier: "api", "scrape" or "browser", as the agent said when its work was
         #: accepted, and the login kinds it named (Phase 6).
         self._built_method: str | None = None
@@ -426,6 +480,9 @@ class Repairer:
         )
         #: The credential mode the trial runs proved (Phase 6), and the last trial's problems.
         self._checked_mode, self._trial_problems = None, []
+        #: What the latest trial says about a site the system chose (``_prove``): a verdict
+        #: taken only if the agent gives up with it, never from one draft's trial.
+        self._proof_verdict, self._answered_without_data = None, False
         accepted: list[str] = []
         self._trial_counts, self._shapes = {}, []
         ws.leaks.add_numbers(case.number for case in cases or [])
@@ -539,16 +596,13 @@ class Repairer:
                 ws.repo, key, tried, tools.login_fields, new=not before, login_needed=self._login_needed
             )
             self._trial_problems = list(report.problems)
-            if report.site_unverified:
-                # Not the agent's to fix: the site itself is in doubt. No pull request; a
-                # platform admin looks at the site again.
-                log.warning("site_unverified", adapter=key, result=report.note()[:300])
-                raise TaskFailed(
-                    "the automatically approved site failed its check with a made-up tracking "
-                    "number: " + "; ".join(p for p in report.problems if "made-up" in p)[:500],
-                    site_unverified=True,
-                )
+            # The first result's strings are real data too: never committed (as the report's).
             ws.leaks.add_result_strings(report.strings)
+            if report.behind_bot_wall:
+                # Not the agent's to get past (Phase 9, A19): the courier is told about plainly.
+                log.warning("bot_wall", adapter=key)
+                raise TaskFailed("the courier's website blocks automated tracking", bot_wall=True)
+            proof_note = self._prove(key, tried, report) if verify_site else None
             self._trial_counts = dict(report.counts)
             self._trial_note = report.note() + (
                 " (the courier could not always be asked)" if report.inconclusive else ""
@@ -561,6 +615,7 @@ class Repairer:
             return (
                 "The checks pass, but the trial run against the courier failed:\n- "
                 + "\n- ".join(report.problems)
+                + (f"\n{proof_note}" if proof_note else "")
                 + "\nWhat each number gave: "
                 + report.note()
             )
@@ -570,6 +625,9 @@ class Repairer:
             ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
             known_numbers=[case.number for case in cases or []],
             asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
+            new_courier=ask_method,
+            requester_numbers=[case.number for case in cases or [] if case.expect == "requester"],
+            proven=lambda: self._proven,
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:
@@ -589,10 +647,7 @@ class Repairer:
         try:
             summary = agent.run(tools.hide(task_text), tools, label=key)
         except AgentGaveUp as error:
-            if ask_method and any(p.startswith(NO_DATA_FOR_NUMBER) for p in self._trial_problems):
-                # Phase 6: the user's number never gave data; "not found" is not enough.
-                raise TaskFailed("no tracking data for the user's number") from None
-            raise TaskFailed(str(error)) from None
+            raise self._gave_up(error, verify_site=verify_site, ask_method=ask_method) from None
         finally:
             self._used = agent.used
             self._built_method = tools.method
@@ -605,6 +660,11 @@ class Repairer:
             log.warning("needs_host", adapter=key, host=tools.needs_host, steps=agent.steps)
             raise TaskFailed(
                 "the courier is reached on a host outside its domain", needs_host=tools.needs_host
+            )
+        if tools.no_tracking is not None:
+            log.warning("no_online_tracking", adapter=key, steps=agent.steps)
+            raise TaskFailed(
+                f"the courier has no online tracking: {tools.no_tracking}", no_online_tracking="agent"
             )
         if tools.login_refused is not None:
             log.warning("login_refused", adapter=key, steps=agent.steps)
@@ -623,6 +683,88 @@ class Repairer:
         if held is not None:
             summary = f"(the model's summary is not shown: it held {held})"
         return summary, [*accepted, *tools.fixtures.values()]
+
+    def _gave_up(self, error: AgentGaveUp, *, verify_site: bool, ask_method: bool) -> TaskFailed:
+        """What the agent giving up means. For a site the system chose that is not proven:
+        the verdict of the agent's last trial, never of an earlier draft's (review of Phase 9:
+        a half-written adapter's "not found", or an empty template read as an event, decided
+        about the site). A site that was never asked, or answered only inconclusively (slow,
+        down), is no verdict: an ordinary failed try, and its host is not given up."""
+        if verify_site and not self._proven:
+            verdict = self._proof_verdict
+            if verdict is not None:
+                word, numbers = verdict
+                return TaskFailed(
+                    f"the chosen site was not proven ({word.replace('_', ' ')}): {error}",
+                    proof=word,
+                    proof_numbers=numbers or None,
+                )
+            if self._answered_without_data:
+                return TaskFailed(
+                    f"the chosen site was not proven (no events for the requester's number): {error}",
+                    proof="no_events",
+                )
+        if ask_method and any(p.startswith(NO_DATA_FOR_NUMBER) for p in self._trial_problems):
+            # Phase 6: the user's number never gave data; "not found" is not enough.
+            return TaskFailed("no tracking data for the user's number")
+        return TaskFailed(str(error))
+
+    def _prove(self, key: str, tried: list[Case], report: Report) -> str | None:
+        """The proof of a site the system chose (Phase 9, 1.4), from one trial run. Returns a
+        note for the agent when the trial speaks against the site, and keeps it as the verdict
+        (``_proof_verdict``) taken only if the agent gives up with it: one draft's bug (a wrong
+        form field, an empty template read as an event) must never decide about the site
+        (review of Phase 9), so the agent gets the same feedback as for any trial problem.
+
+        1. A requester's number gave events and the made-up number was "not found" both times:
+           proven; the first result is sent to the Engine at once (the user sees it).
+        2. The made-up number gave data (first or last ask): ``site_answers_anything``.
+        3. Every requester's number was "not found": ``number_unknown``.
+        4. The requester's numbers were asked and answered (never inconclusive, never a crash)
+           without events: ``no_events`` if the agent gives up.
+        Anything else (errors, crashes, an unreachable courier) is no verdict on the site."""
+        requester = [case.number for case in tried if case.expect == "requester"]
+        outcomes = [report.requester_outcomes.get(number) for number in requester]
+        found = [
+            number
+            for number in requester
+            if report.requester_outcomes.get(number) == "events" and report.counts.get(number, 0) >= 1
+        ]
+        self._proof_verdict = None
+        self._answered_without_data = False
+        if report.control_data:
+            log.info("proof_doubt", adapter=key, proof="site_answers_anything")
+            self._proof_verdict = ("site_answers_anything", [])
+            return CONTROL_DATA_NOTE
+        if found and not report.site_unverified:
+            if not self._proven:
+                self._proven = True
+                log.info("site_proven", adapter=key)
+            self._send_first_results(report, set(found))
+            return None
+        if requester and not report.site_unverified and all(o == "not_found" for o in outcomes):
+            log.info("proof_doubt", adapter=key, proof="number_unknown")
+            self._proof_verdict = ("number_unknown", requester)
+            return NUMBER_UNKNOWN_NOTE
+        # Each requester's number answered (an error, a crash or a slow courier is no answer).
+        self._answered_without_data = bool(requester) and all(o in ("not_found", "events") for o in outcomes)
+        return None
+
+    def _send_first_results(self, report: Report, requester: set[str]) -> None:
+        """Each requester's first result, once, to the Engine (failures logged, never fatal).
+        Only the numbers the Engine sent as the requester's: never the made-up one or one the
+        agent found. Never shown to the model or written anywhere here."""
+        task = self._task
+        if self._engine is None or task is None:
+            return
+        for number, result in report.first_results.items():
+            if number in self._first_sent or number not in requester:
+                continue
+            self._first_sent.add(number)
+            try:
+                self._engine.first_result(task, number, result)
+            except Exception as error:  # a lost first result only means the user waits longer
+                log.warning("first_result_not_sent", task=task.id, error=type(error).__name__)
 
     def _check_credential_claim(
         self, trial: Trial, ws: Workspace, key: str, tried: list[Case], tools: Toolbox, report: Report
@@ -670,6 +812,14 @@ class Repairer:
         )
         failures, samples = [], list[Sample]()
         signals: list[tuple[str, str, str]] = []
+        # Only timeouts (A17): first ask whether the courier's site answers at all. One that
+        # does not is down or blocking us; the adapter is not what is wrong.
+        if all(sample.body is None and (sample.signal or "timeout") == "timeout" for sample in task.samples):
+            operator = os.environ.get(f"{key.upper()}_BASE_URL") or self._settings.ai_repair_trial_base_url
+            targets = sorted({host for host, _ in origins_in(operator)} or hosts)
+            if targets and not probe(targets, transport=self.probe_transport):
+                log.warning("courier_unreachable", adapter=key)
+                raise TaskFailed("the courier could not be reached", courier_unreachable=True)
         for sample in task.samples:
             if sample.body is None:
                 # A timeout or a sign-in that kept ending (Phase 6): no answer to keep.
@@ -702,11 +852,16 @@ class Repairer:
         )
         if domain is not None and not any(psl.under(host, domain) for host in hosts):
             domain = None
-        message = prompts.repair(key, before, context, failures, hosts, domain=domain, signals=signals)
+        versions = {f"unreadable_{sample.id[-12:]}": sample.adapter_version for sample in task.samples}
+        message = prompts.repair(
+            key, before, context, failures, hosts, domain=domain, signals=signals,
+            versions=versions, running_version=task.adapter_version,
+        )  # fmt: skip
         cases = [Case(n.tracking_number, n.expect, n.events) for n in task.trial_numbers]
         for sample in task.samples:
             if all(case.number != sample.tracking_number for case in cases):
-                cases.append(Case(sample.tracking_number, "any"))
+                # The adapter failed on it: it must now read it or say not found (Phase 8.5).
+                cases.append(Case(sample.tracking_number, "failed"))
         summary, paths = self._agent_until_accepted(
             ws, key, message, hosts, before, samples, login, cases=cases, domain=domain
         )
@@ -753,6 +908,7 @@ class Repairer:
         message = prompts.new_provider(
             key, spec.name, spec.method, spec.hosts, spec.needs_credential, spec.notes, sample, reference,
             tracking_url=spec.tracking_url, login_optional=spec.login_optional, domain=spec.domain,
+            review_notes=spec.review_notes,
         )  # fmt: skip
         # The exact tracking address (host and port) is reachable even on this machine, but
         # only when written as a local address (IP, localhost): the Engine's API refuses those,
@@ -761,7 +917,11 @@ class Repairer:
         # query (5a).
         origin = tracking_origin(spec.tracking_url)
         origins = {origin} if origin is not None else set()
-        cases = [Case(n.tracking_number, "any") for n in task.trial_numbers]
+        # A site the system chose is proved with the requesters' numbers (Phase 9).
+        cases = [
+            Case(n.tracking_number, "requester" if n.expect == "requester" and spec.verify_site else "any")
+            for n in task.trial_numbers
+        ]
         summary, paths = self._agent_until_accepted(
             ws,
             key,
@@ -791,6 +951,7 @@ class Repairer:
                     method=method,
                     credential_mode=self._checked_mode or spec.credential_mode,
                     credential_kinds=tuple(self._built_kinds),
+                    number_examples=_number_examples(ws.repo, key),
                 ),
             )
         except ScaffoldError as error:
@@ -930,6 +1091,12 @@ class Repairer:
         ``link`` (Phase 6): the whole link behind the task, filled into ``{{link.full}}``."""
         self.pushed_task = None
         self._link = link
+        #: Phase 9: the task (its first results go to the Engine), whether its chosen site was
+        #: proven, and which first results were sent.
+        self._task = task
+        self._proven = False
+        self._proof_verdict, self._answered_without_data = None, False
+        self._first_sent = set()
         self._asker = TaskQuestions(self._engine, task) if self._engine is not None else None
         self._deadline = time.monotonic() + TASK_DEADLINE_S
         self.metered = Metered(self._model, task.token_budget)
@@ -985,11 +1152,13 @@ class Repairer:
             sha = ws.commit(sorted(set(paths)), message, branch=branch, title=title, body=body)
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
-                return Published(sha, summary, sorted(set(paths)), pushed=False)
+                return Published(sha, summary, sorted(set(paths)), pushed=False, proven=self._proven)
             url = self._propose(ws, task)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
             summary = f"{summary}\n\nPull request: {url}"
-            return Published(sha, summary, sorted(set(paths)), pushed=True, pull_request=url)
+            return Published(
+                sha, summary, sorted(set(paths)), pushed=True, pull_request=url, proven=self._proven
+            )
         except GitError as error:
             raise TaskFailed(str(error)) from None
         except ModelError as error:
@@ -998,6 +1167,39 @@ class Repairer:
             raise TaskFailed(f"the result broke a rule after formatting: {error}") from None
         finally:
             ws.remove()
+
+
+#: How long the probe before a timeout repair waits for each answer (A17).
+PROBE_TIMEOUT_S = 30.0
+
+
+def probe(hosts: list[str], *, transport: httpx.BaseTransport | None = None) -> bool:
+    """Whether the courier's site answers at all (Phase 9, A17): one GET of the start page of
+    each of at most two of its hosts, through the fence. Any HTTP answer counts (an error page
+    is an answer); only no answer at all is "unreachable". A host the fence does not let the
+    probe reach (one on this machine, say) cannot tell: then the repair goes on as before."""
+    asked = False
+    for host in hosts[:2]:
+        url = f"https://{host}/"
+        net = Net({host}, max_requests=1, pause_s=0)
+        try:
+            net.spend(url)
+        except NetRefused:
+            continue
+        asked = True
+        try:
+            with (
+                httpx.Client(
+                    transport=transport or checked_transport(net),
+                    timeout=PROBE_TIMEOUT_S,
+                    follow_redirects=False,
+                ) as client,
+                client.stream("GET", url, headers={"User-Agent": "courier-tracking-probe"}),
+            ):
+                return True
+        except httpx.HTTPError:
+            continue
+    return not asked
 
 
 _NEW_MIGRATION = re.compile(r"courier-engine/migrations/(\d{4})_(provider_[a-z][a-z0-9_]{0,49}\.sql)")

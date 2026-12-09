@@ -123,8 +123,8 @@ One setting chooses who supplies the model: `AI_REPAIR_MODEL_SUPPLIER`.
 
 | Value | Signs in with | Meant for |
 |---|---|---|
-| `openrouter` (default) | `OPENROUTER_API_KEY` | free models while developing |
-| `claude-code` | `CLAUDE_CODE_OAUTH_TOKEN`, made by `claude setup-token` (Claude Pro, Max, Team or Enterprise) | **your laptop**, development |
+| `openrouter` | `OPENROUTER_API_KEY` | free models while developing |
+| `claude-code` (default since Phase 8) | `CLAUDE_CODE_OAUTH_TOKEN`, made by `claude setup-token` (Claude Pro, Max, Team or Enterprise) | **your laptop**, development |
 | `anthropic` | `ANTHROPIC_API_KEY` from platform.claude.com | **the server** that many organizations use |
 
 Both Claude suppliers use `AI_REPAIR_CLAUDE_MODEL` (default `claude-opus-5-5`) and
@@ -183,7 +183,9 @@ then `make up-ai` and `make check-ai` as above. The request is made with Anthrop
 Python SDK; thinking is adaptive, the answer is streamed, a refusal or a cut-off answer is
 never taken as an answer, and rate limits are waited out and retried.
 
-To go back to OpenRouter: `AI_REPAIR_MODEL_SUPPLIER=openrouter` (or remove the line).
+To go back to OpenRouter: `AI_REPAIR_MODEL_SUPPLIER=openrouter`. (Since Phase 8, removing the
+line means `claude-code`; without `CLAUDE_CODE_OAUTH_TOKEN` the service then stops at start and
+says which setting is missing.)
 
 ## 4. SkyKing removed
 

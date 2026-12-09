@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
+        .route("/internal/v1/repairs/{id}/first-result", post(first_result))
         .route("/internal/v1/repairs/{id}/usage", post(repair_usage))
         .route("/internal/v1/status-mappings/wanted", post(mappings_wanted))
         .route(
@@ -333,10 +334,62 @@ async fn finish_repair(
             "the full commit id: 40 lowercase hexadecimal characters",
         ));
     }
+    if let Finish::Failed {
+        no_online_tracking: Some(verdict),
+        ..
+    } = &outcome
+        && !repairs::NO_TRACKING_KINDS.contains(&verdict.kind.as_str())
+    {
+        return Err(ApiError::validation(
+            "no_online_tracking.kind",
+            "no_own_site, no_tracking_on_site or agent",
+        ));
+    }
+    if let Finish::Failed {
+        proof,
+        proof_numbers,
+        ..
+    } = &outcome
+    {
+        if proof
+            .as_deref()
+            .is_some_and(|word| !repairs::PROOF_WORDS.contains(&word))
+        {
+            return Err(ApiError::validation(
+                "proof",
+                "site_answers_anything, no_events or number_unknown",
+            ));
+        }
+        if proof_numbers.len() > 10 || proof_numbers.iter().any(|n| n.chars().count() > 100) {
+            return Err(ApiError::validation(
+                "proof_numbers",
+                "at most 10 numbers of at most 100 characters",
+            ));
+        }
+    }
     if repairs::finish(&state.pool, id, token, &outcome).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ApiError::NotFound("repair task"))
+    }
+}
+
+/// POST /internal/v1/repairs/{id}/first-result
+/// Phase 9 (0b): the events the trial of a new courier's build read for a requester's own
+/// number, shown to the user at once. 204: stored; 404: no running new-courier task for this
+/// claim, or no waiting shipment of its courier with this number; 422: a result the contract
+/// refuses (a control character, more than 1000 events, a malformed time).
+async fn first_result(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    match repairs::first_result(&state.pool, id, token, &body).await? {
+        repairs::FirstResult::Stored { .. } => Ok(StatusCode::NO_CONTENT.into_response()),
+        repairs::FirstResult::Unknown => Err(ApiError::NotFound("waiting shipment of the task")),
+        repairs::FirstResult::Invalid(problem) => Err(ApiError::validation("result", problem)),
     }
 }
 
@@ -471,18 +524,33 @@ async fn mappings_proposed(
     })))
 }
 
+/// One site found: the candidates of Phase 9 (best first), or the single site of a service
+/// from before it.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SiteFound {
+    #[serde(default)]
+    candidates: Option<Vec<Candidate>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    evidence: Option<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
     url: String,
     evidence: serde_json::Value,
 }
 
 /// POST /internal/v1/repairs/{id}/found
-/// The site a discovery task found for its courier (Phase 1). 204: recorded (the courier now
-/// waits for a platform admin, or no longer searches); 404: no such running discovery task for
-/// this claim; 422: an address that is not a public https one, or one an admin rejected (the
-/// service then reports the task failed).
+/// The sites a discovery task found for its courier (Phase 9): `{"candidates": [{"url",
+/// "evidence"}, ...]}`, best first, at most five; or one `{"url", "evidence"}`. 204: recorded
+/// (the first candidate that passed the checks is the courier's site and is built, or none
+/// passed and the courier tries again later, or it no longer searches); 404: no such running
+/// discovery task for this claim; 422: a malformed report (the service then reports the task
+/// failed).
 async fn site_found(
     State(state): State<AppState>,
     super::ApiPath(id): super::ApiPath<Uuid>,
@@ -490,8 +558,31 @@ async fn site_found(
     ApiJson(body): ApiJson<SiteFound>,
 ) -> Result<Response, ApiError> {
     let token = claim_token(&headers)?;
-    match discovery::found(&state.pool, id, token, &body.url, &body.evidence).await {
-        Ok(Found::Waiting | Found::AutoApproved | Found::NoLongerSearching) => {
+    let (candidates, single) = match body {
+        SiteFound {
+            candidates: Some(list),
+            url: None,
+            evidence: None,
+        } => (
+            list.into_iter()
+                .map(|c| (c.url, c.evidence))
+                .collect::<Vec<_>>(),
+            false,
+        ),
+        SiteFound {
+            candidates: None,
+            url: Some(url),
+            evidence: Some(evidence),
+        } => (vec![(url, evidence)], true),
+        _ => {
+            return Err(ApiError::validation(
+                "candidates",
+                "either candidates, or one url with its evidence",
+            ));
+        }
+    };
+    match discovery::found(&state.pool, id, token, &candidates, single).await {
+        Ok(Found::Chosen | Found::NoneUsable | Found::NoLongerSearching) => {
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(DiscoveryError::NoTask) => Err(ApiError::NotFound("repair task")),
@@ -608,6 +699,10 @@ struct NotMerged {
     /// No pull request was ever found for it (bug fixes 6c), rather than one closed.
     #[serde(default)]
     unlinked: bool,
+    /// Phase 9 (0b): what the repository's owner or a writer said on the closed pull request.
+    /// Quoted as data in the one rebuild of a new courier; cut to 4000 characters.
+    #[serde(default)]
+    review_notes: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -635,9 +730,9 @@ async fn repairs_awaiting_review(State(state): State<AppState>) -> Result<Respon
     let items: Vec<_> = repairs::awaiting_review(&state.pool)
         .await?
         .into_iter()
-        .map(|(id, adapter_key, commit_sha, published_at)| {
+        .map(|(id, adapter_key, commit_sha, published_at, kind)| {
             json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha,
-                    "published_at": published_at })
+                    "published_at": published_at, "kind": kind })
         })
         .collect();
     Ok(Json(json!({ "items": items })).into_response())
@@ -651,10 +746,23 @@ async fn repair_not_merged(
     super::ApiPath(id): super::ApiPath<Uuid>,
     ApiJson(body): ApiJson<NotMerged>,
 ) -> Result<Response, ApiError> {
+    if body.review_notes.chars().count() > 8000 {
+        return Err(ApiError::validation(
+            "review_notes",
+            "at most 8000 characters",
+        ));
+    }
     let outcome = if body.unlinked {
         repairs::never_linked(&state.pool, id, &body.commit_sha, &body.reason).await?
     } else {
-        repairs::not_merged(&state.pool, id, &body.commit_sha, &body.reason).await?
+        repairs::not_merged_with_review(
+            &state.pool,
+            id,
+            &body.commit_sha,
+            &body.reason,
+            Some(&body.review_notes),
+        )
+        .await?
     };
     reported(outcome, "published repair task")
 }

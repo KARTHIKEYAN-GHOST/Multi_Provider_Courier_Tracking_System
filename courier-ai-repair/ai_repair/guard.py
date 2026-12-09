@@ -48,10 +48,16 @@ _KEY = re.compile(r"^[a-z][a-z0-9]{0,29}$")
 _MODULE_FILE = re.compile(r"^[a-z_][a-z0-9_]{0,40}\.py$")
 _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://([^/\s\"\'<>?#]*)")
 
+#: The SDK's session key for a paused lookup's browser state (courier_adapter_sdk.sessions).
+BROWSER_STATE_KEY = "_browser_state"
 _ADAPTER_IMPORTS = frozenset(
     {"__future__", "os", "re", "typing", "datetime", "json", "dataclasses", "httpx", "bs4",
      "courier_adapter_sdk", "courier_adapter_sdk.http", "courier_adapter_sdk.contracts",
-     "courier_adapter_sdk.credentials", "adapters.india", "adapters.tables"}
+     "courier_adapter_sdk.credentials", "adapters.india", "adapters.tables",
+     # Phase 8.3: ``Field`` for ``relogin_fields`` (the package exports the same names).
+     "courier_adapter_sdk.interventions",
+     # Phase 9 (A3 + A4): ``event``, ``undated_event`` and ``read_when`` read couriers' dates.
+     "courier_adapter_sdk.dates"}
 )  # fmt: skip
 _TEST_IMPORTS = _ADAPTER_IMPORTS | {"pytest", "base64", "pathlib", "urllib.parse", "tests.adapter_support"}
 _BANNED_NAMES = frozenset(
@@ -111,7 +117,7 @@ _MODULE_NAMES = frozenset(sys.stdlib_module_names) | {
     "element", "builder", "dammit", "formatter", "filter", "css", "diagnose", "exceptions",
     "http", "contracts", "credentials", "context", "fence", "worker", "runner", "sessions",
     "testing", "topology", "interventions", "errors", "base", "config", "adapter", "parser",
-    "india", "tables", "adapter_support",
+    "india", "tables", "adapter_support", "dates", "botwall",
     # the SDK's contracts package
     "envelope", "job", "result", "intervention",
 }  # fmt: skip
@@ -155,6 +161,7 @@ _MODULE_ATTRIBUTES = frozenset(sys.stdlib_module_names) - {
     "structlog", "pytest", "courier_adapter_sdk", "adapters", "india", "tables", "fence",
     "new_client", "base", "config", "context", "contracts", "errors",
     "interventions", "runner", "sessions", "testing", "topology", "worker", "adapter_support",
+    "botwall",
 }  # fmt: skip
 #: Attribute names that are module names too but may be used (ordinary methods): they still
 #: may not be imported from the adapter's own files (``from .parser import http``).
@@ -205,6 +212,17 @@ _PRIVATE_OF_OTHERS = frozenset(
     {"_last_call_at", "_sendable", "_spaced", "_spacing", "_waiting", "_worker_id_fits"} |
     # Phase 6: the context's watch on moved addresses (an adapter must not fake a move).
     {"_moved_note", "_observe"} |
+    # Phase 7: the SDK's tracking-number check.
+    {"_forbidden", "_tracking_number"} |
+    # Phase 9 (A3 + A4, A19): the SDK's date reader and bot-wall check (the vendor markers
+    # are lower-case words in its text).
+    {"_date_is_a_whole_minute", "_exact_is_left_out", "_find_date", "_find_time", "_make",
+     "_nearest_year", "_read", "_settings", "_time", "_twelve", "_without", "_year",
+     "_incapsula_resource", "_pxcaptcha"} |
+    # Phase 8.4: the browser state a paused lookup keeps (an adapter must not forge or read
+    # it: cookies of another site planted for the resume) and its filter.
+    {"_browser_state", "_browser_state_in", "_browser_contexts", "_browser_state_for_pause",
+     "_under", "_cookie", "_origin", "_hosts", "_filtered_state", "_fits"} |
     # Bug fixes 6b: the login the context keeps and hides, and the size limit's parts.
     {"_broken", "_capped_coding", "_fit_after_hiding", "_hide_cloudflare", "_hide_event", "_hide_tail",
      "_cleanup_failed", "_ordinary_word_or_number",
@@ -911,6 +929,143 @@ def _check_literal_secrets(tree: ast.AST, path: str, kind: str, previous: str | 
         raise Rejected(_LITERAL_KEY.format(where=f"{path}:{getattr(node, 'lineno', '?')}"))
 
 
+#: Calls that send a request to an address given as their first argument or ``url=``.
+_REQUEST_CALLS = frozenset({"get", "post", "put", "patch", "request", "stream", "goto", "open_page"})
+_QUOTERS = frozenset({"quote", "quote_plus"})
+RAW_NUMBER_IN_URL = (
+    "put the number in params=, data= or json=, or quote it with urllib.parse.quote(number, safe='')"
+)
+
+
+def _quoting_import(node: ast.ImportFrom) -> bool:
+    """``from urllib.parse import quote, quote_plus``: text functions only (never the module,
+    whose package leads to urllib.request), under their own names."""
+    return node.module == "urllib.parse" and all(
+        alias.name in _QUOTERS and alias.asname is None for alias in node.names
+    )
+
+
+#: Names that are an address or a part of one, never a tracking number, whatever words they
+#: hold: TRACKING_URL, self.tracking_base, api_host, page_number (review of Phase 7.3: these
+#: were refused although the number went in params=).
+_NOT_A_NUMBER = re.compile(r"(?:url|urls|uri|base|host|hosts|path|endpoint|prefix|api)$|^page", re.IGNORECASE)
+
+
+def _number_word(name: str) -> bool:
+    """Whether a name says it holds a tracking number (not an address, not a constant)."""
+    if name.isupper() or _NOT_A_NUMBER.search(name.strip("_")):
+        return False
+    low = name.lower()
+    return "number" in low or "tracking" in low
+
+
+def _names_a_number(node: ast.AST, tainted: frozenset[str] = frozenset()) -> bool:
+    """Whether ``node`` is the tracking number as text, unquoted: ``request.tracking_number`` (or
+    any name saying it is one), a job payload's ``["tracking_number"]``, a local name assigned
+    from one (``tainted``, whatever it is called: awb, ref, n), the number changed by one of its
+    own methods (``.strip()``, ``.upper()``) or ``str()``, or text built from any of these. A
+    number passed to some other function (``parse(page, number)``) gives something else, and
+    ``quote(number, safe='')`` is the quoted number."""
+    if isinstance(node, ast.Name):
+        return node.id in tainted or _number_word(node.id)
+    if isinstance(node, ast.Attribute):
+        return _number_word(node.attr)
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+        named = isinstance(key, ast.Constant) and isinstance(key.value, str) and _number_word(key.value)
+        return named or _names_a_number(node.value, tainted)
+    if isinstance(node, ast.Call):
+        called = node.func
+        if isinstance(called, ast.Attribute):
+            if called.attr in _QUOTERS:
+                return False
+            if called.attr == "format":
+                values = [*node.args, *(k.value for k in node.keywords)]
+                return any(_names_a_number(v, tainted) for v in values)
+            return _names_a_number(called.value, tainted)
+        if isinstance(called, ast.Name) and called.id == "str" and node.args:
+            return _names_a_number(node.args[0], tainted)
+        return False
+    if isinstance(node, ast.JoinedStr | ast.FormattedValue | ast.BinOp | ast.BoolOp | ast.IfExp | ast.Tuple):
+        return any(_names_a_number(child, tainted) for child in ast.iter_child_nodes(node))
+    return False
+
+
+def _assignments(scope: ast.AST) -> list[tuple[list[str], ast.AST]]:
+    """(target names, value) of every assignment in a function (or the module)."""
+    found: list[tuple[list[str], ast.AST]] = []
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assign):
+            targets = [n.id for t in node.targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+            found.append((targets, node.value))
+        elif isinstance(node, ast.AnnAssign | ast.AugAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                found.append(([node.target.id], node.value))
+        elif isinstance(node, ast.NamedExpr):
+            found.append(([node.target.id], node.value))
+        elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+            targets = [n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)]
+            found.append((targets, node.iter))
+    return found
+
+
+def _tainted_names(scope: ast.AST) -> tuple[frozenset[str], frozenset[str]]:
+    """(names holding a tracking number, names holding an address built with one) in a scope,
+    followed through assignments until nothing changes."""
+    assignments = _assignments(scope)
+    tainted: set[str] = set()
+    built: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        frozen = frozenset(tainted)
+        for targets, value in assignments:
+            if _names_a_number(value, frozen):
+                new = set(targets) - tainted
+                if new:
+                    tainted |= new
+                    changed = True
+                if _built_address(value) or (isinstance(value, ast.Name) and value.id in built):
+                    built |= set(targets)
+    return frozenset(tainted), frozenset(built)
+
+
+def _built_address(node: ast.AST) -> bool:
+    """An address made at run time: an f-string, ``+``, ``%`` or ``.format(...)``."""
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Mod):
+        return True
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
+
+
+def _check_raw_number_in_url(tree: ast.AST, path: str) -> None:
+    """Refuses a tracking number put into an address unquoted (Phase 7): numbers now hold
+    spaces, "#", "/", "?" and "&", which would cut the address or add parameters the courier
+    reads differently. The HTTP client's params=/data=/json= or urllib.parse.quote encode it.
+
+    The number is followed through each function's assignments (review of Phase 7.3): an
+    address built in a variable first (``url = f"...{awb}"`` then ``get(url)``) and a number
+    kept under any name (``awb = request.tracking_number``) are caught; an address constant
+    such as TRACKING_URL or self.tracking_base is not a number."""
+    scopes = [tree, *(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef))]
+    for scope in scopes:
+        tainted, built = _tainted_names(scope)
+        for node in ast.walk(scope):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr not in _REQUEST_CALLS:
+                continue
+            # request(method, url, ...) takes the address second.
+            first = 1 if node.func.attr == "request" else 0
+            addresses = list(node.args[first : first + 1])
+            addresses += [k.value for k in node.keywords if k.arg == "url"]
+            for address in addresses:
+                raw = _built_address(address) and _names_a_number(address, tainted)
+                if raw or (isinstance(address, ast.Name) and address.id in built):
+                    raise Rejected(f"{path}:{node.lineno}: {RAW_NUMBER_IN_URL}")
+
+
 def check_python(
     file: ProposedFile,
     key: str,
@@ -960,6 +1115,7 @@ def check_python(
     if kind == "adapter":
         # Tests start their own servers on ports chosen at run time; they never reach a courier.
         _check_computed_hosts(tree, file.path)
+        _check_raw_number_in_url(tree, file.path)
     if kind == "adapter":
         # An approved local host is not every port on it: 127.0.0.1:8090 is not 127.0.0.1:6379.
         approved = {(h.lower().strip("[]"), p) for h, p in allowed_origins or set()}
@@ -987,6 +1143,12 @@ def check_python(
             # "{0._resolver}".format(ctx) reads attributes the guard does not see. f-strings are
             # checked like any other code.
             raise Rejected(f"{where}: str.format may not be used in an adapter; write an f-string")
+        if (
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and BROWSER_STATE_KEY in node.value
+        ) or (isinstance(node, ast.keyword) and node.arg == BROWSER_STATE_KEY):
+            # Phase 8.4: the worker's key for a paused lookup's browser state, also as text
+            # (session["_browser_state"] = ...): an adapter must not forge it.
+            raise Rejected(f"{where}: '{BROWSER_STATE_KEY}' is the worker's own; an adapter may not name it")
         if kind == "adapter" and isinstance(node, ast.Name) and node.id == "type":
             # type(client)(...) would make a client the fence does not know of.
             raise Rejected(f"{where}: 'type' may not be used in an adapter")
@@ -997,7 +1159,10 @@ def check_python(
                 if alias.name == "os" and alias.asname:
                     raise Rejected(f"{where}: 'os' may not be imported under another name")
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0:
+            if node.level == 0 and _quoting_import(node):
+                # Phase 7: what encodes a number for an address; plain text functions only.
+                pass
+            elif node.level == 0:
                 if not _module_allowed(node.module or "", imports, key, kind):
                     raise Rejected(f"{where}: module '{node.module}' may not be imported")
                 if node.module == "os" or (node.module or "").startswith("os."):
@@ -1340,6 +1505,17 @@ def check_proposal(
     if not any(path in after for path in test_paths(key)):
         raise Rejected(f"{test_paths(key)[0]} is missing")
     adapter = after[adapter_path]
+    if adapter_path in before:
+        # The database keeps the examples a courier's build recorded (its migration), and a
+        # repair may not carry a migration: changed here, they would differ from what the
+        # Engine checks numbers against, with nothing to say so (review of Phase 7.3).
+        from .scaffold import adapter_number_examples  # scaffold imports this module
+
+        if adapter_number_examples(adapter) != adapter_number_examples(before[adapter_path]):
+            raise Rejected(
+                f"{adapter_path}: a repair may not change number_examples (the Engine keeps the "
+                "examples the courier was built with); keep them as they are"
+            )
     if _class_constant(adapter, "key") != key:
         raise Rejected(f'{adapter_path}: the adapter class must have key = "{key}"')
     version = adapter_version(adapter)

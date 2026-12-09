@@ -52,6 +52,12 @@ pub enum DispatchError {
     AdapterBeingBuilt,
     #[error("no adapter could be built for the provider")]
     AdapterBuildFailed,
+    /// The courier has no online tracking (Phase 7.1): there is nothing to look up.
+    #[error("the courier has no online tracking")]
+    NoOnlineTracking,
+    /// The courier's site is not answering and its breaker is open (A17).
+    #[error("could not reach {name}; trying again at {until}")]
+    CourierUnreachable { name: String, until: Timestamp },
     /// Secrets were given, but the Engine has no CREDENTIAL_MASTER_KEY to store them with.
     #[error("secrets cannot be stored: no credential store")]
     NoCredentialStore,
@@ -97,16 +103,16 @@ pub async fn create_tracking_request(
     pool: &PgPool,
     input: &NewTrackingRequest<'_>,
 ) -> Result<Subscribed, DispatchError> {
-    let number = tracking_number::normalize(input.tracking_number)
+    let parsed = tracking_number::parse(input.tracking_number)
         .map_err(DispatchError::InvalidTrackingNumber)?;
 
     // The shipment row lock makes a unique violation very unlikely, but the indexes are the
     // authority. If one still fires, the conflicting row is committed by now, so a single
     // retry finds it. A violation must never reach the client as a 500.
-    match try_create(pool, input, &number).await {
+    match try_create(pool, input, &parsed).await {
         Err(DispatchError::Database(e)) if db::is_unique_violation(&e) => {
             tracing::warn!(error = %e, "unique violation while creating tracking request; retrying once");
-            try_create(pool, input, &number).await
+            try_create(pool, input, &parsed).await
         }
         other => other,
     }
@@ -115,9 +121,17 @@ pub async fn create_tracking_request(
 async fn try_create(
     pool: &PgPool,
     input: &NewTrackingRequest<'_>,
-    number: &str,
+    parsed: &tracking_number::Parsed,
 ) -> Result<Subscribed, DispatchError> {
+    let number = parsed.number.as_str();
     let mut tx = pool.begin().await?;
+    let number_type = phone_unless_examples(
+        &mut tx,
+        input.provider_code,
+        number,
+        parsed.number_type.map(tracking_number::NumberType::as_str),
+    )
+    .await?;
 
     let Some(target) = db::providers::dispatch_target_by_code(&mut tx, input.provider_code).await?
     else {
@@ -128,14 +142,42 @@ async fn try_create(
             .await?
             .filter(|p| {
                 input.sees_everything
-                    || (input.join_building && p.enabled && p.status == "building")
+                    || (input.join_building
+                        && p.enabled
+                        && (p.status == "building" || p.status == "no_online_tracking"))
                     || p.visible_to(input.organization_id)
             });
         return match state {
             Some(p) if p.enabled && p.status == "building" => {
                 hold_secrets(&mut tx, input, p.id).await?;
-                let subscribed = subscribe_waiting(&mut tx, input, number, p.id).await?;
+                let subscribed =
+                    subscribe_waiting(&mut tx, input, number, number_type, p.id, true).await?;
                 tx.commit().await?;
+                Ok(subscribed)
+            }
+            // No online tracking (Phase 7.1): the request is kept and answered plainly at once;
+            // nothing is searched for or built, and nothing is looked up until a re-check finds
+            // tracking. The user may record what the courier says (`courier update`). Typed
+            // secrets are held as for a courier being built: a re-check may find a site.
+            Some(p) if p.enabled && p.status == "no_online_tracking" => {
+                hold_secrets(&mut tx, input, p.id).await?;
+                let subscribed =
+                    subscribe_waiting(&mut tx, input, number, number_type, p.id, false).await?;
+                tx.commit().await?;
+                Ok(subscribed)
+            }
+            // A live courier with no adapter at all (a row added by hand): its adapter is built
+            // now and the request waits for it, as for a new courier (Phase 7.5).
+            Some(p) if p.enabled && p.status == "live" && !p.has_adapter => {
+                super::onboarding::build_live_without_adapter(&mut tx, p.id).await?;
+                hold_secrets(&mut tx, input, p.id).await?;
+                let subscribed =
+                    subscribe_waiting(&mut tx, input, number, number_type, p.id, true).await?;
+                tx.commit().await?;
+                // The build is asked for now; the background loop would within a minute.
+                if let Err(error) = super::onboarding::open_build_tasks(pool).await {
+                    tracing::error!(%error, "the build of a live courier without an adapter is asked for later");
+                }
                 Ok(subscribed)
             }
             Some(p)
@@ -149,7 +191,8 @@ async fn try_create(
                 // kept and starts by itself once the build has one and is done (Phase 6; it
                 // was refused and lost before).
                 hold_secrets(&mut tx, input, p.id).await?;
-                let subscribed = subscribe_waiting(&mut tx, input, number, p.id).await?;
+                let subscribed =
+                    subscribe_waiting(&mut tx, input, number, number_type, p.id, true).await?;
                 tx.commit().await?;
                 Err(DispatchError::NeedsLogin {
                     request_id: subscribed.request_id,
@@ -159,6 +202,15 @@ async fn try_create(
             // Waiting for a new login after the courier refused one.
             Some(p) if p.enabled && p.status == "failed" && p.waiting_for_login => {
                 Err(DispatchError::LoginRefused)
+            }
+            // Its build starts again by itself on a day already set (Phase 7.4): the request
+            // is kept like one for a courier being built, and says when.
+            Some(p) if p.enabled && p.status == "failed" && p.next_round_at.is_some() => {
+                hold_secrets(&mut tx, input, p.id).await?;
+                let subscribed =
+                    subscribe_waiting(&mut tx, input, number, number_type, p.id, true).await?;
+                tx.commit().await?;
+                Ok(subscribed)
             }
             Some(p) if p.enabled && p.status == "failed" => Err(DispatchError::AdapterBuildFailed),
             // A disabled courier is not shown to users: as unknown as one that never existed.
@@ -173,7 +225,8 @@ async fn try_create(
             .await?
             .is_some_and(|p| {
                 p.visible_to(input.organization_id)
-                    || (input.join_building && p.status == "building")
+                    || (input.join_building
+                        && (p.status == "building" || p.status == "no_online_tracking"))
             })
     {
         return Err(DispatchError::UnknownProvider);
@@ -182,19 +235,21 @@ async fn try_create(
     hold_secrets(&mut tx, input, target.provider_id).await?;
 
     // 1. Shipment: find or create, and lock the row for the rest of this transaction.
-    let scope =
-        db::providers::scope_for(&mut tx, target.provider_id, input.organization_id).await?;
+    let scope = request_scope(&mut tx, target.provider_id, input, number_type).await?;
+    // A private number's shipment (A16) is looked up with the platform's login, as a public one.
+    let platform_login = scope == "public" || scope.starts_with("priv:");
     let target = DispatchTarget {
-        credential_id: if scope == "public" {
+        credential_id: if platform_login {
             target.credential_id
         } else {
             None
         },
-        credential_refused: scope == "public" && target.credential_refused,
+        credential_refused: platform_login && target.credential_refused,
         ..target
     };
     let shipment =
-        tracking::upsert_active_shipment(&mut tx, target.provider_id, number, &scope).await?;
+        tracking::upsert_active_shipment(&mut tx, target.provider_id, number, number_type, &scope)
+            .await?;
     let target = db::providers::scoped(&mut tx, target, shipment.id).await?;
     if target.blocked_reason().is_some()
         && target.credential_id.is_none()
@@ -205,7 +260,7 @@ async fn try_create(
         // request, so the courier never reached `list-discoveries` and could never be approved
         // (review of Phase 4). The request waits instead: polling looks again and starts the
         // lookup once the secret is released (`confirm-site`).
-        let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+        let (request_id, created) = subscribe(&mut tx, input, shipment.id, number_type).await?;
         if created {
             super::polling::defer_for_build(&mut tx, shipment.id).await?;
         }
@@ -225,7 +280,7 @@ async fn try_create(
         // the request is kept and waits (Phase 6; it was refused and rolled back before, so
         // the user had to ask again once a login was stored). Polling starts it once a login
         // is stored (`credentials::move_waiting_requests`, or the platform's login).
-        let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+        let (request_id, created) = subscribe(&mut tx, input, shipment.id, number_type).await?;
         if created {
             super::polling::defer_for_build(&mut tx, shipment.id).await?;
         }
@@ -238,14 +293,33 @@ async fn try_create(
     }
 
     // 2. Subscription: create, or find the caller's existing one.
-    let (request_id, created) = subscribe(&mut tx, input, shipment.id).await?;
+    let (request_id, created) = subscribe(&mut tx, input, shipment.id, number_type).await?;
     // A request kept while the courier had no login (Phase 6) is looked up when its user asks
     // again, now that it can be: its shipment never had a lookup.
     let start = created || never_looked_up(&mut tx, shipment.id).await?;
 
     // 3. Job: only for a new subscription, only if the shipment can still change,
     //    and only if no job is already active for the shipment.
-    let job_id = if start && !shipment.current_status.is_terminal() && target.under_repair {
+    // The courier's site is not answering (A17): the request is kept and looked up when the
+    // breaker ends.
+    let breaker_until: Option<Timestamp> = sqlx::query_scalar(
+        "SELECT breaker_until FROM providers WHERE id = $1 AND breaker_until > clock_timestamp()",
+    )
+    .bind(target.provider_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    let job_id = if let (true, Some(until)) = (start, breaker_until) {
+        sqlx::query(
+            "UPDATE shipments SET next_poll_at = $2
+              WHERE id = $1 AND (next_poll_at IS NULL OR next_poll_at < $2)",
+        )
+        .bind(shipment.id)
+        .bind(until)
+        .execute(&mut *tx)
+        .await?;
+        None
+    } else if start && !shipment.current_status.is_terminal() && target.under_repair {
         // The adapter is being repaired: the request is accepted, and the lookup starts by
         // itself once the repair has ended.
         super::polling::defer_for_repair(&mut tx, shipment.id).await?;
@@ -277,10 +351,61 @@ async fn try_create(
     })
 }
 
-/// Stores the requester's secrets held (Phase 3). They are released at once only where a
-/// platform admin already approved the courier's site (or it is the requester's own
-/// organization's address) and the organization has no login in use: nothing else ever makes
-/// a typed secret usable.
+/// A bare 10-digit number starting with 6 to 9 is taken for a phone number (A16) and kept
+/// private, but many couriers' numbers have exactly that shape. When the courier's own number
+/// examples are all-digit numbers of the same length, it is a tracking number (review of
+/// Phase 9). A number written with "+" or "00" stays a phone number.
+async fn phone_unless_examples<'a>(
+    conn: &mut PgConnection,
+    provider_code: &str,
+    number: &str,
+    number_type: Option<&'a str>,
+) -> Result<Option<&'a str>, sqlx::Error> {
+    if number_type != Some("PHONE") || number.starts_with('+') || number.starts_with("00") {
+        return Ok(number_type);
+    }
+    let examples: Vec<String> =
+        sqlx::query_scalar("SELECT number_examples FROM providers WHERE code = $1")
+            .bind(provider_code)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default();
+    let digits = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
+            .collect()
+    };
+    let shape = digits(number);
+    let like_a_number = examples.iter().any(|example| {
+        let example = digits(example);
+        example.len() == shape.len() && example.chars().all(|c| c.is_ascii_digit())
+    });
+    Ok(if like_a_number { None } else { number_type })
+}
+
+/// The scope of the caller's shipment: shared as `scope_for` decides, except a phone number or
+/// an e-mail address given as the number (A16), which is a person's and kept to the caller's
+/// organization (or the caller, without one): never shared, never used to prove a site.
+async fn request_scope(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    input: &NewTrackingRequest<'_>,
+    number_type: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    if matches!(number_type, Some("PHONE" | "EMAIL")) {
+        return Ok(match input.organization_id {
+            Some(organization) => format!("priv:org:{organization}"),
+            None => format!("priv:user:{}", input.user_id),
+        });
+    }
+    db::providers::scope_for(conn, provider_id, input.organization_id).await
+}
+
+/// Stores the requester's secrets held (Phase 3). They are released at once only to a trusted
+/// site (`site_trusted!`: a platform admin approved it, it is the requester's own
+/// organization's address, or the system chose it and a requester's own number proved it,
+/// Phase 9) and when the organization has no login in use: nothing else ever makes a typed
+/// secret usable.
 async fn hold_secrets(
     conn: &mut PgConnection,
     input: &NewTrackingRequest<'_>,
@@ -299,18 +424,7 @@ async fn hold_secrets(
         secrets,
     )
     .await?;
-    let approved: Option<bool> = sqlx::query_scalar(
-        "SELECT site_approved_by = 'admin'
-                OR (site_approved_by = 'adder' AND added_by_organization = $2)
-           FROM providers WHERE id = $1",
-    )
-    .bind(provider_id)
-    .bind(input.organization_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if approved.unwrap_or(false) {
-        credentials::release_held_of(&mut *conn, provider_id, Some(input.organization_id)).await?;
-    }
+    credentials::release_if_trusted(&mut *conn, provider_id, input.organization_id).await?;
     Ok(())
 }
 
@@ -319,12 +433,23 @@ async fn subscribe(
     conn: &mut PgConnection,
     input: &NewTrackingRequest<'_>,
     shipment_id: Uuid,
+    number_type: Option<&str>,
 ) -> Result<(Uuid, bool), DispatchError> {
     Ok(
         match tracking::insert_request(&mut *conn, input.user_id, shipment_id, input.reference)
             .await?
         {
-            Some(id) => (id, true),
+            Some(id) => {
+                // The label this requester gave ("(LR)"), shown back in the request's view.
+                if number_type.is_some() {
+                    sqlx::query("UPDATE tracking_requests SET number_type = $2 WHERE id = $1")
+                        .bind(id)
+                        .bind(number_type)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                (id, true)
+            }
             None => (
                 tracking::find_active_request_id(conn, input.user_id, shipment_id)
                     .await?
@@ -367,18 +492,25 @@ async fn secrets_held_for(
 }
 
 /// Subscribes the caller to a shipment of a courier whose adapter is still being built. No
-/// job is created: the polling scheduler looks again shortly and starts the lookup once the
-/// adapter is live.
+/// job is created: the polling scheduler looks again shortly (`defer`) and starts the lookup
+/// once the adapter is live. Without `defer` (a courier with no online tracking) nothing is
+/// scheduled: a re-check that starts a build schedules its waiting lookups
+/// (`onboarding::requeue_waiting`).
 async fn subscribe_waiting(
     conn: &mut PgConnection,
     input: &NewTrackingRequest<'_>,
     number: &str,
+    number_type: Option<&str>,
     provider_id: Uuid,
+    defer: bool,
 ) -> Result<Subscribed, DispatchError> {
-    let scope = db::providers::scope_for(conn, provider_id, input.organization_id).await?;
-    let shipment = tracking::upsert_active_shipment(conn, provider_id, number, &scope).await?;
-    let (request_id, created) = subscribe(conn, input, shipment.id).await?;
-    super::polling::defer_for_build(conn, shipment.id).await?;
+    let scope = request_scope(conn, provider_id, input, number_type).await?;
+    let shipment =
+        tracking::upsert_active_shipment(conn, provider_id, number, number_type, &scope).await?;
+    let (request_id, created) = subscribe(conn, input, shipment.id, number_type).await?;
+    if defer {
+        super::polling::defer_for_build(conn, shipment.id).await?;
+    }
     Ok(Subscribed {
         request_id,
         created,
@@ -436,6 +568,7 @@ pub async fn refresh(
         return Err(match status.as_ref().map(|(s, w)| (s.as_str(), *w)) {
             Some(("failed", true)) => DispatchError::LoginRefused,
             Some(("building", _)) => DispatchError::AdapterBeingBuilt,
+            Some(("no_online_tracking", _)) => DispatchError::NoOnlineTracking,
             Some(("failed", _)) => DispatchError::AdapterBuildFailed,
             _ => DispatchError::ProviderUnavailable,
         });
@@ -456,6 +589,28 @@ pub async fn refresh(
     if target.under_repair {
         return Err(DispatchError::UnderRepair);
     }
+    if let Some(until) = sqlx::query_scalar::<_, Option<Timestamp>>(
+        "SELECT breaker_until FROM providers WHERE id = $1 AND breaker_until > clock_timestamp()",
+    )
+    .bind(target.provider_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten()
+    {
+        return Err(DispatchError::CourierUnreachable {
+            name: target.provider_code.clone(),
+            until,
+        });
+    }
+    // A number the courier did not know after every re-check: the user asked again, so it
+    // gets this lookup and one more bounded re-check (24 h) if the courier still says no.
+    sqlx::query(
+        "UPDATE shipments SET number_not_found_at = NULL, not_found_checks = 2
+          WHERE id = $1 AND number_not_found_at IS NOT NULL",
+    )
+    .bind(owned.shipment_id)
+    .execute(&mut *tx)
+    .await?;
 
     let result = match ensure_job(
         &mut tx,
@@ -495,6 +650,33 @@ pub(crate) async fn ensure_job(
     correlation_id: Uuid,
     initiated_by: Option<Uuid>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
+    ensure_job_as(
+        conn,
+        target,
+        shipment_id,
+        tracking_number,
+        trigger,
+        correlation_id,
+        initiated_by,
+        None,
+    )
+    .await
+}
+
+/// `ensure_job`, optionally asking the courier for another spelling of the number (`lookup`:
+/// the number with left zeros, A12). The job remembers it, so its retries ask the same and a
+/// success makes it the shipment's lookup number.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ensure_job_as(
+    conn: &mut PgConnection,
+    target: &DispatchTarget,
+    shipment_id: Uuid,
+    tracking_number: &str,
+    trigger: JobTrigger,
+    correlation_id: Uuid,
+    initiated_by: Option<Uuid>,
+    lookup: Option<&str>,
+) -> Result<Option<Uuid>, sqlx::Error> {
     // PostgreSQL's clock is the single time source for everything the scheduler, reaper and
     // relay will later compare against now(): the queue-wait deadline, the message's
     // expires_at and the outbox available_at. The Engine's own clock is not used, so clock
@@ -520,6 +702,13 @@ pub(crate) async fn ensure_job(
         return Ok(None);
     }
 
+    if let Some(lookup) = lookup {
+        sqlx::query("UPDATE tracking_jobs SET lookup_number = $2 WHERE id = $1")
+            .bind(job.id)
+            .bind(lookup)
+            .execute(&mut *conn)
+            .await?;
+    }
     let attempt = 1;
     tracking::insert_attempt(conn, job.id, attempt, now).await?;
     enqueue_job_track(
@@ -534,6 +723,36 @@ pub(crate) async fn ensure_job(
     .await?;
     super::polling::schedule_next_poll(conn, shipment_id).await?;
     Ok(Some(job.id))
+}
+
+/// What a job asks the courier for, the same in `job.track` and in `job.resume` (review of
+/// Phase 7.3: a resume lost the label): the number to send, when not the stored one (the job's
+/// padded spelling, A12, else the spelling the courier answered to before), and the params:
+/// `padded`, and the label the user gave ("LR", "AWB"), by which an adapter with several kinds
+/// of lookup may choose. Both are absent when they do not apply, so the message is unchanged
+/// for most numbers.
+pub(crate) async fn lookup_of(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+) -> Result<(Option<String>, serde_json::Map<String, serde_json::Value>), sqlx::Error> {
+    let (number_type, lookup, padded): (Option<String>, Option<String>, bool) = sqlx::query_as(
+        "SELECT s.number_type, COALESCE(j.lookup_number, s.lookup_number),
+                j.lookup_number IS NOT NULL
+           FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+          WHERE j.id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or((None, None, false));
+    let mut params = serde_json::Map::new();
+    if padded {
+        params.insert("padded".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(number_type) = number_type {
+        params.insert("number_type".into(), serde_json::Value::String(number_type));
+    }
+    Ok((lookup, params))
 }
 
 /// Writes the `job.track` outbox message of one attempt, honouring the provider's rate limit.
@@ -564,16 +783,18 @@ pub(crate) async fn enqueue_job_track(
             .execute(&mut *conn)
             .await?;
     }
-    let message = job_track_message(
+    let (lookup, params) = lookup_of(conn, job_id).await?;
+    let mut message = job_track_message(
         Uuid::now_v7(),
         target,
         job_id,
         attempt,
-        tracking_number,
+        lookup.as_deref().unwrap_or(tracking_number),
         correlation_id,
         now,
         queue_deadline_at,
     );
+    message.payload.params = params;
     outbox::enqueue_at(
         conn,
         routing::JOBS_EXCHANGE,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +18,23 @@ from referencing import Registry, Resource
 from courier_adapter_sdk.config import WorkerSettings
 from courier_adapter_sdk.contracts import new_id
 from courier_adapter_sdk.logging import configure_logging
+
+#: Set by CI, where bubblewrap, the browser and Redis are there: a test that skips there (no
+#: browser, no Redis) fails instead, so the contained-browser and session tests can never stop
+#: running unnoticed (Phase 8.6.6; as courier-ai-repair's conftest, bug fixes 7a).
+EVERY_TEST = os.environ.get("REQUIRE_EVERY_TEST") == "1"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if EVERY_TEST and report.skipped and not hasattr(report, "wasxfail"):
+        report.outcome = "failed"
+        report.longrepr = f"skipped where every test must run (REQUIRE_EVERY_TEST=1): {report.longrepr}"
+    return report
+
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "courier-contracts"
 FIXTURES = CONTRACTS / "fixtures" / "v1"

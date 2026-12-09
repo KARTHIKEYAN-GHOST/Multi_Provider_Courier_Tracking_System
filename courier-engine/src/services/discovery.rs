@@ -1,25 +1,38 @@
-//! Phase 1 (Review_1 features): a courier added by its name only gets its tracking site found,
-//! and a platform admin approves it before anything is built.
+//! A courier added by its name only gets its tracking site found and approved by proof, with
+//! nobody asked (Phase 9, item 0; it replaces the admin's approval of Phase 1 and the Wikidata
+//! rule of Phase 4).
 //!
 //! 1. A courier added without a tracking address is 'building' with `discovery = 'searching'`
 //!    ([`super::onboarding::add_courier`]; a row inserted by hand with only a name too).
 //! 2. [`super::onboarding::open_build_tasks`] opens a task of kind `discover` for it. The repair
-//!    service searches the web (one search API, the only host it may ask), picks the official
-//!    site by fixed rules, checks it, and reports it here ([`found`]).
-//! 3. The courier waits (`discovery = 'waiting'`, alert `domain_waiting`). A platform admin
-//!    looks at the site and the checks ([`view`]) and approves it ([`approve`], perhaps with
-//!    another address of their own) or rejects it ([`reject`]: the host is never proposed
-//!    again; after [`MAX_REJECTIONS`] the courier fails).
-//! 4. Approved, the site becomes the courier's tracking address and its only host, and the
-//!    adapter is built as for a courier added with its address.
+//!    service looks the courier up on Wikidata, tries domains made from its name, and searches
+//!    the web (a keyless search, and Tavily when a key is set). It reports up to
+//!    [`MAX_CANDIDATES`] ranked candidates ([`found`]).
+//! 3. Every candidate is checked again here from its address alone ([`static_problem`]): no IP
+//!    address or punycode name, no public suffix, shared hosting or paste site, the courier's
+//!    name in the domain, and not within two edits of another live courier's domain. What the
+//!    service wrote about a page never loosens these rules.
+//! 4. The first candidate that passes becomes the courier's site at once
+//!    (`site_approved_by = 'auto'`) and its adapter is built. The build is the proof: a made-up
+//!    number must be "not found" (asked first and last) and the requester's own number must
+//!    give events (`repairs::finish`). A failed proof moves to the next candidate
+//!    ([`next_candidate`]) without counting a try; when none is left the courier fails and
+//!    tries again by itself later (Phase 7.4 rounds).
+//! 5. A requester's login is sent to the chosen site only once the build proved it with a
+//!    public lookup of a requester's own number ([`site_trusted!`](crate::services)). Being
+//!    "secret-safe" (strong name match, the name on the page, a form, no bot wall) is only a
+//!    hint: every signal of it can be faked by whoever runs the site (review of Phase 9).
+//! 6. A link a requester gives is only a hint ([`take_user_link`]): the site is still searched
+//!    for, and the link only puts first a found candidate of its domain that an independent
+//!    source names too.
 //!
-//! The approved host is the fence of everything that follows (the AI's reach while building,
-//! the adapter's in production): a look-alike or phishing domain must never get there by
-//! itself, so a person decides, once per courier.
+//! A platform admin can still approve a site ([`approve`], perhaps with an address of their
+//! own) or reject one ([`reject`]): overrides, never a step of the normal flow.
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use super::credentials::{Audit, audit};
@@ -32,6 +45,27 @@ pub const MAX_REJECTIONS: usize = 3;
 /// The largest evidence the repair service may send with a site (bytes of JSON).
 /// Well below the column's limit (64 KiB as jsonb, which can be larger than the text).
 pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+/// The most candidates one report may carry, and their evidence together.
+pub const MAX_CANDIDATES: usize = 5;
+pub const MAX_TOTAL_EVIDENCE_BYTES: usize = 48 * 1024;
+
+/// Why a courier failed when no candidate site could be confirmed. Not final: the courier
+/// tries again by itself after 1, 3 and 7 days while somebody waits (Phase 7.4).
+pub const SITE_NOT_FOUND_FAILURE: &str = "no website of this courier could be confirmed";
+/// Why a courier failed whose only way in is a login while its site was not confirmed well
+/// enough to receive one (Phase 9, P2). Nobody is asked: the login is never sent.
+pub const SITE_NOT_TRUSTED_FAILURE: &str =
+    "its website could not be confirmed well enough to send a login to it";
+
+/// Whether `host` was rejected for a courier: the same host, or another host of the same
+/// registrable domain (Phase 8.6.1). After www.x.com was rejected, shop.x.com is the same
+/// site under another name and is refused too.
+fn is_rejected(rejected: &[String], host: &str) -> bool {
+    let domain = psl::registrable(host);
+    rejected
+        .iter()
+        .any(|h| h == host || (domain.is_some() && psl::registrable(h) == domain))
+}
 
 /// What a courier marked failed after its found sites were rejected shows.
 pub const REJECTED_FAILURE: &str = "every site the search found for this courier was rejected; \
@@ -41,7 +75,7 @@ pub const REJECTED_FAILURE: &str = "every site the search found for this courier
 pub enum DiscoveryError {
     #[error("{0}")]
     Invalid(&'static str),
-    /// No courier with this code waits for a site to be approved.
+    /// No courier with this code has a site an admin could approve or reject.
     #[error("no courier with this code is waiting for its site to be approved")]
     NotWaiting,
     /// No running discovery task with this id and claim.
@@ -57,15 +91,15 @@ pub enum DiscoveryError {
     Database(#[from] sqlx::Error),
 }
 
-/// What became of a site the repair service found.
+/// What became of the candidates the repair service found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found {
-    /// The courier now waits for a platform admin.
-    Waiting,
-    /// The site met the owner's rule for automatic approval (Phase 4): the courier's official
-    /// website on Wikidata has the same registrable domain, nobody gave secrets for it, and no
-    /// live courier's domain is a near miss of it. It is built now, with a negative control.
-    AutoApproved,
+    /// A candidate passed the checks and is the courier's site now; its adapter is built,
+    /// which proves it.
+    Chosen,
+    /// No candidate passed the checks: the courier fails for now and tries again by itself
+    /// later (a wrong set of candidates is no verdict on the courier).
+    NoneUsable,
     /// The task is done, but the courier no longer searches (an admin gave its address, or it
     /// was switched off or failed meanwhile): nothing else changed.
     NoLongerSearching,
@@ -89,23 +123,397 @@ fn checked_url(url: &str, https_only: bool) -> Result<(String, String), Discover
     Ok((url.to_string(), host))
 }
 
-/// The repair service found the site of the courier of discovery task `task_id` (held by
-/// `claim_token`). Ends the task ('done') and lets the courier wait for a platform admin.
+// ----------------------------------------------------------------------------- the name rule
+
+/// Words of a courier's name that say nothing about which courier it is. The repair service
+/// has the same lists (`discover.py`: `_FILLER` and `_GENERIC`); both sides must agree, and the
+/// tests share sample pairs.
+const FILLER_WORDS: [&str; 19] = [
+    "the",
+    "and",
+    "of",
+    "courier",
+    "couriers",
+    "express",
+    "logistics",
+    "ltd",
+    "limited",
+    "pvt",
+    "private",
+    "inc",
+    "co",
+    "company",
+    "services",
+    "service",
+    "india",
+    "parcel",
+    "parcels",
+];
+
+/// Words that tell no courier apart: a domain holding only these of a name is not the
+/// courier's ("Azeem Transport" is not besttransport.com). A superset of [`FILLER_WORDS`].
+pub const GENERIC_WORDS: [&str; 45] = [
+    "transport",
+    "transports",
+    "transporter",
+    "transporters",
+    "logistic",
+    "logistics",
+    "cargo",
+    "cargos",
+    "express",
+    "courier",
+    "couriers",
+    "carrier",
+    "carriers",
+    "freight",
+    "roadways",
+    "roadlines",
+    "roadline",
+    "movers",
+    "packers",
+    "shipping",
+    "travels",
+    "lines",
+    "parcel",
+    "parcels",
+    "delivery",
+    "services",
+    "service",
+    "company",
+    "agency",
+    "agencies",
+    "enterprises",
+    "trading",
+    "global",
+    "international",
+    "india",
+    "group",
+    "the",
+    "and",
+    "of",
+    "co",
+    "ltd",
+    "limited",
+    "pvt",
+    "private",
+    "inc",
+];
+
+/// The ASCII words of a name: accents folded away (NFKD, then only ASCII kept), lower case,
+/// runs of letters and digits.
+fn ascii_words(name: &str) -> Vec<String> {
+    let folded: String = name
+        .nfkd()
+        .filter(char::is_ascii)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The words of a name that tell it apart (fillers dropped, unless that leaves nothing).
+fn name_words(name: &str) -> Vec<String> {
+    let words = ascii_words(name);
+    let telling: Vec<String> = words
+        .iter()
+        .filter(|w| !FILLER_WORDS.contains(&w.as_str()) && w.len() >= 2)
+        .cloned()
+        .collect();
+    if telling.is_empty() { words } else { telling }
+}
+
+/// The parts of a name the domain is compared with: its telling words run together, all its
+/// words run together, and its distinctive words (no generic word, three letters or more).
+fn name_parts(name: &str) -> (String, String, Vec<String>) {
+    let telling = name_words(name);
+    let compact = telling.concat();
+    let full = ascii_words(name).concat();
+    let distinctive = telling
+        .into_iter()
+        .filter(|w| !GENERIC_WORDS.contains(&w.as_str()) && w.len() >= 3)
+        .collect();
+    (compact, full, distinctive)
+}
+
+/// The first label of a registrable domain, without dashes: what the name is looked for in.
+fn bare_label(domain: &str) -> String {
+    domain
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .replace('-', "")
+}
+
+/// Whether a registrable domain carries a courier's name: its compact name (three letters or
+/// more) is in the domain's first label, or every distinctive word of it is, and it has at
+/// least one. "Azeem Transport" is not besttransport.com; "Shree Maruti Courier" is not
+/// maruti.com. The rule of the repair service's `discover.name_in_domain`.
+pub fn name_in_domain(name: &str, domain: &str) -> bool {
+    let (compact, full, distinctive) = name_parts(name);
+    let bare = bare_label(domain);
+    if compact.len() >= 3 && (bare == compact || bare == full || bare.contains(&compact)) {
+        return true;
+    }
+    !distinctive.is_empty() && distinctive.iter().all(|w| bare.contains(w.as_str()))
+}
+
+/// Whether a domain's first label is exactly the courier's name (its compact name, all its
+/// words, or its distinctive words run together): the strongest match an address can give.
+fn domain_is_the_name(name: &str, domain: &str) -> bool {
+    let (compact, full, distinctive) = name_parts(name);
+    let bare = bare_label(domain);
+    let joined = distinctive.concat();
+    (compact.len() >= 3 && (bare == compact || bare == full))
+        || (joined.len() >= 3 && bare == joined)
+}
+
+/// Why a candidate site cannot be a courier's own, judged from its address alone (never from
+/// what the repair service wrote about the page), or None. `live`: the registrable domains of
+/// the other live couriers.
+pub fn static_problem(
+    name: &str,
+    host: &str,
+    domain: Option<&str>,
+    live: &[String],
+) -> Option<&'static str> {
+    let ip = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    if ip || host.split('.').any(|label| label.starts_with("xn--")) {
+        return Some("an address or a look-alike name");
+    }
+    let Some(domain) = domain.filter(|d| {
+        psl::acceptable_domain(d) && !psl::on_denylist(d) && !psl::paste_or_file_host(host)
+    }) else {
+        return Some("shared hosting, a paste site or a public suffix");
+    };
+    if !name_in_domain(name, domain) {
+        return Some("the domain does not carry the courier's name");
+    }
+    // 0 edits: another live courier's own domain (a franchise or a duplicate; a person
+    // decides). 1-2: a look-alike (`skyklng.co` beside `skyking.co`).
+    if live
+        .iter()
+        .any(|theirs| super::intake::damerau(theirs, domain) <= 2)
+    {
+        return Some("too close to another courier's domain");
+    }
+    None
+}
+
+/// Whether a chosen site passed the strong checks (Phase 9, 1.3): shown to the admins as a
+/// hint only. No login is sent on it any more: each signal can be faked by whoever runs the
+/// site or edits a public source (review of Phase 9), so a login waits for the proof.
+fn secret_safe(name: &str, domain: &str, evidence: &Value) -> bool {
+    let wikidata = evidence
+        .get("sources")
+        .and_then(Value::as_array)
+        .is_some_and(|s| s.iter().any(|v| v == "wikidata"))
+        && evidence
+            .get("official_website")
+            .and_then(Value::as_str)
+            .and_then(|url| host_of(url.trim()))
+            .and_then(|h| psl::registrable(&h))
+            .as_deref()
+            == Some(domain);
+    let strong = wikidata || domain_is_the_name(name, domain);
+    let on_page = evidence.get("name_on_page") == Some(&Value::Bool(true));
+    let tracking = evidence
+        .get("tracking_signals")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
+    let login_form = evidence.get("login_form") == Some(&Value::Bool(true));
+    let bot_wall = !matches!(
+        evidence.get("bot_wall"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    );
+    strong && on_page && (tracking || login_form) && !bot_wall
+}
+
+/// The sources a candidate came from, as the repair service names them (known words only).
+fn sources_of(evidence: &Value) -> Vec<&'static str> {
+    const KNOWN: [&str; 4] = ["wikidata", "guess", "keyless", "tavily"];
+    let given = evidence.get("sources").and_then(Value::as_array);
+    KNOWN
+        .into_iter()
+        .filter(|known| given.is_some_and(|s| s.iter().any(|v| v == known)))
+        .collect()
+}
+
+/// The registrable domains of the live couriers other than `provider_id`.
+async fn live_domains(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    let live: Vec<(Option<String>, Vec<String>)> =
+        sqlx::query_as("SELECT domain, hosts FROM providers WHERE status = 'live' AND id <> $1")
+            .bind(provider_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(live
+        .into_iter()
+        .filter_map(|(domain, hosts)| {
+            domain.or_else(|| hosts.first().and_then(|h| psl::registrable(h)))
+        })
+        .collect())
+}
+
+/// The readable part of a found address: search results and redirects can carry a query,
+/// which would become part of the build's instructions. Only scheme, host and path are kept.
+fn readable(url: &str) -> String {
+    super::intake::split_url_keep_path(url)
+        .map(|(plain, _)| plain)
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// Makes the candidate `candidate` (an entry of `site_candidates`) the courier's site, chosen
+/// automatically and not proven yet. `new_round`: a courier being built starts a new round of
+/// tries on it (after a failed proof, whose try is not counted).
+async fn choose(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    candidate: &Value,
+    new_round: bool,
+) -> Result<(), sqlx::Error> {
+    let url = candidate["url"].as_str().unwrap_or_default();
+    let host = candidate["host"].as_str().unwrap_or_default();
+    let safe = candidate["secret_safe"].as_bool().unwrap_or(false);
+    sqlx::query(
+        "UPDATE providers SET discovery = 'approved', discovered_url = $2, tracking_url = $2,
+                              hosts = ARRAY[$3::text], domain = $4, site_approved_by = 'auto',
+                              site_secret_safe = $5, site_proven_at = NULL,
+                              discovery_decided_by = NULL, discovery_decided_at = now(),
+                              build_started_at = CASE WHEN $6 THEN now() ELSE build_started_at END,
+                              build_failure = NULL, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(url)
+    .bind(host)
+    .bind(psl::domain_for_host(host))
+    .bind(safe)
+    .bind(new_round)
+    .execute(&mut *conn)
+    .await?;
+    // A login released for an earlier candidate goes back to being held: nobody's login
+    // reaches a site the system chose before a public lookup proved it (`proven`). Secret-safe
+    // is kept only as a ranking hint: every signal it rests on (a Wikidata claim anyone may
+    // edit, a domain anyone may register, the page itself) can be faked by whoever runs the
+    // site (review of Phase 9).
+    super::credentials::hold_again(&mut *conn, provider_id).await?;
+    Ok(())
+}
+
+/// A courier added with a requester's link (Phase 9). The link is only a hint, never the site
+/// by itself (review of Phase 9): anyone can register a domain that carries a courier's name,
+/// run it, and give their own number to prove it. The site is searched for by the name as for
+/// any courier; the link only puts first a candidate of the same registrable domain that an
+/// independent source also names (Wikidata, or a domain that is exactly the name), see
+/// [`found`]. It must be an https address that passes [`static_problem`]; one that does not is
+/// dropped. Returns whether it was kept as a hint.
+pub(crate) async fn take_user_link(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+    name: &str,
+    link: &str,
+) -> Result<bool, sqlx::Error> {
+    // Only https: a login may follow the site once it is proven, never over cleartext.
+    let checked = checked_url(link, true);
+    let live = live_domains(conn, provider_id).await?;
+    let problem = match &checked {
+        Ok((_, host)) => static_problem(name, host, psl::registrable(host).as_deref(), &live)
+            .map(|why| (host.clone(), why)),
+        Err(_) => Some((
+            host_of(link.trim()).unwrap_or_default(),
+            "not a public https address",
+        )),
+    };
+    if let Some((host, why)) = problem {
+        sqlx::query(
+            "UPDATE providers SET discovered_url = NULL,
+                    discovery_evidence = jsonb_build_object('source', 'requester',
+                        'dropped', jsonb_build_array(jsonb_build_object('host', $2::text,
+                                                                        'why', $3::text)))
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .bind(&host)
+        .bind(why)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(false);
+    }
+    let (url, host) = checked.unwrap_or_default();
+    sqlx::query(
+        "UPDATE providers SET discovered_url = $2,
+                discovery_evidence = jsonb_build_object('source', 'requester', 'hint', $3::text)
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(readable(&url))
+    .bind(&host)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
+/// Whether a found candidate confirms a requester's hint: the same registrable domain, named by
+/// a source the requester does not control alone (Wikidata, or a domain that is exactly the
+/// courier's name, which the search guessed).
+fn confirms_hint(name: &str, candidate: &Value, hint_domain: &str) -> bool {
+    let domain = candidate["domain"].as_str().unwrap_or_default();
+    let from = |source: &str| {
+        candidate["sources"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|v| v == source))
+    };
+    domain == hint_domain
+        && (from("wikidata") || (from("guess") && domain_is_the_name(name, domain)))
+}
+
+/// The repair service found candidate sites for the courier of discovery task `task_id` (held
+/// by `claim_token`): `(url, evidence)` pairs, best first. Ends the task ('done'). The first
+/// candidate that passes [`static_problem`] becomes the courier's site and is built; when none
+/// passes, the courier fails and tries again later by itself.
+///
+/// `single`: the one-site report of a service from before Phase 9. Its address must then be a
+/// public https one not rejected before, or the report is refused (422) and the task stays
+/// running, as it always was; in a list such a candidate is only dropped.
 pub async fn found(
     pool: &PgPool,
     task_id: Uuid,
     claim_token: Uuid,
-    url: &str,
-    evidence: &Value,
+    candidates: &[(String, Value)],
+    single: bool,
 ) -> Result<Found, DiscoveryError> {
-    // What the service found is untrusted (it read search results and a stranger's page):
-    // only a public https address, and evidence of a bounded size, are kept.
-    let (url, host) = checked_url(url, true)?;
-    if !evidence.is_object() {
-        return Err(DiscoveryError::Invalid("evidence: a JSON object"));
+    if single && let Some((url, _)) = candidates.first() {
+        checked_url(url, true)?;
     }
-    if serde_json::to_vec(evidence).map_or(true, |bytes| bytes.len() > MAX_EVIDENCE_BYTES) {
-        return Err(DiscoveryError::Invalid("evidence: at most 16 KiB"));
+    // What the service found is untrusted (it read search results and strangers' pages): only
+    // a bounded number of candidates with bounded evidence is looked at.
+    if candidates.is_empty() || candidates.len() > MAX_CANDIDATES {
+        return Err(DiscoveryError::Invalid("candidates: 1 to 5 sites"));
+    }
+    let mut total = 0;
+    for (_, evidence) in candidates {
+        if !evidence.is_object() {
+            return Err(DiscoveryError::Invalid("evidence: a JSON object"));
+        }
+        let size = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len());
+        if size > MAX_EVIDENCE_BYTES {
+            return Err(DiscoveryError::Invalid("evidence: at most 16 KiB"));
+        }
+        total += size;
+    }
+    if total > MAX_TOTAL_EVIDENCE_BYTES {
+        return Err(DiscoveryError::Invalid(
+            "evidence: at most 48 KiB for all candidates",
+        ));
     }
     let mut tx = pool.begin().await?;
     let key: Option<String> = sqlx::query_scalar(
@@ -120,191 +528,386 @@ pub async fn found(
     let Some(code) = key else {
         return Err(DiscoveryError::NoTask);
     };
-    let courier: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-        "SELECT id, discovery_rejected FROM providers
+    let courier: Option<(Uuid, String, Vec<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, discovery_rejected, discovered_url FROM providers
           WHERE code = $1 AND status = 'building' AND enabled AND discovery = 'searching'
           FOR UPDATE",
     )
     .bind(&code)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((_, rejected)) = &courier
-        && rejected.contains(&host)
-    {
-        // The task stays running: the service reports it failed (one try).
-        return Err(DiscoveryError::Invalid(
-            "url: a host an admin rejected for this courier",
+    let live = match &courier {
+        Some((id, ..)) => live_domains(&mut tx, *id).await?,
+        None => Vec::new(),
+    };
+    let (name, rejected, hint) = courier
+        .as_ref()
+        .map(|(_, name, rejected, hint)| (name.as_str(), rejected.as_slice(), hint.as_deref()))
+        .unwrap_or_default();
+    let mut kept: Vec<(Value, &Value)> = Vec::new();
+    let mut dropped: Vec<Value> = Vec::new();
+    for (url, evidence) in candidates {
+        let (url, host) = match checked_url(url, true) {
+            Ok(checked) => checked,
+            Err(_) => {
+                // Never echoed: the address is the service's untrusted text.
+                dropped.push(json!({ "host": null, "why": "not a public https address" }));
+                continue;
+            }
+        };
+        let domain = psl::registrable(&host);
+        if single && is_rejected(rejected, &host) {
+            // The task stays running: the service reports it failed (one try).
+            return Err(DiscoveryError::Invalid(
+                "url: a host an admin rejected for this courier",
+            ));
+        }
+        let problem = if is_rejected(rejected, &host) {
+            Some("rejected before")
+        } else if kept
+            .iter()
+            .any(|(c, _)| c["domain"].as_str() == domain.as_deref())
+        {
+            Some("the same domain as a better candidate")
+        } else {
+            static_problem(name, &host, domain.as_deref(), &live)
+        };
+        if let Some(why) = problem {
+            dropped.push(json!({ "host": host, "why": why }));
+            continue;
+        }
+        let domain = domain.unwrap_or_default();
+        let score = evidence
+            .get("score")
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite())
+            .map_or(0.0, |s| s.clamp(-1000.0, 1000.0));
+        kept.push((
+            json!({
+                "url": readable(&url), "host": host, "domain": domain,
+                "sources": sources_of(evidence), "score": score,
+                "secret_safe": secret_safe(name, &domain, evidence),
+            }),
+            evidence,
         ));
     }
+    // A requester's link (a hint, `take_user_link`) puts first the candidate of its domain
+    // that an independent source names too, with the link's own address. Never a site the
+    // search did not find.
+    if let Some(hint) = hint.filter(|h| h.starts_with("https://"))
+        && let Some(hint_host) = host_of(hint)
+        && !is_rejected(rejected, &hint_host)
+        && let Some(hint_domain) = psl::registrable(&hint_host)
+        && let Some(at) = kept
+            .iter()
+            .position(|(c, _)| confirms_hint(name, c, &hint_domain))
+    {
+        let (mut candidate, evidence) = kept.remove(at);
+        candidate["url"] = json!(hint);
+        candidate["host"] = json!(hint_host);
+        if let Some(sources) = candidate["sources"].as_array_mut() {
+            sources.push(json!("requester"));
+        }
+        kept.insert(0, (candidate, evidence));
+    }
+    let chosen = kept.first().map(|(c, _)| c.clone());
     sqlx::query(
         "UPDATE repair_tasks SET status = 'done', summary = $2, finished_at = now(),
                                  updated_at = now(), claim_token = NULL
           WHERE id = $1",
     )
     .bind(task_id)
-    .bind(&url)
+    .bind(
+        chosen
+            .as_ref()
+            .and_then(|c| c["url"].as_str())
+            .unwrap_or("no candidate passed the checks"),
+    )
     .execute(&mut *tx)
     .await?;
-    let outcome = if let Some((provider_id, _)) = courier {
-        let verdict = auto_approval(&mut tx, provider_id, &host, evidence).await?;
-        if let Ok(domain) = &verdict {
-            sqlx::query(
-                "UPDATE providers SET discovery = 'approved', discovered_url = $2,
-                                      discovery_evidence = $3, tracking_url = $2,
-                                      hosts = ARRAY[$4::text], domain = $5,
-                                      site_approved_by = 'auto', discovery_decided_at = now(),
-                                      updated_at = now()
-                  WHERE id = $1",
-            )
-            .bind(provider_id)
-            .bind(&url)
-            .bind(evidence)
-            .bind(&host)
-            .bind(domain)
-            .execute(&mut *tx)
-            .await?;
-            audit(
-                &mut tx,
-                Audit {
-                    actor_type: "engine",
-                    action: "provider.site_auto_approved",
-                    allowed: true,
-                    provider_id: Some(provider_id),
-                    details: Some(json!({
-                        "task_id": task_id, "code": code, "host": host, "domain": domain,
-                        "url": url,
-                        "official_website": evidence.get("official_website"),
-                    })),
-                    ..Audit::default()
-                },
-            )
-            .await?;
-        }
-        // Why it was not approved by itself, for the admin; a search result never is, so
-        // nothing is added to its evidence.
-        let mut evidence = evidence.clone();
-        if let Err(failed) = &verdict
-            && *failed != NOT_FROM_WIKIDATA
-        {
-            evidence["auto_approval"] = json!(failed);
-        }
-        sqlx::query(
-            "UPDATE providers SET discovery = 'waiting', discovered_url = $2,
-                                  discovery_evidence = $3, updated_at = now()
-              WHERE id = $1 AND discovery = 'searching'",
-        )
-        .bind(provider_id)
-        .bind(&url)
-        .bind(&evidence)
-        .execute(&mut *tx)
-        .await?;
+    let Some((provider_id, ..)) = courier else {
+        tx.commit().await?;
+        return Ok(Found::NoLongerSearching);
+    };
+    let list: Vec<Value> = kept.iter().map(|(c, _)| c.clone()).collect();
+    // What the admins see: the chosen candidate's evidence (untrusted text, shown as data) and
+    // why the others were dropped.
+    let mut shown = kept
+        .first()
+        .map(|(_, evidence)| (*evidence).clone())
+        .unwrap_or_else(|| json!({}));
+    shown["dropped"] = json!(dropped);
+    sqlx::query(
+        "UPDATE providers SET site_candidates = $2, discovery_evidence = $3, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(json!(list))
+    .bind(&shown)
+    .execute(&mut *tx)
+    .await?;
+    let outcome = if let Some(chosen) = &chosen {
+        choose(&mut tx, provider_id, chosen, false).await?;
         audit(
             &mut tx,
             Audit {
-                actor_type: "worker",
-                actor_id: Some("ai-repair".into()),
-                action: "provider.site_found",
+                actor_type: "engine",
+                action: "provider.site_chosen",
                 allowed: true,
                 provider_id: Some(provider_id),
-                details: Some(json!({ "task_id": task_id, "code": code, "host": host })),
+                details: Some(json!({
+                    "task_id": task_id, "code": code, "host": chosen["host"],
+                    "domain": chosen["domain"], "sources": chosen["sources"],
+                    "candidates": list.len(), "dropped": dropped.len(),
+                })),
                 ..Audit::default()
             },
         )
         .await?;
-        if verdict.is_ok() {
-            Found::AutoApproved
-        } else {
-            Found::Waiting
-        }
+        Found::Chosen
     } else {
-        Found::NoLongerSearching
+        onboarding::give_up_in(&mut tx, provider_id, Some(SITE_NOT_FOUND_FAILURE), true).await?;
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "engine",
+                action: "provider.site_not_found",
+                allowed: false,
+                provider_id: Some(provider_id),
+                details: Some(json!({ "task_id": task_id, "code": code,
+                                      "dropped": dropped.len() })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+        Found::NoneUsable
     };
     tx.commit().await?;
-    match outcome {
-        Found::Waiting => {
-            tracing::info!(courier = %code, %host, "a site was found; it waits for a platform admin's approval");
+    if outcome == Found::Chosen {
+        tracing::info!(courier = %code, "a site was chosen by the checks; it is built and proved now");
+        if let Err(error) = onboarding::open_build_tasks(pool).await {
+            tracing::error!(%error, courier = %code, "the build of a chosen site is asked for later");
         }
-        Found::AutoApproved => {
-            tracing::info!(courier = %code, %host, "a site was found and approved automatically; it is built now");
-            if let Err(error) = onboarding::open_build_tasks(pool).await {
-                tracing::error!(%error, courier = %code, "the build of an approved courier is asked for later");
-            }
-        }
-        Found::NoLongerSearching => {}
+    } else {
+        tracing::warn!(courier = %code, "no candidate site passed the checks; tried again later");
     }
     Ok(outcome)
 }
 
-const NOT_FROM_WIKIDATA: &str = "not from Wikidata";
-
-/// Whether a found site may be approved without a person (the owner's rule, Phase 4): the
-/// registrable domain of the site, or why not (the first rule that failed, kept in the
-/// evidence for the admin). Every rule must hold:
+/// The chosen site of a courier being built failed (its proof, or an admin's rejection), and
+/// the next candidate that still passes the checks becomes the site (re-checked: a courier may
+/// have gone live meanwhile). Returns the new host, or None when no candidate is left (the
+/// caller decides what follows). `why` is kept for the admins.
 ///
-/// 1. The site came from Wikidata, which names the courier's official website (P856).
-/// 2. The site's registrable domain and that website's are the same, and acceptable (no
-///    public suffix, no shared hosting). Both are computed here from the addresses: domain
-///    strings in the evidence are the repair service's words and are not trusted.
-/// 3. Nobody gave secrets for this courier, ever (held, used or revoked): their secrets must
-///    never reach a site no person approved (critique H4).
-/// 4. No live courier's domain is one or two edits from it (`skyklng.co` beside `skyking.co`,
-///    critique M9).
-///
-/// The build then also tries a made-up number (the negative control); a site answering it
-/// with data goes back to a person (`repairs::finish`, `site_unverified`).
-async fn auto_approval(
-    tx: &mut sqlx::PgConnection,
+/// `reject`: an admin's rejection is for good (`discovery_rejected`). A failed proof is only
+/// recorded for this round (`proof_failed`): the site may have been down during its build, or
+/// the build went wrong, so a new search in the next round may choose it again (review of
+/// Phase 9: a site down for an hour was lost for good).
+pub(crate) async fn next_candidate(
+    conn: &mut PgConnection,
     provider_id: Uuid,
-    host: &str,
-    evidence: &Value,
-) -> Result<Result<String, &'static str>, sqlx::Error> {
-    if evidence.get("source").and_then(Value::as_str) != Some("wikidata") {
-        return Ok(Err(NOT_FROM_WIKIDATA));
-    }
-    let Some(official) = evidence.get("official_website").and_then(Value::as_str) else {
-        return Ok(Err("no official website on Wikidata"));
-    };
-    let site_domain = psl::registrable(host);
-    let official_domain = host_of(official.trim()).and_then(|h| psl::registrable(&h));
-    let domain = match (site_domain, official_domain) {
-        (Some(site), Some(official)) if site == official => site,
-        _ => {
-            return Ok(Err(
-                "the site's domain is not the official website's on Wikidata",
-            ));
-        }
-    };
-    if !psl::acceptable_domain(&domain) {
-        return Ok(Err(
-            "shared hosting or a public suffix, not a courier's own domain",
-        ));
-    }
-    let secrets: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM provider_credentials
-                         -- Any requester row: held_at set or not, revoked or not.
-                         WHERE provider_id = $1 AND origin = 'requester')",
+    why: &str,
+    reject: bool,
+) -> Result<Option<String>, sqlx::Error> {
+    /// (name, tracking_url, discovery_rejected, site_candidates, this round's proof_failed)
+    type Row = (String, Option<String>, Vec<String>, Value, Option<Value>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT name, tracking_url, discovery_rejected, site_candidates,
+                    discovery_evidence->'proof_failed'
+               FROM providers WHERE id = $1 FOR UPDATE",
     )
     .bind(provider_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
-    if secrets {
-        return Ok(Err("a requester gave secrets for this courier"));
+    let Some((name, url, mut rejected, candidates, failed_before)) = row else {
+        return Ok(None);
+    };
+    let failed_host = url.as_deref().and_then(host_of);
+    if reject
+        && let Some(host) = &failed_host
+        && !is_rejected(&rejected, host)
+    {
+        rejected.push(host.clone());
     }
-    let live: Vec<(Option<String>, Vec<String>)> =
-        sqlx::query_as("SELECT domain, hosts FROM providers WHERE status = 'live' AND id <> $1")
-            .bind(provider_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let near = live.iter().any(|(their_domain, hosts)| {
-        let theirs = their_domain
-            .clone()
-            .or_else(|| hosts.first().and_then(|h| psl::registrable(h)));
-        theirs.is_some_and(|d| (1..=2).contains(&super::intake::damerau(&d, &domain)))
+    // This round's failed sites (and this one) are not chosen again in it.
+    let mut skipped: Vec<String> = failed_before
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["host"].as_str().map(str::to_owned))
+        .collect();
+    skipped.extend(failed_host.clone());
+    sqlx::query(
+        "UPDATE providers SET discovery_rejected = $2,
+                discovery_evidence = jsonb_set(COALESCE(discovery_evidence, '{}'::jsonb),
+                    '{proof_failed}',
+                    COALESCE(discovery_evidence->'proof_failed', '[]'::jsonb)
+                        || jsonb_build_array(jsonb_build_object('host', $3::text, 'why', $4::text))),
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(&rejected)
+    .bind(&failed_host)
+    .bind(why)
+    .execute(&mut *conn)
+    .await?;
+    let live = live_domains(conn, provider_id).await?;
+    let next = candidates.as_array().into_iter().flatten().find(|c| {
+        let host = c["host"].as_str().unwrap_or_default();
+        !host.is_empty()
+            && !is_rejected(&rejected, host)
+            && !is_rejected(&skipped, host)
+            && static_problem(&name, host, psl::registrable(host).as_deref(), &live).is_none()
     });
-    if near {
-        return Ok(Err("its domain is a near miss of a live courier's domain"));
+    let Some(next) = next.cloned() else {
+        return Ok(None);
+    };
+    // The failed site's try is not counted: the next candidate starts its own round.
+    choose(conn, provider_id, &next, true).await?;
+    audit(
+        &mut *conn,
+        Audit {
+            actor_type: "engine",
+            action: "provider.site_chosen",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(json!({ "host": next["host"], "domain": next["domain"],
+                                  "sources": next["sources"], "after": failed_host })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    Ok(next["host"].as_str().map(str::to_owned))
+}
+
+/// What a candidate's failed proof records when the AI found no tracking on it.
+pub(crate) const NO_TRACKING_THERE_WORDS: &str = "the AI found no tracking on it";
+
+/// Whether every candidate of this round failed only because the AI found no tracking on it
+/// (Phase 10, B2): then the courier has no online tracking, rather than a wrong set of
+/// candidates. When so, the round's record is cleared, so the re-check after
+/// `ENGINE_NO_TRACKING_RECHECK_DAYS` starts a fresh round on the same site.
+pub(crate) async fn take_round_without_tracking(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let failed: Option<Value> = sqlx::query_scalar(
+        "SELECT discovery_evidence->'proof_failed' FROM providers WHERE id = $1",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let all_without_tracking = failed
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|f| !f.is_empty() && f.iter().all(|e| e["why"] == NO_TRACKING_THERE_WORDS));
+    if all_without_tracking {
+        sqlx::query(
+            "UPDATE providers SET discovery_evidence = discovery_evidence - 'proof_failed',
+                                  updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await?;
     }
-    Ok(Ok(domain))
+    Ok(all_without_tracking)
+}
+
+/// No candidate is left for a courier being built: it searches again in its next round, and
+/// fails for now (Phase 7.4 rounds; a wrong set of candidates is no verdict on the courier).
+pub(crate) async fn none_left(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE providers SET discovery = 'searching', discovered_url = NULL, tracking_url = NULL,
+                              hosts = '{}', domain = NULL, site_approved_by = NULL,
+                              site_secret_safe = false, site_proven_at = NULL,
+                              site_candidates = '[]', updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .execute(&mut *conn)
+    .await?;
+    super::credentials::hold_again(&mut *conn, provider_id).await?;
+    onboarding::give_up_in(conn, provider_id, Some(SITE_NOT_FOUND_FAILURE), true).await
+}
+
+/// The sources that name a site independently of its own address: a source that is only a
+/// domain made from the courier's name (`guess`) is not one (Phase 10, R1).
+pub const INDEPENDENT_SOURCES: [&str; 3] = ["wikidata", "keyless", "tavily"];
+
+/// What the `site_chosen` alert says of a site the build proved that no independent source
+/// names (Phase 10, R1).
+pub const GUESSED_SITE_NOT_TRUSTED: &str = "found only by trying a domain made from the \
+     courier's name: whoever registered it could prove it with a number of their own, so no \
+     login is sent there until a platform admin confirms it (courier approve)";
+
+/// The build proved the courier's chosen site (Phase 9, 1.4): the made-up number was "not
+/// found" and the requester's own number gave events. Held logins may now be sent there, and
+/// the admins are told which site was chosen (they can still reject it).
+///
+/// Hostile (Phase 10, R1): anyone may register a domain that is exactly a courier's name, run
+/// a site there and prove it with a number of their own. A site that only the guess named
+/// (no Wikidata, no search) still gives its requester the first result and its adapter is
+/// built, but it is not proven: no login of anybody is sent there until a platform admin
+/// confirms it. The alert tells the admins so.
+pub(crate) async fn proven(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    code: &str,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Uuid, Vec<String>, Option<String>, Value)> = sqlx::query_as(
+        "SELECT id, hosts, domain, site_candidates FROM providers
+          WHERE code = $1 AND site_approved_by = 'auto' AND site_proven_at IS NULL
+          FOR UPDATE",
+    )
+    .bind(code)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((provider_id, hosts, domain, candidates)) = row else {
+        return Ok(());
+    };
+    let host = hosts.first().cloned().unwrap_or_default();
+    let sources = candidates
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["host"] == host.as_str()))
+        .map(|c| c["sources"].clone())
+        .unwrap_or_else(|| json!([]));
+    let independent = sources
+        .as_array()
+        .is_some_and(|s| s.iter().any(|v| INDEPENDENT_SOURCES.iter().any(|k| v == k)));
+    let mut details = json!({
+        "code": code, "host": host, "domain": domain, "sources": sources,
+        "trial": "events for the requester's number; the made-up number not found twice",
+        "task_id": task_id,
+    });
+    if independent {
+        sqlx::query(
+            "UPDATE providers SET site_proven_at = now(), updated_at = now() WHERE id = $1",
+        )
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await?;
+        details["held_secrets_released"] =
+            json!(super::credentials::release_held(&mut *conn, provider_id).await?);
+    } else {
+        details["proven"] = json!(false);
+        details["not_proven"] = json!(GUESSED_SITE_NOT_TRUSTED);
+        tracing::warn!(courier = %code, %host,
+            "the build proved a site only the guess named; it waits for an admin's confirmation");
+    }
+    sqlx::query("SELECT raise_alert('site_chosen', $1, $2, $3)")
+        .bind(code)
+        .bind(details)
+        .bind(task_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Who decides.
@@ -359,16 +962,57 @@ pub async fn approve(
         None => None,
     };
     let mut tx = pool.begin().await?;
-    let waiting: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, discovered_url FROM providers
-          WHERE code = $1 AND status = 'building' AND discovery = 'waiting' FOR UPDATE",
+    // An override (Phase 9): a site waiting from before, a site the system chose by itself (in
+    // any state), or the admin's own address for a courier without an adapter.
+    type Row = (
+        Uuid,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, discovered_url, tracking_url, status, site_approved_by,
+                    EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id),
+                    discovery
+               FROM providers
+              WHERE code = $1 AND (discovery = 'waiting' OR site_approved_by = 'auto'
+                                   OR status IN ('building', 'failed', 'no_online_tracking'))
+              FOR UPDATE",
     )
     .bind(code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((provider_id, found_url)) = waiting else {
+    let Some((provider_id, discovered, tracking, status, approved_by, has_adapter, discovery)) =
+        row
+    else {
         return Err(DiscoveryError::NotWaiting);
     };
+    let waiting = discovery.as_deref() == Some("waiting");
+    let auto = approved_by.as_deref() == Some("auto");
+    if has_adapter {
+        // A live courier's adapter is fenced to its approved host: its address is not changed
+        // here. Its automatically chosen site may be confirmed as the admin's own.
+        if own.is_some() || !auto {
+            return Err(DiscoveryError::NotWaiting);
+        }
+    } else if own.is_none() && status != "building" && !auto {
+        return Err(DiscoveryError::NotWaiting);
+    }
+    let found_url = match (own.is_some(), status.as_str(), auto) {
+        // The admin's own address: nothing found is needed.
+        (true, ..) => discovered.or(tracking).unwrap_or_default(),
+        // The automatically chosen site, confirmed as the admin's.
+        (false, _, true) => tracking.or(discovered).unwrap_or_default(),
+        // A site waiting from before.
+        (false, "building", false) if waiting => discovered.unwrap_or_default(),
+        _ => return Err(DiscoveryError::NotWaiting),
+    };
+    if own.is_none() && found_url.is_empty() {
+        return Err(DiscoveryError::NotWaiting);
+    }
     let (url, host, rest) = match own {
         Some(own) => own,
         // Checked again: written before this rule, or by hand. A found address keeps only its
@@ -387,11 +1031,22 @@ pub async fn approve(
     // The whole registrable domain opens only when it is a company's own: on vercel.app or
     // wixsite.com every other tenant would be reachable too (critique M1).
     let domain = psl::domain_for_host(&host);
+    // A courier without an adapter that had failed or had no online tracking is built from
+    // the admin's address now; a live courier keeps its status.
     sqlx::query(
         "UPDATE providers SET discovery = 'approved', tracking_url = $2, hosts = ARRAY[$3::text],
                               notes = COALESCE(NULLIF(notes, ''), 'Tracked at ' || $2),
                               discovery_decided_by = $4, discovery_decided_at = now(),
-                              site_approved_by = 'admin', domain = $5, updated_at = now()
+                              site_approved_by = 'admin', domain = $5, updated_at = now(),
+                              status = CASE WHEN $6 THEN status ELSE 'building' END,
+                              build_started_at = CASE WHEN $6 OR status = 'building'
+                                                      THEN build_started_at ELSE now() END,
+                              build_failure = CASE WHEN $6 THEN build_failure END,
+                              next_round_at = CASE WHEN $6 THEN next_round_at END,
+                              no_tracking_reason = CASE WHEN $6 THEN no_tracking_reason END,
+                              no_tracking_by = CASE WHEN $6 THEN no_tracking_by END,
+                              no_tracking_since = CASE WHEN $6 THEN no_tracking_since END,
+                              recheck_at = CASE WHEN $6 THEN recheck_at END
           WHERE id = $1",
     )
     .bind(provider_id)
@@ -399,6 +1054,7 @@ pub async fn approve(
     .bind(&host)
     .bind(decider.user_id)
     .bind(&domain)
+    .bind(has_adapter)
     .execute(&mut *tx)
     .await?;
     // A platform admin has looked at the site: what requesters typed may now be used there.
@@ -474,15 +1130,24 @@ pub async fn confirm(pool: &PgPool, code: &str, decider: Decider) -> Result<u32,
     Ok(released)
 }
 
-/// Whether a rejection sent the courier back to searching or failed it.
+/// What a rejection did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejected {
+    /// No site is left: the search starts over.
     SearchingAgain,
+    /// Too many sites were rejected in this round: the courier failed.
     Failed,
+    /// The next candidate the system found is the courier's site now, and is built.
+    NextCandidate,
+    /// The courier already had an adapter for the rejected site: it is switched off, and its
+    /// requests are told it is not available.
+    SwitchedOff,
 }
 
-/// Rejects the site a courier waits with: its host is never proposed again, and the search
-/// starts over; after `MAX_REJECTIONS` the courier is marked failed.
+/// Rejects a courier's site (an override, Phase 9): one waiting from before, or one the system
+/// chose by itself in any state. Its host is never taken again. A courier being built moves to
+/// the next candidate, or searches again when none is left; after `MAX_REJECTIONS` in a round
+/// it is marked failed. A courier that already has an adapter for the site is switched off.
 pub async fn reject(
     pool: &PgPool,
     code: &str,
@@ -494,21 +1159,110 @@ pub async fn reject(
         return Err(DiscoveryError::Invalid("reason: at most 500 characters"));
     }
     let mut tx = pool.begin().await?;
-    let waiting: Option<(Uuid, String, Vec<String>)> = sqlx::query_as(
-        "SELECT id, discovered_url, discovery_rejected FROM providers
-          WHERE code = $1 AND status = 'building' AND discovery = 'waiting' FOR UPDATE",
+    type Row = (
+        Uuid,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        String,
+        Option<String>,
+        bool,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, discovered_url, tracking_url, discovery_rejected, status, site_approved_by,
+                EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id)
+           FROM providers
+          WHERE code = $1 AND ((status = 'building' AND discovery = 'waiting')
+                               OR site_approved_by = 'auto')
+          FOR UPDATE",
     )
     .bind(code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((provider_id, found_url, mut rejected)) = waiting else {
+    let Some((provider_id, discovered, tracking, mut rejected, status, approved_by, has_adapter)) =
+        row
+    else {
         return Err(DiscoveryError::NotWaiting);
+    };
+    let auto = approved_by.as_deref() == Some("auto");
+    let found_url = if auto {
+        tracking.or(discovered).unwrap_or_default()
+    } else {
+        discovered.unwrap_or_default()
     };
     // A found address always has a host (checked when it was found); the whole address is
     // remembered otherwise, so the rejection still counts.
     let host = host_of(&found_url).unwrap_or_else(|| found_url.chars().take(253).collect());
-    if !rejected.contains(&host) {
+    if !is_rejected(&rejected, &host) {
         rejected.push(host.clone());
+    }
+    let details = json!({ "code": code, "host": host, "reason": reason,
+                          "rejected": rejected.len() });
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "admin",
+            actor_id: decider.audit_id(),
+            action: "provider.site_rejected",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(details.clone()),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    if auto && has_adapter {
+        // Its adapter reads that site: it stops at once, and its requests are told plainly.
+        sqlx::query(
+            "UPDATE providers SET enabled = false, discovery_rejected = $2,
+                                  discovery_decided_by = $3, discovery_decided_at = now(),
+                                  updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .bind(&rejected)
+        .bind(decider.user_id)
+        .execute(&mut *tx)
+        .await?;
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "admin",
+                actor_id: decider.audit_id(),
+                action: "provider.site_revoked",
+                allowed: true,
+                provider_id: Some(provider_id),
+                details: Some(details),
+                ..Audit::default()
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(courier = %code, "an admin rejected a live courier's chosen site; switched off");
+        return Ok(Rejected::SwitchedOff);
+    }
+    sqlx::query(
+        "UPDATE providers SET discovery_rejected = $2, discovery_decided_by = $3,
+                              discovery_decided_at = now(), updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(&rejected)
+    .bind(decider.user_id)
+    .execute(&mut *tx)
+    .await?;
+    if auto
+        && next_candidate(&mut tx, provider_id, "rejected by an admin", true)
+            .await?
+            .is_some()
+    {
+        tx.commit().await?;
+        if status == "building"
+            && let Err(error) = onboarding::open_build_tasks(pool).await
+        {
+            tracing::error!(%error, courier = %code, "the build of the next candidate is asked for later");
+        }
+        return Ok(Rejected::NextCandidate);
     }
     // Rejected hosts are kept across `admin retry-provider`; the rejections that fail the
     // courier are those of this round (since its build started), this one included.
@@ -520,41 +1274,27 @@ pub async fn reject(
     .bind(provider_id)
     .fetch_one(&mut *tx)
     .await?;
-    let outcome = if earlier + 1 >= MAX_REJECTIONS as i64 {
+    let outcome = if earlier >= MAX_REJECTIONS as i64 {
         Rejected::Failed
     } else {
         Rejected::SearchingAgain
     };
     sqlx::query(
         "UPDATE providers SET discovery = 'searching', discovered_url = NULL,
-                              discovery_evidence = NULL, discovery_rejected = $2,
-                              discovery_decided_by = $3, discovery_decided_at = now(),
-                              status = CASE WHEN $4 THEN 'failed' ELSE status END,
-                              build_failure = CASE WHEN $4 THEN $5 ELSE build_failure END,
+                              discovery_evidence = NULL, tracking_url = NULL, hosts = '{}',
+                              domain = NULL, site_approved_by = NULL, site_secret_safe = false,
+                              site_proven_at = NULL, site_candidates = '[]',
+                              status = CASE WHEN $2 THEN 'failed' ELSE 'building' END,
+                              build_failure = CASE WHEN $2 THEN $3 END,
                               updated_at = now()
           WHERE id = $1",
     )
     .bind(provider_id)
-    .bind(&rejected)
-    .bind(decider.user_id)
     .bind(outcome == Rejected::Failed)
     .bind(REJECTED_FAILURE)
     .execute(&mut *tx)
     .await?;
-    audit(
-        &mut tx,
-        Audit {
-            actor_type: "admin",
-            actor_id: decider.audit_id(),
-            action: "provider.site_rejected",
-            allowed: true,
-            provider_id: Some(provider_id),
-            details: Some(json!({ "code": code, "host": host, "reason": reason,
-                                  "rejected": rejected.len() })),
-            ..Audit::default()
-        },
-    )
-    .await?;
+    super::credentials::hold_again(&mut tx, provider_id).await?;
     tx.commit().await?;
     if outcome == Rejected::SearchingAgain
         && let Err(error) = onboarding::open_build_tasks(pool).await
@@ -761,25 +1501,47 @@ pub struct View {
     pub doc_hosts: Vec<String>,
     /// The admin's tracking address had a query or fragment, stored encrypted (Phase 6).
     pub has_hidden_query: bool,
+    /// Phase 9: the candidates that passed the Engine's checks, best first (no page text);
+    /// why others were dropped and which failed their proof are in `evidence` (`dropped`,
+    /// `proof_failed`).
+    pub candidates: Value,
+    /// The chosen site may receive a requester's login before a proof (strong checks), and
+    /// when the build proved it.
+    pub site_secret_safe: bool,
+    pub site_proven_at: Option<Timestamp>,
+}
+
+/// Whether held secrets may be released to the courier's site for every organization (the
+/// view of [`site_trusted!`](crate::services) without the adder's own organization).
+macro_rules! trusted_by_everyone {
+    () => {
+        "(site_approved_by IS NOT DISTINCT FROM 'admin'
+          OR (site_approved_by = 'auto' AND (site_proven_at IS NOT NULL OR site_secret_safe)))"
+    };
 }
 
 macro_rules! view_sql {
     () => {
-        "SELECT code, name, status, discovery, discovered_url,
+        concat!(
+            "SELECT code, name, status, discovery, discovered_url,
                 discovery_evidence AS evidence, discovery_rejected AS rejected_hosts,
                 tracking_url, discovery_decided_at AS decided_at, build_failure,
                 held_secrets, site_approved_by, domain,
-                held_secrets AND site_approved_by IS DISTINCT FROM 'admin' AS confirm_needed,
+                held_secrets AND NOT ",
+            trusted_by_everyone!(),
+            " AS confirm_needed,
                 pending_host, pending_host_source,
                 CASE pending_host_source WHEN 'user_link' THEN 'a user gave this link'
                                          WHEN 'agent' THEN 'the AI asked for this host' END
                     AS pending_host_note,
-                doc_hosts, tracking_url_rest IS NOT NULL AS has_hidden_query
+                doc_hosts, tracking_url_rest IS NOT NULL AS has_hidden_query,
+                site_candidates AS candidates, site_secret_safe, site_proven_at
            FROM (SELECT p.*,
                         EXISTS (SELECT 1 FROM provider_credentials c
                                  WHERE c.provider_id = p.id AND c.revoked_at IS NULL
                                    AND c.held_at IS NOT NULL) AS held_secrets
                    FROM providers p) p"
+        )
     };
 }
 
@@ -796,10 +1558,92 @@ pub async fn pending(pool: &PgPool) -> Result<Vec<View>, sqlx::Error> {
     sqlx::query_as::<_, View>(concat!(
         view_sql!(),
         " WHERE (status = 'building' AND discovery IN ('searching', 'waiting'))
-             OR (enabled AND held_secrets AND site_approved_by IS DISTINCT FROM 'admin')
+             OR (enabled AND held_secrets AND NOT ",
+        trusted_by_everyone!(),
+        ")
              OR pending_host IS NOT NULL
           ORDER BY created_at, code LIMIT 200"
     ))
     .fetch_all(pool)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same pairs as the repair service's test_discover.py
+    /// (`test_the_name_rule_matches_the_engines`): both sides must agree.
+    const PAIRS: [(&str, &str, bool); 12] = [
+        ("Acme Ship", "acmeship.example", true),
+        ("Acme Ship", "acme-ship.example", true),
+        ("Acme Ship", "acmeshiptracking.example", true),
+        ("Shree Maruti Courier", "shreemaruticourier.com", true),
+        ("Shree Maruti Courier", "maruti.com", false),
+        ("Azeem Transport", "besttransport.com", false),
+        ("Azeem Transport", "azeemtransport.in", true),
+        ("Express Cargo", "cargo.example", true),
+        ("Sky King Logistics", "skyking.co", true),
+        ("Sky King Logistics", "kingdom.co", false),
+        ("DTDC", "dtdc.in", true),
+        ("Ab", "abcourier.com", false),
+    ];
+
+    #[test]
+    fn the_name_rule_matches_the_repair_services() {
+        for (name, domain, expected) in PAIRS {
+            assert_eq!(name_in_domain(name, domain), expected, "{name} / {domain}");
+        }
+    }
+
+    #[test]
+    fn only_a_domain_that_is_exactly_the_name_counts_as_the_name() {
+        assert!(domain_is_the_name("Sky King", "skyking.example"));
+        assert!(domain_is_the_name("Sky King Logistics", "skyking.co"));
+        assert!(domain_is_the_name("Sky King", "sky-king.example"));
+        assert!(!domain_is_the_name("Sky King", "skykingtracking.example"));
+        assert!(!domain_is_the_name("Ab", "ab.com"));
+    }
+
+    #[test]
+    fn a_secret_safe_site_needs_every_strong_sign_and_no_bot_wall() {
+        let strong = json!({ "sources": ["guess"], "name_on_page": true,
+                             "tracking_signals": ["track"] });
+        assert!(secret_safe("Sky King", "skyking.example", &strong));
+        // A login form counts like a tracking form.
+        let login = json!({ "name_on_page": true, "tracking_signals": [], "login_form": true });
+        assert!(secret_safe("Sky King", "skyking.example", &login));
+        for (domain, evidence) in [
+            // Not exactly the name, and not Wikidata's site.
+            ("skykingnow.example", strong.clone()),
+            (
+                "skyking.example",
+                json!({ "name_on_page": false, "tracking_signals": ["track"] }),
+            ),
+            (
+                "skyking.example",
+                json!({ "name_on_page": true, "tracking_signals": [] }),
+            ),
+            (
+                "skyking.example",
+                json!({ "name_on_page": "yes", "tracking_signals": ["track"] }),
+            ),
+            (
+                "skyking.example",
+                json!({ "name_on_page": true, "tracking_signals": ["track"], "bot_wall": "datadome" }),
+            ),
+        ] {
+            assert!(
+                !secret_safe("Sky King", domain, &evidence),
+                "{domain} {evidence}"
+            );
+        }
+        // Wikidata's own website, with a domain that only carries the name.
+        let wikidata = json!({ "sources": ["wikidata"], "official_website": "https://www.skykingnow.example/",
+                               "name_on_page": true, "tracking_signals": ["track"] });
+        assert!(secret_safe("Sky King", "skykingnow.example", &wikidata));
+        let other = json!({ "sources": ["wikidata"], "official_website": "https://elsewhere.example/",
+                            "name_on_page": true, "tracking_signals": ["track"] });
+        assert!(!secret_safe("Sky King", "skykingnow.example", &other));
+    }
 }

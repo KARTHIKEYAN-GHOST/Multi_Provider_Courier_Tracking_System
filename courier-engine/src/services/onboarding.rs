@@ -8,7 +8,13 @@
 //!    no adapter and no open task, and asks the AI repair service for an adapter.
 //! 3. The AI's adapter arrives with a migration that inserts the adapter row and sets the
 //!    courier 'live'. Tracking requests that waited start by themselves.
-//! 4. After three failed tries the courier is 'failed'; `admin retry-provider` starts again.
+//! 4. After three failed tries the courier is 'failed'. A new round of three tries starts by
+//!    itself after 1, 3 and 7 days while somebody waits on it (Phase 7.4); `admin
+//!    retry-provider` starts one at once.
+//! 5. A courier with no website of its own, or whose site has no tracking, is marked
+//!    'no_online_tracking' (by the search, the AI or a platform admin; Phase 7.1): nothing is
+//!    built, its users are told plainly and may record what the courier tells them by phone
+//!    (Phase 7.2), and it is looked at again after 60 days while somebody waits on it.
 //!
 //! Added by its name only (no tracking address), its site is found first and approved by a
 //! platform admin (Phase 1 of the Review_1 features; see [`crate::services::discovery`]).
@@ -41,6 +47,36 @@ pub const DEPLOY_WAIT_HOURS: i32 = 6;
 /// There is no daily limit on new couriers (the owner's decision, Phase 3): the cost of
 /// building them is bounded by the optional AI token caps (`services::spend`).
 pub const RETRY_AFTER_MINUTES: i32 = 10;
+/// A build round that failed starts again by itself after these many days (rounds 2, 3 and 4;
+/// Phase 7.4): a courier's site may be down for a day, a model may do better next time. After
+/// the last the courier stays failed until an admin retries it. Each round spends its normal
+/// `MAX_BUILD_TRIES`, and a round starts only while somebody waits on the courier.
+pub const ROUND_WAIT_DAYS: [i32; 3] = [1, 3, 7];
+
+/// Days before a courier with no online tracking is looked at again, while somebody waits on
+/// it (Phase 7.1): a courier may put tracking online later. Set at start from
+/// `ENGINE_NO_TRACKING_RECHECK_DAYS` (30-365).
+pub const DEFAULT_RECHECK_DAYS: i32 = 60;
+static RECHECK_DAYS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(DEFAULT_RECHECK_DAYS);
+
+/// Sets the re-check wait (the configuration was checked at start; kept in 30-365 here too).
+pub fn set_recheck_days(days: i32) {
+    RECHECK_DAYS.store(days.clamp(30, 365), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The re-check wait in days.
+pub fn recheck_days() -> i32 {
+    RECHECK_DAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why a courier has no online tracking, in fixed words (shown to platform admins only).
+pub const NO_OWN_SITE: &str = "no website of its own was found";
+pub const NO_TRACKING_ON_SITE: &str = "its website shows no way to track a consignment";
+pub const AGENT_NO_TRACKING: &str = "the AI found no tracking on its website";
+pub const ADMIN_NO_TRACKING: &str = "marked by an administrator";
+/// What an open task of a courier an admin marked no online tracking ends with.
+pub const ENDED_BY_NO_TRACKING: &str = "marked no online tracking by an administrator";
 
 /// Who adds the courier.
 #[derive(Debug, Clone, Copy)]
@@ -450,13 +486,11 @@ pub async fn add_courier<S: SecretStore>(
         // Same transaction: the courier never exists with its address cut and the rest lost.
         credentials::seal_for_provider(&mut tx, store, provider_id, &url_rest).await?;
     }
-    if site_link.is_some() {
-        // Set apart from the insert so the `domain_waiting` alert (an update trigger) tells a
-        // platform admin, as for a site the search found.
-        sqlx::query("UPDATE providers SET discovery = 'waiting' WHERE id = $1")
-            .bind(provider_id)
-            .execute(&mut *tx)
-            .await?;
+    if let Some(link) = site_link {
+        // Phase 9: a requester's link is one more candidate, checked like the search's and
+        // proved by the build; nobody approves it. One that fails the checks is left aside and
+        // the site is searched for by the name.
+        super::discovery::take_user_link(&mut tx, provider_id, input.name.trim(), link).await?;
     }
     // The name it was added by finds it again in any spelling (`intake::match_courier`).
     let alias = super::intake::normalise(input.name.trim()).key;
@@ -543,18 +577,27 @@ struct Building {
     credential_mode: String,
     doc_hosts: Vec<String>,
     has_link: bool,
+    review_notes: Option<String>,
 }
 
 /// Opens a new-adapter task for every courier that is being built and has none open, marks
 /// couriers with an adapter 'live' and couriers that failed too often 'failed'. Returns how
 /// many tasks it opened. Safe to run from several Engine instances at once.
 pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
+    // Re-checks and automatic rounds that are due, and live couriers left without an adapter,
+    // become builds first, so this same pass opens their tasks.
+    start_rechecks(pool).await?;
+    start_due_rounds(pool).await?;
+    start_live_without_adapter(pool).await?;
     // An adapter that arrived without setting the status (an older migration) still counts.
     // A courier marked failed because its merged adapter was not deployed in time goes live
-    // too, once it is.
+    // too, once it is; so does one marked as having no online tracking that got an adapter
+    // after all (a person wrote one). Going live clears what a re-check or a round needs.
     sqlx::query(
-        "UPDATE providers p SET status = 'live', build_failure = NULL, updated_at = now()
-          WHERE (p.status = 'building'
+        "UPDATE providers p SET status = 'live', build_failure = NULL, updated_at = now(),
+                no_tracking_reason = NULL, no_tracking_by = NULL, no_tracking_since = NULL,
+                recheck_at = NULL, next_round_at = NULL, review_notes = NULL
+          WHERE (p.status IN ('building', 'no_online_tracking')
                  OR (p.status = 'failed'
                      AND EXISTS (SELECT 1 FROM repair_tasks t
                                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
@@ -564,7 +607,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     .execute(pool)
     .await?;
     let undeployed: Vec<(Uuid, String)> = sqlx::query_as(
-        "UPDATE providers p SET status = 'failed', updated_at = now(),
+        "UPDATE providers p SET status = 'failed', updated_at = now(), next_round_at = NULL,
                 build_failure = 'the adapter was merged ' || $1 || ' hours ago but no worker has '
                     || 'registered it: check that the automatic update (make auto-update) is running. '
                     || 'The courier goes live by itself once the adapter is deployed.'
@@ -594,6 +637,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                 p.site_approved_by IS NOT DISTINCT FROM 'auto' AS verify_site,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
+                    AND NOT t.no_online_tracking
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
                 (SELECT t.failure_reason FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
@@ -617,7 +661,8 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                              WHERE c.provider_id = p.id AND c.revoked_at IS NULL
                                AND c.held_at IS NULL AND c.origin = 'requester'
                                AND (c.organization_id IS NULL
-                                    OR c.organization_id = p.added_by_organization))) AS has_link
+                                    OR c.organization_id = p.added_by_organization))) AS has_link,
+                p.review_notes
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
             -- A host the AI asked for waits for a platform admin (Phase 6). A user's link
@@ -625,6 +670,18 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             AND NOT (p.pending_host IS NOT NULL AND p.pending_host_source = 'agent')
             -- A courier whose site is still searched for or waits for approval is not built.
             AND (p.discovery IS NULL OR p.discovery = 'approved')
+            -- A site the system chose is proved by the build with a requester's number
+            -- (Phase 9): it is built only while a request waits with a number the site has not
+            -- already said it does not know. A courier asked for by its name only waits for one.
+            AND (p.site_approved_by IS DISTINCT FROM 'auto' OR p.site_proven_at IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM tracking_requests r JOIN shipments s ON s.id = r.shipment_id
+                             WHERE s.provider_id = p.id AND r.status = 'active'
+                               AND s.archived_at IS NULL
+                               -- A phone number or e-mail (A16) is never a trial number, so it
+                               -- cannot prove a site: the build would run without a requester's
+                               -- number (review of Phase 9).
+                               AND s.access_scope NOT LIKE 'priv:%'
+                               AND NOT (s.number_key = ANY(p.proof_numbers))))
             -- Nor while any task of it is open (a discovery task finishing, say).
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
                              WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))
@@ -641,7 +698,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     let mut opened = 0;
     for courier in due {
         if courier.failed >= MAX_BUILD_TRIES {
-            give_up(pool, courier.id, courier.last_failure.as_deref()).await?;
+            give_up(pool, courier.id, courier.last_failure.as_deref(), true).await?;
             continue;
         }
         if courier.waiting {
@@ -660,6 +717,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                 pool,
                 courier.id,
                 Some("the courier has no usable tracking address, name or code"),
+                false,
             )
             .await?;
             continue;
@@ -695,6 +753,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             credential_mode: Some(courier.credential_mode),
             doc_hosts: courier.doc_hosts,
             has_link: courier.has_link,
+            review_notes: courier.review_notes.filter(|n| !n.trim().is_empty()),
         };
         match repairs::open_as(
             pool,
@@ -732,6 +791,14 @@ struct Searching {
 /// searched for too. A failed search counts as a failed try: after `MAX_BUILD_TRIES` in this
 /// round the courier is marked failed.
 async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // A courier inserted by hand with an empty address ('' or spaces) has no address: it is
+    // searched for like one without (Phase 8.6.2), instead of a build that cannot start.
+    sqlx::query(
+        "UPDATE providers SET tracking_url = NULL, updated_at = now()
+          WHERE status = 'building' AND btrim(tracking_url) = ''",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "UPDATE providers SET discovery = 'searching', updated_at = now()
           WHERE status = 'building' AND discovery IS NULL AND tracking_url IS NULL
@@ -743,6 +810,7 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
         "SELECT p.id, p.code, p.name, p.discovery_rejected AS rejected,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
+                    AND NOT t.no_online_tracking
                     AND t.created_at >= COALESCE(p.build_started_at, p.created_at)) AS failed,
                 (SELECT t.failure_reason FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'discover' AND t.status = 'failed'
@@ -767,7 +835,7 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
                  address, or start the search again (admin retry-provider)",
                 courier.last_failure.as_deref().unwrap_or("no reason given")
             );
-            give_up(pool, courier.id, Some(&reason)).await?;
+            give_up(pool, courier.id, Some(&reason), true).await?;
             continue;
         }
         if courier.waiting {
@@ -781,6 +849,7 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
                     "the courier's name has no Latin letters or digits to search for; add it \
                      with its tracking address",
                 ),
+                false,
             )
             .await?;
             continue;
@@ -790,6 +859,7 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
                 pool,
                 courier.id,
                 Some("the courier has no usable name or code"),
+                false,
             )
             .await?;
             continue;
@@ -807,18 +877,324 @@ async fn open_discovery_tasks(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-async fn give_up(pool: &PgPool, id: Uuid, reason: Option<&str>) -> Result<(), sqlx::Error> {
+/// Ends a build round that could not be finished. `retryable`: a round that may go better
+/// another day starts again by itself after `ROUND_WAIT_DAYS` (Phase 7.4); a courier with no
+/// usable name or address, say, never does. A re-check round of a courier with no online
+/// tracking that fails for any reason goes back to "no online tracking" (Phase 7.1), never to
+/// 'failed': nothing changed for its users.
+async fn give_up(
+    pool: &PgPool,
+    id: Uuid,
+    reason: Option<&str>,
+    retryable: bool,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    give_up_in(&mut conn, id, reason, retryable).await
+}
+
+/// [`give_up`] in the caller's transaction.
+pub(crate) async fn give_up_in(
+    conn: &mut PgConnection,
+    id: Uuid,
+    reason: Option<&str>,
+    retryable: bool,
+) -> Result<(), sqlx::Error> {
     let reason = reason.unwrap_or("the AI could not build an adapter");
-    sqlx::query(
-        "UPDATE providers SET status = 'failed', build_failure = $2, updated_at = now()
-          WHERE id = $1 AND status = 'building'",
+    let rechecked: Option<bool> = sqlx::query_scalar(
+        "UPDATE providers SET
+                status = CASE WHEN no_tracking_since IS NOT NULL THEN 'no_online_tracking'
+                              ELSE 'failed' END,
+                build_failure = CASE WHEN no_tracking_since IS NOT NULL THEN NULL ELSE $2 END,
+                no_tracking_reason = CASE WHEN no_tracking_since IS NOT NULL
+                                          THEN COALESCE(no_tracking_reason, $6)
+                                          ELSE no_tracking_reason END,
+                recheck_at = CASE WHEN no_tracking_since IS NOT NULL
+                                  THEN now() + make_interval(days => $4) ELSE recheck_at END,
+                next_round_at = CASE WHEN no_tracking_since IS NULL AND $3 AND build_round <= 3
+                                     THEN now() + make_interval(days => ($5::int[])[build_round])
+                                END,
+                updated_at = now()
+          WHERE id = $1 AND status = 'building'
+         RETURNING no_tracking_since IS NOT NULL",
     )
     .bind(id)
     .bind(reason.chars().take(2000).collect::<String>())
-    .execute(pool)
+    .bind(retryable)
+    .bind(recheck_days())
+    .bind(ROUND_WAIT_DAYS.to_vec())
+    .bind(ADMIN_NO_TRACKING)
+    .fetch_optional(&mut *conn)
     .await?;
-    tracing::warn!(provider_id = %id, "no adapter could be built; the courier is marked failed");
+    match rechecked {
+        Some(true) => tracing::info!(provider_id = %id,
+            "the re-check found no tracking again; looked at again later"),
+        Some(false) => tracing::warn!(provider_id = %id, retryable,
+            "no adapter could be built; the courier is marked failed"),
+        None => {}
+    }
     Ok(())
+}
+
+/// Some request waits on the courier `p` (D7): rounds and re-checks spend AI tokens, so they
+/// start only for a courier somebody is waiting for.
+macro_rules! somebody_waits {
+    () => {
+        "EXISTS (SELECT 1 FROM tracking_requests r JOIN shipments s ON s.id = r.shipment_id
+                  WHERE s.provider_id = p.id AND r.status = 'active' AND s.archived_at IS NULL)"
+    };
+}
+
+/// A new-adapter task of courier `p` was merged, and its adapter never registered: building it
+/// again would make a second adapter for the same courier (check-review1 B15).
+macro_rules! merged_not_deployed {
+    () => {
+        "(EXISTS (SELECT 1 FROM repair_tasks t
+                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+                     AND t.status = 'published' AND t.merged_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id))"
+    };
+}
+
+/// Starts the re-check of every courier with no online tracking whose time came, while
+/// somebody waits on it (D7; otherwise it starts as soon as a request arrives). Its site is
+/// searched for again when it has none. The reason, who said it and since when are kept: they
+/// mark the round as a re-check, which goes back to "no online tracking" if it fails.
+async fn start_rechecks(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let started: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "UPDATE providers p SET status = 'building', build_started_at = now(), build_round = 1,
+                updated_at = now(), recheck_at = NULL, next_round_at = NULL,
+                discovery = CASE WHEN p.tracking_url IS NULL AND cardinality(p.hosts) = 0
+                                 THEN 'searching' ELSE p.discovery END,
+                discovered_url = CASE WHEN p.tracking_url IS NULL AND cardinality(p.hosts) = 0
+                                      THEN NULL ELSE p.discovered_url END
+          WHERE p.status = 'no_online_tracking' AND p.enabled AND p.recheck_at <= now()
+            AND NOT ",
+        merged_not_deployed!(),
+        " AND ",
+        somebody_waits!(),
+        " RETURNING p.id"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &started {
+        requeue_waiting(&mut tx, *id).await?;
+        tracing::info!(provider_id = %id, "a courier with no online tracking is looked at again");
+    }
+    tx.commit().await
+}
+
+/// Starts the next round of every failed build whose wait is over (Phase 7.4), while somebody
+/// waits on it. Never a courier waiting for a login (storing one restarts it), nor one whose
+/// adapter was merged and waits to be deployed.
+async fn start_due_rounds(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let started: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "UPDATE providers p SET status = 'building', build_round = p.build_round + 1,
+                build_started_at = now(), next_round_at = NULL, build_failure = NULL,
+                updated_at = now(),
+                discovery = CASE WHEN p.discovery IN ('searching', 'waiting')
+                                 THEN 'searching' ELSE p.discovery END,
+                discovered_url = CASE WHEN p.discovery IN ('searching', 'waiting')
+                                      THEN NULL ELSE p.discovered_url END,
+                discovery_evidence = CASE WHEN p.discovery IN ('searching', 'waiting')
+                                          THEN NULL ELSE p.discovery_evidence END
+          WHERE p.status = 'failed' AND p.enabled AND NOT p.waiting_for_login
+            AND p.next_round_at <= now() AND p.build_round < 100
+            AND NOT ",
+        merged_not_deployed!(),
+        " AND ",
+        somebody_waits!(),
+        " RETURNING p.id"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &started {
+        requeue_waiting(&mut tx, *id).await?;
+        tracing::info!(provider_id = %id, "a failed build starts its next round by itself");
+    }
+    tx.commit().await
+}
+
+/// A courier marked live without any adapter (a row inserted by hand: the status defaults to
+/// 'live', migrations/0020) that somebody waits on is built (Phase 7.5). A courier whose
+/// adapter is only switched off has its adapter: it is not built again.
+async fn start_live_without_adapter(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let started: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "UPDATE providers p SET status = 'building', build_started_at = now(), build_round = 1,
+                next_round_at = NULL, updated_at = now(),
+                tracking_url = NULLIF(btrim(p.tracking_url), ''),
+                discovery = CASE WHEN NULLIF(btrim(p.tracking_url), '') IS NULL
+                                      AND cardinality(p.hosts) = 0
+                                 THEN 'searching' ELSE p.discovery END
+          WHERE p.status = 'live' AND p.enabled
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
+            AND ",
+        somebody_waits!(),
+        " RETURNING p.id"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &started {
+        requeue_waiting(&mut tx, *id).await?;
+        tracing::warn!(provider_id = %id, "a live courier without an adapter is built");
+    }
+    tx.commit().await
+}
+
+/// A live courier with no adapter at all that a request names: built now (Phase 7.5), in the
+/// request's transaction. Returns whether it was. The caller keeps the request waiting.
+pub(crate) async fn build_live_without_adapter(
+    conn: &mut PgConnection,
+    provider_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE providers p SET status = 'building', build_started_at = now(), build_round = 1,
+                next_round_at = NULL, updated_at = now(),
+                tracking_url = NULLIF(btrim(p.tracking_url), ''),
+                discovery = CASE WHEN NULLIF(btrim(p.tracking_url), '') IS NULL
+                                      AND cardinality(p.hosts) = 0
+                                 THEN 'searching' ELSE p.discovery END
+          WHERE p.id = $1 AND p.status = 'live'
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
+    )
+    .bind(provider_id)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Who says a courier has no online tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoTrackingBy {
+    /// The search for its site: no own site, or one without tracking.
+    Discovery,
+    /// The AI agent, having looked at its site, while building a new courier.
+    Agent,
+    /// A platform admin.
+    Admin,
+}
+
+impl NoTrackingBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            NoTrackingBy::Discovery => "discovery",
+            NoTrackingBy::Agent => "agent",
+            NoTrackingBy::Admin => "admin",
+        }
+    }
+}
+
+/// Marks a courier being built as having no online tracking (Phase 7.1): its requests are
+/// answered plainly and kept, nothing is built, and it is looked at again after
+/// `recheck_days()`. Never a courier that has an adapter (a live one cannot lose its tracking
+/// by anybody's word). Returns whether it was marked.
+pub(crate) async fn mark_no_tracking(
+    conn: &mut PgConnection,
+    code: &str,
+    reason: &str,
+    by: NoTrackingBy,
+) -> Result<bool, sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE providers SET status = 'no_online_tracking', no_tracking_reason = left($2, 500),
+                no_tracking_by = $3, no_tracking_since = COALESCE(no_tracking_since, now()),
+                recheck_at = now() + make_interval(days => $4), next_round_at = NULL,
+                build_failure = NULL, updated_at = now()
+          WHERE code = $1 AND status = 'building'
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id)",
+    )
+    .bind(code)
+    .bind(reason)
+    .bind(by.as_str())
+    .bind(recheck_days())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if marked {
+        tracing::warn!(courier = %code, by = by.as_str(), "the courier has no online tracking");
+    }
+    Ok(marked)
+}
+
+/// What a platform admin's "no online tracking" did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminMarked {
+    Marked,
+    /// No courier with this code.
+    Unknown,
+    /// The courier has an adapter (switched off or not): it must be switched off by other
+    /// means; its tracking is never taken away by this.
+    HasAdapter,
+}
+
+/// A platform admin says a courier has no online tracking (Phase 7.1): from 'building' (any
+/// open task of it ends), 'failed', or 'no_online_tracking' (the reason is updated). Audited.
+pub async fn mark_no_tracking_by_admin(
+    pool: &PgPool,
+    code: &str,
+    reason: Option<&str>,
+    admin: Option<Uuid>,
+) -> Result<AdminMarked, sqlx::Error> {
+    let reason = reason
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(ADMIN_NO_TRACKING);
+    let mut tx = pool.begin().await?;
+    let found: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT p.id, p.status, EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
+           FROM providers p WHERE p.code = $1 FOR UPDATE",
+    )
+    .bind(code)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((provider_id, status, has_adapter)) = found else {
+        return Ok(AdminMarked::Unknown);
+    };
+    if has_adapter || status == "live" {
+        return Ok(AdminMarked::HasAdapter);
+    }
+    if status == "building" {
+        sqlx::query(
+            "UPDATE repair_tasks SET status = 'failed', failure_reason = $2, finished_at = now(),
+                                     updated_at = now(), claim_token = NULL
+              WHERE adapter_key = $1 AND status IN ('pending', 'running')",
+        )
+        .bind(code)
+        .bind(ENDED_BY_NO_TRACKING)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE providers SET status = 'no_online_tracking', no_tracking_reason = left($2, 500),
+                no_tracking_by = 'admin', no_tracking_since = COALESCE(no_tracking_since, now()),
+                recheck_at = now() + make_interval(days => $3), next_round_at = NULL,
+                build_failure = NULL, waiting_for_login = false, needs_login_since = NULL,
+                pending_host = NULL, pending_host_source = NULL, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(provider_id)
+    .bind(reason)
+    .bind(recheck_days())
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "admin",
+            actor_id: admin.map(|id| id.to_string()),
+            action: "provider.no_tracking",
+            allowed: true,
+            provider_id: Some(provider_id),
+            details: Some(json!({ "code": code, "was": status })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(AdminMarked::Marked)
 }
 
 /// A user's link for a courier that has a site already (Phase 6, M6): when its host is
@@ -864,37 +1240,93 @@ pub async fn note_user_link(pool: &PgPool, code: &str, link: &str) -> Result<boo
     Ok(noted)
 }
 
-/// Puts a failed courier back to 'building' for a new round of tries, and lets its waiting
-/// requests wait again. Returns false when there is no failed courier with this code.
-pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
+/// What an admin's retry did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retried {
+    /// Building again (a failed courier), or looked at again (one with no online tracking).
+    Started,
+    /// No failed courier, nor one with no online tracking, has this code.
+    NotFailed,
+    /// Its adapter was merged and waits to be deployed: a new build would make a second
+    /// adapter for the same courier (check-review1 B15). Nothing changed.
+    MergedNotDeployed,
+}
+
+/// What an admin is told about `Retried::MergedNotDeployed`.
+pub const MERGED_NOT_DEPLOYED: &str = "its adapter was merged and waits to be deployed: check \
+     that the automatic update runs (systemctl --user status courier-auto-update)";
+
+/// Puts a failed courier back to 'building' for a new round of tries, or looks at a courier
+/// with no online tracking again at once, and lets its waiting requests wait again. Automatic
+/// rounds count from 1 again.
+pub async fn retry_provider(pool: &PgPool, code: &str) -> Result<Retried, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let id: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE providers SET status = 'building', build_failure = NULL, build_started_at = now(),
-                              waiting_for_login = false, updated_at = now(),
-                              needs_login_since = NULL,
-                              -- A courier whose site was not approved is searched for again.
-                              discovery = CASE WHEN discovery IN ('searching', 'waiting')
-                                               THEN 'searching' ELSE discovery END,
-                              discovered_url = CASE WHEN discovery IN ('searching', 'waiting')
-                                                    THEN NULL ELSE discovered_url END,
-                              discovery_evidence = CASE WHEN discovery IN ('searching', 'waiting')
-                                                        THEN NULL ELSE discovery_evidence END,
-                              -- Rejected hosts stay rejected: a look-alike an admin turned
-                              -- down is never proposed again (each round allows
-                              -- discovery::MAX_REJECTIONS more rejections).
-                              discovery_rejected = discovery_rejected
-          WHERE code = $1 AND status = 'failed' RETURNING id",
-    )
+    let found: Option<(Uuid, String, bool)> = sqlx::query_as(concat!(
+        "SELECT p.id, p.status, ",
+        merged_not_deployed!(),
+        " FROM providers p WHERE p.code = $1 FOR UPDATE"
+    ))
     .bind(code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(id) = id else {
-        return Ok(false);
+    let Some((id, status, merged)) = found else {
+        return Ok(Retried::NotFailed);
     };
+    if !matches!(status.as_str(), "failed" | "no_online_tracking") {
+        return Ok(Retried::NotFailed);
+    }
+    if merged {
+        return Ok(Retried::MergedNotDeployed);
+    }
+    if status == "no_online_tracking" {
+        sqlx::query(
+            "UPDATE providers p SET status = 'building', build_started_at = now(),
+                    build_round = 1, updated_at = now(), recheck_at = NULL, next_round_at = NULL,
+                    discovery = CASE WHEN p.tracking_url IS NULL AND cardinality(p.hosts) = 0
+                                     THEN 'searching' ELSE p.discovery END,
+                    discovered_url = CASE WHEN p.tracking_url IS NULL
+                                               AND cardinality(p.hosts) = 0
+                                          THEN NULL ELSE p.discovered_url END
+              WHERE p.id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE providers SET status = 'building', build_failure = NULL,
+                                  build_started_at = now(), build_round = 1, next_round_at = NULL,
+                                  waiting_for_login = false, updated_at = now(),
+                                  needs_login_since = NULL,
+                                  -- An admin's retry may be reviewed and rebuilt once again,
+                                  -- without the last review's notes (Phase 9, 0b).
+                                  review_rebuilds = 0, review_notes = NULL,
+                                  -- A courier whose site was not approved is searched for again.
+                                  discovery = CASE WHEN discovery IN ('searching', 'waiting')
+                                                   THEN 'searching' ELSE discovery END,
+                                  discovered_url = CASE WHEN discovery IN ('searching', 'waiting')
+                                                        THEN NULL ELSE discovered_url END,
+                                  discovery_evidence = CASE WHEN discovery IN ('searching', 'waiting')
+                                                            THEN NULL ELSE discovery_evidence END,
+                                  -- Rejected hosts stay rejected: a look-alike an admin turned
+                                  -- down is never proposed again (each round allows
+                                  -- discovery::MAX_REJECTIONS more rejections).
+                                  discovery_rejected = discovery_rejected
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     requeue_waiting(&mut tx, id).await?;
     tx.commit().await?;
     open_build_tasks(pool).await?;
-    Ok(true)
+    Ok(Retried::Started)
+}
+
+/// `retry_provider`, answering only whether it started.
+pub async fn retry(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
+    Ok(retry_provider(pool, code).await? == Retried::Started)
 }
 
 /// A courier whose build stopped because the courier refused its login is built again once a

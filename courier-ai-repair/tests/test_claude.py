@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from ai_repair.config import Settings
 from ai_repair.llm import AnthropicModel, ClaudeCodeModel, ModelError, OpenRouterModel, build_model
@@ -247,11 +248,17 @@ def test_one_setting_chooses_the_supplier_and_only_its_secret_is_required(
         "AI_REPAIR_MODEL_SUPPLIER",
         "AI_REPAIR_CLAUDE_MODEL",
         "AI_REPAIR_CLAUDE_EFFORT",
+        "AI_REPAIR_DRY_RUN",
+        "AI_REPAIR_GITHUB_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
-    base = {"engine_repair_token": "t", "ai_repair_github_repo": "o/r"}
+    # A pull request is opened by default (Phase 8.1), so GitHub's token is required too.
+    base = {"engine_repair_token": "t", "ai_repair_github_repo": "o/r", "ai_repair_github_token": "g"}
 
-    assert isinstance(build_model(Settings(_env_file=None, **base)), OpenRouterModel)  # type: ignore[arg-type]
+    chosen = Settings(_env_file=None, ai_repair_model_supplier="openrouter", **base)  # type: ignore[arg-type]
+    assert chosen.missing() == ["OPENROUTER_API_KEY"]
+    assert chosen.missing_hint() == ""
+    assert isinstance(build_model(chosen), OpenRouterModel)
 
     laptop = Settings(_env_file=None, ai_repair_model_supplier="claude-code", **base)  # type: ignore[arg-type]
     assert laptop.missing() == ["CLAUDE_CODE_OAUTH_TOKEN"]
@@ -280,3 +287,39 @@ def test_the_image_installs_one_fixed_version_of_claude_code() -> None:
     # Neighbour: it can still be left out.
     assert 'if [ "$CLAUDE_CODE" = "true" ]' in dockerfile
     assert "ARG CLAUDE_CODE=true" in dockerfile
+
+
+def test_claude_is_the_default_supplier_and_the_service_publishes_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 8.1, hands-free: Claude builds adapters without a person's help, and the work goes
+    straight into a pull request the owner merges (dry run off). An install that relied on the
+    old default is told how to keep OpenRouter (D13)."""
+    for name in (
+        "OPENROUTER_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "AI_REPAIR_MODEL_SUPPLIER",
+        "AI_REPAIR_DRY_RUN",
+        "AI_REPAIR_POLL_S",
+        "AI_REPAIR_GITHUB_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None, engine_repair_token="t", ai_repair_github_repo="o/r")
+    assert settings.ai_repair_model_supplier == "claude-code"
+    assert settings.ai_repair_claude_model == "claude-opus-5-5"
+    assert settings.ai_repair_dry_run is False
+    assert settings.ai_repair_poll_s == 10.0
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in settings.missing()
+    assert "AI_REPAIR_MODEL_SUPPLIER=openrouter" in settings.missing_hint()
+    with_token = settings.model_copy(update={"claude_code_oauth_token": SecretStr("tok")})
+    assert with_token.missing_hint() == ""
+
+
+def test_compose_passes_the_same_defaults_as_the_service() -> None:
+    compose = (Path(__file__).parents[2] / "infrastructure" / "docker-compose.yml").read_text()
+    assert "AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-false}" in compose
+    assert "AI_REPAIR_POLL_S: ${AI_REPAIR_POLL_S:-10}" in compose
+    ai = compose[compose.index("\n  ai-repair:") :]
+    options = ai[ai.index("security_opt:") : ai.index("cap_drop:")]
+    assert options.split("\n")[1].strip() == "- no-new-privileges:true", "first of its security options"

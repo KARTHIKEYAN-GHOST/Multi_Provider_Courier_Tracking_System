@@ -54,7 +54,7 @@ Every message is wrapped in the same envelope.
 |---|---|
 | `job_id`, `attempt` | The logical attempt. Echoed back in every answer. |
 | `adapter_key`, `provider_code` | Which adapter and courier |
-| `tracking_number`, `params` | What to look up (`params` is non-secret) |
+| `tracking_number`, `params` | What to look up (`params` is non-secret). The number is any printable text of 1 to 100 characters as the courier prints it (spaces, brackets, symbols, any script; ASCII letters upper case), never with control, invisible or text-direction characters or a line break; the Engine's `domain/tracking_number.rs` is the authority. An adapter sends it through the HTTP client's `params=`/`data=`/`json=` or `urllib.parse.quote(number, safe="")`, never unquoted in an address. `params.number_type` (`LR`, `AWB`, `DOCKET`, `CONSIGNMENT`, `CNOTE`, `WAYBILL`, `GR`, `BILTY`) is present when the user gave the number with that label. |
 | `timeout_ms` | Adapter execution budget, counted from the moment the worker starts executing |
 | `expires_at` | Queue-wait deadline. A worker drops a *first* delivery that arrives later than this. |
 | `credential_ref` | Optional. Opaque ID the worker exchanges for the provider's secret over the Engine's internal API (see [phase-6.md](phase-6.md)). Never the secret itself; absent when the provider has no stored credential. |
@@ -75,6 +75,17 @@ the worker executes), `delivery_count` (0 on the first delivery), `worker_id`, `
 
 `events` contain the provider's own wording (`raw_status`); the Engine maps it to a normalized
 status. Adapters never normalize.
+
+An event may say how precise its time is (Phase 9, A3 + A4): `time_precision` is `exact` (the
+default, left out on the wire), `date` (the courier shows a day only: `occurred_at` is that day's
+local midnight and must be a whole minute) or `none` (the courier shows no date at all:
+`occurred_at` is when it was read). The Engine ranks a `date` event at the end of its day (never
+after it was stored) and keys a `none` event on its wording alone, so one undated status is
+stored once however many lookups repeat it. Adapters build such events with
+`courier_adapter_sdk.dates` (`event`, `undated_event`, `read_when`). A bot-protection page is
+reported as `BLOCKED` with the message `bot_wall: <vendor>` (A19): no new error class, so an
+older Engine sees an ordinary block. Fixtures: `job.result.event_date_only`,
+`job.result.event_undated`, and the invalid `job.result.event_bad_precision`.
 
 ### `job.intervention_required` and `job.resume`
 

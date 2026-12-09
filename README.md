@@ -75,6 +75,11 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 | Review_1, part 3 — repairs proven by canary lookups, every failure counted, AI token caps per day, ETA/origin/destination/weight, AI-proposed status mappings, browser adapters ([docs/review1-phase3.md](docs/review1-phase3.md)) | done |
 | Bug fixes 2026-12-06 — found in the live test: no untried adapter proposed, a build without a usable login waits for one, invented details in real couriers' fixtures, AI branches deleted after merge, adapter-only checks after merge ([docs/bug-fixes-2026-12-06.md](docs/bug-fixes-2026-12-06.md)) | done |
 | Phase 6 (2026-12-08) — any method, any organization: a request for a courier that needs a login is kept and starts once `courier login-for` gives it; each organization's login stays its own and is verified by its first lookup; a build pauses for a login or a host outside the domain (`courier approve-host`, read-only or api); the trial proves whether a login is needed and that a user's number gives data; an admin's tracking-address query is stored encrypted (migrations 0054, 0055); timeouts, moved addresses, ended sign-ins and lost workers count toward repairs ([docs/courier-cli.md](docs/courier-cli.md)) | done |
+| Phase 7.3 (2026-12-08) — any tracking number: letters of any script, spaces and symbols, up to 100 characters; a label (LR, AWB, docket ...) kept apart; two spellings one parcel; a number that cannot be one refused with its rule; a number the courier does not know re-checked after 2, 6 and 24 h then stopped (`number_not_found`); a number of another format asked about first (`--force`) (migration 0057, [docs/courier-cli.md](docs/courier-cli.md)) | done |
+| Phase 7 (2026-12-08) — couriers with no online tracking: found by the search or the AI, or marked by a platform admin (`courier no-tracking`), told plainly, re-checked after 60 days while somebody waits; updates recorded by hand, seen only in the organization (`courier update`); a failed build starts again after 1, 3 and 7 days; a live courier without an adapter is built; courier notices on the webhooks; `courier retry` (migrations 0058-0060, [docs/courier-cli.md](docs/courier-cli.md)) | done |
+| Phase 8 (2026-12-08) — hands-free: Claude by default, real pull requests by default, the automatic update as the systemd user service `courier-auto-update` set up by `./install.sh`; `courier challenges` / `courier answer` show the time left, the expected format and a warning on the AI's questions, and draw a CAPTCHA inside the terminal; AI-written adapters keep their sign-ins; a paused browser lookup resumes with its cookies; repairs are tried on the numbers they failed on ([docs/install.md](docs/install.md), [docs/courier-cli.md](docs/courier-cli.md)) | done |
+| Phase 9, items 0 and 0b (2026-12-08) — the system finds a courier's site by itself (Wikidata, domains made from its name, a keyless search; Tavily optional), checks every candidate from its address and proves the chosen one with the requester's number, with no person in the flow; logins reach only a proven or strongly confirmed site; the build's first result is shown at once; a name alone finds the courier (`courier track "<name>"`); a closed pull request is rebuilt once from the owner's review; plain stages for users, the backend step for platform admins (migration 0061, [docs/courier-cli.md](docs/courier-cli.md)) | done |
+| Phase 9, edge cases (2026-12-08) — AI-built couriers checked every 2 h by default; dates without a time or without any date (`courier_adapter_sdk.dates`); reworded events merged and withdrawn ones marked; the courier's newest wording shown; number keys across scripts and symbols, one retry with left zeros; check-digit warnings; personal data masked in courier text; a phone or e-mail as the number kept private; a courier whose site does not answer paused (breaker) and bot walls recognised; a courier retired with its successor; a public CAPTCHA answered by its requester; refused and expiring logins told; users and organizations disabled, keys listed (`courier retire`, `courier login <courier> --expires`, `courier disable-user`, `courier api-keys`; migrations 0062-0065, [docs/courier-cli.md](docs/courier-cli.md), [docs/safety.md](docs/safety.md)) | done |
 | Only the test couriers ship; the hand-written courier adapters removed (migration 0021) | done |
 
 ## Layout
@@ -112,13 +117,21 @@ gave them (an API key, a password, an account code, a link) when asked with `--e
 ```
 ./courier login                                  # paste your API key (hidden); stored readable by you only
 ./courier track "Sky King" AB123456789           # any spelling; an unknown courier is found and learned
+./courier track "Sky King"                       # the name alone: finds the courier, asks for a number
 ./courier track "Sky King" AB123456789 --extra   # also asks for keys, passwords, codes, a link
+./courier track "Azeem Transport" "IND-67101 (LR)"   # spaces and symbols: in quotes (or --number)
 ./courier list                                   # your requests (--all: your organization's, for its admin)
 ./courier show 0193a1b2                          # one request and its history
+./courier login skyking --expires 2027-01-31     # your organization's login for a courier (an admin)
+./courier disable-user leaver@acme.example       # someone left (--transfer-to a colleague)
+./courier retire skyking --successor skyqueen    # a courier closed its tracking (platform admins)
 ```
 
-Secret values are stored encrypted and are not used until a platform admin has approved the
-courier's website (`./courier approve <courier>`). Details: [docs/courier-cli.md](docs/courier-cli.md).
+The system finds an unknown courier's website by itself and proves it with your number; nobody
+approves anything, and you see the first result as soon as it has read your parcel. Secret
+values are stored encrypted and sent only to a website the system proved or confirmed strongly
+(a platform admin may still approve or reject a site: `./courier candidates`, `approve`,
+`reject`). Details: [docs/courier-cli.md](docs/courier-cli.md).
 
 ## Requirements (development)
 

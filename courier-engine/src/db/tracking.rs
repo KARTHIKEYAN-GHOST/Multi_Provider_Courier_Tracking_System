@@ -21,18 +21,80 @@ pub struct ShipmentRef {
 
 /// Finds the active shipment for (provider, tracking number), or creates it.
 ///
-/// `DO UPDATE` (instead of `DO NOTHING`) is deliberate: it always returns the row AND takes a
-/// row lock on it. Concurrent requests for the same shipment therefore run one after another
-/// for the rest of their transactions, which is what makes "one job per shipment" hold.
+/// Two spellings of one number ("AB 12", "ab-12") are one shipment: an existing row is found
+/// by `number_key`, and a transaction-scoped advisory lock on (provider, key, scope) stops two
+/// spellings arriving together from inserting two rows. The first spelling stays the stored
+/// one, unless the courier never found it and another spelling arrives (then that one is
+/// tried). The row is returned locked (`FOR UPDATE`, or `DO UPDATE` on insert), so concurrent
+/// requests for the same shipment run one after another for the rest of their transactions,
+/// which is what makes "one job per shipment" hold.
 pub async fn upsert_active_shipment(
     conn: &mut PgConnection,
     provider_id: Uuid,
     tracking_number: &str,
+    number_type: Option<&str>,
     access_scope: &str,
 ) -> Result<ShipmentRef, sqlx::Error> {
+    let key = crate::domain::tracking_number::match_key(tracking_number);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+                    hashtextextended('shipment:' || $1::text || ':' || $2 || ':' || $3, 0))",
+    )
+    .bind(provider_id)
+    .bind(&key)
+    .bind(access_scope)
+    .execute(&mut *conn)
+    .await?;
+    let found = sqlx::query_as::<_, ShipmentRef>(
+        "UPDATE shipments SET updated_at = now(), number_type = COALESCE(number_type, $4)
+          WHERE id = (SELECT id FROM shipments
+                       WHERE provider_id = $1 AND access_scope = $3 AND archived_at IS NULL
+                         -- A row stored before Phase 9 still holds its old key until
+                         -- maintenance rewrites it (A12).
+                         AND (number_key = $2 OR (number_key_version = 1 AND number_key = $5))
+                       ORDER BY created_at LIMIT 1 FOR UPDATE)
+          RETURNING id, current_status",
+    )
+    .bind(provider_id)
+    .bind(&key)
+    .bind(access_scope)
+    .bind(number_type)
+    .bind(crate::domain::tracking_number::legacy_key(tracking_number))
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(found) = found {
+        // A spelling the courier never found, given again in another spelling: the new one is
+        // looked up instead, with its own label (review of Phase 7.3). Otherwise the first
+        // requester's wrong spelling ("AB-12345" for a courier that knows "AB12345", or a
+        // fullwidth one) was the only one ever sent, for every organization sharing the
+        // shipment, and retyping the right one could not fix it. A shipment the courier has
+        // shown keeps the spelling it answered to.
+        sqlx::query(
+            "UPDATE shipments s SET tracking_number = $2, number_type = $3,
+                    not_found_checks = 0, number_not_found_at = NULL, lookup_number = NULL,
+                    padding_tried = false,
+                    -- Looked up again soon: the old spelling may have stopped its polling.
+                    next_poll_at = LEAST(COALESCE(s.next_poll_at, clock_timestamp()),
+                                         clock_timestamp())
+              WHERE s.id = $1 AND s.tracking_number <> $2
+                AND (s.not_found_checks > 0 OR s.number_not_found_at IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
+                AND NOT EXISTS (SELECT 1 FROM shipments o
+                                 WHERE o.provider_id = s.provider_id
+                                   AND o.access_scope = s.access_scope
+                                   AND o.tracking_number = $2 AND o.archived_at IS NULL)",
+        )
+        .bind(found.id)
+        .bind(tracking_number)
+        .bind(number_type)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(found);
+    }
     sqlx::query_as::<_, ShipmentRef>(
-        "INSERT INTO shipments (id, provider_id, tracking_number, access_scope)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO shipments (id, provider_id, tracking_number, access_scope, number_key,
+                                number_type)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (provider_id, tracking_number, access_scope) WHERE archived_at IS NULL
          DO UPDATE SET updated_at = now()
          RETURNING id, current_status",
@@ -41,6 +103,8 @@ pub async fn upsert_active_shipment(
     .bind(provider_id)
     .bind(tracking_number)
     .bind(access_scope)
+    .bind(&key)
+    .bind(number_type)
     .fetch_one(conn)
     .await
 }
@@ -191,13 +255,29 @@ pub async fn cancel_request(
     user_id: Uuid,
     request_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    cancel_request_as(pool, user_id, None, request_id).await
+}
+
+/// Cancels a subscription: the caller's own, or, for an organization's admin
+/// (`admin_of`), one of a user of their organization (Phase 9, A23: a colleague left or is
+/// away). Anyone else's is not found.
+pub async fn cancel_request_as(
+    pool: &PgPool,
+    user_id: Uuid,
+    admin_of: Option<Uuid>,
+    request_id: Uuid,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE tracking_requests
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
-         WHERE id = $1 AND user_id = $2 AND status = 'active'",
+         WHERE id = $1 AND status = 'active'
+           AND (user_id = $2
+                OR ($3::uuid IS NOT NULL
+                    AND user_id IN (SELECT id FROM users WHERE organization_id = $3)))",
     )
     .bind(request_id)
     .bind(user_id)
+    .bind(admin_of)
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -244,6 +324,11 @@ pub struct RequestRow {
     pub task_merged_at: Option<Timestamp>,
     /// A challenge of the shipment's lookups waits for a person.
     pub needs_person: bool,
+    /// The kind of the newest such challenge (`otp`, `captcha`, `login`, `relogin`,
+    /// `session`), and whether the requester may answer one of them (Phase 10, B3/B4): a
+    /// challenge on the platform's own login is answered by its staff only.
+    pub needs_person_kind: Option<String>,
+    pub requester_answers: bool,
     pub under_repair: bool,
     /// The requester's organization has secrets held for this courier and no login in use.
     pub secrets_held: bool,
@@ -256,6 +341,57 @@ pub struct RequestRow {
     pub credential_kinds: Vec<String>,
     pub pending_host: Option<String>,
     pub login_missing: bool,
+    /// How many times the courier said it does not know the number (none once it showed the
+    /// shipment), and the label this requester gave with the number ("LR").
+    pub not_found_checks: i32,
+    pub number_type: Option<String>,
+    /// A failed build of the courier starts again by itself then (Phase 7.4).
+    pub next_round_at: Option<Timestamp>,
+    /// Phase 9 (0b): when the build of the courier showed this shipment's first result, and
+    /// whether the courier is switched on (an admin may switch it off).
+    pub first_result_at: Option<Timestamp>,
+    pub provider_enabled: bool,
+    /// Phase 9: the courier's breaker is open until then (A17), its site shows a bot wall since
+    /// (A19), it closed its tracking (retired) and names a successor.
+    pub breaker_until: Option<Timestamp>,
+    pub bot_wall_since: Option<Timestamp>,
+    pub retired_at: Option<Timestamp>,
+    pub successor_name: Option<String>,
+    /// The spelling the courier knows the number by (A12, zero padding), when not as typed.
+    pub lookup_number: Option<String>,
+    /// The courier's number examples (Phase 7.3): a not-found number of another recognised
+    /// format is named for what it looks like (A13).
+    pub number_examples: Vec<String>,
+    /// The courier's newest event (A9): its wording, time and status (UNKNOWN: not classified).
+    pub latest_raw_status: Option<String>,
+    pub latest_raw_description: Option<String>,
+    pub latest_occurred_at: Option<Timestamp>,
+    pub latest_normalized: Option<ShipmentStatus>,
+}
+
+// Whether the manual event `$e` may be seen through a request of user `$u` (a `users` row):
+// only inside the recording organization (D6); a user of no organization sees only what they
+// recorded themselves. Courier events are seen by every subscriber.
+macro_rules! manual_seen_by {
+    ($e:literal, $u:literal) => {
+        concat!(
+            "((",
+            $u,
+            ".organization_id IS NOT NULL AND ",
+            $e,
+            ".organization_id = ",
+            $u,
+            ".organization_id) OR (",
+            $u,
+            ".organization_id IS NULL AND ",
+            $e,
+            ".organization_id IS NULL AND ",
+            $e,
+            ".recorded_by = ",
+            $u,
+            ".id))"
+        )
+    };
 }
 
 // `$by` is what `requested_by` shows: NULL for the caller's own requests.
@@ -264,7 +400,13 @@ macro_rules! request_select {
         concat!(
             "SELECT r.id, p.code AS provider_code, p.name AS provider_name,
                 p.status AS provider_status, s.tracking_number, r.reference,
-                s.current_status AS shipment_status, s.last_event_at, s.next_poll_at, s.archived_at,
+                -- The newer of the courier's status and an update the owner's organization
+                -- recorded by hand (Phase 7.2): the shared shipment itself never changes.
+                CASE WHEN m.occurred_at IS NOT NULL
+                          AND (s.last_event_at IS NULL OR m.occurred_at > s.last_event_at)
+                     THEN m.normalized_status ELSE s.current_status END AS shipment_status,
+                GREATEST(s.last_event_at, m.occurred_at) AS last_event_at,
+                s.next_poll_at, s.archived_at,
                 r.created_at, s.eta, s.origin, s.destination, s.weight_value::float8 AS weight_value,
                 s.weight_unit,
                 j.id AS job_id, j.status AS job_status, j.attempt AS job_attempt,
@@ -276,6 +418,21 @@ macro_rules! request_select {
                 EXISTS (SELECT 1 FROM human_interventions hi
                           JOIN tracking_jobs hj ON hj.id = hi.job_id
                          WHERE hj.shipment_id = s.id AND hi.status = 'pending') AS needs_person,
+                (SELECT hi.kind FROM human_interventions hi
+                   JOIN tracking_jobs hj ON hj.id = hi.job_id
+                  WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                  ORDER BY hi.created_at DESC, hi.id DESC LIMIT 1) AS needs_person_kind,
+                -- Who may answer, as `interventions::visible_to_caller` says, for the requester.
+                EXISTS (SELECT 1 FROM human_interventions hi
+                          JOIN tracking_jobs hj ON hj.id = hi.job_id
+                         WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                           AND u.status = 'active'
+                           AND (u.role = 'admin'
+                                OR (hi.organization_id IS NOT NULL
+                                    AND hi.organization_id = u.organization_id
+                                    AND (u.role = 'org_admin' OR hi.requester_id = u.id))
+                                OR (hi.organization_id IS NULL AND hi.kind = 'captcha'
+                                    AND hi.requester_id = u.id))) AS requester_answers,
                 EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
                          WHERE ra.provider_id = p.id AND rt.kind = 'repair'
                            AND ((rt.status IN ('pending', 'running')
@@ -304,6 +461,15 @@ macro_rules! request_select {
                                         CASE WHEN s.access_scope LIKE 'org:%'
                                              THEN substr(s.access_scope, 5)::uuid END))
                     AS login_missing,
+                s.not_found_checks, r.number_type, p.next_round_at,
+                s.first_result_at, p.enabled AS provider_enabled,
+                CASE WHEN p.breaker_until > clock_timestamp() THEN p.breaker_until END
+                    AS breaker_until,
+                p.bot_wall_since, p.retired_at,
+                (SELECT sp.name FROM providers sp WHERE sp.id = p.successor_id) AS successor_name,
+                s.lookup_number, p.number_examples,
+                ce.raw_status AS latest_raw_status, ce.raw_description AS latest_raw_description,
+                ce.occurred_at AS latest_occurred_at, ce.normalized_status AS latest_normalized,
                 ",
             $by,
             " AS requested_by
@@ -325,7 +491,27 @@ macro_rules! request_select {
               WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
               ORDER BY t.created_at DESC, t.id DESC
               LIMIT 1
-         ) t ON true"
+         ) t ON true
+         LEFT JOIN LATERAL (
+             SELECT me.normalized_status,
+                    LEAST(me.occurred_at, me.created_at + interval '1 day') AS occurred_at
+               FROM tracking_events me
+              WHERE me.shipment_id = s.id AND me.source = 'manual'
+                AND me.normalized_status <> 'UNKNOWN' AND ",
+            manual_seen_by!("me", "u"),
+            "
+              ORDER BY LEAST(me.occurred_at, me.created_at + interval '1 day') DESC, me.id DESC
+              LIMIT 1
+         ) m ON true
+         -- What the courier says now (A9): its newest event, classified or not.
+         LEFT JOIN LATERAL (
+             SELECT ce.raw_status, ce.raw_description, ce.occurred_at, ce.normalized_status
+               FROM tracking_events ce
+              WHERE ce.shipment_id = s.id AND ce.source = 'courier' AND ce.withdrawn_at IS NULL
+              ORDER BY event_rank_time(ce.occurred_at, ce.created_at, ce.time_precision) DESC,
+                       ce.occurred_at DESC, ce.id DESC
+              LIMIT 1
+         ) ce ON true"
         )
     };
 }
@@ -440,21 +626,26 @@ pub struct EventRow {
     pub normalized_status: ShipmentStatus,
     pub occurred_at: Timestamp,
     pub location: Option<Value>,
+    /// `courier`, or `manual`: recorded by a user (Phase 7.2), with the recorder's email.
+    pub source: String,
+    pub recorded_by: Option<String>,
+    /// `exact`, `date` (the courier gave a day only) or `none` (no date: when it was seen).
+    pub time_precision: String,
+    /// The courier stopped showing it (A6): kept, marked, no longer the status.
+    pub withdrawn: bool,
 }
 
 /// The order the status is chosen in (`events::recompute_shipment_status`), for alias `$a`.
 macro_rules! event_order {
     ($a:literal) => {
         concat!(
-            "CASE WHEN ",
+            "event_rank_time(",
             $a,
-            ".occurred_at > ",
+            ".occurred_at, ",
             $a,
-            ".created_at + interval '1 day' THEN ",
+            ".created_at, ",
             $a,
-            ".created_at ELSE ",
-            $a,
-            ".occurred_at END, ",
+            ".time_precision), ",
             $a,
             ".occurred_at, ",
             $a,
@@ -464,17 +655,27 @@ macro_rules! event_order {
 }
 
 /// Oldest first, at most `limit`, after the event `after` (the last of the previous page;
-/// bug fixes 4c4: a shipment's whole history came in one answer).
+/// bug fixes 4c4: a shipment's whole history came in one answer). The courier's events, and
+/// the updates recorded by hand that the owner of `request_id` may see (Phase 7.2).
 pub async fn list_events(
     pool: &PgPool,
     shipment_id: Uuid,
+    request_id: Uuid,
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<EventRow>, sqlx::Error> {
     sqlx::query_as::<_, EventRow>(concat!(
-        "SELECT e.id, e.raw_status, e.raw_description, e.normalized_status, e.occurred_at, e.location
+        "SELECT e.id, e.raw_status, e.raw_description, e.normalized_status, e.occurred_at,
+                e.location, e.source, ru.email AS recorded_by, e.time_precision,
+                e.withdrawn_at IS NOT NULL AS withdrawn
          FROM tracking_events e
+         LEFT JOIN users ru ON ru.id = e.recorded_by
          WHERE e.shipment_id = $1
+           AND (e.source = 'courier'
+                OR EXISTS (SELECT 1 FROM tracking_requests vr JOIN users vu ON vu.id = vr.user_id
+                            WHERE vr.id = $4 AND ",
+        manual_seen_by!("e", "vu"),
+        "))
            AND ($2::uuid IS NULL OR (",
         event_order!("e"),
         ") > (SELECT ",
@@ -487,7 +688,22 @@ pub async fn list_events(
     .bind(shipment_id)
     .bind(after)
     .bind(limit)
+    .bind(request_id)
     .fetch_all(pool)
+    .await
+}
+
+/// One event, as the event list shows it.
+pub async fn event_by_id(pool: &PgPool, id: Uuid) -> Result<Option<EventRow>, sqlx::Error> {
+    sqlx::query_as::<_, EventRow>(
+        "SELECT e.id, e.raw_status, e.raw_description, e.normalized_status, e.occurred_at,
+                e.location, e.source, ru.email AS recorded_by, e.time_precision,
+                e.withdrawn_at IS NOT NULL AS withdrawn
+           FROM tracking_events e LEFT JOIN users ru ON ru.id = e.recorded_by
+          WHERE e.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
     .await
 }
 

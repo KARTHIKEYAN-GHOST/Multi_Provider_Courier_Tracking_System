@@ -1063,6 +1063,14 @@ H2("Fifth run: refused logins and other answers that are not a broken adapter")
 P("Also on 2026-11-30, after the change that keeps a refused login, a wrong one-time code or CAPTCHA, a rate limit, a block and a maintenance page away from the AI. A wrong stored password gave AUTH_INVALID: the login was marked refused, no repair opened, new lookups and refreshes got 409 login_refused, and the right login made them complete. Claude repaired the demo-site adapter (cb127b7) and built Demo Parcel (3841d21), each on the first try. Demo Vault was given a wrong password: the agent signed in, reported login_refused, and the courier waited for a new login without spending a try; storing the right one started the build again, and Claude published it (f40798c). A one-time code and a CAPTCHA were answered by the owner. The password is in no commit, log or table; every commit passed its 8 GitHub checks.")
 
 # ---------------------------------------------------------------- 20
+H2("The whole-system test of 2026-12-09 and its fixes")
+P("Every automated check passed, but the live run failed on both real couriers: SkyKing never gave a first result, and Azeem Transport Company never got its \"no online tracking\" answer. All twelve problems found, and the three open risks, were fixed in one batch. Details: docs/safety.md (Phase 10).")
+B("SkyKing: its page sends a fixed key and a shared e-mail for every visitor; the agent took them for a login. The prompt now says such values belong in the adapter, and needs_login is refused once a trial proved the site or an answer of the courier held the requester's parcel data without anyone's login.",
+  "A courier whose every candidate site has no tracking is marked as having no online tracking (looked at again later) instead of being searched for again in rounds that told the user nothing.",
+  "A site found only by guessing its domain still gives its requester the first result, but no login goes there until a platform admin confirms it: anyone could register the courier's exact name.",
+  "A site is proven when the build sends its first result, so a task claimed again after its pull request was opened no longer loses the proof.",
+  "Requesters are sent to courier challenges only for a challenge they may answer, and the message says what is asked (a code, a picture check, a login).",
+  "courier track waits in a terminal and prints the result with each event's place; a name alone asks for the number; ids are listed long enough to tell apart; messages carry no API field names and times are to the minute.")
 H1("20. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",

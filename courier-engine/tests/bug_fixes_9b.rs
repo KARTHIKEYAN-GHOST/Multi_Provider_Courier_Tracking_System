@@ -157,6 +157,7 @@ async fn a_new_couriers_build_task_is_no_failing_adapter(pool: PgPool) {
             credential_mode: None,
             doc_hosts: Vec::new(),
             has_link: false,
+            review_notes: None,
         },
     )
     .await

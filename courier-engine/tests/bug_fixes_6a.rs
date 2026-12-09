@@ -78,15 +78,25 @@ async fn lookup(pool: &PgPool, key: &str, number: &str, found: bool) {
         .unwrap();
 }
 
+/// The samples' numbers and the trial numbers but the "failed" ones, sorted. The "failed" trial numbers
+/// (Phase 8.5) come from the samples, so they keep the same scope rule: checked here too.
 fn numbers(task: &ClaimedTask) -> (Vec<String>, Vec<String>) {
     let mut samples: Vec<String> = task
         .samples
         .iter()
         .map(|s| s.tracking_number.clone())
         .collect();
+    for failed in task.trial_numbers.iter().filter(|n| n.expect == "failed") {
+        assert!(
+            samples.contains(&failed.tracking_number),
+            "a failed trial number outside this claim's samples: {}",
+            failed.tracking_number
+        );
+    }
     let mut trials: Vec<String> = task
         .trial_numbers
         .iter()
+        .filter(|n| n.expect != "failed")
         .map(|n| n.tracking_number.clone())
         .collect();
     samples.sort();

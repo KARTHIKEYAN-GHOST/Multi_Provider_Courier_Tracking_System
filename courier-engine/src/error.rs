@@ -24,6 +24,13 @@ pub enum ApiError {
         code: &'static str,
         message: &'static str,
     },
+    /// A conflict whose message names something (a courier, a time) and carries details.
+    #[error("{message}")]
+    ConflictWith {
+        code: &'static str,
+        message: String,
+        details: Value,
+    },
     /// The caller is known but may not do this.
     #[error("{message}")]
     Forbidden {
@@ -53,6 +60,13 @@ pub enum ApiError {
         /// The further numbers of the same POST, kept the same way (`{id, tracking_number}`).
         extra_requests: Vec<Value>,
     },
+    /// The number does not look like the courier's (its examples' shape): asked about before
+    /// anything is stored or sent. `force: true` sends it anyway. The example is an invented
+    /// number written by the adapter's build, never a real one.
+    #[error(
+        "this does not look like a {courier} number (example: {example}): check it, or send it anyway with force=true (courier track --force)"
+    )]
+    NumberFormat { courier: String, example: String },
     #[error("request timed out")]
     Timeout,
     #[error("service unavailable: {0}")]
@@ -104,6 +118,12 @@ impl IntoResponse for ApiError {
             ApiError::Conflict { code, .. } => {
                 (StatusCode::CONFLICT, *code, self.to_string(), Value::Null)
             }
+            ApiError::ConflictWith { code, details, .. } => (
+                StatusCode::CONFLICT,
+                *code,
+                self.to_string(),
+                details.clone(),
+            ),
             ApiError::Forbidden { code, .. } => {
                 (StatusCode::FORBIDDEN, *code, self.to_string(), Value::Null)
             }
@@ -119,6 +139,12 @@ impl IntoResponse for ApiError {
             ApiError::NeedsLogin { .. } => (
                 StatusCode::CONFLICT,
                 "needs_login",
+                self.to_string(),
+                Value::Null,
+            ),
+            ApiError::NumberFormat { .. } => (
+                StatusCode::CONFLICT,
+                "number_format",
                 self.to_string(),
                 Value::Null,
             ),
@@ -166,6 +192,9 @@ impl IntoResponse for ApiError {
                 body["error"]["extra_requests"] = json!(extra_requests);
             }
             body["error"]["next"] = json!(format!("courier login-for {request_id}"));
+        }
+        if let ApiError::NumberFormat { example, .. } = &self {
+            body["error"]["example"] = json!(example);
         }
         let mut response = (status, Json(body)).into_response();
         if let ApiError::TooManyRequests(wait) = self {

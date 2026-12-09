@@ -23,8 +23,11 @@
       "pattern": "^[a-z][a-z0-9_]{0,49}$"
     },
     "trackingNumber": {
+      "description": "Any printable text as the courier prints it (spaces, brackets, symbols, any script), 1 to 100 characters, no space at either end. Refused: control, invisible and text-direction characters and line breaks. The Engine's domain/tracking_number.rs is the authority and is stricter (no two spaces in a row, no space but U+0020, no private-use characters or noncharacters); this pattern is the part every validator can enforce.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$"
+      "minLength": 1,
+      "maxLength": 100,
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff](?:[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff]*[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff])?$"
     },
     "attempt": {
       "description": "Logical attempt number, assigned by the Engine. Starts at 1.",
@@ -106,7 +109,11 @@
         "raw_status": { "type": "string", "minLength": 1, "maxLength": 200 },
         "raw_description": { "type": ["string", "null"], "maxLength": 2000 },
         "occurred_at": { "$ref": "#/$defs/timestamp" },
-        "location": { "$ref": "#/$defs/location" }
+        "location": { "$ref": "#/$defs/location" },
+        "time_precision": {
+          "description": "How precise occurred_at is: exact (the default), date (the courier shows a day only; occurred_at is its local midnight, a whole minute), none (no date at all; occurred_at is when it was read).",
+          "enum": ["exact", "date", "none"]
+        }
       }
     },
     "rawResponse": {

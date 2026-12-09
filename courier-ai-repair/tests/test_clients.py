@@ -278,7 +278,12 @@ def test_a_task_in_work_is_handed_back_when_the_service_is_stopped() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
-            site_unverified: bool = False,
+            proof: str | None = None,
+            proof_numbers: list[str] | None = None,
+            site_not_trusted: bool = False,
+            no_online_tracking: object = None,
+            courier_unreachable: bool = False,
+            bot_wall: bool = False,
         ) -> None:
             self.reported.append((task.id, reason))
 
@@ -332,7 +337,12 @@ def test_a_refused_login_is_reported_as_such() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
-            site_unverified: bool = False,
+            proof: str | None = None,
+            proof_numbers: list[str] | None = None,
+            site_not_trusted: bool = False,
+            no_online_tracking: object = None,
+            courier_unreachable: bool = False,
+            bot_wall: bool = False,
         ) -> None:
             self.reported.append((reason, login_refused, login_missing))
 
@@ -377,7 +387,7 @@ def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
         def login(self, task: Task) -> None:
             return None
 
-        def published(self, task: Task, sha: str, summary: str) -> None:
+        def published(self, task: Task, sha: str, summary: str, *, proven: bool = False) -> None:
             self.tries += 1
             if self.tries < 3:
                 raise EngineUnavailable("the Engine answered HTTP 502")
@@ -429,7 +439,12 @@ def test_a_task_stopped_after_its_work_was_pushed_is_left_claimed() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
-            site_unverified: bool = False,
+            proof: str | None = None,
+            proof_numbers: list[str] | None = None,
+            site_not_trusted: bool = False,
+            no_online_tracking: object = None,
+            courier_unreachable: bool = False,
+            bot_wall: bool = False,
         ) -> None:
             self.reported.append(reason)
 
@@ -473,7 +488,12 @@ def test_a_push_of_an_earlier_claim_does_not_keep_a_new_claim() -> None:
             login_refused: bool = False,
             login_missing: bool = False,
             dry_run: bool = False,
-            site_unverified: bool = False,
+            proof: str | None = None,
+            proof_numbers: list[str] | None = None,
+            site_not_trusted: bool = False,
+            no_online_tracking: object = None,
+            courier_unreachable: bool = False,
+            bot_wall: bool = False,
         ) -> None:
             self.reported.append(reason)
 

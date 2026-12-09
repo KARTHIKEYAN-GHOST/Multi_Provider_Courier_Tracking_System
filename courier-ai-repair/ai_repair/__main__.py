@@ -6,16 +6,17 @@ import contextlib
 import signal
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import structlog
 
 from .config import Settings
-from .discover import DiscoveryFailed, Finder
-from .engine import EngineClient, EngineUnavailable, Task
+from .discover import DiscoveryFailed, Finder, NoOnlineTracking
+from .engine import AwaitingReview, EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError, Reviewed
-from .llm import build_model
+from .llm import Model, build_model
 from .mapper import propose_mappings
 from .sandbox import Bubblewrap, SandboxUnavailable, browser_roots, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
@@ -33,11 +34,13 @@ def _stop(signum: int, frame: object) -> None:
 REPORT_WAITS_S = (0.0, 2.0, 10.0)
 
 
-def _report_published(engine: EngineClient, task: Task, commit_sha: str, summary: str) -> None:
+def _report_published(
+    engine: EngineClient, task: Task, commit_sha: str, summary: str, *, proven: bool = False
+) -> None:
     for wait in REPORT_WAITS_S:
         time.sleep(wait)
         try:
-            engine.published(task, commit_sha, summary)
+            engine.published(task, commit_sha, summary, proven=proven)
             return
         except EngineUnavailable as error:
             log.warning("published_not_reported", task=task.id, reason=str(error))
@@ -47,8 +50,9 @@ def _report_published(engine: EngineClient, task: Task, commit_sha: str, summary
 
 
 def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> None:
-    """Finds the site of a courier added by its name only (Phase 1). No clone, no login, no
-    model: see ``discover``. Runs in a dry run too (it publishes nothing; a person approves)."""
+    """Finds the candidate sites of a courier added by its name only (Phase 9). No clone, no
+    login, no model: see ``discover``. Runs in a dry run too (it publishes nothing; the Engine
+    chooses a site and the build proves it)."""
     try:
         if finder is None:
             raise DiscoveryFailed("finding a courier's site is not set up in this repair service")
@@ -58,6 +62,11 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
         with contextlib.suppress(EngineUnavailable):
             engine.failed(task, "the repair service was stopped while working on this task")
         raise
+    except NoOnlineTracking as error:
+        # Phase 7.1: the courier has no online tracking; the Engine tells its users plainly.
+        log.warning("no_online_tracking", task=task.id, adapter=task.adapter_key, kind=error.kind)
+        engine.failed(task, str(error), no_online_tracking=error.kind)
+        return
     except DiscoveryFailed as error:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=str(error)[:500])
         engine.failed(task, str(error))
@@ -66,7 +75,7 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
         log.error("task_crashed", task=task.id, error=type(error).__name__)
         engine.failed(task, f"unexpected error in the repair service ({type(error).__name__})")
         return
-    refused = engine.discovered(task, found.url, found.evidence)
+    refused = engine.discovered(task, found.candidates)
     if refused is not None:
         log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=refused)
         engine.failed(task, refused)
@@ -128,9 +137,14 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
             str(error),
             login_refused=error.login_refused,
             login_missing=error.login_missing,
-            site_unverified=error.site_unverified,
+            proof=error.proof,
+            proof_numbers=error.proof_numbers,
+            site_not_trusted=error.site_not_trusted,
             needs_login=error.needs_login,
             needs_host=error.needs_host,
+            no_online_tracking=error.no_online_tracking,
+            courier_unreachable=error.courier_unreachable,
+            bot_wall=error.bot_wall,
         )
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.
@@ -140,7 +154,7 @@ def run_once(engine: EngineClient, repairer: Repairer, finder: Finder | None = N
     else:
         _report_usage(engine, repairer, task)
         if done.pushed:
-            _report_published(engine, task, done.commit_sha, done.summary)
+            _report_published(engine, task, done.commit_sha, done.summary, proven=done.proven)
         else:
             engine.failed(task, "dry run: checked and committed locally, not pushed", dry_run=True)
     return True
@@ -212,12 +226,30 @@ def report_reviewed_pull_requests(
         if reviewed.state == "merged":
             new = engine.merged(task.id, task.commit_sha)
         else:
-            new = engine.not_merged(task.id, reviewed.pull.url, task.commit_sha)
+            new = engine.not_merged(
+                task.id,
+                reviewed.pull.url,
+                task.commit_sha,
+                review_notes=_review_notes(github, task, reviewed),
+            )
         if new:
             log.info("pull_request_" + reviewed.state, task=task.id, pull_request=reviewed.pull.url)
             told += 1
             _delete_branch(github, reviewed.pull.head, f"{branch_prefix}{task.id}-")
     return told
+
+
+def _review_notes(github: GitHub, task: AwaitingReview, reviewed: Reviewed) -> str:
+    """What the owner or a writer said on a new courier's closed pull request (Phase 9, 0b):
+    its one rebuild follows it. Empty for a repair, or when GitHub cannot be asked (the courier
+    is still rebuilt once, without notes)."""
+    if task.kind != "new_provider":
+        return ""
+    try:
+        return github.review_notes(reviewed.pull.number)
+    except GitHubError as error:
+        log.warning("review_notes_not_read", task=task.id, reason=str(error)[:200])
+        return ""
 
 
 def _delete_branch(github: GitHub, branch: str, own_prefix: str) -> None:
@@ -240,7 +272,10 @@ def main() -> int:
     settings = Settings()
     missing = settings.missing()
     if missing:
-        print("not configured: set " + ", ".join(missing) + " (see docs/phase-9.md)", file=sys.stderr)
+        print(
+            "not configured: set " + ", ".join(missing) + settings.missing_hint() + " (see docs/phase-9.md)",
+            file=sys.stderr,
+        )
         return 2
     venv = Path(settings.ai_repair_adapters_venv) if settings.ai_repair_adapters_venv else None
     if venv is None or not (venv / "bin" / "python").exists():
@@ -275,11 +310,21 @@ def main() -> int:
     engine = EngineClient(settings.ai_repair_engine_url, settings.engine_repair_token.get_secret_value())
     # The engine also lets the agent ask a person (a code, a CAPTCHA, a login) while it works.
     repairer = Repairer(settings, model, sandbox, engine=engine)
-    # Wikidata needs no key; without TAVILY_API_KEY there is just no web search after it.
+    # No key is needed (Phase 9): Wikidata, domains made from the name and the keyless search;
+    # TAVILY_API_KEY only adds one more search.
     finder = Finder(
         settings.tavily_api_key.get_secret_value(),
         settings.ai_repair_search_url,
         wikidata_url=settings.ai_repair_wikidata_url,
+        keyless_url=settings.ai_repair_keyless_search_url,
+    )
+    log.info(
+        "web_search",
+        sources=", ".join(
+            ["wikidata", "guesses"]
+            + (["keyless"] if settings.ai_repair_keyless_search_url.strip() else [])
+            + (["tavily"] if settings.tavily_api_key.get_secret_value() else [])
+        ),
     )
     once = "--once" in sys.argv[1:]
     log.info(
@@ -294,61 +339,78 @@ def main() -> int:
         "Stop it with Ctrl+C.",
         file=sys.stderr,
     )
-    idle_reported = False
-    reviews_checked = 0.0
-    mappings_checked = 0.0
     # "docker stop" sends SIGTERM: treated like Ctrl+C, so a task in work is handed back.
     signal.signal(signal.SIGTERM, _stop)
     try:
-        while True:
-            try:
-                worked = run_once(engine, repairer, finder)
-            except EngineUnavailable as error:
-                log.warning("engine_unavailable", reason=str(error))
-                worked, idle_reported = False, False
-            else:
-                if worked:
-                    idle_reported = False
-                elif not idle_reported:
-                    # Said once, not every minute: the Engine answers, there is just no work.
-                    log.info("no_task_waiting", engine="reachable", next_check_s=settings.ai_repair_poll_s)
-                    idle_reported = True
-            if (
-                not settings.ai_repair_dry_run
-                and time.monotonic() - reviews_checked >= settings.ai_repair_review_check_s
-            ):
-                reviews_checked = time.monotonic()
-                try:
-                    report_reviewed_pull_requests(
-                        engine,
-                        repairer.github(),
-                        settings.ai_repair_push_branch,
-                        settings.ai_repair_branch_prefix,
-                    )
-                except (GitHubError, EngineUnavailable) as error:
-                    log.warning("pull_requests_not_checked", reason=str(error)[:300])
-                except (ValueError, KeyError, TypeError, AttributeError) as error:
-                    # An answer of an unexpected shape: said by kind, and tried again next time.
-                    log.warning(
-                        "pull_requests_not_checked", reason=f"unexpected answer ({type(error).__name__})"
-                    )
-            if (
-                not worked
-                and settings.ai_repair_mapping_check_s > 0
-                and time.monotonic() - mappings_checked >= settings.ai_repair_mapping_check_s
-            ):
-                # Only between tasks: a task's lookups wait for it, a proposal waits for a person.
-                mappings_checked = time.monotonic()
-                try:
-                    propose_mappings(engine, model)
-                except EngineUnavailable as error:
-                    log.warning("mappings_not_checked", reason=str(error)[:300])
-            if once:
-                return 0
-            if not worked:
-                time.sleep(settings.ai_repair_poll_s)
+        serve(settings, engine, repairer, finder, model, once=once)
     except KeyboardInterrupt:
         return 0
+    return 0
+
+
+def serve(
+    settings: Settings,
+    engine: EngineClient,
+    repairer: Repairer,
+    finder: Finder | None,
+    model: Model,
+    *,
+    once: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
+    work: Callable[[EngineClient, Repairer, Finder | None], bool] | None = None,
+) -> None:
+    """Claims tasks until stopped. After a task ends the next claim is made at once (Phase
+    8.6.7: a person waiting for a new courier is not kept waiting); only when the Engine had
+    none does it wait ``ai_repair_poll_s``. ``sleep`` and ``work`` are for the tests."""
+    do = work or run_once
+    idle_reported = False
+    reviews_checked = 0.0
+    mappings_checked = 0.0
+    while True:
+        try:
+            worked = do(engine, repairer, finder)
+        except EngineUnavailable as error:
+            log.warning("engine_unavailable", reason=str(error))
+            worked, idle_reported = False, False
+        else:
+            if worked:
+                idle_reported = False
+            elif not idle_reported:
+                # Said once, not every minute: the Engine answers, there is just no work.
+                log.info("no_task_waiting", engine="reachable", next_check_s=settings.ai_repair_poll_s)
+                idle_reported = True
+        if (
+            not settings.ai_repair_dry_run
+            and time.monotonic() - reviews_checked >= settings.ai_repair_review_check_s
+        ):
+            reviews_checked = time.monotonic()
+            try:
+                report_reviewed_pull_requests(
+                    engine,
+                    repairer.github(),
+                    settings.ai_repair_push_branch,
+                    settings.ai_repair_branch_prefix,
+                )
+            except (GitHubError, EngineUnavailable) as error:
+                log.warning("pull_requests_not_checked", reason=str(error)[:300])
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                # An answer of an unexpected shape: said by kind, and tried again next time.
+                log.warning("pull_requests_not_checked", reason=f"unexpected answer ({type(error).__name__})")
+        if (
+            not worked
+            and settings.ai_repair_mapping_check_s > 0
+            and time.monotonic() - mappings_checked >= settings.ai_repair_mapping_check_s
+        ):
+            # Only between tasks: a task's lookups wait for it, a proposal waits for a person.
+            mappings_checked = time.monotonic()
+            try:
+                propose_mappings(engine, model)
+            except EngineUnavailable as error:
+                log.warning("mappings_not_checked", reason=str(error)[:300])
+        if once:
+            return
+        if not worked:
+            sleep(settings.ai_repair_poll_s)
 
 
 if __name__ == "__main__":

@@ -12,13 +12,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ai_repair import guard
+from ai_repair import guard, service
+from ai_repair.agent import AgentGaveUp
 from ai_repair.config import Settings
 from ai_repair.engine import Sample, Task, TrialNumber
 from ai_repair.guard import ADAPTERS, TESTS
 from ai_repair.llm import ModelError
 from ai_repair.sandbox import Bubblewrap, Run
 from ai_repair.service import Repairer, TaskFailed
+from ai_repair.trial import Case, Report
 from ai_repair.workspace import _NETWORK_TROUBLE, GitError, Workspace
 
 from .conftest import ROOT, PullRequests, git
@@ -1341,3 +1343,301 @@ def test_otp_answer_is_never_logged_or_stored(
     assert not list(tmp_path.rglob("*")) or all(
         sentinel not in path.read_text(errors="ignore") for path in tmp_path.rglob("*") if path.is_file()
     )
+
+
+# ------------------------------------------------------------- claiming (Phase 8.6.7)
+
+
+class _Stop(Exception):
+    pass
+
+
+def _serve_rounds(results: list[bool]) -> list[tuple[str, float]]:
+    """Runs the service loop with scripted claims; returns the claims and waits in order."""
+    from ai_repair.__main__ import serve
+
+    happened: list[tuple[str, float]] = []
+    left = list(results)
+
+    def work(engine: object, repairer: object, finder: object) -> bool:
+        if not left:
+            raise _Stop
+        happened.append(("claim", 0.0))
+        return left.pop(0)
+
+    def sleep(seconds: float) -> None:
+        happened.append(("sleep", seconds))
+
+    # Dry run: no pull requests to look at; no mapping rounds: only the claims are seen.
+    settings = Settings(
+        _env_file=None, ai_repair_dry_run=True, ai_repair_mapping_check_s=0, ai_repair_poll_s=10
+    )
+    with pytest.raises(_Stop):
+        serve(settings, None, None, None, None, sleep=sleep, work=work)  # type: ignore[arg-type]
+    return happened
+
+
+def test_a_finished_task_is_followed_by_an_immediate_claim() -> None:
+    assert _serve_rounds([True, True, False]) == [
+        ("claim", 0.0),
+        ("claim", 0.0),
+        ("claim", 0.0),
+        ("sleep", 10.0),
+    ]
+
+
+def test_an_empty_claim_waits_poll_s() -> None:
+    assert _serve_rounds([False, False]) == [("claim", 0.0), ("sleep", 10.0), ("claim", 0.0), ("sleep", 10.0)]
+
+
+# ----------------------------------------------------------------------------- Phase 9: the proof
+
+
+class ProofEngine:
+    """Records what the repair service sends the Engine, in order."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def first_result(self, task: Task, number: str, result: dict[str, object]) -> bool:
+        self.calls.append(("first_result", (number, result)))
+        return True
+
+
+def proving(settings: Settings) -> tuple[Repairer, ProofEngine]:
+    engine = ProofEngine()
+    repairer = Repairer(settings, ScriptedModel([]), NoSandbox(), engine=engine)  # type: ignore[arg-type]
+    repairer._task = Task("t9", "new_provider", "skyking", None, 1, {}, claim_token="c9")
+    repairer._proven, repairer._first_sent = False, set()
+    return repairer, engine
+
+
+REQUESTER, MADE_UP, AGENTS = "SK123456", "SK123999", "SK777777"
+CASES = [
+    Case(MADE_UP, "absent"), Case(REQUESTER, "requester"), Case(AGENTS, "agent"), Case(MADE_UP, "absent")
+]  # fmt: skip
+FIRST = {"events": [{"raw_status": "PRIVATE-WORDING-Booked", "occurred_at": "2026-12-01T08:00:00Z"}]}
+
+
+def proven_report() -> Report:
+    return Report(
+        lines=["trial number 1: not found (made-up number)", "trial number 2: 1 events"],
+        requester_outcomes={REQUESTER: "events"},
+        first_results={REQUESTER: FIRST},
+        counts={REQUESTER: 1},
+    )
+
+
+def test_an_echo_site_answering_any_number_fails_the_proof_only_when_the_agent_gives_up_with_it(
+    settings: Settings,
+) -> None:
+    repairer, engine = proving(settings)
+    echo = proven_report()
+    echo.site_unverified, echo.control_data = True, True
+    echo.problems = [
+        "trial number 1 (a made-up number): the site answered a made-up tracking number with data"
+    ]
+    # The agent is told, like any trial problem: a draft that reads the page's empty template
+    # as an event must not cost the site (review of Phase 9).
+    assert repairer._prove("skyking", CASES, echo) == service.CONTROL_DATA_NOTE
+    assert not repairer._proven
+    failed = repairer._gave_up(AgentGaveUp("no steps left"), verify_site=True, ask_method=True)
+    assert failed.proof == "site_answers_anything"
+    # Nothing of the echo reaches the Engine as the user's result.
+    assert engine.calls == []
+
+
+def test_a_drafts_made_up_data_is_forgotten_once_a_later_trial_proves_the_site(settings: Settings) -> None:
+    repairer, engine = proving(settings)
+    draft = proven_report()
+    draft.site_unverified, draft.control_data = True, True
+    repairer._prove("skyking", CASES, draft)
+    repairer._prove("skyking", CASES, proven_report())
+    assert repairer._proven
+    # Giving up later (say, on another check) is then no proof failure at all.
+    failed = repairer._gave_up(AgentGaveUp("no steps left"), verify_site=True, ask_method=True)
+    assert failed.proof is None
+    assert engine.calls == [("first_result", (REQUESTER, FIRST))]
+
+
+def test_a_site_that_answers_the_requesters_number_and_the_made_up_one_is_not_proven(
+    settings: Settings,
+) -> None:
+    repairer, engine = proving(settings)
+    both = proven_report()
+    both.site_unverified, both.control_data = True, True
+    assert repairer._prove("skyking", CASES, both) == service.CONTROL_DATA_NOTE
+    assert not repairer._proven
+    assert engine.calls == []
+
+
+def test_every_requester_number_not_found_ends_with_number_unknown_only_if_the_agent_gives_up(
+    settings: Settings,
+) -> None:
+    repairer, engine = proving(settings)
+    unknown = Report(requester_outcomes={REQUESTER: "not_found"})
+    assert repairer._prove("skyking", CASES, unknown) == service.NUMBER_UNKNOWN_NOTE
+    failed = repairer._gave_up(AgentGaveUp("no steps left"), verify_site=True, ask_method=True)
+    assert failed.proof == "number_unknown"
+    # Only the number the Engine sent as the requester's: never the agent's or the made-up one.
+    assert failed.proof_numbers == [REQUESTER]
+    # A later draft that only crashes is no verdict on the site: an ordinary failed try.
+    repairer._prove("skyking", CASES, Report(requester_outcomes={REQUESTER: "crash"}))
+    assert not repairer._proven
+    assert repairer._gave_up(AgentGaveUp("x"), verify_site=True, ask_method=True).proof is None
+    assert engine.calls == []
+
+
+def test_a_slow_or_unreachable_courier_is_never_turned_into_no_events(settings: Settings) -> None:
+    repairer, _ = proving(settings)
+    # Never tried at all (the checks failed every time).
+    assert repairer._gave_up(AgentGaveUp("x"), verify_site=True, ask_method=True).proof is None
+    # Tried, but the courier did not answer in time.
+    slow = Report(requester_outcomes={REQUESTER: "error"}, inconclusive=True)
+    assert repairer._prove("skyking", CASES, slow) is None
+    assert repairer._gave_up(AgentGaveUp("x"), verify_site=True, ask_method=True).proof is None
+    # Asked and answered without events: then the site was not proven.
+    empty = Report(requester_outcomes={REQUESTER: "events"}, counts={REQUESTER: 0})
+    repairer._prove("skyking", CASES, empty)
+    assert not repairer._proven, "no events is no proof"
+    assert repairer._gave_up(AgentGaveUp("x"), verify_site=True, ask_method=True).proof == "no_events"
+
+
+def test_a_proven_build_sends_the_first_result_once_and_never_shows_it_to_the_model(
+    settings: Settings,
+) -> None:
+    repairer, engine = proving(settings)
+    report = proven_report()
+    repairer._prove("skyking", CASES, report)
+    assert repairer._proven
+    assert engine.calls == [("first_result", (REQUESTER, FIRST))]
+    # A later trial run of the same work does not send it again.
+    repairer._prove("skyking", CASES, proven_report())
+    assert len(engine.calls) == 1
+    # What the model and the commit see holds none of it.
+    shown = json.dumps([report.note(), report.problems])
+    assert "PRIVATE-WORDING" not in shown
+    assert REQUESTER not in shown
+
+
+def test_the_made_up_numbers_answer_never_reaches_the_engine(settings: Settings) -> None:
+    repairer, engine = proving(settings)
+    report = proven_report()
+    # Even if a result for it came back (the harness keeps only requesters'), only the numbers
+    # the Engine sent as the requester's are forwarded; the Engine checks them again.
+    report.first_results[MADE_UP] = {"events": [{"raw_status": "x", "occurred_at": "2026-12-01T08:00:00Z"}]}
+    report.first_results[AGENTS] = {"events": [{"raw_status": "y", "occurred_at": "2026-12-01T08:00:00Z"}]}
+    repairer._prove("skyking", CASES, report)
+    assert [call[1][0] for call in engine.calls] == [REQUESTER]  # type: ignore[index]
+
+
+def test_the_first_result_and_the_proof_reach_the_engine_with_the_claim() -> None:
+    from ai_repair.engine import EngineClient
+
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    engine = EngineClient("http://engine.test", "repair-token", transport=httpx.MockTransport(answer))
+    task = Task("t9", "new_provider", "skyking", None, 1, {}, claim_token="c9")
+    assert engine.first_result(task, REQUESTER, {**FIRST, "shipment": None})
+    assert seen[0].url.path == "/internal/v1/repairs/t9/first-result"
+    assert seen[0].headers["X-Claim-Token"] == "c9"
+    assert json.loads(seen[0].content) == {"tracking_number": REQUESTER, **FIRST, "shipment": None}
+    engine.failed(task, "x", proof="number_unknown", proof_numbers=[REQUESTER])
+    assert json.loads(seen[1].content) == {
+        "status": "failed", "reason": "x", "proof": "number_unknown", "proof_numbers": [REQUESTER]
+    }  # fmt: skip
+    engine.failed(task, "x", site_not_trusted=True)
+    assert json.loads(seen[2].content)["site_not_trusted"] is True
+    # Only a build whose trial proved the site says so; any other publish says nothing.
+    engine.published(task, "abc", "built", proven=True)
+    assert json.loads(seen[3].content)["proven"] is True
+    engine.published(task, "abc", "built")
+    assert "proven" not in json.loads(seen[4].content)
+    # A refused first result is only logged: the user then waits for the deployed adapter.
+    refusing = EngineClient(
+        "http://engine.test", "repair-token", transport=httpx.MockTransport(lambda r: httpx.Response(422))
+    )
+    assert not refusing.first_result(task, REQUESTER, FIRST)
+
+
+# ----------------------------------------------------------------------------- Phase 9, A17 + A19
+
+
+def refusing() -> httpx.MockTransport:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    return httpx.MockTransport(refuse)
+
+
+def test_the_probe_says_unreachable_only_when_nothing_answers() -> None:
+    from ai_repair.service import probe
+
+    assert not probe(["courier.example.com"], transport=refusing())
+    # An error page is an answer: the site is up.
+    down = httpx.MockTransport(lambda request: httpx.Response(503, text="maintenance"))
+    assert probe(["courier.example.com"], transport=down)
+    # A host the fence does not let it reach cannot tell: the repair goes on.
+    assert probe(["127.0.0.1"], transport=refusing())
+
+
+def timeout_task() -> Task:
+    sample = Sample(SAMPLE_ID, "0.2.0", "NETWORK_TIMEOUT", "ReadTimeout", LR, "", None, "timeout")
+    return Task("task-t", "repair", "demosite", "0.2.0", 1, {}, [sample])
+
+
+def test_a_timeout_repair_of_a_courier_that_does_not_answer_ends_without_asking_the_model(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    model = ScriptedModel([])
+    reaching = settings.model_copy(update={"ai_repair_trial_base_url": "https://courier.example.com"})
+    repairer = Repairer(reaching, model, sandbox)
+    repairer.probe_transport = refusing()
+    before = head(remote)
+    with pytest.raises(TaskFailed) as failed:
+        repairer.process(timeout_task())
+    assert failed.value.courier_unreachable
+    assert str(failed.value) == "the courier could not be reached"
+    assert model.asked == [], "nothing for the AI to fix"
+    assert head(remote) == before
+    assert pull_requests.opened == []
+
+
+def test_a_build_that_meets_a_bot_wall_ends_without_a_pull_request() -> None:
+    walled = Report(
+        requester_outcomes={"SK123456": "error"},
+        waiting_numbers=["SK123456", "SK777000"],
+        bot_walls={"SK123456", "SK777000"},
+    )
+    assert walled.behind_bot_wall
+    # One number that got past it is no wall for the courier.
+    assert not Report(waiting_numbers=["A", "B"], bot_walls={"A"}).behind_bot_wall
+    assert not Report().behind_bot_wall
+
+
+def test_the_engine_client_sends_the_unreachable_and_bot_wall_flags() -> None:
+    from ai_repair.engine import EngineClient
+
+    sent: list[dict[str, object]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    client = EngineClient(
+        "http://engine.test", "token-0123456789-0123456789", transport=httpx.MockTransport(answer)
+    )
+    task = Task("t1", "repair", "skyking", "0.1.0", 1, {}, claim_token="c1")
+    client.failed(task, "the courier could not be reached", courier_unreachable=True)
+    client.failed(task, "walled", bot_wall=True)
+    client.failed(task, "plain")
+    assert sent[0]["courier_unreachable"] is True
+    assert "bot_wall" not in sent[0]
+    assert sent[1]["bot_wall"] is True
+    assert "courier_unreachable" not in sent[1]
+    assert "bot_wall" not in sent[2]
+    assert "courier_unreachable" not in sent[2]

@@ -19,7 +19,7 @@ use uuid::Uuid;
 pub const KEPT_DAYS: i32 = 90;
 const DELETE_BATCH: i64 = 1000;
 
-pub const KINDS: [&str; 7] = [
+pub const KINDS: [&str; 11] = [
     "adapter_failing",
     "adapter_repaired",
     "build_failed",
@@ -27,6 +27,12 @@ pub const KINDS: [&str; 7] = [
     "domain_waiting",
     "adapter_degraded",
     "needs_person",
+    // Phase 9 (P18): the site the system chose and proved for a courier; the other three are
+    // raised by later Phase 9 items and may be listed already.
+    "site_chosen",
+    "courier_unreachable",
+    "login_refused",
+    "login_expiring",
 ];
 
 #[derive(Debug, sqlx::FromRow)]

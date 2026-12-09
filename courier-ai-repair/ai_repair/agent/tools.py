@@ -61,6 +61,17 @@ _MIN_SENT_DIGITS = 6
 _MAX_SENT = 40
 #: How many such runs of the courier's answers are remembered (``_shown_tokens``).
 _MAX_SHOWN_TOKENS = 20_000
+#: A date or time as tracking answers write them (2026-12-07, 07/12/2026, 07-Dec-2026,
+#: Dec 07, 2026, /Date(1733...)/): an answer about a requester's number with two of them is
+#: taken as that parcel's tracking data (``_note_data``, Phase 10, B1).
+_DATE_LIKE = re.compile(
+    r"(?<![0-9])(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}"
+    r"|\d{1,2}[- ](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[- ,]+\d{2,4}"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2},? \d{4}"
+    r"|/Date\(\d{10,13})",
+    re.IGNORECASE,
+)
 #: The words of a field's or parameter's name ("txtConsignmentNo": txt, Consignment, No).
 _NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 #: A name holding a word that starts so is a consignment number's: its value is one. Not
@@ -220,9 +231,24 @@ hide_personal {"values": ["<a name>", "<an address>", "<a phone>"]}
                                                   details you saw with invented ones in every fixture
 login_refused {"evidence": "<what the courier said>"}
                                                   stop: the courier refuses the stored login itself (only
-                                                  after signing in with it; see the login note)"""
+                                                  after signing in with it; see the login note)
+no_online_tracking {"reason": "<one sentence>"}
+                                                  stop: the courier's own site offers no way to track a
+                                                  consignment online; only for a new courier, only after
+                                                  you looked at its site"""
 
-LOGIN_NOTE = """\
+#: How an adapter keeps a sign-in across lookups (Phase 8.3): signing in on every lookup is
+#: slow and, at some couriers, sends the person a new one-time code each time.
+SAVED_LOGIN_NOTE = (
+    "Sign in once and keep what it gives with `await ctx.saved_login.save({...}, ttl_s=...)`; at "
+    "the start of each lookup try `await ctx.saved_login.load()`; when the courier says the "
+    "session ended, `await ctx.saved_login.forget()` and sign in again; if signing in needs a "
+    "person each time, set `relogin_fields = (Field(...),)` and raise `AuthExpired` so the "
+    "worker asks for it."
+)
+
+LOGIN_NOTE = (
+    """\
 A login for this courier is stored, and you may use it to log in while you work: write
 {{{{login.<field>}}}} wherever the value belongs: in an http url, header, form or json value, in
 open_page, or in the text of type. Fields stored: {fields}. They are named after what the courier
@@ -230,7 +256,9 @@ gave: api_key, token, username, password, client_id, client_secret, account_code
 when the user gave a link). You never see the values: they are filled
 in when the request is sent, and shown as the placeholder in everything you read back. In the
 adapter's code, read the login with `secret = await ctx.credentials()` (secret["<field>"]); in
-tests and fixtures use made-up values. Also sign in once with a made-up wrong password, to see
+tests and fixtures use made-up values. """
+    + SAVED_LOGIN_NOTE.replace("{", "{{").replace("}", "}}")
+    + """ Also sign in once with a made-up wrong password, to see
 what a refused login looks like: the adapter raises AuthInvalid for it (never SchemaDrift), and a
 test checks that.
 If the courier refuses the stored login itself (its sign-in says the email or password is wrong,
@@ -238,6 +266,7 @@ or the account is locked or disabled), the adapter cannot be built or checked wi
 login_refused with the courier's words, and stop. The user is then asked for a new login, and
 the work starts again by itself. Never use it for a wrong one-time code or CAPTCHA, a slow or
 broken page, or a login you only typed wrong yourself (check the placeholders first)."""
+)
 
 
 REAL_COURIER_NOTE = """\
@@ -572,8 +601,25 @@ class Toolbox:
         clock: Callable[[], float] = time.monotonic,
         real: bool = False,
         link: str | None = None,
+        new_courier: bool = False,
+        requester_numbers: Sequence[str] = (),
+        proven: Callable[[], bool] | None = None,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: Phase 10 (B1): the requester's own numbers, and whether a trial already proved the
+        #: site with one of them. An answer of the courier that held one of these numbers' data
+        #: without anyone's login (``data_seen_at``) shows a login is not needed: the values the
+        #: site itself sends for every visitor (a fixed key, a shared e-mail) are part of its
+        #: public request, not an account.
+        self._requester_numbers = [str(n).strip() for n in requester_numbers if len(str(n).strip()) >= 4]
+        self._proven = proven or (lambda: False)
+        self.data_seen_at: str | None = None
+        #: Phase 7.1: a new courier (not a repair) may be found to have no online tracking, and
+        #: only after a page of its own approved site answered (``_site_pages``).
+        self._new_courier = new_courier
+        self._site_pages = 0
+        #: Set when the agent reports that the courier has no online tracking.
+        self.no_tracking: str | None = None
         #: A real courier (the owner's choice, 2026-12-06: the repository stays public until
         #: the project is approved): the details of people its answers show are invented
         #: (``hide_personal``) before the work may be finished.
@@ -681,6 +727,8 @@ class Toolbox:
         if action.name == "login_refused" and self.login_refused is not None:
             return "", True
         if action.name in ("needs_login", "needs_host") and result == "":
+            return "", True
+        if action.name == "no_online_tracking" and self.no_tracking is not None:
             return "", True
         return self.hide(result), False
 
@@ -918,7 +966,27 @@ class Toolbox:
             return self._untrusted(title, described, seen="text/plain")
         values = getattr(self._browser, "page_hidden", None)
         machinery = [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
+        if not self._login_sent:
+            # What the page shows after the agent typed a requester's number (Phase 10, B1).
+            with contextlib.suppress(Exception):
+                address = str(self._browser.address()) if self._browser is not None else ""
+                self._note_data(data, address, sent=address)
         return self._untrusted(title, described, seen=PAGE_LINES, data=data, machinery=machinery)
+
+    def _note_data(self, text: str, url: str, *, sent: str = "") -> None:
+        """Remembers where the courier answered with a requester's parcel data without anyone's
+        login (Phase 10, B1): an answer that names one of the requester's numbers (or a request
+        that sent it) and holds at least two dates."""
+        if self.data_seen_at is not None or not self._requester_numbers or self._login_sent:
+            return
+        folded = text[:400_000].casefold()
+        asked = sent.casefold()
+        if not any(n.casefold() in folded or n.casefold() in asked for n in self._requester_numbers):
+            return
+        if len(_DATE_LIKE.findall(text[:400_000])) < 2:
+            return
+        with contextlib.suppress(ValueError):
+            self.data_seen_at = (urllib.parse.urlsplit(url).hostname or "")[:253] or None
 
     def _note_shown(self, text: str) -> None:
         """Remembers the runs a courier's answer held that look like numbers: one the agent
@@ -1136,7 +1204,11 @@ class Toolbox:
         # A login or answer in the address: only where secrets may go (Phase 4, H1); a
         # captured value only back to its own host (M2).
         self._check_reach(filled, kinds, origins)
-        return self._page_shown("the page", browser.open(filled))
+        described = browser.open(filled)
+        if not described.startswith("The browser reports"):
+            # A page of an approved host opened: the agent has looked at the courier's site.
+            self._site_pages += 1
+        return self._page_shown("the page", described)
 
     def _secret_refusal(self) -> str:
         hosts = ", ".join(sorted(self._net.secret_hosts)) or "none"
@@ -1345,6 +1417,9 @@ class Toolbox:
             lines.append(f"redirect {hop + 1}: {response.status_code} -> {shown[:300]}")
             url = target
         assert response is not None
+        if response.status_code < 400:
+            # An approved host answered (read_doc hosts are not reached through here).
+            self._site_pages += 1
         text = response.text
         self._last_http = (response.headers.get("content-type", ""), text, str(response.request.url))
         lines += [f"HTTP {response.status_code}", f"content-type: {response.headers.get('content-type', '')}"]
@@ -1358,6 +1433,8 @@ class Toolbox:
         hidden = self.hide(text)
         self._note_shown(hidden)
         self._files.leaks.add_seen_page(hidden, response.headers.get("content-type", ""))
+        if response.status_code < 400 and not kinds & {"login", "answer", "link"}:
+            self._note_data(text, str(response.request.url), sent=url)
         return self._untrusted("the server's answer", "\n".join(lines) + "\n\n" + shown_text)
 
     def _do_http_part(self, action: Action) -> str:
@@ -1385,7 +1462,7 @@ class Toolbox:
             entry = self._page_request(n, requests)
             if entry.body is None:
                 return f"The answer of request {entry.n} was not read ({entry.body_note or 'no answer'})."
-            self._seen_request(entry.n, entry.body, entry.content_type)
+            self._seen_request(entry.n, entry.body, entry.content_type, entry)
             return self._untrusted(
                 f"answer of request {entry.n}",
                 f"content-type: {entry.content_type}\n" + window(entry.body, _offset(action), _SHOWN_ANSWER),
@@ -1404,7 +1481,7 @@ class Toolbox:
             if entry.body is None:
                 lines.append(f"   answer {entry.body_note}")
             else:
-                self._seen_request(entry.n, entry.body, entry.content_type)
+                self._seen_request(entry.n, entry.body, entry.content_type, entry)
                 excerpt = entry.body[:2_000] + (" [...]" if len(entry.body) > 2_000 else "")
                 lines.append(f"   answer: {excerpt}")
         return self._untrusted("the page's own requests", "\n".join(lines))
@@ -1414,7 +1491,7 @@ class Toolbox:
             raise BadAction(f"there is no request {n!r} (the page made {len(requests)})")
         return requests[n - 1]
 
-    def _seen_request(self, n: int, body: str, kind: str) -> None:
+    def _seen_request(self, n: int, body: str, kind: str, entry: Any = None) -> None:
         """An answer of the page's own requests that the model was shown is real data."""
         if n in self._seen_requests:
             return
@@ -1422,6 +1499,9 @@ class Toolbox:
         hidden = self.hide(body)
         self._note_shown(hidden)
         self._files.leaks.add_seen_page(hidden, kind)
+        # A request the page sent with a login filled in shows it as [filled]: not public.
+        if entry is not None and entry.status < 400 and "[filled]" not in str(entry.request_headers):
+            self._note_data(body, entry.url, sent=entry.url)
 
     def _source(self, where: str) -> tuple[str, str | None]:
         """The text ``find`` and ``capture`` read, and its content type for the list of real
@@ -2012,11 +2092,45 @@ class Toolbox:
         self.login_refused = self.hide(" ".join(evidence.split()))[:300] or "no details given"
         return ""
 
+    def _do_no_online_tracking(self, action: Action) -> str:
+        """The courier's own site offers no way to track a consignment (Phase 7.1): the work
+        stops, the Engine marks the courier and tells its users plainly, and looks again after
+        weeks. Refused for a repair (a live courier never loses its tracking by the model's
+        word), before any page of its site answered, and while a stored login was not used (the
+        tracking may be behind it)."""
+        if not self._new_courier:
+            raise BadAction("no_online_tracking is only for a new courier; this adapter is being repaired")
+        if self._site_pages < 1:
+            raise BadAction(
+                "look at the courier's site first: open_page or http on an approved address, and "
+                "use no_online_tracking only when it offers no tracking"
+            )
+        if self._login and not self._login_sent:
+            raise BadAction(
+                "a login is stored: sign in with the {{login.<field>}} placeholders first; the "
+                "tracking may be behind the login"
+            )
+        reason = action.text("reason", default="", limit=500)
+        self.no_tracking = self.hide(" ".join(reason.split()))[:300] or "no details given"
+        return ""
+
     def _do_needs_login(self, action: Action) -> str:
         """The courier answers only with a login and none is stored (Phase 6): the build waits
-        for one, and the user is asked for exactly these kinds."""
+        for one, and the user is asked for exactly these kinds. Refused (Phase 10, B1) once the
+        courier already gave a requester's parcel data without anyone's login: values its own
+        page or script sends for every visitor are part of its public request."""
         if self._login:
             raise BadAction("a login is stored: if the courier refuses it, use login_refused")
+        if self._proven() or self.data_seen_at is not None:
+            where = "the trial" if self._proven() else f"an answer from {self.data_seen_at}"
+            raise BadAction(
+                f"no login is needed: {where} already gave the tracking data of the requester's "
+                "number without any login of the user's. Values the courier's own page or script "
+                "sends for every visitor (a fixed key, a shared e-mail or account name, a token "
+                "it fetches first) are part of its public request, not the user's account: write "
+                "them into the adapter, or fetch them on each lookup as the page does, and finish "
+                'with "credential": "none"'
+            )
         kinds = action.args.get("kinds")
         if not isinstance(kinds, list) or not kinds or len(kinds) > len(CANONICAL_KINDS):
             raise BadAction('"kinds": a list of ' + ", ".join(CANONICAL_KINDS))

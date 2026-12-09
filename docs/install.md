@@ -29,8 +29,23 @@ cd Multi_Provider_Courier_Tracking_System
 4. starts the AI repair service if `.env` sets it up (`AI_REPAIR_GITHUB_REPO` and a model's
    key, see docs/phase-9.md). It needs an AppArmor profile, which only root can load: the
    script prints the one command to run once, then run `./install.sh` again;
-5. creates the first platform admin, only if there is none, and prints its API key once. It
+5. sets up the automatic update (below) as the systemd **user** service
+   `courier-auto-update`: `~/.config/systemd/user/courier-auto-update.service`, enabled and
+   started. A unit file you changed is never overwritten (the new one is written beside it as
+   `.service.new`). Without a user manager (or with `COURIER_NO_SERVICE=1`, or as root, which
+   it refuses) it prints how to run it by hand instead. If lingering is off it prints the one
+   root command that keeps the service running after you log out:
+   `sudo loginctl enable-linger <you>`. Start, stop and look at it with
+   `systemctl --user start|stop|status courier-auto-update` and
+   `journalctl --user -u courier-auto-update -f`;
+6. creates the first platform admin, only if there is none, and prints its API key once. It
    is stored nowhere: keep it in a password manager.
+
+Hands-free defaults: the AI repair service uses Claude (`AI_REPAIR_MODEL_SUPPLIER=claude-code`,
+the token of `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`) and opens real pull requests
+(`AI_REPAIR_DRY_RUN=false`). Nothing it writes runs before you merge its pull request: the
+automatic update pulls merged pull requests only. To keep OpenRouter, set
+`AI_REPAIR_MODEL_SUPPLIER=openrouter` in `.env`.
 
 Run it again whenever you like: it changes nothing that is in place, never overwrites `.env`,
 never changes an existing password, key or token, and never removes data.
@@ -74,8 +89,8 @@ new courier with `./courier approve <courier>`. Everything else: [courier-cli.md
 
 ## How updates arrive
 
-`infrastructure/auto-update.sh` (`make auto-update`, or run it as a service) follows main on
-GitHub. When a pull request was merged and its commits pass the gate and the checks, it waits
+`infrastructure/auto-update.sh` follows main on GitHub. It runs as the user service
+courier-auto-update (install.sh); by hand: `make auto-update`. When a pull request was merged and its commits pass the gate and the checks, it waits
 until CI has published the images of the new commit (at most 30 minutes,
 `AUTO_UPDATE_IMAGE_WAIT_S`), pulls them and restarts only the services whose image or settings
 changed. If the images never appear (CI failed), nothing is deployed and what is running stays

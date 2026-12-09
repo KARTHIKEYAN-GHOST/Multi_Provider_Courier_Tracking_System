@@ -10,11 +10,20 @@ from __future__ import annotations
 import os
 import re
 import time
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    StringConstraints,
+)
 
 SCHEMA_VERSION = "1.0"
 
@@ -49,7 +58,40 @@ UuidStr = Annotated[
 ]
 Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,49}$")]
 Version = Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$")]
-TrackingNumber = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")]
+# Characters that cannot be part of a printed number and can hide or reorder text: control,
+# format (invisible, text direction), line and paragraph separators, private use, surrogates.
+# The same stable categories as the Engine's `tracking_number::forbidden`; unassigned code
+# points are allowed on purpose, since Python's and Rust's Unicode tables differ in age.
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs"})
+
+
+def _forbidden(char: str) -> bool:
+    code = ord(char)
+    return (
+        unicodedata.category(char) in _FORBIDDEN_CATEGORIES
+        or 0xFDD0 <= code <= 0xFDEF
+        or code & 0xFFFE == 0xFFFE
+        # The whole invisible-operator block, its unassigned U+2065 too, as the Engine and the
+        # database refuse it.
+        or 0x2060 <= code <= 0x206F
+    )
+
+
+def _tracking_number(value: str) -> str:
+    """The Engine's `is_tracking_number`: any printable text of 1 to 100 characters, no space
+    at either end, never two in a row, no space but U+0020, nothing forbidden. Hand-written,
+    not a ``pattern=``: pydantic's regex dialect differs from Python's and Rust's."""
+    if not 1 <= len(value) <= 100:
+        raise ValueError("tracking number must be 1 to 100 characters")
+    if value[0] == " " or value[-1] == " " or "  " in value:
+        raise ValueError("tracking number has a space at an end or two in a row")
+    for char in value:
+        if _forbidden(char) or (char != " " and unicodedata.category(char) == "Zs"):
+            raise ValueError("tracking number holds a control, invisible or direction character")
+    return value
+
+
+TrackingNumber = Annotated[str, AfterValidator(_tracking_number)]
 Attempt = Annotated[int, Field(ge=1, strict=True)]
 
 

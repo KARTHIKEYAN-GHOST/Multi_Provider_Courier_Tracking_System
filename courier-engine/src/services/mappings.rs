@@ -99,7 +99,9 @@ pub async fn list_unmapped_page(
          FROM tracking_events e
          JOIN shipments s ON s.id = e.shipment_id
          JOIN providers p ON p.id = s.provider_id
-         WHERE e.normalized_status = 'UNKNOWN'
+         -- A courier's wording only: a status a user recorded by hand is no wording to map.
+         WHERE e.normalized_status = 'UNKNOWN' AND e.source = 'courier'
+           AND e.withdrawn_at IS NULL
            AND ($1::text IS NULL OR p.code = $1)
            AND NOT EXISTS (SELECT 1 FROM provider_status_mappings m
                            WHERE m.provider_id = p.id AND m.raw_status = e.raw_status)
@@ -332,7 +334,7 @@ async fn apply(
          WHERE s.provider_id = $1 AND s.archived_at IS NULL
            AND EXISTS (SELECT 1 FROM tracking_events e
                        WHERE e.shipment_id = s.id AND e.raw_status = $2
-                         AND e.normalized_status <> $3)
+                         AND e.normalized_status <> $3 AND e.source = 'courier')
          ORDER BY s.id
          FOR UPDATE OF s",
     )
@@ -345,8 +347,11 @@ async fn apply(
     let mut applied = Applied::default();
     for shipment_id in shipments {
         applied.events_updated += sqlx::query(
+            // A mapping is about the courier's wording: an update a user recorded keeps the
+            // status they gave (Phase 7.2).
             "UPDATE tracking_events SET normalized_status = $3
-             WHERE shipment_id = $1 AND raw_status = $2 AND normalized_status <> $3",
+             WHERE shipment_id = $1 AND raw_status = $2 AND normalized_status <> $3
+               AND source = 'courier'",
         )
         .bind(shipment_id)
         .bind(raw_status)

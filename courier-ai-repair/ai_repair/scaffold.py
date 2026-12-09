@@ -11,6 +11,7 @@ stored, a website provider needs its owner's permission recorded.
 
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 import uuid
@@ -40,6 +41,32 @@ _MAPPINGS = (
     ("undelivered", "EXCEPTION"),
     ("returned", "RETURNED"),
 )
+
+
+#: How an adapter behind a sign-in keeps it across lookups (Phase 8.3), shown to the model in
+#: a new courier's task when the courier needs a login. Only an example: the model writes the
+#: adapter itself and the guard checks it; nothing here is written into the repository.
+SIGN_IN_EXAMPLE = """\
+from courier_adapter_sdk import AuthExpired, Field
+
+class ExampleAdapter(Adapter):
+    # Only when signing in needs a person each time (a code by SMS at every sign-in): the
+    # worker asks for these when the courier says the session ended. Otherwise leave it out.
+    relogin_fields: ClassVar[tuple[Field, ...]] = ()
+
+    async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+        kept = await ctx.saved_login.load()  # what an earlier lookup with this login kept
+        if kept is None:
+            secret = await ctx.credentials()
+            ...  # sign in with secret["username"], secret["password"]
+            kept = {"token": "<what signing in gave>"}
+            await ctx.saved_login.save(kept, ttl_s=3600)
+        ...  # the lookup, with kept["token"]
+        # When the courier says the session ended:
+        #     await ctx.saved_login.forget()
+        #     raise AuthExpired("the session ended")
+        # The worker then signs in afresh once (track again) before it gives up.
+"""
 
 
 class ScaffoldError(Exception):
@@ -91,6 +118,13 @@ class ProviderSpec:
     credential_kinds: tuple[str, ...] = ()
     #: Hosts outside the domain a platform admin approved for reading only (``read_doc``).
     doc_hosts: tuple[str, ...] = ()
+    #: Phase 7: up to five INVENTED numbers in the courier's format, read from the adapter's
+    #: ``number_examples`` (``adapter_number_examples``). The Engine asks before sending a
+    #: number of another shape; empty means no check.
+    number_examples: tuple[str, ...] = ()
+    #: Phase 9 (0b): the owner closed the earlier pull request with these notes (trusted
+    #: reviewers only); the one rebuild follows them. Quoted as data in the prompt.
+    review_notes: str = ""
 
     @property
     def topology_domain(self) -> str | None:
@@ -146,7 +180,21 @@ class ProviderSpec:
             verify_site=request.get("verify_site") is True,
             credential_mode=mode,
             doc_hosts=doc_hosts,
+            review_notes=_plain(str(request.get("review_notes") or ""))[:4000],
         )
+
+
+def _plain(text: str) -> str:
+    """Text without control characters (but line breaks and tabs) and direction marks."""
+    return "".join(
+        c
+        for c in text
+        if c in "\n\t"
+        or (
+            c.isprintable()
+            and c not in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c"
+        )
+    )
 
 
 def _tracking_url(value: object, hosts: tuple[str, ...]) -> str | None:
@@ -285,9 +333,17 @@ SELECT m.id::uuid, p.id, m.raw_status, m.normalized_status::shipment_status
  WHERE p.code = '{spec.code}'
 ON CONFLICT (provider_id, raw_status) DO NOTHING;
 
+-- A courier nobody set a polling interval for is checked by itself every 2 hours, slowing to
+-- 12 hours, for up to 45 days (Phase 9, A2); one somebody set keeps it. (Every expression of
+-- an UPDATE reads the row as it was, so all three test the old interval.)
 UPDATE providers SET status = 'live', tracking_method = '{spec.method}', build_failure = NULL,
        requires_credential = {"true" if required else "false"}, credential_mode = '{mode}',
-       credential_kinds = {kinds}, updated_at = now()
+       credential_kinds = {kinds}, number_examples = {_examples_sql(spec)},
+       poll_interval_ms = CASE WHEN poll_interval_ms = 0 THEN 7200000 ELSE poll_interval_ms END,
+       poll_max_interval_ms = CASE WHEN poll_interval_ms = 0 THEN 43200000
+                                   ELSE poll_max_interval_ms END,
+       poll_give_up_days = CASE WHEN poll_interval_ms = 0 THEN 45 ELSE poll_give_up_days END,
+       updated_at = now()
  WHERE code = '{spec.code}';
 """
 
@@ -396,6 +452,64 @@ def scaffold(repo: Path, spec: ProviderSpec) -> list[str]:
     if spec.method:
         write_migration(repo, migration, spec)
     return [TOPOLOGY, COMPOSE, migration]
+
+
+#: What an example may hold: the characters couriers print in numbers, and never a quote or a
+#: backslash, so an example cannot change the SQL it is written into.
+_EXAMPLE = re.compile(r"^[A-Za-z0-9 ./#()&:,_+*-]{1,64}$")
+MAX_NUMBER_EXAMPLES = 5
+
+
+def number_example_ok(value: object) -> bool:
+    """Whether ``value`` may be written into the migration as a number example."""
+    return (
+        isinstance(value, str)
+        and _EXAMPLE.fullmatch(value) is not None
+        and value == value.strip()
+        and "  " not in value
+        and any(c.isalnum() for c in value)
+    )
+
+
+def adapter_number_examples(source: str) -> tuple[str, ...]:
+    """The ``number_examples`` an adapter class declares, read without importing it (the code
+    is the AI's): a literal tuple or list of text. Entries that are not plain number text are
+    dropped; at most five are kept. Anything unreadable gives none, which means no check."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for statement in node.body:
+            if isinstance(statement, ast.Assign):
+                targets, value = statement.targets, statement.value
+            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                targets, value = [statement.target], statement.value
+            else:
+                continue
+            if not any(isinstance(t, ast.Name) and t.id == "number_examples" for t in targets):
+                continue
+            try:
+                found = ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                return ()
+            if not isinstance(found, tuple | list):
+                return ()
+            kept: list[str] = []
+            for example in found:
+                if number_example_ok(example) and example not in kept:
+                    kept.append(example)
+            return tuple(kept[:MAX_NUMBER_EXAMPLES])
+    return ()
+
+
+def _examples_sql(spec: ProviderSpec) -> str:
+    examples = [e for e in spec.number_examples if number_example_ok(e)][:MAX_NUMBER_EXAMPLES]
+    if not examples:
+        return "'{}'::text[]"
+    return "ARRAY[" + ", ".join(f"'{e}'" for e in examples) + "]::text[]"
 
 
 def write_migration(repo: Path, path: str, spec: ProviderSpec) -> None:

@@ -405,6 +405,7 @@ async fn published(pool: &PgPool) -> Uuid {
     let claimed = repairs::claim(pool).await.unwrap().expect("the task");
     assert_eq!(claimed.id, task);
     let done = Finish::Published {
+        proven: false,
         commit_sha: "a".repeat(40),
         summary: "reads the new layout".into(),
     };

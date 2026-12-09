@@ -1235,3 +1235,220 @@ def test_standard_header_literals_pass() -> None:
         'await ctx.http().post(base, headers={"Accept": "text/xml", "User-Agent": "Mozilla/5.0 (X11; '
         'Linux x86_64) AppleWebKit/537.36", "SOAPAction": "urn:Track"}, content=b"")'
     ))  # fmt: skip
+
+
+# Phase 7: a number may hold " ", "#", "/", "?" and "&": put into an address unquoted it cuts
+# the address or adds parameters, so it goes through params=/data=/json= or quote().
+_GET_LINE = "        response = await ctx.http().get(base)"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'await ctx.http().get(f"{base}/t/{request.tracking_number}")',
+        'await ctx.http().get(base + "/t/" + number)',
+        'await ctx.http().post(url="%s/t/%s" % (base, request.tracking_number))',
+        'await ctx.http().request("GET", f"{base}?awb={request.tracking_number}")',
+    ],
+)
+def test_a_number_put_into_an_address_unquoted_is_refused(call: str) -> None:
+    adapter = GOOD_ADAPTER.replace(
+        _GET_LINE, f"        number = request.tracking_number\n        response = {call}"
+    )
+    with pytest.raises(Rejected, match="params=, data= or json="):
+        check(adapter)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Built in a variable first (the most common style).
+        'url = f"{base}/t/{request.tracking_number}"\n        response = await ctx.http().get(url)',
+        # Kept under a name that says nothing.
+        'awb = request.tracking_number\n        response = await ctx.http().get(f"{base}/t/{awb}")',
+        'awb = request.tracking_number.strip()\n        link = base + "?awb=" + awb\n'
+        "        response = await ctx.http().get(url=link)",
+        'n = job_payload["tracking_number"]\n        response = await ctx.http().get("%s/%s" % (base, n))',
+        'awb = request.tracking_number\n        response = await ctx.http().get("{}/t/{}".format(base, awb))',
+    ],
+)
+def test_a_number_followed_through_variables_into_an_address_is_refused(lines: str) -> None:
+    """Review of Phase 7.3: the check read only the call's own argument and names holding
+    "number" or "tracking"."""
+    adapter = GOOD_ADAPTER.replace(_GET_LINE, f"        job_payload = {{}}\n        {lines}")
+    with pytest.raises(Rejected, match="params=, data= or json="):
+        check(adapter)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # An address constant or attribute named after tracking is no number.
+        'response = await ctx.http().get(f"{TRACKING_URL}/api", params={"awb": request.tracking_number})',
+        'response = await ctx.http().get(f"{self.tracking_base}/x", params={"awb": request.tracking_number})',
+        'page_number = 2\n        response = await ctx.http().get(f"{base}?page={page_number}")',
+        # Something read with the number is not the number.
+        'found = len(request.tracking_number)\n        response = await ctx.http().get(f"{base}/n/{found}")',
+        "awb = quote(request.tracking_number, safe='')\n        url = f\"{base}/t/{awb}\"\n"
+        "        response = await ctx.http().get(url)",
+    ],
+)
+def test_address_names_and_quoted_numbers_in_variables_are_allowed(lines: str) -> None:
+    adapter = (
+        GOOD_ADAPTER.replace(_GET_LINE, f"        {lines}")
+        .replace("import os\n", "import os\nfrom urllib.parse import quote\n")
+        .replace(
+            'URL = "https://api.acme.example/track"\n',
+            'URL = "https://api.acme.example/track"\nTRACKING_URL = URL\n',
+        )
+    )
+    check(adapter)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "await ctx.http().get(f\"{base}/t/{quote(request.tracking_number, safe='')}\")",
+        'await ctx.http().get(base, params={"awb": request.tracking_number})',
+        'await ctx.http().post(base, data={"awb": request.tracking_number})',
+    ],
+)
+def test_a_number_quoted_or_sent_as_a_parameter_is_allowed(call: str) -> None:
+    adapter = GOOD_ADAPTER.replace(_GET_LINE, f"        response = {call}").replace(
+        "import os\n", "import os\nfrom urllib.parse import quote\n"
+    )
+    check(adapter)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["import urllib.parse", "from urllib.parse import quote as q", "from urllib.parse import urlsplit"],
+)
+def test_only_the_quoting_functions_may_be_taken_from_urllib(line: str) -> None:
+    adapter = GOOD_ADAPTER.replace("import os\n", f"import os\n{line}\n")
+    with pytest.raises(Rejected, match="may not be imported"):
+        check(adapter)
+
+
+# ------------------------------------------- Phase 8.3 / 8.4: kept sign-ins and browser state
+
+KEEPS_SIGN_IN = (
+    GOOD_ADAPTER.replace(
+        "from courier_adapter_sdk.http import check_status\n",
+        "from courier_adapter_sdk.http import check_status\n"
+        "from courier_adapter_sdk.interventions import Field\n",
+    )
+    .replace(
+        '    version: ClassVar[str] = "0.1.1"\n',
+        '    version: ClassVar[str] = "0.1.1"\n'
+        '    relogin_fields: ClassVar[tuple[Field, ...]] = (Field("password", "Password"),)\n'
+        '    relogin_prompt: ClassVar[str] = "Sign in to Acme again"\n',
+    )
+    .replace(
+        "        response = await ctx.http().get(base)\n",
+        "        kept = await ctx.saved_login.load()\n"
+        "        if kept is None:\n"
+        "            kept = {'token': 'made-up'}\n"
+        "            await ctx.saved_login.save(kept, ttl_s=3600)\n"
+        "        response = await ctx.http().get(base)\n"
+        "        if response.status_code == 401:\n"
+        "            await ctx.saved_login.forget()\n",
+    )
+)
+
+
+def test_an_adapter_that_keeps_its_sign_in_is_accepted() -> None:
+    assert "saved_login.save" in KEEPS_SIGN_IN
+    assert "relogin_fields" in KEEPS_SIGN_IN
+    check(adapter=KEEPS_SIGN_IN)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "        store = ctx.saved_login._saved_login_store\n",
+        "        key = ctx.saved_login._name_key\n",
+        "        ref = ctx.saved_login._credential_ref\n",
+        "        digest = await ctx.saved_login._digest_of_login()\n",
+        "        ctx.saved_login._typed_by_person = False\n",
+        "        name = await ctx.saved_login._stored_name()\n",
+        "        state = ctx._browser_state_in\n",
+        "        state = await ctx._browser_state_for_pause()\n",
+        "        opened = ctx._browser_contexts\n",
+    ],
+)
+def test_the_saved_login_and_browser_state_private_names_stay_refused(line: str) -> None:
+    """Hostile: another organization's signed-in state, and the state a paused lookup keeps,
+    stay out of an adapter's reach."""
+    adapter = KEEPS_SIGN_IN.replace(
+        "        kept = await ctx.saved_login.load()\n", line + "        kept = None\n"
+    )
+    assert line in adapter
+    with pytest.raises(Rejected, match=r"private name|attributes are set only"):
+        check(adapter=adapter)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "        session = {'_browser_state': {'cookies': []}}\n",
+        "        session = dict(_browser_state={})\n",
+        "        key = 'x_browser_state'\n",
+    ],
+)
+def test_an_adapter_may_not_name_the_workers_browser_state_key(line: str) -> None:
+    """Hostile: a session carrying it would plant cookies of the adapter's choosing in the
+    resumed browser."""
+    adapter = GOOD_ADAPTER.replace(
+        "        response = await ctx.http().get(base)\n",
+        line + "        response = await ctx.http().get(base)\n",
+    )
+    with pytest.raises(Rejected, match="_browser_state"):
+        check(adapter=adapter)
+
+
+# ------------------------------------------- Phase 9, A3 + A4: the SDK's date reader
+
+
+def test_an_adapter_may_read_dates_with_the_sdks_date_reader() -> None:
+    adapter = GOOD_ADAPTER.replace(
+        "from courier_adapter_sdk.http import check_status\n",
+        "from courier_adapter_sdk.http import check_status\n"
+        "from courier_adapter_sdk.dates import event, read_when, undated_event\n",
+    ).replace(
+        '    version: ClassVar[str] = "0.1.1"\n',
+        '    version: ClassVar[str] = "0.1.1"\n'
+        '    date_order: ClassVar[str] = "DMY"\n'
+        '    timezone: ClassVar[str] = "Asia/Kolkata"\n',
+    )
+    assert "courier_adapter_sdk.dates" in adapter
+    assert "date_order" in adapter
+    check(adapter)
+
+
+def test_the_bot_wall_detector_is_not_an_adapters_to_import() -> None:
+    adapter = GOOD_ADAPTER.replace(
+        "from courier_adapter_sdk.http import check_status\n",
+        "from courier_adapter_sdk.http import check_status\nfrom courier_adapter_sdk.botwall import detect\n",
+    )
+    with pytest.raises(Rejected, match="may not be imported"):
+        check(adapter)
+
+
+def test_a_repair_may_not_change_the_couriers_number_examples() -> None:
+    """Review of Phase 7.3: the Engine keeps the examples the build recorded; a repair cannot
+    carry a migration to change them."""
+    examples = '    number_examples: ClassVar[tuple[str, ...]] = ("AC1234567",)\n'
+    with_examples = GOOD_ADAPTER.replace(
+        '    version: ClassVar[str] = "0.1.1"\n', '    version: ClassVar[str] = "0.1.1"\n' + examples
+    )
+    before = {**BEFORE, ADAPTER: with_examples.replace('"0.1.1"', '"0.1.0"')}
+    files = [ProposedFile(ADAPTER, with_examples), ProposedFile(TEST, GOOD_TEST)]
+    # Kept as they are: accepted.
+    check_proposal(files, KEY, HOSTS, before=before, fixtures=["unreadable_1.json"])
+    changed = with_examples.replace('("AC1234567",)', '("XY-12345678",)')
+    with pytest.raises(Rejected, match="may not change number_examples"):
+        check_proposal(
+            [ProposedFile(ADAPTER, changed), ProposedFile(TEST, GOOD_TEST)],
+            KEY, HOSTS, before=before, fixtures=["unreadable_1.json"],
+        )  # fmt: skip

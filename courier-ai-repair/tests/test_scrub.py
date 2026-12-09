@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ai_repair.scrub import scrub, scrub_all, scrub_text
 
 
@@ -275,3 +277,70 @@ def test_more_phone_groupings_are_scrubbed() -> None:
     # Ordinary numbers stay.
     for text in ("weight 12.5 kg", "AWB 1234567890123", "on 04-12-2026 at 10:15", "Rs 4,500"):
         assert scrub_text(text) == text
+
+
+def test_a_sample_holding_ind_67101_a_in_three_encodings_is_scrubbed_in_all() -> None:
+    page = (
+        '<a href="/t?n=IND%2067101%2FA">IND 67101/A</a> <a href="/t?n=IND+67101%2Fa">x</a> '
+        "<b>IND-67101-A</b> &lt;IND 67101/A&gt;"
+    )
+    cleaned = scrub(page, "IND 67101/A")
+    assert "67101" not in cleaned, cleaned
+    assert cleaned.count("TRACKING0001") == 5, cleaned
+
+
+@pytest.mark.parametrize("number", ["#12345678", "12345678/", "(AB1234567)"])
+def test_a_number_with_symbols_around_one_part_is_scrubbed_bare_too(number: str) -> None:
+    """Review of Phase 7.3: the page shows the number without its "#" or brackets, and the
+    bare number went to the model's prompt."""
+    core = "".join(ch for ch in number if ch.isalnum())
+    cleaned = scrub_text(f"Shipment {core} is in transit; ref {number}", number)
+    assert core not in cleaned, cleaned
+    assert cleaned.count("TRACKING0001") == 2, cleaned
+    # A longer number holding it is another number.
+    assert scrub_text(f"Shipment 1{core}1", number) == f"Shipment 1{core}1"
+
+
+# Phase 9, A15: numbers of any country, and a column of people in a table.
+def test_international_phone_numbers_are_scrubbed() -> None:
+    text = "Call +44 20 7946 0958 or +1 415 555 0100, ref 1234567."
+    scrubbed = scrub_text(text)
+    assert "7946" not in scrubbed
+    assert "415 555" not in scrubbed
+    assert scrubbed.count("9000000000") == 2
+    assert "ref 1234567" in scrubbed
+
+
+def test_a_receiver_column_is_blanked_in_every_row() -> None:
+    page = (
+        "<table><tr><th>Date</th><th>Status</th><th>Receiver</th></tr>"
+        "<tr><td>25-11-2026</td><td>Delivered</td><td>Ravi Kumar</td></tr>"
+        "<tr><td>24-11-2026</td><td>Out for delivery</td><td><b>Anita S</b></td></tr>"
+        "<tr><td>23-11-2026</td><td>Booked</td><td>-</td></tr></table>"
+    )
+    scrubbed = scrub_text(page)
+    assert "Ravi" not in scrubbed
+    assert "Anita" not in scrubbed
+    assert scrubbed.count("Person Name") == 2
+    # The other columns and the header stay as they were.
+    assert "<th>Receiver</th>" in scrubbed
+    assert "Out for delivery" in scrubbed
+    assert "<td>-</td>" in scrubbed
+
+
+def test_a_pod_name_column_is_blanked_and_a_table_without_one_is_left_alone() -> None:
+    page = "<table><tr><th>POD Name</th></tr><tr><td>Priya</td></tr></table>"
+    assert "Priya" not in scrub_text(page)
+    plain = "<table><tr><th>Hub</th></tr><tr><td>Chennai Hub</td></tr></table>"
+    assert scrub_text(plain) == plain
+
+
+def test_a_huge_table_is_read_fast() -> None:
+    import time
+
+    page = "<table><tr><th>Receiver</th></tr>" + "<tr><td>Name</td></tr>" * 50_000 + "</table>"
+    started = time.perf_counter()
+    scrubbed = scrub_text(page)
+    assert time.perf_counter() - started < 5
+    # At most 200 rows of a table are looked at.
+    assert scrubbed.count("Person Name") <= 200

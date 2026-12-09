@@ -1,5 +1,11 @@
 # Review_1, part 1: from a courier's name to its first answer
 
+> **Replaced by Phase 9 (approval by proof, 2026-12-08).** Nobody approves a found site any
+> more: the Engine checks the repair service's candidates from their addresses, chooses the
+> first that passes, and the build proves it (a made-up number "not found", the requester's
+> number found). `approve` and `reject` stay as a platform admin's overrides. See
+> docs/courier-cli.md ("A courier's website") and docs/manual-test.md (step 5).
+
 Before this part, a courier could be added only with its tracking address. Now its name is
 enough, and a tracking request for a courier nobody has added starts it, if an organization's
 admin or a platform admin asks.

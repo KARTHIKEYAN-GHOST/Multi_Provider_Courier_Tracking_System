@@ -66,11 +66,15 @@ pub fn looks_like_key(raw: &str) -> bool {
     {
         return true;
     }
-    if value.chars().count() >= 24
-        && value.chars().any(|c| c.is_ascii_lowercase())
-        && value.chars().any(|c| c.is_ascii_uppercase())
-        && value.chars().any(|c| c.is_ascii_digit())
-    {
+    // Mixed case and digits in one long word. Counted per word: a number may now hold
+    // spaces, and "Consignment No. 1234567890" typed in natural case is no key, while a key
+    // pasted after a word ("token Ab1Cd2...") still is.
+    if value.split_whitespace().any(|word| {
+        word.chars().count() >= 24
+            && word.chars().any(|c| c.is_ascii_lowercase())
+            && word.chars().any(|c| c.is_ascii_uppercase())
+            && word.chars().any(|c| c.is_ascii_digit())
+    }) {
         return true;
     }
     // Long lower-case hex with at least one letter: a hash or token. All digits is a number
@@ -103,7 +107,9 @@ pub struct Intake {
     /// The link's scheme, host and path: the only part of it kept readable, and only when its
     /// host is a public one.
     pub link: Option<String>,
-    /// Further tracking numbers, normalised: each its own request on the same courier.
+    /// Further tracking numbers, checked and trimmed but otherwise as typed: each its own
+    /// request on the same courier. The request parses each once more, so a label such as
+    /// "(LR)" is taken off exactly once and its number type is kept.
     pub extra_numbers: Vec<String>,
 }
 
@@ -161,15 +167,20 @@ pub fn classify(extras: &Extras) -> Result<Intake, IntakeError> {
         if looks_like_key(extra) {
             return Err(("extra_tracking_numbers", KEY_IN_PLAIN_FIELD));
         }
-        let extra = tracking_number::normalize(extra).map_err(|problem| {
+        let parsed = tracking_number::parse(extra).map_err(|problem| {
             (
                 "extra_tracking_numbers",
                 // The problem names a rule, never the value.
                 problem,
             )
         })?;
-        if !intake.extra_numbers.contains(&extra) {
-            intake.extra_numbers.push(extra);
+        // "AB 12" and "ab-12" are one number: compared by key, the first spelling is kept.
+        if !intake
+            .extra_numbers
+            .iter()
+            .any(|n| tracking_number::parse(n).is_ok_and(|other| other.key == parsed.key))
+        {
+            intake.extra_numbers.push(extra.trim().to_string());
         }
     }
     if !intake.secrets.is_empty() {
@@ -464,8 +475,19 @@ mod tests {
             "ez123456789in",
             "1234567890123456789012345678901234",
             "DUMMY-OK-1",
+            // Numbers with spaces and labels, typed in natural case (Phase 7).
+            "Consignment No. 1234567890",
+            "IND-67101 (LR) Booked at Chennai 2026",
+            "AB 12/34#56",
         ] {
             assert!(!looks_like_key(number), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_key_after_a_word_is_still_recognised() {
+        for key in ["token Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0", "Bearer abcdef"] {
+            assert!(looks_like_key(key), "{key}");
         }
     }
 

@@ -122,6 +122,7 @@ async fn repaired(pool: &PgPool, key: &str) {
     }
     let task = repairs::claim(pool).await.unwrap().unwrap();
     let done = Finish::Published {
+        proven: false,
         commit_sha: SHA.into(),
         summary: "reads the new layout".into(),
     };
@@ -267,6 +268,7 @@ async fn shipments_suddenly_not_found_run_again_too(pool: PgPool) {
     }
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let done = Finish::Published {
+        proven: false,
         commit_sha: SHA.into(),
         summary: "reads the new layout".into(),
     };

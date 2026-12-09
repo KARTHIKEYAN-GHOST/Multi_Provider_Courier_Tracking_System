@@ -23,9 +23,11 @@ class Settings(BaseSettings):
     ai_repair_engine_url: str = "http://127.0.0.1:8081"
     engine_repair_token: SecretStr = SecretStr("")
 
-    #: Who supplies the model: openrouter, claude-code (Claude with a setup token from
-    #: "claude setup-token", for a laptop) or anthropic (Claude with an API key, for a server).
-    ai_repair_model_supplier: Literal["openrouter", "claude-code", "anthropic"] = "openrouter"
+    #: Who supplies the model: claude-code (the default: Claude with a setup token from
+    #: "claude setup-token", for a laptop), anthropic (Claude with an API key, for a server) or
+    #: openrouter. Claude is the default because it builds adapters without a person's help
+    #: (Phase 8.1); OpenRouter's free models are kept for those who choose them.
+    ai_repair_model_supplier: Literal["openrouter", "claude-code", "anthropic"] = "claude-code"
 
     #: claude-code: the token "claude setup-token" prints (valid one year).
     claude_code_oauth_token: SecretStr = SecretStr("")
@@ -73,8 +75,10 @@ class Settings(BaseSettings):
     ai_repair_git_name: str = "courier-ai-repair"
     ai_repair_git_email: str = "courier-ai-repair@users.noreply.github.com"
     #: true = do everything except the push and the pull request (to look at what it would
-    #: publish).
-    ai_repair_dry_run: bool = True
+    #: publish). Off by default (Phase 8.1, hands-free): every change still reaches the
+    #: running system only through a pull request the owner merges, since the auto-update
+    #: pulls merged pull requests only.
+    ai_repair_dry_run: bool = False
 
     #: How many actions the agent may take on one task, and how many requests it may make
     #: to the courier's site while doing so.
@@ -93,14 +97,17 @@ class Settings(BaseSettings):
     #: address for every adapter without one. Empty: the adapter's own address.
     ai_repair_trial_base_url: str = ""
 
-    #: Finding the site of a courier added by its name only (Phase 1): Wikidata is asked first
-    #: (no key); a Tavily API key (tavily.com, free plan, no card) adds a web search for the
-    #: couriers Wikidata does not know. Nothing else needs either.
+    #: Finding the site of a courier added by its name only (Phase 9): Wikidata (no key),
+    #: domains made from the name, and a keyless web search (DuckDuckGo's HTML page; empty:
+    #: off). A Tavily API key is optional: it only adds one more search. None is required.
     tavily_api_key: SecretStr = SecretStr("")
     ai_repair_search_url: str = "https://api.tavily.com/search"
     ai_repair_wikidata_url: str = "https://www.wikidata.org/w/api.php"
+    ai_repair_keyless_search_url: str = "https://html.duckduckgo.com/html/"
 
-    ai_repair_poll_s: float = Field(default=60.0, ge=1, le=3600)
+    #: How long to wait after the Engine had no task. After a task ends the next claim is
+    #: made at once (Phase 8.6.7): a person waiting for a new courier is not kept waiting.
+    ai_repair_poll_s: float = Field(default=10.0, ge=1, le=3600)
     ai_repair_sandbox_timeout_s: float = Field(default=300.0, ge=10, le=1800)
     #: Where clones are made. Each task gets its own directory, removed afterwards.
     ai_repair_work_dir: Path = Path("/tmp/courier-ai-repair")
@@ -140,3 +147,14 @@ class Settings(BaseSettings):
             needed["AI_REPAIR_GITHUB_REPO"] = self.ai_repair_github_repo
             needed["AI_REPAIR_GITHUB_TOKEN"] = self.ai_repair_github_token.get_secret_value()
         return [name for name, value in needed.items() if not value]
+
+    def missing_hint(self) -> str:
+        """A line added to the "not configured" message. Claude became the default supplier in
+        Phase 8.1, so an install that relied on the old default (OpenRouter) stops at start
+        with CLAUDE_CODE_OAUTH_TOKEN missing; this says how to keep OpenRouter (D13)."""
+        if (
+            self.ai_repair_model_supplier == "claude-code"
+            and not self.claude_code_oauth_token.get_secret_value()
+        ):
+            return " (or set AI_REPAIR_MODEL_SUPPLIER=openrouter to keep using OpenRouter)"
+        return ""

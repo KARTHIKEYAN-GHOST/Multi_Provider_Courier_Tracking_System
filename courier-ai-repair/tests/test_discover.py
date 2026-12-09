@@ -29,7 +29,7 @@ def no_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     file stall for minutes (2026-12-07). An unknown name is what the fence sees for these
     made-up hosts anyway; addresses and "localhost" are refused before any lookup."""
 
-    def unknown(host: str) -> list[str]:
+    def unknown(host: str, *_: object) -> list[str]:
         raise OSError(f"{host}: no name lookups in these tests")
 
     monkeypatch.setattr("ai_repair.agent.net._addresses", unknown)
@@ -94,8 +94,14 @@ def pages(site: dict[str, httpx.Response]) -> httpx.MockTransport:
     return httpx.MockTransport(answer)
 
 
-def page(title: str, text: str = "") -> httpx.Response:
-    return httpx.Response(200, html=f"<html><head><title>{title}</title></head><body>{text}</body></html>")
+def page(
+    title: str, text: str = "", form: str = '<form action="/track"><input name="awb"></form>'
+) -> httpx.Response:
+    """A courier's page: by default with a tracking form (Phase 7.1: a site without any
+    tracking word is a verdict, not a find)."""
+    return httpx.Response(
+        200, html=f"<html><head><title>{title}</title></head><body>{text}{form}</body></html>"
+    )
 
 
 def finder(results: list[dict[str, str]], site: dict[str, httpx.Response], **kw: Any) -> Finder:
@@ -278,16 +284,22 @@ def engine_with(answer: httpx.Response, seen: list[httpx.Request]) -> EngineClie
     return EngineClient("http://engine.test", "repair-token", transport=httpx.MockTransport(handle))
 
 
-def test_the_found_site_is_reported_with_the_claim() -> None:
+def test_the_found_sites_are_reported_with_the_claim() -> None:
     seen: list[httpx.Request] = []
-    assert engine_with(httpx.Response(204), seen).discovered(task(), "https://a.example/", {"x": 1}) is None
+    found = [("https://a.example/", {"x": 1}), ("https://b.example/", {})]
+    assert engine_with(httpx.Response(204), seen).discovered(task(), found) is None
     assert seen[0].url.path == "/internal/v1/repairs/t1/found"
     assert seen[0].headers["X-Claim-Token"] == "claim-1"
-    assert json.loads(seen[0].content) == {"url": "https://a.example/", "evidence": {"x": 1}}
-    refused = httpx.Response(422, json={"error": {"message": "url: a host an admin rejected"}})
-    reason = engine_with(refused, []).discovered(task(), "https://a.example/", {})
-    assert reason == "the Engine refused the site found: url: a host an admin rejected"
-    assert engine_with(httpx.Response(404), []).discovered(task(), "https://a.example/", {}) is None
+    assert json.loads(seen[0].content) == {
+        "candidates": [
+            {"url": "https://a.example/", "evidence": {"x": 1}},
+            {"url": "https://b.example/", "evidence": {}},
+        ]
+    }
+    refused = httpx.Response(422, json={"error": {"message": "candidates: 1 to 5 sites"}})
+    reason = engine_with(refused, []).discovered(task(), found)
+    assert reason == "the Engine refused the sites found: candidates: 1 to 5 sites"
+    assert engine_with(httpx.Response(404), []).discovered(task(), found) is None
 
 
 class FakeEngine:
@@ -301,8 +313,8 @@ class FakeEngine:
     def login(self, task: Task) -> None:
         self.calls.append(("login", task.id))
 
-    def discovered(self, task: Task, url: str, evidence: dict[str, Any]) -> str | None:
-        self.calls.append(("discovered", url))
+    def discovered(self, task: Task, candidates: list[tuple[str, dict[str, Any]]]) -> str | None:
+        self.calls.append(("discovered", candidates[0][0]))
         return self.refuse
 
     def failed(self, task: Task, reason: str, **kw: Any) -> None:
@@ -359,7 +371,8 @@ def test_a_site_that_answers_slowly_cannot_hold_the_service(monkeypatch: pytest.
 
 def test_hostile_markup_is_read_quickly_and_compressed_bodies_are_not_unpacked() -> None:
     results = [{"url": "https://acmeship.example/", "title": "Acme Ship"}]
-    hostile = b"<title" * 80_000 + b"<" * 100_000
+    # The name and a tracking word up front (a site needs both, Phase 7.1), then the markup.
+    hostile = b"Acme Ship: track a parcel " + b"<title" * 80_000 + b"<" * 100_000
     started = time.monotonic()
     found = finder(results, {"https://acmeship.example/": httpx.Response(200, content=hostile)}).find(task())
     assert time.monotonic() - started < 5
@@ -418,7 +431,7 @@ BLUE_DART = [
 ]
 
 
-def test_wikidata_names_the_site_and_no_web_search_is_made() -> None:
+def test_wikidata_names_the_site_and_it_ranks_first() -> None:
     seen: list[httpx.Request] = []
     site = {"https://www.bluedart.example/": page("Blue Dart - Track", "Blue Dart Express")}
     found = finder([], site, seen=seen, wikidata=BLUE_DART).find(task(name="Blue Dart"))
@@ -429,7 +442,7 @@ def test_wikidata_names_the_site_and_no_web_search_is_made() -> None:
         "id": "Q54621493", "label": "Blue Dart Express", "description": "Indian logistics company"
     }  # fmt: skip
     assert found.evidence["official_website"] == "https://www.bluedart.example/"
-    assert not [r for r in seen if r.url.host == "search.test.example"]
+    assert found.evidence["sources"] == ["wikidata"]
 
 
 def test_without_a_matching_courier_on_wikidata_the_web_search_follows() -> None:
@@ -469,9 +482,9 @@ def test_a_wikidata_site_that_was_rejected_or_does_not_answer_over_https_is_skip
     assert {"host": "www.bluedart.example", "outcome": "HTTP 404"} in found.evidence["tried"]
 
 
-def test_without_a_key_only_wikidata_is_asked() -> None:
+def test_without_a_key_tavily_is_never_asked_and_wikidata_still_names_the_site() -> None:
     seen: list[httpx.Request] = []
-    with pytest.raises(DiscoveryFailed, match="TAVILY_API_KEY is not set"):
+    with pytest.raises(DiscoveryFailed, match=r"no web search is set up \(TAVILY_API_KEY"):
         finder([{"url": "https://acmeship.example/"}], {}, seen=seen, key="").find(task())
     assert seen
     assert all(r.url.host == "wikidata.test.example" for r in seen)
@@ -603,17 +616,14 @@ def test_a_wikidata_website_on_a_social_network_or_a_portal_is_not_taken() -> No
     assert outcomes["acmeship-tracking.example"] == "a portal or reseller named after the courier"
 
 
-def test_a_wikidata_website_must_carry_the_name_in_its_domain_or_on_its_page() -> None:
+def test_a_wikidata_website_must_carry_the_name_in_its_domain() -> None:
+    # Phase 9 (P3): the name on its page is not enough; an admin approves such a site by hand.
     items = [
         wikidata_item("Q7", "Acme Ship", "courier company in India", "https://example-holdings.example/")
     ]
-    with pytest.raises(DiscoveryFailed, match="neither in its domain nor on its page"):
-        finder([], {"https://example-holdings.example/": page("Holdings")}, wikidata=items, key="").find(
-            task()
-        )
     holdings = {"https://example-holdings.example/": page("Holdings", "Acme Ship couriers")}
-    found = finder([], holdings, wikidata=items, key="").find(task())
-    assert found.evidence["name_on_page"] is True
+    with pytest.raises(DiscoveryFailed, match="the domain does not carry the courier's name"):
+        finder([], holdings, wikidata=items, key="").find(task())
 
 
 def test_deprecated_websites_are_skipped_and_preferred_ones_come_first() -> None:
@@ -631,7 +641,7 @@ def test_deprecated_websites_are_skipped_and_preferred_ones_come_first() -> None
     with pytest.raises(DiscoveryFailed, match=r"www\.acmeship\.example: HTTP 404"):
         finder([], site, wikidata=items, key="").find(task())
     only_old = [wikidata_item("Q7", "Acme Ship", "courier company", urls[0], ranks=("deprecated",))]
-    with pytest.raises(DiscoveryFailed, match="Wikidata gave no usable site"):
+    with pytest.raises(DiscoveryFailed, match="no search result was a possible courier site"):
         finder([], site, wikidata=only_old, key="").find(task())
 
 
@@ -718,7 +728,9 @@ def test_a_slow_wikidata_site_leaves_the_web_search_its_time(monkeypatch: pytest
     def answer(request: httpx.Request) -> httpx.Response:
         if request.url.host == "www.bluedart.example":
             return httpx.Response(200, content=trickle())
-        return page("Blue Dart")
+        if request.url.host == "bluedartexpress.example":
+            return page("Blue Dart")
+        return httpx.Response(404)
 
     results = [{"url": "https://bluedartexpress.example/", "title": "Blue Dart"}]
     found = Finder(
@@ -811,3 +823,377 @@ def test_search_and_wikidata_never_receive_a_tracking_number() -> None:
             assert number not in text
         # No run of five digits or more: the name has none, so none can be a number.
         assert not re.search(r"\d{5,}", text)
+
+
+# ----------------------------------------------------------------------------- Phase 7.1: no online tracking
+
+from ai_repair.discover import NoOnlineTracking, name_in_domain, tracking_signals  # noqa: E402
+
+NEWS = [
+    {"url": "https://www.city-news.example/local/azeem", "title": "Azeem Transport Company opens a godown"},
+    {"url": "https://www.besttransport.example/", "title": "Best Transport: lorries for hire"},
+    {"url": "https://www.directory.example/transporters", "title": "Transporters in Chennai"},
+]
+
+
+def test_a_domain_matching_only_a_generic_word_is_not_proposed() -> None:
+    assert name_in_domain("besttransport.example", "Azeem Transport") is None
+    assert name_in_domain("transportlogistics.example", "Azeem Transport Logistics") is None
+    assert name_in_domain("azeemtransport.example", "Azeem Transport") is not None
+    assert name_in_domain("azeem-roadlines.example", "Azeem Transport") is not None
+    site = {"https://www.besttransport.example/": page("Best Transport: track your consignment")}
+    with pytest.raises(DiscoveryFailed) as raised:
+        finder(NEWS, site).find(task(name="Azeem Transport"))
+    assert "besttransport" not in str(raised.value)
+
+
+def test_a_domain_missing_a_distinctive_word_is_not_proposed() -> None:
+    assert name_in_domain("maruti.example", "Shree Maruti Courier") is None
+    assert name_in_domain("shree.example", "Shree Maruti Courier") is None
+    assert name_in_domain("shreemaruticourier.example", "Shree Maruti Courier") is not None
+    assert name_in_domain("shree-maruti-express.example", "Shree Maruti Courier") is not None
+    # A name of generic words only matches by its run-together form.
+    assert name_in_domain("expresscargo.example", "Express Cargo") is not None
+    assert name_in_domain("cargoexpressindia.example", "Global Transport Agency") is None
+
+
+def test_a_site_without_the_name_on_its_page_is_not_proposed() -> None:
+    results = [{"url": "https://acmeship-india.example/", "title": "Acme Ship India"}]
+    site = {"https://acmeship-india.example/": page("Domain for sale", "buy this domain")}
+    with pytest.raises(DiscoveryFailed, match="name not on the page") as raised:
+        finder(results, site).find(task())
+    assert not isinstance(raised.value, NoOnlineTracking)
+
+
+def test_searches_without_any_own_site_give_no_own_site() -> None:
+    with pytest.raises(NoOnlineTracking) as raised:
+        finder(NEWS, {}).find(task(name="Azeem Transport Company"))
+    assert raised.value.kind == "no_own_site"
+
+
+def test_an_own_site_with_no_tracking_words_gives_no_tracking_on_site() -> None:
+    results = [{"url": "https://www.azeemtransport.example/", "title": "Azeem Transport Company"}]
+    brochure = page("Azeem Transport Company", "Lorries from Chennai to Delhi. Call 044 0000 0000.", form="")
+    with pytest.raises(NoOnlineTracking) as raised:
+        finder(results, {"https://www.azeemtransport.example/": brochure}).find(
+            task(name="Azeem Transport Company")
+        )
+    assert raised.value.kind == "no_tracking_on_site"
+    assert "azeemtransport.example" in str(raised.value)
+
+
+def test_a_missing_key_a_failed_search_or_no_results_are_never_a_verdict() -> None:
+    with pytest.raises(DiscoveryFailed) as raised:
+        finder(NEWS, {}, key="").find(task(name="Azeem Transport Company"))
+    assert not isinstance(raised.value, NoOnlineTracking)
+    failing = httpx.MockTransport(
+        lambda r: (
+            httpx.Response(200, json={"search": []}) if "wikidata" in str(r.url) else httpx.Response(500)
+        )
+    )
+    with pytest.raises(DiscoveryFailed) as raised:
+        Finder(KEY, SEARCH, wikidata_url=WIKI, transport=failing, pause_s=0).find(
+            task(name="Azeem Transport")
+        )
+    assert not isinstance(raised.value, NoOnlineTracking)
+    with pytest.raises(DiscoveryFailed, match="no results at all") as raised:
+        finder([], {}).find(task(name="Azeem Transport"))
+    assert not isinstance(raised.value, NoOnlineTracking)
+    # An own site that could not be reached is no verdict either.
+    results = [{"url": "https://www.azeemtransport.example/", "title": "Azeem Transport"}]
+    with pytest.raises(DiscoveryFailed) as raised:
+        finder(results, {"https://www.azeemtransport.example/": httpx.Response(503)}).find(
+            task(name="Azeem Transport")
+        )
+    assert not isinstance(raised.value, NoOnlineTracking)
+
+
+def test_a_courier_listed_by_tracking_portals_is_never_said_to_have_no_tracking() -> None:
+    portals = [
+        {"url": "https://www.aftership.com/couriers/azeem-transport", "title": "Azeem Transport tracking"},
+        {"url": "https://www.city-news.example/local/azeem", "title": "Azeem Transport news"},
+    ]
+    with pytest.raises(DiscoveryFailed, match="no search result was a possible courier site") as raised:
+        finder(portals, {}).find(task(name="Azeem Transport"))
+    assert not isinstance(raised.value, NoOnlineTracking)
+
+
+def test_a_site_whose_script_mentions_tracking_is_proposed() -> None:
+    results = [{"url": "https://www.azeemtransport.example/", "title": "Azeem Transport"}]
+    scripted = page("Azeem Transport", "Welcome", form="<script>fetch('/api/consignment/' + id)</script>")
+    found = finder(results, {"https://www.azeemtransport.example/": scripted}).find(
+        task(name="Azeem Transport")
+    )
+    assert found.url == "https://www.azeemtransport.example/"
+    assert found.evidence["tracking_signals"] == ["consignment"]
+    assert tracking_signals(b"<input placeholder='Enter LR No'>") == ["lr no"]
+    assert tracking_signals(b"<p>About us</p>") == []
+
+
+def test_the_verdict_is_reported_to_the_engine_with_its_kind() -> None:
+    reported: list[tuple[str, Any]] = []
+
+    class Recording(FakeEngine):
+        def failed(self, task: Task, reason: str, **kw: Any) -> None:
+            reported.append((reason, kw))
+
+    main.run_once(Recording(), NoRepairs(), finder(NEWS, {}))  # type: ignore[arg-type]
+    assert len(reported) == 1
+    assert reported[0][1] == {"no_online_tracking": "no_own_site"}
+    seen: list[httpx.Request] = []
+    engine_with(httpx.Response(204), seen).failed(task(), "x", no_online_tracking="agent")
+    assert json.loads(seen[0].content) == {
+        "status": "failed", "reason": "x", "no_online_tracking": {"kind": "agent"}
+    }  # fmt: skip
+
+
+def test_the_agents_verdict_is_reported_with_kind_agent() -> None:
+    from ai_repair.service import TaskFailed
+
+    reported: list[dict[str, Any]] = []
+    build = Task(
+        id="t2", kind="new_provider", adapter_key="acmeship", adapter_version=None, attempts=1,
+        request={"code": "acmeship"}, claim_token="claim-2",
+    )  # fmt: skip
+
+    class Engine(FakeEngine):
+        def claim(self) -> Task:
+            return build
+
+        def link(self, task: Task) -> None:
+            return None
+
+        def failed(self, task: Task, reason: str, **kw: Any) -> None:
+            reported.append({"reason": reason, **kw})
+
+    class Verdict:
+        def process(self, task: Task, *, login: object = None, link: object = None) -> None:
+            raise TaskFailed(
+                "the courier has no online tracking: a brochure site", no_online_tracking="agent"
+            )
+
+    main.run_once(Engine(), Verdict(), None)  # type: ignore[arg-type]
+    assert len(reported) == 1
+    assert reported[0]["no_online_tracking"] == "agent"
+    assert reported[0]["reason"].startswith("the courier has no online tracking")
+
+
+# ----------------------------------------------------------------------------- Phase 9: no person, no key
+
+
+def test_guesses_are_built_from_the_name_with_and_without_generic_words() -> None:
+    guesses = discover.guessed_domains("Azeem Transport Co")
+    assert guesses[:6] == [
+        "azeemtransport.com", "azeemtransport.in", "azeemtransport.co.in", "azeemtransport.co",
+        "azeemtransport.net", "azeemtransport.org",
+    ]  # fmt: skip
+    assert "azeem.com" in guesses
+    assert "azeem-transport.in" in guesses
+    assert len(guesses) == discover.MAX_GUESSES
+    assert all(g.isascii() and not g.startswith("-") for g in guesses)
+    # A courier word is added to a short name (azeemcourier.com), never twice.
+    assert "acmeshipcourier.com" in discover.guessed_domains("Acme Ship")
+    assert not [g for g in discover.guessed_domains("Swift Courier") if "couriercourier" in g]
+
+
+def test_a_name_without_latin_letters_gives_no_guesses() -> None:
+    assert discover.guessed_domains("ஸ்கை கிங்") == []
+    assert discover.guessed_domains("12") == []
+
+
+def test_a_guessed_domain_that_does_not_resolve_is_skipped_quietly() -> None:
+    # No page transport: every guess goes to the fence, whose name lookups fail here.
+    results = [{"url": "https://acmeship.example/", "title": "Acme Ship"}]
+    found = Finder(
+        KEY, SEARCH, wikidata_url=WIKI, transport=search(results),
+        page_transport=pages({"https://acmeship.example/": page("Acme Ship")}), pause_s=0,
+    ).find(task())  # fmt: skip
+    assert found.url == "https://acmeship.example/"
+    # Counted once, never listed name by name.
+    guesses = [t for t in found.evidence["tried"] if t["host"] == "guesses"]
+    assert guesses == [{"host": "guesses", "outcome": "24 domains made from the name do not answer"}]
+    assert not [t for t in found.evidence["tried"] if str(t["host"]).startswith("acmeship.co")]
+
+
+def keyless(body: bytes, seen: list[httpx.Request] | None = None) -> httpx.MockTransport:
+    """The keyless search page answering ``body``; Wikidata knows nothing."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        if request.url.host == "wikidata.test.example":
+            return httpx.Response(200, json={"search": []})
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/html"})
+
+    return httpx.MockTransport(answer)
+
+
+KEYLESS = "https://html.search.test.example/html/"
+
+
+def test_the_keyless_search_page_links_are_read_and_the_uddg_address_decoded() -> None:
+    body = (
+        b'<html><body><a class="result__a" rel="nofollow" '
+        b'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftrack.acmeship.example%2Fstatus&amp;rut=1">Acme</a>'
+        b'<a href="https://acmeship-parcel.example/">x</a></body></html>'
+    )
+    seen: list[httpx.Request] = []
+    site = {"https://track.acmeship.example/status": page("Acme Ship", "Acme Ship")}
+    found = Finder(
+        "", SEARCH, wikidata_url=WIKI, keyless_url=KEYLESS, transport=keyless(body, seen),
+        page_transport=pages(site), pause_s=0,
+    ).find(task())  # fmt: skip
+    assert found.url == "https://track.acmeship.example/status"
+    assert found.evidence["sources"] == ["keyless"]
+    asked = [r for r in seen if r.url.host == "html.search.test.example"]
+    assert len(asked) == 1
+    assert asked[0].url.params["q"] == "Acme Ship courier tracking"
+    assert "cookie" not in {k.lower() for k in asked[0].headers}
+
+
+def test_a_keyless_page_with_a_script_and_a_javascript_link_proposes_nothing() -> None:
+    body = (
+        b'<script>location="https://acmeship.example/"</script>'
+        b"<a href=\"javascript:fetch('https://acmeship.example/')\">Acme Ship</a>"
+        b'<a href="http://acmeship.example/">plain http</a>'
+        b'<a href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)">x</a>'
+    )
+    with pytest.raises(DiscoveryFailed, match="the searches gave no results at all"):
+        Finder(
+            "", SEARCH, wikidata_url=WIKI, keyless_url=KEYLESS, transport=keyless(body),
+            page_transport=pages({"https://acmeship.example/": page("Acme Ship")}), pause_s=0,
+        ).find(task())  # fmt: skip
+
+
+def test_a_missing_tavily_key_still_finds_a_site_by_guessing() -> None:
+    site = {"https://www.acmeship.in/": page("Acme Ship - track your parcel", "Acme Ship")}
+    found = finder([], site, key="").find(task())
+    assert found.url == "https://www.acmeship.in/"
+    assert found.evidence["sources"] == ["guess"]
+    assert found.evidence["source"] == "guess"
+    assert found.evidence["name_in_domain"] == ["name_in_domain", "domain_is_the_name"]
+
+
+def test_a_missing_key_and_failed_searches_are_never_a_no_online_tracking_verdict() -> None:
+    from ai_repair.discover import NoOnlineTracking
+
+    broken = httpx.MockTransport(
+        lambda request: (
+            httpx.Response(200, json={"search": []})
+            if request.url.host == "wikidata.test.example"
+            else httpx.Response(503)
+        )
+    )
+    for kwargs in ({"keyless_url": ""}, {"keyless_url": KEYLESS}):
+        with pytest.raises(DiscoveryFailed) as failed:
+            Finder(
+                "", SEARCH, wikidata_url=WIKI, transport=broken, page_transport=pages({}), pause_s=0, **kwargs
+            ).find(task())
+        assert not isinstance(failed.value, NoOnlineTracking), kwargs
+
+
+def test_candidates_from_two_sources_are_merged_and_ranked_higher() -> None:
+    results = [
+        {"url": "https://acmeship-express.example/", "title": "Acme Ship Express"},
+        {"url": "https://www.acmeship.in/track", "title": "Acme Ship"},
+    ]
+    site = {
+        "https://acmeship-express.example/": page("Acme Ship Express", "Acme Ship"),
+        "https://www.acmeship.in/track": page("Acme Ship", "Acme Ship"),
+        "https://www.acmeship.in/": page("Acme Ship", "Acme Ship"),
+    }
+    found = finder(results, site).find(task())
+    assert found.candidates[0][1]["sources"] == ["guess", "tavily"]
+    assert found.url == "https://www.acmeship.in/"
+    assert [url for url, _ in found.candidates][1:] == ["https://acmeship-express.example/"]
+    assert found.candidates[0][1]["score"] > found.candidates[1][1]["score"]
+
+
+def test_a_punycode_ip_paste_site_or_hosting_candidate_is_never_fetched() -> None:
+    fetched: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url.host))
+        return page("Acme Ship", "Acme Ship")
+
+    hostile = [
+        {"url": "https://xn--acmeshp-9za.example/", "title": "Acme Ship"},
+        {"url": "https://10.0.0.5/acmeship", "title": "Acme Ship"},
+        {"url": "https://acmeship.pastebin.com/raw", "title": "Acme Ship"},
+        {"url": "https://acmeship.vercel.app/", "title": "Acme Ship"},
+        {"url": "https://acmeship.wixsite.com/track", "title": "Acme Ship"},
+    ]
+    Finder(
+        KEY, SEARCH, wikidata_url=WIKI, transport=search(hostile),
+        page_transport=httpx.MockTransport(answer), pause_s=0,
+    ).find(task())  # fmt: skip
+    for host in ("xn--acmeshp-9za.example", "10.0.0.5", "acmeship.pastebin.com", "acmeship.vercel.app"):
+        assert host not in fetched
+    assert "acmeship.wixsite.com" not in fetched
+
+
+def test_at_most_five_candidates_are_reported_without_page_text() -> None:
+    results = [{"url": f"https://acmeship-{n}.example/", "title": "Acme Ship"} for n in range(8)]
+    secret_text = "PAGE-TEXT-NEVER-SENT"
+    site = {r["url"]: page("Acme Ship", f"Acme Ship {secret_text}") for r in results}
+    found = finder(results, site).find(task())
+    assert len(found.candidates) == 5
+    sent = json.dumps(found.candidates)
+    assert secret_text not in sent
+    assert all(len(json.dumps(evidence)) < 16 * 1024 for _, evidence in found.candidates)
+    # The whole report's tries are said once, on the best.
+    assert "tried" in found.candidates[0][1]
+    assert all("tried" not in evidence for _, evidence in found.candidates[1:])
+
+
+def test_a_login_form_and_a_bot_wall_are_noted_in_the_evidence() -> None:
+    results = [{"url": "https://acmeship.example/", "title": "Acme Ship"}]
+    login = httpx.Response(
+        200,
+        html='<title>Acme Ship</title>Acme Ship <form><input name="u"><input type="password"></form>',
+    )
+    found = finder(results, {"https://acmeship.example/": login}).find(task())
+    assert found.evidence["login_form"] is True
+    assert found.evidence["bot_wall"] is False
+    walled = httpx.Response(
+        200,
+        html="<title>Acme Ship</title>Acme Ship track <div id='px-captcha'></div>",
+    )
+    found = finder(results, {"https://acmeship.example/": walled}).find(task())
+    assert found.evidence["bot_wall"] == "perimeterx"
+
+
+@pytest.mark.parametrize(
+    ("name", "domain", "expected"),
+    [
+        ("Acme Ship", "acmeship.example", True),
+        ("Acme Ship", "acme-ship.example", True),
+        ("Acme Ship", "acmeshiptracking.example", True),
+        ("Shree Maruti Courier", "shreemaruticourier.com", True),
+        ("Shree Maruti Courier", "maruti.com", False),
+        ("Azeem Transport", "besttransport.com", False),
+        ("Azeem Transport", "azeemtransport.in", True),
+        ("Express Cargo", "cargo.example", True),
+        ("Sky King Logistics", "skyking.co", True),
+        ("Sky King Logistics", "kingdom.co", False),
+        ("DTDC", "dtdc.in", True),
+        ("Ab", "abcourier.com", False),
+    ],
+)
+def test_the_name_rule_matches_the_engines(name: str, domain: str, expected: bool) -> None:
+    # The same pairs as courier-engine's discovery.rs tests: both sides must agree.
+    assert (discover.name_in_domain(domain, name) is not None) == expected
+
+
+def test_a_bot_wall_needs_a_vendors_own_marker() -> None:
+    from ai_repair import botwall
+
+    assert botwall.detect(403, {"Server": "cloudflare"}, b"<title>Just a moment...</title>") == "cloudflare"
+    assert botwall.detect(200, {"cf-mitigated": "challenge"}, b"") == "cloudflare"
+    assert botwall.detect(403, {"x-datadome": "protected"}, b"") == "datadome"
+    assert botwall.detect(200, {}, b"<script src=_Incapsula_Resource>") == "imperva"
+    assert botwall.detect(403, {"server": "AkamaiGHost"}, b"Access Denied Reference #18.1") == "akamai"
+    assert botwall.detect(405, {"x-amzn-waf-action": "challenge"}, b"") == "aws_waf"
+    # An ordinary 403, and a page that only mentions a vendor, are no walls.
+    assert botwall.detect(403, {"server": "nginx"}, b"Forbidden") is None
+    assert botwall.detect(200, {"server": "nginx"}, b"We use Cloudflare and Akamai. Just a moment...") is None

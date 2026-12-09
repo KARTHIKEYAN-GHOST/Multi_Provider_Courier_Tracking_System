@@ -90,7 +90,21 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Start RabbitMQ and Redis
         run: make up-deps
+      # The contained browser's tests run Chromium in bubblewrap (Phase 8.6.6), as in ai-repair.
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # Ubuntu's AppArmor forbids unprivileged user namespaces, which bubblewrap needs.
+      - name: Let bubblewrap create its namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Install the browser the adapters' browser tests use
+        run: cd courier-adapters && uv sync && uv run playwright install --with-deps chromium-headless-shell
+      # Every test must run here: a browser or Redis test that skips fails.
       - name: Format, lint, type-check, test
+        env:
+          REQUIRE_EVERY_TEST: "1"
         run: make setup test-adapters
       - name: Stop
         if: always()

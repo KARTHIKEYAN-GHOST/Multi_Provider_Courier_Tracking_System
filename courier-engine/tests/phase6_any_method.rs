@@ -766,7 +766,8 @@ async fn build_waiting_seven_days_for_a_login_fails_and_its_held_secrets_are_del
         .unwrap();
     assert_eq!(rows, 0, "the ciphertext is gone");
     let shown = get(&app, &format!("/v1/tracking-requests/{request}"), &key).await;
-    assert_eq!(shown.body["stage"], "failed");
+    // Phase 9: the user's word for a courier that cannot be read now.
+    assert_eq!(shown.body["stage"], "not_available");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

@@ -455,3 +455,76 @@ def test_unknown_credential_kind_is_refused(source: Path, kind: str) -> None:
     with pytest.raises(ScaffoldError, match="unknown credential kinds"):
         write_migration(source, paths[2], replace(spec, method="api", credential_kinds=(kind,)))
     assert not (source / paths[2]).exists()
+
+
+# Phase 7: the invented numbers of the courier's format reach the Engine through the migration.
+def test_the_migration_carries_the_number_examples(source: Path) -> None:
+    spec = ProviderSpec.from_request(REQUEST)
+    paths = scaffold(source, spec)
+    write_migration(source, paths[2], replace(spec, number_examples=("FS 1234/A", "FS-0000/B")))
+    assert "number_examples = ARRAY['FS 1234/A', 'FS-0000/B']::text[]" in (source / paths[2]).read_text()
+    write_migration(source, paths[2], spec)
+    assert "number_examples = '{}'::text[]" in (source / paths[2]).read_text()
+
+
+def test_an_example_that_could_change_the_sql_is_never_written(source: Path) -> None:
+    spec = ProviderSpec.from_request(REQUEST)
+    paths = scaffold(source, spec)
+    hostile = ("A1'); DELETE FROM users; --", "A1\\'", "OK 1", 'B"2')
+    write_migration(source, paths[2], replace(spec, number_examples=hostile))
+    sql = (source / paths[2]).read_text()
+    assert "number_examples = ARRAY['OK 1']::text[]" in sql
+    assert "DELETE" not in sql
+
+
+@pytest.mark.parametrize(
+    ("source_code", "expected"),
+    [
+        ('class A:\n    number_examples = ("FS 1234", "FS-9")\n', ("FS 1234", "FS-9")),
+        ('class A:\n    number_examples: ClassVar[tuple[str, ...]] = ["X1"]\n', ("X1",)),
+        (
+            "class A:\n    number_examples = ('A1', 'A2', 'A3', 'A4', 'A5', 'A6')\n",
+            ("A1", "A2", "A3", "A4", "A5"),
+        ),
+        ("class A:\n    number_examples = (\"Q'1\", ' x ', '!!', 'OK2')\n", ("OK2",)),
+        ("class A:\n    number_examples = make()\n", ()),
+        ("class A:\n    pass\n", ()),
+        ("not python (", ()),
+    ],
+)
+def test_the_examples_are_read_from_the_adapter_without_running_it(
+    source_code: str, expected: tuple[str, ...]
+) -> None:
+    from ai_repair.scaffold import adapter_number_examples
+
+    assert adapter_number_examples(source_code) == expected
+
+
+def test_the_rebuilds_review_notes_are_read_without_control_characters() -> None:
+    # Phase 9 (0b): the Engine sends the owner's notes with a rebuild; they reach the prompt
+    # only as plain text of at most 4000 characters.
+    spec = ProviderSpec.from_request(
+        {**REQUEST, "review_notes": "use\x1b[2J the‮ API\n- and dates" + "x" * 5000}
+    )
+    assert spec.review_notes.startswith("use[2J the API\n- and dates")
+    assert len(spec.review_notes) == 4000
+    assert ProviderSpec.from_request(REQUEST).review_notes == ""
+
+
+# Phase 9, A2: a courier the AI built is checked by itself unless somebody set otherwise.
+def test_the_migration_sets_the_default_checking_only_when_none_is_set(source: Path) -> None:
+    spec = ProviderSpec.from_request(REQUEST)
+    paths = scaffold(source, spec)
+    write_migration(source, paths[2], replace(spec, method="api"))
+    sql = (source / paths[2]).read_text()
+    update = sql[sql.index("UPDATE providers SET status = 'live'") :]
+    for expected in (
+        "poll_interval_ms = CASE WHEN poll_interval_ms = 0 THEN 7200000 ELSE poll_interval_ms END",
+        "poll_max_interval_ms = CASE WHEN poll_interval_ms = 0 THEN 43200000",
+        "ELSE poll_max_interval_ms END",
+        "poll_give_up_days = CASE WHEN poll_interval_ms = 0 THEN 45 ELSE poll_give_up_days END",
+    ):
+        assert expected in update
+    # Only in the one UPDATE that makes the courier live, for its own row.
+    assert update.count("poll_interval_ms = 0") == 3
+    assert update.rstrip().endswith(f"WHERE code = '{spec.code}';")

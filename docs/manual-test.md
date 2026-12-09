@@ -37,8 +37,9 @@ test couriers into `main` is how `demonova` and `demoshield` got there on 2026-1
    ```
 3. Once, in `.env`: `AI_REPAIR_MODEL_SUPPLIER=claude-code`, `CLAUDE_CODE_OAUTH_TOKEN`,
    `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN`, `AUTO_UPDATE_AI_LOGIN` (`same-as-owner`
-   when the token is your own account) and `TAVILY_API_KEY` (the site search). No value may
-   start with a space (the scripts skip such a line). A daily cap on the AI's tokens:
+   when the token is your own account). `TAVILY_API_KEY` is optional (Phase 9): without it the
+   site of a new courier is found through Wikidata, domains made from its name and the keyless
+   search. No value may start with a space (the scripts skip such a line). A daily cap on the AI's tokens:
    `AI_TOKENS_PER_DAY`.
 4. `make up-deps` (PostgreSQL, RabbitMQ, Redis); `make setup-browser` once.
 5. Do not run `make auto-update`, `make up` or the Docker AI service at the same time.
@@ -61,7 +62,7 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 | Terminal | Command | What you see |
 |---|---|---|
 | T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine and every courier's worker "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
-| T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line) | `repair_service_started … supplier=claude-code`, then the agent's steps |
+| T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line; add `TEST_STACK_AI_DRY_RUN=true` for a run without push or pull request) | `repair_service_started … supplier=claude-code`, then the agent's steps |
 | T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy (built from the checkout: CI publishes images for main only) |
 | T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
 
@@ -155,20 +156,41 @@ show $Q; stored DUMMY-ODD-1                     # EXCEPTION; the stored event ch
 sql "SELECT input_tokens, output_tokens, recorded_at FROM ai_usage"
 ```
 
-### 5. A courier added by its name: its site is searched for
+### 5. A courier added by its name: the system finds its site and proves it (Phase 9)
+
+Nobody approves a site any more. The repair service sends up to five candidates; the Engine
+checks each from its address alone and chooses the first that passes; the build proves it.
+Written 2026-12-08, not yet run live.
 
 ```bash
-admin add-provider --name "Blue Dart"
-sleep 30; admin list-discoveries      # waiting, found https://www.bluedart.com/ (Wikidata)
-admin reject-site --code bluedart --reason "demo only"
-sleep 30; admin list-discoveries      # another site; www.bluedart.com under "rejected"
-admin reject-site --code bluedart --reason "demo only"
+admin add-provider --name "Example Transport"
+sleep 60; courier candidates exampletransport   # the chosen site (by auto, not proven yet), the
+                                                # other candidates, and why others were dropped
 ```
 
-A rejected site is never proposed again. Do not approve here: that builds an adapter for the
-real courier's site. If the network drops for a moment, the search fails (`tasks` says "its
-name could not be looked up (DNS)") and `reject-site` says no site is waiting: the search is
-tried again after 10 minutes, up to three times, so run `admin list-discoveries` again later.
+Nothing is built until a request with a number waits (the number proves the site), so this
+step builds nothing for a real courier. To stop it, as an override: `courier reject
+exampletransport` (the next candidate is chosen, or the search starts again).
+
+How a site is chosen (the Engine's rules, from the address only):
+
+1. No IP address and no look-alike (punycode, `xn--`) name.
+2. Not a public suffix, shared hosting, a paste site or a file host.
+3. The courier's name is in the domain: its name run together, or every distinctive word of
+   it ("Azeem Transport" is not `besttransport.com`).
+4. Not within two edits of another live courier's domain (`skyklng.co` beside `skyking.co`).
+5. Then the proof, by the build: a made-up number of the same shape is asked first and last
+   and must be "not found", and the requester's own number must give events. A failed proof
+   moves to the next candidate without counting a try (the failed site is only left out for
+   that round, never rejected for good); none left: the courier tries again by itself after 1,
+   3 and 7 days, except when the AI found no tracking on every candidate of the round: then
+   the courier has no online tracking (looked at again later). A requester's login reaches the
+   site only once a lookup of a requester's own number proved it, and only on a site that an
+   independent source (Wikidata or a search) names too: one found only by guessing its domain
+   waits for a platform admin's `courier approve`; the strong checks (exactly the name or Wikidata's own website, the name on
+   its page, a form, no bot wall) are only a hint, as whoever runs a site can fake them. A link
+   a requester gives is only a hint too: the site is still searched for, and the link only
+   puts first a found candidate of its domain that Wikidata or the exact name also points to.
 
 ### 5b. A user names a courier and gives what it gave them (Phase 3)
 
@@ -182,14 +204,26 @@ _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
   -d '{"provider_code":"dummy","tracking_number":"sk-live-0123456789abcdef"}' | _ts_json  # 422: a key, not a number
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_code":"dummy","tracking_number":"dummy-ok-7 (LR)"}' | _ts_json   # 201: DUMMY-OK-7, number_type LR
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_code":"dummy","tracking_number":"AB\u202e12"}' | _ts_json        # 422: names the rule, not the value
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
   -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456",
        "extras":{"api_key":"demo-key-1","link":"https://pigeon.example/track?t=SECRET"}}' | _ts_json
-# stage waiting_site_approval, secrets_held ["api_key","link_full"]; nothing of the values anywhere:
-sql "SELECT discovery, discovered_url FROM providers WHERE code = 'pigeonpost'"   # waiting | https://pigeon.example/
+# stage looking_up, secrets_held ["api_key","link_full"]; nothing of the values anywhere.
+# pigeon.example does not carry the name "Pigeon Post": the checks drop the link and the
+# site is searched for by the name (Phase 9); the key stays held:
+sql "SELECT discovery, site_approved_by FROM providers WHERE code = 'pigeonpost'"   # searching |
 sql "SELECT origin, held_at IS NOT NULL FROM provider_credentials WHERE provider_id = (SELECT id FROM providers WHERE code = 'pigeonpost')"
 _ts_curl -s "$E/tracking-requests?scope=organization" | _ts_json   # the admin of the organization: every member's, with requested_by
-admin reject-site --code pigeonpost --reason "demo only"            # do not approve: pigeon.example is no courier
 ```
+
+The search for the made-up "Pigeon Post" finds no site carrying its name; the courier fails
+for now and would try again by itself after a day (the test stack is thrown away first).
+
+The user's stage is plain (`looking_up`, `first_result`, `tracked`, `not_available` ...);
+only a platform admin also gets `detail_stage` (`searching_site`, `building`,
+`waiting_review` ...).
 
 There is no daily limit on new couriers any more; the optional AI token caps bound the cost.
 
@@ -333,6 +367,24 @@ for u in http://example.com/h https://127.0.0.1/h https://localhost/h https://ex
 ```
 
 All 422 (not https, an IP address, not a public name, another port). Nothing is sent.
+
+### 10. A courier with no online tracking; an update by hand (Phase 7)
+
+```bash
+admin no-tracking --code demosecure --reason "manual test"          # 409 if it has an adapter
+courier track "Phone Only Carriers" "PO 77"                           # a new courier by name
+admin no-tracking --code phoneonlycarriers                           # prints the re-check day
+courier show <id>                                                    # stage no_online_tracking
+courier update <id> "Reached Chennai hub (phoned)" --status in_transit --place Chennai
+courier show <id>                                                    # the update, "(manual, ...)"
+courier retry phoneonlycarriers --yes                                # "checking again ..."
+```
+
+The first is refused for a courier with an adapter. The request for the new courier is kept and
+says the courier has no online tracking, with the `courier update` command; the update shows in
+its history marked as manual and becomes its status. Another organization's user tracking the
+same number sees neither. If the organization has a webhook, it receives `courier.no_online_tracking`
+with its request id, and the platform's webhook the same with no ids.
 
 ### Final check
 

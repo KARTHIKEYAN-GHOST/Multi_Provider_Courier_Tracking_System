@@ -435,6 +435,13 @@ async fn on_result(
     // An answer the adapter could not read is kept as material for repairing the adapter.
     if closed.is_some() {
         super::repairs::record_failure(conn, provider_id, p).await?;
+        // The courier's site did not answer, or did (A17, A19).
+        let failure = match (&p.outcome, &p.error) {
+            (JobOutcome::Failure, Some(e)) => Some((e.class, e.message.as_str())),
+            (JobOutcome::Failure, None) => Some((ErrorClass::Unknown, "")),
+            _ => None,
+        };
+        super::breaker::on_answer(conn, provider_id, shipment_id, failure).await?;
     }
     // A refused login is the user's to fix, not the adapter's: it is marked, and lookups with
     // it stop until a new one is stored.
@@ -505,31 +512,18 @@ async fn store_answer(
         raw_response_id = Some(id);
     }
 
-    let mut new_events = 0;
-    for event in &p.events {
-        // The provider's wording is kept as-is; the normalized status comes from the
-        // Engine's own mapping table. An unmapped status is stored as UNKNOWN, never guessed.
-        new_events += sqlx::query(
-            "INSERT INTO tracking_events
-                 (id, shipment_id, raw_response_id, raw_status, raw_description, normalized_status,
-                  occurred_at, location, dedupe_key)
-             VALUES ($1, $2, $3, $4, $5,
-                     COALESCE((SELECT m.normalized_status FROM provider_status_mappings m
-                               WHERE m.provider_id = $6 AND m.raw_status = $4), 'UNKNOWN'),
-                     $7, $8, tracking_event_key($4, $7, $5, $8))
-             ON CONFLICT (shipment_id, dedupe_key) DO NOTHING",
-        )
-        .bind(Uuid::now_v7())
-        .bind(shipment_id)
-        .bind(raw_response_id)
-        .bind(&event.raw_status)
-        .bind(&event.raw_description)
-        .bind(provider_id)
-        .bind(event.occurred_at)
-        .bind(&event.location)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+    let stored = store_courier_events(
+        conn,
+        shipment_id,
+        provider_id,
+        raw_response_id,
+        &p.events,
+        EventOrigin::Worker,
+    )
+    .await?;
+    let new_events = stored.new;
+    if p.outcome == JobOutcome::Success {
+        withdraw_missing(conn, shipment_id, &stored.seen).await?;
     }
 
     if let Some(details) = p.shipment.as_ref().filter(|d| d.is_object()) {
@@ -539,7 +533,19 @@ async fn store_answer(
     // The shipment status is recomputed from the event history, here and (when a mapping
     // changes) in `services::mappings` — nowhere else. A refresh of a DELIVERED shipment
     // leaves it DELIVERED until a new result is processed here.
+    let was_final: bool =
+        sqlx::query_scalar("SELECT terminal_at IS NOT NULL FROM shipments WHERE id = $1")
+            .bind(shipment_id)
+            .fetch_one(&mut *conn)
+            .await?;
     recompute_shipment_status(conn, shipment_id).await?;
+    // A Delivered the courier took back (A6) makes the shipment open again: it is checked
+    // again by itself, which recomputing alone would not plan.
+    let reopened = was_final
+        && sqlx::query_scalar::<_, bool>("SELECT terminal_at IS NULL FROM shipments WHERE id = $1")
+            .bind(shipment_id)
+            .fetch_one(&mut *conn)
+            .await?;
 
     // Polling back-off: a lookup that brought something new resets it and brings the next
     // lookup forward; one that brought nothing lengthens the interval for the lookup after
@@ -555,9 +561,332 @@ async fn store_answer(
     .bind(new_events > 0)
     .execute(&mut *conn)
     .await?;
-    if new_events > 0 {
+    if new_events > 0 || reopened {
         super::polling::schedule_next_poll(conn, shipment_id).await?;
     }
+    note_not_found(conn, shipment_id, provider_id, p).await?;
+    Ok(())
+}
+
+/// Where a courier's events came from: a worker's lookup, or the trial run of the build that
+/// proved the courier's site (Phase 9, 0b: the user sees it at once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventOrigin {
+    Worker,
+    BuildTrial,
+}
+
+impl EventOrigin {
+    fn word(self) -> &'static str {
+        match self {
+            EventOrigin::Worker => "worker",
+            EventOrigin::BuildTrial => "build_trial",
+        }
+    }
+}
+
+/// What `store_courier_events` did.
+#[derive(Debug, Default)]
+pub(crate) struct Stored {
+    /// Events stored for the first time.
+    pub new: u64,
+    /// Every stored event the answer showed (new, the same, or reworded).
+    pub seen: Vec<Uuid>,
+}
+
+/// Stores a courier's events for a shipment: the shared write of a worker's answer and of a
+/// build's first result, whose events the deployed adapter later finds again. Per event:
+///
+/// 1. the same event (its dedupe key) is marked seen again (and restored if it was withdrawn);
+/// 2. else the same event reworded (A6: the same letters and digits at the same minute, not
+///    already matched in this answer) is updated in place, so a courier that changes its
+///    punctuation or capitals does not double the history;
+/// 3. else it is stored as new.
+///
+/// Personal data is masked first (A15): the wording always (it keys the courier's shared status
+/// mappings), the description and place on a shipment other organizations may share. The keys
+/// are computed on what is stored. The caller holds the shipment row lock and recomputes the
+/// status.
+pub(crate) async fn store_courier_events(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    provider_id: Uuid,
+    raw_response_id: Option<Uuid>,
+    events: &[crate::messaging::contracts::ProviderEvent],
+    origin: EventOrigin,
+) -> Result<Stored, sqlx::Error> {
+    let (scope, number): (String, String) =
+        sqlx::query_as("SELECT access_scope, tracking_number FROM shipments WHERE id = $1")
+            .bind(shipment_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let shared = !crate::db::providers::scope_is_private(&scope);
+    // Old events are masked first, so the new answer (masked) finds them by their keys.
+    super::retention::mask_shipment_events(&mut *conn, shipment_id).await?;
+    let mut stored = Stored::default();
+    for event in events {
+        let mask = |text: &str| crate::text::mask_personal(text, Some(&number)).into_owned();
+        let raw_status = mask(&event.raw_status);
+        let (raw_description, location) = if shared {
+            (
+                event.raw_description.as_deref().map(mask),
+                event.location.clone().map(|mut place| {
+                    if let Some(raw) = place.get("raw").and_then(|r| r.as_str()).map(mask) {
+                        place["raw"] = serde_json::Value::String(raw);
+                    }
+                    place
+                }),
+            )
+        } else {
+            (event.raw_description.clone(), event.location.clone())
+        };
+        let precision = event.time_precision.word();
+        // 1. The same event.
+        let same: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE tracking_events SET last_seen_at = clock_timestamp(), missing_answers = 0,
+                    withdrawn_at = NULL
+              WHERE shipment_id = $1 AND source = 'courier'
+                AND dedupe_key = tracking_event_key_v2($2, $3, $4, $5, $6)
+              RETURNING id",
+        )
+        .bind(shipment_id)
+        .bind(&raw_status)
+        .bind(event.occurred_at)
+        .bind(&raw_description)
+        .bind(&location)
+        .bind(precision)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = same {
+            stored.seen.push(id);
+            continue;
+        }
+        // 2. The same event reworded. One already matched in this answer is never taken again:
+        // two scans at one minute with the same words at two hubs are two events.
+        let reworded: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE tracking_events SET
+                 raw_status = $2, raw_description = $4, location = $5, occurred_at = $3,
+                 time_precision = $6,
+                 normalized_status = COALESCE((SELECT m.normalized_status
+                                                 FROM provider_status_mappings m
+                                                WHERE m.provider_id = $7 AND m.raw_status = $2),
+                                              'UNKNOWN'),
+                 dedupe_key = tracking_event_key_v2($2, $3, $4, $5, $6),
+                 last_seen_at = clock_timestamp(), missing_answers = 0
+              WHERE id = (SELECT e.id FROM tracking_events e
+                           WHERE e.shipment_id = $1 AND e.source = 'courier'
+                             AND e.withdrawn_at IS NULL
+                             AND e.match_key = event_match_key($2, $4, $3, $6)
+                             AND NOT (e.id = ANY($8))
+                           ORDER BY e.id LIMIT 1)
+              RETURNING id",
+        )
+        .bind(shipment_id)
+        .bind(&raw_status)
+        .bind(event.occurred_at)
+        .bind(&raw_description)
+        .bind(&location)
+        .bind(precision)
+        .bind(provider_id)
+        .bind(&stored.seen)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = reworded {
+            stored.seen.push(id);
+            continue;
+        }
+        // 3. New. The provider's wording is kept; the normalized status comes from the
+        // Engine's own mapping table. An unmapped status is stored as UNKNOWN, never guessed.
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO tracking_events
+                 (id, shipment_id, raw_response_id, raw_status, raw_description, normalized_status,
+                  occurred_at, location, dedupe_key, origin, time_precision, match_key,
+                  last_seen_at, masked_version)
+             VALUES ($1, $2, $3, $4, $5,
+                     COALESCE((SELECT m.normalized_status FROM provider_status_mappings m
+                               WHERE m.provider_id = $6 AND m.raw_status = $4), 'UNKNOWN'),
+                     $7, $8, tracking_event_key_v2($4, $7, $5, $8, $10), $9, $10,
+                     event_match_key($4, $5, $7, $10), clock_timestamp(), 1)
+             ON CONFLICT (shipment_id, dedupe_key) DO NOTHING
+             RETURNING id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(shipment_id)
+        .bind(raw_response_id)
+        .bind(&raw_status)
+        .bind(&raw_description)
+        .bind(provider_id)
+        .bind(event.occurred_at)
+        .bind(&location)
+        .bind(origin.word())
+        .bind(precision)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = inserted {
+            stored.new += 1;
+            stored.seen.push(id);
+        }
+    }
+    Ok(stored)
+}
+
+/// A6: after a worker's answer with events, a courier event it did not show is counted missing;
+/// missing from two answers in a row, it is withdrawn (kept, marked, no longer the status). An
+/// event older than the oldest the answer shows is never touched: a courier that shows only its
+/// recent history withdraws nothing.
+async fn withdraw_missing(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    seen: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    if seen.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH oldest AS (
+             SELECT min(event_rank_time(occurred_at, created_at, time_precision)) AS at
+               FROM tracking_events WHERE id = ANY($2))
+         UPDATE tracking_events e SET
+             missing_answers = e.missing_answers + 1,
+             withdrawn_at = CASE WHEN e.missing_answers + 1 >= 2 THEN clock_timestamp() END
+           FROM oldest
+          WHERE e.shipment_id = $1 AND e.source = 'courier' AND e.withdrawn_at IS NULL
+            AND NOT (e.id = ANY($2))
+            AND event_rank_time(e.occurred_at, e.created_at, e.time_precision) >= oldest.at",
+    )
+    .bind(shipment_id)
+    .bind(seen)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A courier that does not know a number (NOT_FOUND, never a found shipment) is asked again
+/// after 2 h, 6 h and 24 h, then no more until the user asks: a new consignment can appear
+/// hours after booking, but a mistyped number must not be looked up for ever. A shipment the
+/// courier has shown events for is "no longer found" instead (it may be archived by the
+/// courier) and keeps its normal polling. An answer with events clears the count.
+async fn note_not_found(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    provider_id: Uuid,
+    p: &JobResult,
+) -> Result<(), sqlx::Error> {
+    let [first, second, third] = super::polling::NOT_FOUND_RECHECK_HOURS;
+    // The lookup with left zeros added (A12) answers for the lookup that asked for it: its
+    // own "not found" is not counted again.
+    let padded: Option<String> =
+        sqlx::query_scalar("SELECT lookup_number FROM tracking_jobs WHERE id = $1")
+            .bind(p.job_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    match p.outcome {
+        JobOutcome::NotFound if padded.is_some() => {}
+        JobOutcome::NotFound => {
+            // Before the re-check is planned: the padded lookup plans the next poll itself.
+            try_padded(conn, shipment_id, provider_id).await?;
+            sqlx::query(
+                "UPDATE shipments SET
+                     not_found_checks = not_found_checks + 1,
+                     next_poll_at = CASE not_found_checks
+                         WHEN 0 THEN clock_timestamp() + make_interval(hours => $2)
+                         WHEN 1 THEN clock_timestamp() + make_interval(hours => $3)
+                         WHEN 2 THEN clock_timestamp() + make_interval(hours => $4)
+                     END,
+                     number_not_found_at = CASE WHEN not_found_checks >= 3
+                                                THEN clock_timestamp() END
+                  WHERE id = $1
+                    AND NOT EXISTS (SELECT 1 FROM tracking_events e
+                                     WHERE e.shipment_id = $1 AND e.source = 'courier')",
+            )
+            .bind(shipment_id)
+            .bind(first)
+            .bind(second)
+            .bind(third)
+            .execute(conn)
+            .await?;
+        }
+        JobOutcome::Success => {
+            // The courier knows the number with its zeros: every later lookup asks so.
+            if let Some(padded) = &padded {
+                sqlx::query("UPDATE shipments SET lookup_number = $2 WHERE id = $1")
+                    .bind(shipment_id)
+                    .bind(padded)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            sqlx::query(
+                "UPDATE shipments SET not_found_checks = 0, number_not_found_at = NULL
+                  WHERE id = $1 AND (not_found_checks > 0 OR number_not_found_at IS NOT NULL)
+                    AND EXISTS (SELECT 1 FROM tracking_events e
+                                 WHERE e.shipment_id = $1 AND e.source = 'courier')",
+            )
+            .bind(shipment_id)
+            .execute(conn)
+            .await?;
+        }
+        JobOutcome::Failure => {}
+    }
+    Ok(())
+}
+
+/// The number with left zeros up to the length of the courier's examples (P17), when every
+/// example is digits of one length and the number is shorter digits: "4521" typed for the
+/// courier's "000004521". None otherwise: a number with a letter is never changed.
+pub fn padded_number(number: &str, examples: &[String]) -> Option<String> {
+    let length = examples.first()?.len();
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+    let same_shape = examples.iter().all(|e| e.len() == length && digits(e));
+    (same_shape && digits(number) && number.len() < length).then(|| format!("{number:0>length$}"))
+}
+
+/// One extra lookup of a number the courier did not know, with left zeros (A12), once per
+/// shipment. The caller holds the shipment row lock; the answered job is closed.
+async fn try_padded(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+    provider_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT s.tracking_number, p.number_examples
+           FROM shipments s JOIN providers p ON p.id = s.provider_id
+          WHERE s.id = $1 AND NOT s.padding_tried AND s.lookup_number IS NULL
+            AND s.archived_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM tracking_events e
+                             WHERE e.shipment_id = s.id AND e.source = 'courier')",
+    )
+    .bind(shipment_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((number, examples)) = row else {
+        return Ok(());
+    };
+    let Some(padded) = padded_number(&number, &examples) else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE shipments SET padding_tried = true WHERE id = $1")
+        .bind(shipment_id)
+        .execute(&mut *conn)
+        .await?;
+    let Some(target) = crate::db::providers::dispatch_target_by_id(conn, provider_id).await? else {
+        return Ok(());
+    };
+    let target = crate::db::providers::scoped(conn, target, shipment_id).await?;
+    if target.blocked_reason().is_some() || target.under_repair {
+        return Ok(());
+    }
+    super::dispatch::ensure_job_as(
+        conn,
+        &target,
+        shipment_id,
+        &number,
+        crate::domain::JobTrigger::Poll,
+        Uuid::now_v7(),
+        None,
+        Some(&padded),
+    )
+    .await?;
     Ok(())
 }
 
@@ -587,7 +916,7 @@ macro_rules! kept_place {
 /// Stores what the courier says about the parcel (Review_1 part 3c; the contract checked its
 /// form). A field left out keeps what an earlier lookup read. An ETA more than a year away
 /// either way is a misread date and is not kept.
-async fn store_details(
+pub(crate) async fn store_details(
     conn: &mut PgConnection,
     shipment_id: Uuid,
     details: &serde_json::Value,
@@ -650,17 +979,21 @@ pub async fn recompute_shipment_status(
          LEFT JOIN LATERAL (
              SELECT e.normalized_status FROM tracking_events e
              WHERE e.shipment_id = $1 AND e.normalized_status <> 'UNKNOWN'
-             ORDER BY CASE WHEN e.occurred_at > e.created_at + interval '1 day'
-                           THEN e.created_at ELSE e.occurred_at END DESC,
+               -- What the courier said: an update a user recorded is their organization's
+               -- own and never moves the shared shipment (Phase 7.2, D6). An event the
+               -- courier withdrew (A6) no longer counts.
+               AND e.source = 'courier' AND e.withdrawn_at IS NULL
+             ORDER BY event_rank_time(e.occurred_at, e.created_at, e.time_precision) DESC,
                       -- Several such events of one result tie: the courier's own order.
                       e.occurred_at DESC,
                       e.id DESC
              LIMIT 1
          ) latest ON true
          LEFT JOIN LATERAL (
-             SELECT max(CASE WHEN e.occurred_at > e.created_at + interval '1 day'
-                             THEN e.created_at ELSE e.occurred_at END) AS occurred_at
-               FROM tracking_events e WHERE e.shipment_id = $1
+             SELECT max(event_rank_time(e.occurred_at, e.created_at, e.time_precision))
+                        AS occurred_at
+               FROM tracking_events e
+              WHERE e.shipment_id = $1 AND e.source = 'courier' AND e.withdrawn_at IS NULL
          ) newest ON true
          WHERE s.id = $1
          RETURNING s.current_status IS DISTINCT FROM old.current_status",
@@ -668,4 +1001,188 @@ pub async fn recompute_shipment_status(
     .bind(shipment_id)
     .fetch_one(conn)
     .await
+}
+
+/// The most updates recorded by hand one request may hold (Phase 7.2): enough for any
+/// shipment, a bound on what one key can store.
+pub const MAX_MANUAL_UPDATES: i64 = 500;
+
+/// An update a user records for a request: what the courier told them (Phase 7.2). Checked
+/// by the caller (the API).
+#[derive(Debug, Clone)]
+pub struct ManualUpdate {
+    pub description: String,
+    /// None: a note (UNKNOWN).
+    pub status: Option<crate::domain::ShipmentStatus>,
+    pub place: Option<String>,
+    pub occurred_at: crate::timestamp::Timestamp,
+}
+
+/// Who records it.
+#[derive(Debug, Clone, Copy)]
+pub struct Recorder {
+    pub user_id: Uuid,
+    pub organization_id: Option<Uuid>,
+    /// An organization's admin: may record for the requests of the organization's users.
+    pub org_admin: bool,
+}
+
+/// What became of a manual update.
+#[derive(Debug)]
+pub enum RecordedManual {
+    /// Stored now: the event's id.
+    New(Uuid),
+    /// The same update was recorded before: that event's id.
+    Existing(Uuid),
+    /// No request the recorder may record for (another's, another organization's, none):
+    /// indistinguishable, as everywhere in the API.
+    NotFound,
+    RequestNotActive,
+    ShipmentArchived,
+    TooMany,
+    /// Dated before the request (by more than a year) or ahead of now (by more than a day).
+    OutOfRange,
+}
+
+/// Records an update by hand for a request (Phase 7.2): the request's owner, or an admin of
+/// the owner's organization, may. It is the owner's organization's own event: it is shown only
+/// through requests of that organization, it never changes the shared shipment's status, and
+/// polling goes on as before (D6). Written under the shipment's row lock, as results are.
+pub async fn record_manual(
+    pool: &PgPool,
+    recorder: Recorder,
+    request_id: Uuid,
+    update: &ManualUpdate,
+) -> Result<RecordedManual, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let found: Option<(
+        Uuid,
+        Option<Uuid>,
+        String,
+        Uuid,
+        bool,
+        crate::timestamp::Timestamp,
+    )> = sqlx::query_as(
+        "SELECT r.user_id, u.organization_id, r.status::text, s.id,
+                    s.archived_at IS NOT NULL, r.created_at
+               FROM tracking_requests r
+               JOIN users u ON u.id = r.user_id
+               JOIN shipments s ON s.id = r.shipment_id
+              WHERE r.id = $1
+              FOR UPDATE OF s",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((owner, organization, status, shipment_id, archived, created_at)) = found else {
+        return Ok(RecordedManual::NotFound);
+    };
+    let allowed = owner == recorder.user_id
+        || (recorder.org_admin
+            && organization.is_some()
+            && organization == recorder.organization_id);
+    if !allowed {
+        return Ok(RecordedManual::NotFound);
+    }
+    if status != "active" {
+        return Ok(RecordedManual::RequestNotActive);
+    }
+    if archived {
+        return Ok(RecordedManual::ShipmentArchived);
+    }
+    let now = crate::timestamp::Timestamp::now();
+    if update.occurred_at > now + time::Duration::days(1)
+        || update.occurred_at < created_at - time::Duration::days(366)
+    {
+        return Ok(RecordedManual::OutOfRange);
+    }
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tracking_events WHERE request_id = $1 AND source = 'manual'",
+    )
+    .bind(request_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held >= MAX_MANUAL_UPDATES {
+        return Ok(RecordedManual::TooMany);
+    }
+    let raw_status = update
+        .status
+        .and_then(|s| serde_json::to_value(s).ok())
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "NOTE".to_owned());
+    let location = update
+        .place
+        .as_deref()
+        .map(|place| serde_json::json!({ "raw": place }));
+    // The organization's own key space: the same words recorded by another organization are
+    // another event; recorded twice by this one, one.
+    let id = Uuid::now_v7();
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO tracking_events
+             (id, shipment_id, raw_status, raw_description, normalized_status, occurred_at,
+              location, dedupe_key, source, recorded_by, organization_id, request_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7,
+                 'manual:' || COALESCE($9::text, 'user:' || $10::text) || ':'
+                     || tracking_event_key($3, $6, $4, $7),
+                 'manual', $8, $9, $11)
+         ON CONFLICT (shipment_id, dedupe_key) DO NOTHING
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(shipment_id)
+    .bind(&raw_status)
+    .bind(&update.description)
+    .bind(
+        update
+            .status
+            .unwrap_or(crate::domain::ShipmentStatus::Unknown),
+    )
+    .bind(update.occurred_at)
+    .bind(&location)
+    .bind(recorder.user_id)
+    .bind(organization)
+    .bind(owner)
+    .bind(request_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let outcome = match inserted {
+        Some(id) => RecordedManual::New(id),
+        None => {
+            let existing: Uuid = sqlx::query_scalar(
+                "SELECT id FROM tracking_events
+                  WHERE shipment_id = $1 AND source = 'manual'
+                    AND dedupe_key = 'manual:' || COALESCE($2::text, 'user:' || $3::text) || ':'
+                                     || tracking_event_key($4, $5, $6, $7)",
+            )
+            .bind(shipment_id)
+            .bind(organization)
+            .bind(owner)
+            .bind(&raw_status)
+            .bind(update.occurred_at)
+            .bind(&update.description)
+            .bind(&location)
+            .fetch_one(&mut *tx)
+            .await?;
+            RecordedManual::Existing(existing)
+        }
+    };
+    if let RecordedManual::New(event_id) = &outcome {
+        // Ids only: the words are the organization's and may hold a person's details.
+        super::credentials::audit(
+            &mut tx,
+            super::credentials::Audit {
+                // An organization's admin is a user here: "admin" in the audit is the platform's.
+                actor_type: "user",
+                actor_id: Some(recorder.user_id.to_string()),
+                action: "tracking_request.manual_update",
+                allowed: true,
+                details: Some(serde_json::json!({ "request_id": request_id,
+                                                  "event_id": event_id })),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(outcome)
 }

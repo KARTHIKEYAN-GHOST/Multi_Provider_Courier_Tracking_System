@@ -368,6 +368,8 @@ async fn an_answer_requeues_the_job_and_only_its_worker_can_fetch_it(pool: PgPoo
     assert_eq!(message["payload"]["intervention_id"], id.as_str());
     assert_eq!(message["payload"]["attempt"], 1);
     assert!(message["payload"]["session_ref"].is_string());
+    // No label was given: the params are as empty as the lookup's.
+    assert_eq!(message["payload"]["params"], json!({}));
     assert!(!message.to_string().contains(ANSWER));
     courier_engine::messaging::contracts::parse_job_track(message.to_string().as_bytes()).unwrap();
 
@@ -1054,4 +1056,63 @@ async fn an_answer_during_a_repair_holds_the_lookup_for_it_instead_of_losing_it(
         .await
         .unwrap();
     assert_eq!(attempt, 2);
+}
+
+/// Review of Phase 7.3: a job resumed after a challenge carries the label the lookup started
+/// with ("LR"), so an adapter that picks its form by it does not fall back to another one.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_resume_carries_the_label_the_lookup_was_started_with(pool: PgPool) {
+    let (key, _job_id, id) = waiting_job(&pool, json!({})).await;
+    sqlx::query("UPDATE shipments SET number_type = 'LR'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reply = answer(&pool, &key, &id, ANSWER).await;
+    assert_eq!(reply.status, 202, "{:?}", reply.body);
+    let message: Value =
+        sqlx::query_scalar("SELECT payload FROM outbox_messages WHERE message_type = 'job.resume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(message["payload"]["params"], json!({ "number_type": "LR" }));
+}
+
+/// The message of the requester's own request, as they see it.
+async fn owner_message(pool: &PgPool, owner: &str) -> (String, String) {
+    let list = get(&app(pool), "/v1/tracking-requests", owner).await;
+    let item = &list.body["items"][0];
+    (
+        item["stage"].as_str().unwrap().to_string(),
+        item["message"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Phase 10, B3/B4: the requester is told to run `courier challenges` only for a challenge
+/// they can answer, and what is asked for is said by its kind. A code on the platform's own
+/// login is answered by the service's staff (it never appears in their list).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_requester_is_told_to_answer_only_what_they_can_see(pool: PgPool) {
+    let (owner, ..) = waiting_job_with_owner(&pool, json!({})).await;
+    let (stage, message) = owner_message(&pool, &owner).await;
+    assert_eq!(stage, "needs_person");
+    assert!(message.contains("asks for a one-time code"), "{message}");
+    assert!(
+        message.contains("the service's staff answer it"),
+        "{message}"
+    );
+    assert!(!message.contains("courier challenges"), "{message}");
+    let list = get(&app(&pool), "/v1/interventions", &owner).await;
+    assert_eq!(list.body["items"], json!([]));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_public_captcha_tells_its_requester_to_answer_it(pool: PgPool) {
+    let extra = json!({ "kind": "captcha", "image": { "content_type": "image/png", "data": PNG } });
+    let (owner, ..) = waiting_job_with_owner(&pool, extra).await;
+    let (stage, message) = owner_message(&pool, &owner).await;
+    assert_eq!(stage, "needs_person");
+    assert!(message.contains("asks for a picture check"), "{message}");
+    assert!(message.ends_with("Run: courier challenges"), "{message}");
+    let list = get(&app(&pool), "/v1/interventions", &owner).await;
+    assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
 }

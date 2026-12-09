@@ -43,6 +43,7 @@ async fn new_couriers(pool: &PgPool, count: usize) {
             credential_mode: None,
             doc_hosts: Vec::new(),
             has_link: false,
+            review_notes: None,
         };
         repairs::request_new_provider(pool, &spec).await.unwrap();
     }

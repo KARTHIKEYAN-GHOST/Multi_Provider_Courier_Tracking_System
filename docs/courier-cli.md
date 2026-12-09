@@ -28,24 +28,67 @@ from the environment are not used.
 courier track "Sky King" AB123456789
 courier track sky king AB123456789 --ref "order 7"
 courier track "Sky King" AB123456789 --extra
+courier track "Azeem Transport" "IND-67101 (LR)"
+courier track "Azeem Transport" --number "IND 67101/A"
+courier track "Sky King" 12345 --force
 ```
 
 The last word is the tracking number and the words before it are the courier's name, in any
-spelling ("SkyKing", "sky king" and "SKY-KING" are one courier). What happens:
+spelling ("SkyKing", "sky king" and "SKY-KING" are one courier). A number may hold letters of
+any script, digits, spaces and symbols such as `# + / \ ( ) : , & ' @`, up to 100 characters:
+put it in quotes, or give it with `--number`. A label word the shell split off is kept with it
+(`LR IND-67101`, `LR: IND-67101`, `IND-67101 (LR)`); the server takes the label (LR, AWB,
+docket, consignment, C-note, waybill, GR, bilty) off the number and shows it beside it. ASCII
+letters are sent in upper case; spaces inside become one; `ab-12` and `AB 12` are one parcel.
+
+A number that cannot be one is refused at once with the rule it breaks (422, shown as
+`courier: tracking_number: ...`): empty, longer than 100 characters, no letter or digit, or
+holding control, invisible or text-direction characters or a line break inside. The number is
+never repeated in the message.
+
+When a courier's reader knows what its numbers look like and yours looks different, the server
+asks first (`409 number_format`, with an invented example). In a terminal, `track` asks "Send it
+anyway? [y/N]"; outside one it exits with code 3. `--force` sends it without asking.
+
+A courier that answers that it does not know the number shows the stage `number_not_found`
+("<courier> does not know number <number>: check it and try again."). It is looked up again by
+itself after 2, 6 and 24 hours (a new consignment can appear hours after booking), then no more;
+a refresh (`POST /v1/tracking-requests/{id}/refresh`) asks once more. This never starts a repair of the courier's
+reader. What happens with the courier's name:
 
 - A name the system knows: the parcel is looked up.
-- A name it nearly knows: it asks "Did you mean ...?" and lists the couriers. Pick one by its
+- A name it nearly knows: it asks "Did you mean one of these couriers?" and lists them. Pick one by its
   number, or `n` for "none of these: a new courier". Outside a terminal it prints them and
   exits with code 3.
-- A name nobody knows: the courier is started. Its website is searched for, a platform admin
-  approves it, and the system learns to read its tracking. Your lookup starts by itself once
-  that is done. `courier list` shows where it stands.
+- A name nobody knows: the courier is started. The system finds its website by itself, proves
+  it with your number, and learns to read its tracking; nobody has to approve anything. You see
+  the first result as soon as the system has read your parcel (stage `first_result`), and the
+  lookup goes on by itself. `courier list` shows where it stands.
+
+In a terminal, `track` waits for the answer (Phase 10): while the parcel is being looked up it
+asks again every 5 seconds, for 10 minutes at most, says each new message once, and prints the
+history (with each event's place) as soon as there is one: the first result, the status, or a
+plain error. Ctrl+C stops the waiting only; the lookup goes on, and `courier show <id>` shows it
+later. Outside a terminal, and with `--json`, it answers once and returns.
+
+A name alone (`courier track "Sky King"`, no number) finds the courier, or starts finding it,
+and asks for a number: "Found Sky King (skyking.example); send a tracking number to track." In
+a terminal it waits while the courier is looked for (every 5 seconds, at most 3 minutes), says
+each change once, and then asks "Tracking number (Enter to skip):" and tracks the number typed
+there exactly as `courier track` would. Unquoted words whose last has no digit (`courier track DHL ABCXYZ`) are
+looked up first, read-only: when the whole text names a courier it is a name alone; when the
+words before the last name one, the last word is the number; otherwise a last word that looks
+like a code (no small letters, or symbols) is the number, and a note on stderr says so. Quote a
+name, or give `--number`, to be sure. A label with its word (`LR No. 12345`, `AWB Number 12345`)
+stays with the number.
 
 `--extra` asks for anything else the courier gave you. Press Enter to skip a question. The API
 key, token, password, client secret and account or customer code are typed hidden. Username,
 client id, a link and other tracking numbers are typed visibly. Secret values go only into the
 request to the server. There they are stored encrypted and **held**: they are not used, and
-nothing is sent to any website, until a platform admin has approved the courier's website. Your
+nothing is sent to any website, until the system has proved the courier's website with a
+lookup of a requester's own number (Phase 9; a platform admin's approval does too).
+If the website cannot be confirmed, your login is never sent and the request says so. Your
 organization's own stored login is never replaced by them. Of a link, only the site itself
 (`https://track.example.com/`) stays readable. A link with anything more (a path, a `?` or a
 `#`) is kept whole as a secret too: share links carry short tokens in the path.
@@ -69,7 +112,7 @@ Give it later with: courier login-for 0193a1b2-...
 ## Giving a login for a request
 
 ```
-courier login-for 0193a1b2       # an id or its first 6+ characters
+courier login-for 0193a1b2       # an id, or its start as courier list shows it (6+ characters)
 ```
 
 It shows the request's stage and asks only for what the courier needs (the kinds the Engine
@@ -77,8 +120,8 @@ names: an API key, a token, a username, a password, a client id or secret, an ac
 Secret ones are typed hidden; a username and a client id visibly. Without named kinds it asks
 for everything `--extra` asks for, except more tracking numbers. Values are never taken from the
 command line. They are stored encrypted in your organization's scope, never another
-organization's, and released at once where a platform admin approved the courier's site (or it
-is your organization's own address). The answer prints "Stored encrypted." and the request's
+organization's, and released at once where the courier's site is trusted: a platform admin
+approved it, it is your organization's own address, or the system proved it (Phase 9). The answer prints "Stored encrypted." and the request's
 new stage. A platform admin (no organization) is told to store the platform's login with
 `courier-admin set-credential` instead: a typed secret never becomes everyone's login. At most
 10 per request and day.
@@ -88,62 +131,135 @@ new stage. A platform admin (no organization) is told to store the platform's lo
 ```
 courier list               # your requests: ID, COURIER, NUMBER, STAGE, LAST UPDATE
 courier list --all         # an organization's admin: every request of the organization, with BY
-courier show 0193a1b2      # one request (an id or its first 6+ characters) and its history
+courier show 0193a1b2      # one request (an id, or its start as courier list shows it) and its history
+courier show 0193a1b2 --detail   # a platform admin: also the system's own step behind it
 ```
 
-STAGE is one of:
+STAGE is plain (Phase 9): what the system does in the background (finding the site, building
+and reviewing the reader, repairs) is not yours to follow. It is one of:
 
 | Stage | Meaning |
 |---|---|
-| `searching_site` | the courier's website is searched for |
-| `waiting_site_approval` | a platform admin is to confirm its website, or your secrets wait for that |
-| `building` | the system is learning to read the courier's tracking |
-| `waiting_review` | the new reader waits for the owner's review |
-| `deploying` | the new reader is being installed |
-| `needs_login` | the courier needs a login: give it with `courier login-for <id>` (the kinds asked for are shown) |
-| `needs_host` | the courier is reached on a host outside its site; a platform admin decides |
-| `login_refused` | the courier refused the stored login |
-| `site_not_found` | no website was found; try again with its link (`--extra`) |
-| `failed` | the system could not learn to read the courier |
-| `under_repair` | the reader is being repaired; lookups resume by themselves |
-| `needs_person` | the courier asks a person for a code or a picture check |
-| `looking_up` | a lookup is running |
+| `looking_up` | your parcel is being looked up (the system may still be learning the courier; a held login is said to go only to the courier's own website) |
+| `first_result` | the system read your parcel while learning the courier: the status shown; it is checked again by itself |
 | `tracked` | the parcel's status and last update |
+| `needs_login` | the courier needs a login: give it with `courier login-for <id>` (the kinds asked for are shown) |
+| `login_refused` | the courier refused the stored login |
+| `needs_person` | the courier asks a person for a one-time code, a picture check or a login: run `courier challenges` when it is yours to answer; one on the service's own account is answered by its staff, and the message says so |
+| `number_not_found` | the courier does not know the number; it is looked up again by itself a few times |
+| `no_online_tracking` | the courier has no online tracking: ask them and record what they say with `courier update` |
+| `site_not_confirmed` | the courier's website could not be confirmed, so your login was not sent anywhere |
+| `not_available` | the courier's tracking cannot be read right now; try later, or record what they tell you with `courier update` |
+| `courier_unreachable` | the courier's website does not answer; it is asked again by itself at the time shown |
+| `bot_wall` | the courier's website blocks automated tracking: ask them, or record what they say with `courier update` |
+| `retired` | the courier closed its tracking; the message names the courier that took over, if any |
+
+`courier list` shows each id as long as it takes to tell it apart from the others: ids made
+within about a minute share their first 8 characters (Phase 10). A saved picture of a challenge
+is named after its whole id. `courier show` prints each event's place after its description
+(`at Ambala, Haryana, IN`, or the courier's own words for it). A status recorded by hand on a
+courier the system cannot read yet says when it tries again, not that the parcel is checked.
+
+`courier show` also marks, in the history, a date the courier gave without a time
+(`2026-11-25 (time not given)`), a status it gave with no date at all (`undated (seen ...)`) and an
+event the courier stopped showing (`(withdrawn by the courier)`: kept, no longer the status). A
+`tracked` message names the courier's newest wording when it is not classified yet
+(`Sky King says "Held at customs" (not yet classified).`), and `Asked as` shows the spelling the
+courier knows a number by when it is not as typed (left zeros added once, Phase 9 A12). A number
+of a known format whose check digit is wrong (UPU postal, UPS, sea container, air waybill) is
+accepted with a `warning:` on stderr; a number the courier does not know that looks like another
+format says so. A phone number or an e-mail address given as the number is kept private to your
+organization.
+
+A platform admin's view also carries `detail_stage` and `detail_message`: the backend step
+(`searching_site`, `waiting_site_approval`, `building`, `waiting_review`, `deploying`,
+`needs_host`, `retry_scheduled`, `site_not_found`, `failed`, `under_repair`, `switched_off`,
+and the plain ones above).
+
+## Recording what a courier told you
+
+```
+courier update 0193a1b2 "Reached Chennai hub" --status in_transit --place Chennai
+courier update 0193a1b2 "they will call back tomorrow"            # a note: no status
+courier update 0193a1b2 "delivered to the neighbour" --status delivered --at "2026-12-08 15:30"
+```
+
+For a courier with no online tracking (or one that is late online), record what it said by
+phone or at its counter. Status is one of `created`, `picked_up`, `in_transit`,
+`out_for_delivery`, `delivered`, `returned`, `exception` (left out: a note). `--at` is an
+RFC 3339 time (`2026-12-08T10:00:00+05:30`) or `YYYY-MM-DD HH:MM` in your computer's local time;
+left out, now. The request's owner or an admin of the owner's organization may record one. The
+update is your organization's own: another organization following the same number never sees
+it, and it never changes what the courier itself says (its lookups go on). `courier show` marks
+it `(manual, <who recorded it>)`, and the request's status shows the newer of the courier's
+status and your organization's update. The same update twice is stored once; a request holds
+at most 500. API: `POST /v1/tracking-requests/{id}/updates` with `description`, and optionally
+`status`, `place` and `occurred_at`.
 
 ## Challenges
 
 ```
 courier challenges             # codes, picture checks or logins a courier asks a person for
-courier answer <id>            # answer one
+courier answer <id>            # answer one (the start of its id is enough when no other shares it)
 ```
 
-A picture is saved as `./challenge-<id>.png` (or `.jpg`, `.gif`, `.webp`), readable by you only.
-An existing file is never overwritten. Fields marked secret are typed hidden.
+Each challenge shows the courier, the number, the time left (`answer before 14:05 (in 9 min)`)
+and what the answer looks like (`expects 6 digits`, `expects 4-6 letters or digits`, `expects
+1-64 characters`). A question the AI asks while it builds a courier's adapter carries the line
+"Written by the AI from <courier>'s website, which anyone could have changed: answer only what
+you expect." `answer` checks the typed answer against that format before it sends anything and
+asks again (three times at most) instead of spending one of the challenge's tries; an expired
+challenge says "This challenge has expired." and asks nothing.
 
-## Approving a courier's website (platform admins)
+A picture (a CAPTCHA) is shown inside the terminal when it can be:
+
+1. kitty's graphics protocol (kitty, WezTerm, Ghostty) or iTerm2's inline images (iTerm2,
+   WezTerm), judged from the environment only (no question is sent to the terminal); never
+   inside tmux or screen unless `COURIER_GRAPHICS=kitty` or `COURIER_GRAPHICS=iterm` forces it;
+2. else a PNG drawn with coloured half blocks, on a terminal with 24-bit or 256 colours (the
+   picture is decoded by the tool itself: 8-bit PNGs only, at most 4096x4096 pixels and 2 MB,
+   every check sum checked, a picture that inflates beyond its size refused);
+3. else `chafa`, `viu` or `img2sixel` when installed (run on a private temporary copy, removed
+   afterwards, ten seconds at most, never through a shell);
+4. else it is saved as `./challenge-<id>.png` (or `.jpg`, `.gif`, `.webp`), readable by you only,
+   and opened in your picture viewer when there is a desktop. An existing file is never
+   overwritten.
+
+Then the answer is typed at the `Answer:` prompt. Fields marked secret are typed hidden.
+
+## A courier's website: chosen by the system, overrides for platform admins
+
+The system finds a new courier's website by itself (Phase 9): Wikidata, domains made from the
+name, a keyless web search (and Tavily when a key is set). The Engine checks every candidate from
+its address alone (no IP or look-alike name, no shared hosting or paste site, the courier's name
+in the domain, not within two edits of another live courier's domain) and chooses the first
+that passes; the build proves it (a made-up number "not found", the requester's number found).
+A platform admin is told which site was chosen (alert `site_chosen`) and can override:
 
 ```
-courier approve skyking                     # shows the site, how it was found, then asks
+courier candidates skyking                  # the sites found, those dropped and why, failed proofs
+courier approve skyking                     # make the chosen site your own approval
 courier approve "Sky King" --url https://www.skyking.example/track   # your own address instead
 courier reject skyking --reason "a shop, not the courier"
 ```
 
-The courier is named by its code or its name. Before you are asked, `approve` shows the site
-found, how it was found (Wikidata, a web search, or a link a user gave), the official website,
-the page title, and whether users gave secrets for it. A site that is already in use but was
-never approved by a platform admin (an organization admin's address) is **confirmed** instead.
-That releases the users' held secrets. `--yes` skips the question.
+The courier is named by its code or its name. Before you are asked, `approve` and `reject` show
+the site, how it was found, the official website, the page title, and whether users gave
+secrets for it. A site in use but never approved by a platform admin (an organization admin's
+address) is **confirmed** instead, which releases the users' held secrets. `--yes` skips the
+question. Rejecting a chosen site builds the next candidate (or searches again); rejecting the
+site of a live courier built on it switches the courier off, and its users see
+`not_available`.
 
-Approving also opens the site's registrable domain to the AI (`live.skyking.co` approved:
-any host under `skyking.co`, for requests without secrets); on shared hosting or a public suffix
-only the exact host, and the answer says so. A site Wikidata names as the courier's official
-website may be approved automatically (docs/review1-phase1.md); it then shows "approved by:
-auto", and secrets users give for it wait until you confirm it here.
+Approving opens the site's registrable domain to the AI (`live.skyking.co` approved: any host
+under `skyking.co`, for requests without secrets); on shared hosting or a public suffix only
+the exact host, and the answer says so.
 
-The same endpoints are in the API: `GET /v1/discoveries`, and
-`POST /v1/providers/{code}/discovery/approve`, `/reject` and `/confirm`. From the server's own
-command line they are `admin list-discoveries`, `approve-site`, `reject-site` and
-`confirm-site`.
+The same endpoints are in the API: `GET /v1/discoveries`, `GET /v1/providers/{code}/discovery`
+(with `candidates`, `site_secret_safe`, `site_proven_at`; `evidence.dropped` and
+`evidence.proof_failed`), and `POST /v1/providers/{code}/discovery/approve`, `/reject` and
+`/confirm`. From the server's own command line they are `admin list-discoveries`,
+`approve-site`, `reject-site` and `confirm-site`.
 
 ## Hosts outside a courier's site (platform admins)
 
@@ -161,16 +277,83 @@ adapter; `api` (only for a host the AI asked for) becomes one of the courier's h
 login may be sent to. Only the exact host that waits can be approved. `--yes` skips the
 question. Rejecting a host the AI asked for fails the courier's build with a plain reason.
 
+## Couriers with no online tracking, and failed builds (platform admins)
+
+```
+courier no-tracking "Azeem Transport Company" "they said on the phone they have none"
+courier retry azeemtransport
+```
+
+Some couriers have no online tracking at all. The system says so by itself in two narrow cases:
+the search found no website of the courier's own (and no tracking portal lists it), or its own
+website shows no way to track a consignment; or the AI, building it, looked at its site and found
+none. A platform admin can say so too (`no-tracking`, from building or failed). Such a courier
+is not built; requests for it are kept and told plainly, and anyone typing its exact name joins
+it. It is looked at again after 60 days (`ENGINE_NO_TRACKING_RECHECK_DAYS`, 30-365), only while
+somebody waits on it; a re-check that finds nothing goes back to "no online tracking".
+
+A failed build starts again by itself after 1, 3 and 7 days (three tries each), only while
+somebody waits on it; after that it stays failed. A rejected site, a missing or refused login,
+or a courier whose merged adapter waits to be deployed is never retried by itself. `courier
+retry` starts a failed courier's build at once (the rounds count from one again) or re-checks
+a courier with no online tracking at once. It refuses a courier whose adapter was merged and
+waits to be deployed (a second build would make a second adapter): check that the automatic
+update runs. The courier is named by its code or its exact name, never a near one. API:
+`POST /v1/providers/{code}/no-tracking` (`{"reason": ...}`, optional) and
+`POST /v1/providers/{code}/retry`; anyone but a platform admin gets 404. From the server's own
+command line: `admin no-tracking --code X [--reason TEXT]` and `admin retry-provider --code X`.
+`GET /v1/providers` shows a platform admin `no_tracking_reason`, `recheck_at`, `build_round` and
+`next_round_at`.
+
+## Logins, people and couriers that leave
+
+```
+courier login skyking --expires 2027-01-31     # an organization's admin: your organization's login
+courier disable-user leaver@acme.example --transfer-to colleague@acme.example
+courier api-keys [--email E] [--org NAME]      # prefixes, users, last use; never a key
+courier retire skyking --successor skyqueen    # platform admins: the courier closed its tracking
+```
+
+`courier login <courier>` stores your organization's own login for a courier (typed hidden, the
+kinds the courier asks for); with `--expires` a warning is sent 7 days before (an alert, and
+`login.expiring` on your webhook). `courier login` alone still signs the tool in. A refused
+login raises one alert and `login.refused` on the login's organization's webhook only.
+`disable-user` stops a user's keys at once and moves their requests to a colleague of the same
+organization (or ends them); an organization's admin may disable only the other users of their
+organization. An organization's admin may also cancel a colleague's request
+(`DELETE /v1/tracking-requests/{id}`). `retire` switches a courier off: its requests stay
+readable and say it closed its tracking (naming the successor), nothing is looked up any more.
+From the server's command line: `admin set-credential --expires`, `admin retire-provider --code
+X [--successor Y] [--reason TEXT]`, `admin disable-user --email E [--transfer-to E]`, `admin
+list-api-keys [--email E] [--org NAME]`, `admin disable-organization --name N` and `admin
+enable-organization --name N` (its status only: issue new keys). API: `PUT
+/v1/providers/{code}/login` takes `expires_at`, `POST /v1/users/{id or email}/disable`
+(`{"transfer_to"}` optional), `GET /v1/api-keys`, `POST /v1/providers/{code}/retire`
+(`{"successor", "reason"}`, platform admins; 404 for anyone else).
+
+An organization's webhook is also told `shipment.status_changed` (its own request ids, the new
+and previous status; no number or wording) whenever a shipment its users follow changes status.
+
 ## The API underneath
 
 `POST /v1/tracking-requests` takes `provider_name` (or `provider_code`), `tracking_number`, and
-optionally `reference`, `new_courier` and `extras`. `extras` holds the fixed slots `api_key`,
+optionally `reference`, `new_courier`, `force` (send a number of another format anyway) and
+`extras`. A request's view carries `number_type` when the number was given with a label. `extras` holds the fixed slots `api_key`,
 `token`, `username`, `password`, `client_id`, `client_secret`, `account_code`, `link` and
 `extra_tracking_numbers` (at most 5, each its own request). The answer adds `stage`, `message`,
 `provider_name`, the names (never the values) in `secrets_held`, and `extra_requests`.
+`POST /v1/couriers/find` (`{"provider_name"}`, Phase 9) finds or starts a courier by its name
+alone and answers `code`, `name`, `state` (`ready`, `found`, `looking`, `no_online_tracking`,
+`not_available`), `site` and `message`; `GET /v1/couriers/find?code=...` (or `?name=...`) asks
+again without starting anything. A request's view carries `stage` and `message` for everyone
+and, for a platform admin, `detail_stage` and `detail_message`.
 `GET /v1/tracking-requests?scope=organization` is an organization admin's view. An organization's
-admin may also read a member's request, its events and its jobs, but cannot refresh or cancel
-it.
+admin may also read a member's request, its events and its jobs, and cancel it (Phase 9), but
+cannot refresh it. A request's view carries `courier_says` (the courier's newest wording, its
+time and whether it is classified) and `looked_up_as` when set; an event carries
+`time_precision` (`exact`, `date`, `none`) and `withdrawn`; the answer to a new request may carry
+`warnings` (`check_digit`). A refresh of a courier whose site does not answer is `409
+courier_unreachable` with `retry_at`.
 
 A courier that needs a login nobody in the caller's scope gave answers `409 needs_login` with
 `request_id`, `kinds` and `next` (`courier login-for <id>`); the request is kept.

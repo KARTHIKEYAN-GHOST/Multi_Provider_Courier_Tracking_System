@@ -6,6 +6,7 @@ pub mod dto;
 pub mod health;
 pub mod internal;
 pub mod interventions;
+pub mod people;
 pub mod providers;
 pub mod rate_limit;
 pub mod status_mappings;
@@ -88,6 +89,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tracking-requests/{id}/refresh",
             post(tracking_requests::refresh),
+        )
+        .route(
+            "/tracking-requests/{id}/updates",
+            post(tracking_requests::add_update),
+        )
+        .route(
+            "/providers/{code}/no-tracking",
+            post(providers::mark_no_tracking),
+        )
+        .route("/providers/{code}/retry", post(providers::retry))
+        .route("/providers/{code}/retire", post(people::retire))
+        .route("/users/{user}/disable", post(people::disable_user))
+        .route("/api-keys", get(people::api_keys))
+        .route(
+            "/couriers/find",
+            get(tracking_requests::find_courier_state).post(tracking_requests::find_courier),
         )
         .route("/interventions", get(interventions::list))
         .route("/interventions/{id}", get(interventions::get_one))

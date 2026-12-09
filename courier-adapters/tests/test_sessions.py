@@ -10,6 +10,8 @@ from redis.asyncio import Redis
 
 from courier_adapter_sdk.contracts import ErrorClass, new_id
 from courier_adapter_sdk.sessions import (
+    BROWSER_STATE_KEY,
+    MAX_BROWSER_STATE_BYTES,
     MAX_SESSION_BYTES,
     MemorySessionStore,
     RedisSessionStore,
@@ -150,5 +152,47 @@ async def test_redis_keeps_a_saved_login_encrypted_bound_to_its_name_and_expirin
         assert await store.load_login(name) is None
     finally:
         await raw.delete(prefix + name, prefix + other)
+        await raw.aclose()
+        await store.aclose()
+
+
+# ------------------------------------------------------------- Phase 8.4: the browser's state
+
+
+def _state(value: str) -> dict[str, object]:
+    cookie = {"name": "sid", "value": value, "domain": "track.example.com", "path": "/", "expires": -1,
+              "httpOnly": True, "secure": True, "sameSite": "Lax"}  # fmt: skip
+    return {"cookies": [cookie], "origins": []}
+
+
+def test_the_browser_state_is_sealed_with_room_of_its_own() -> None:
+    cipher, ref = SessionCipher(KEY), new_id()
+    adapters_own = {"page": "a" * (MAX_SESSION_BYTES - 100)}
+    state = _state("BROWSER-COOKIE-" + "b" * (MAX_BROWSER_STATE_BYTES - 400))
+    sealed = cipher.seal(ref, {**adapters_own, BROWSER_STATE_KEY: state})
+    assert b"BROWSER-COOKIE-" not in sealed
+    assert cipher.open(ref, sealed) == {**adapters_own, BROWSER_STATE_KEY: state}
+    # The room is the state's alone: without the key the same size is too large.
+    with pytest.raises(ValueError, match="exceeds"):
+        cipher.seal(ref, {**adapters_own, "other": state})
+    with pytest.raises(ValueError, match="exceeds"):
+        cipher.seal(ref, {**adapters_own, BROWSER_STATE_KEY: _state("c" * (MAX_BROWSER_STATE_BYTES + 200))})
+
+
+async def test_the_state_is_sealed_never_plain_in_redis() -> None:
+    url, raw = await _redis_or_skip()
+    prefix = f"test-{secrets.token_hex(4)}:session:"
+    store, ref = RedisSessionStore(url, KEY, prefix=prefix), new_id()
+    session = {"step": 1, BROWSER_STATE_KEY: _state("BROWSER-COOKIE-s3cr3t")}
+    try:
+        await store.save(ref, session, 120)
+        stored = await raw.get(prefix + ref)
+        assert stored is not None
+        assert b"BROWSER-COOKIE" not in stored
+        assert b"track.example.com" not in stored
+        assert 0 < await raw.ttl(prefix + ref) <= 120, "it lasts as long as the session"
+        assert await store.load(ref) == session
+    finally:
+        await raw.delete(prefix + ref)
         await raw.aclose()
         await store.aclose()

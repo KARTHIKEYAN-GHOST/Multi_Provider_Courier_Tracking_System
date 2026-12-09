@@ -85,6 +85,9 @@ class GitHub:
     ) -> None:
         self._repo = repo_of(repo)
         self._token = token
+        #: Phase 9: the token's own login and the logins whose reviews are taken, asked once.
+        self._own_login: str | None = None
+        self._trusted: dict[str, bool] = {}
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -93,9 +96,10 @@ class GitHub:
             follow_redirects=False,
         )  # fmt: skip
 
-    def _call(self, method: str, path: str, **kwargs: Any) -> Any:
+    def _call(self, method: str, path: str, *, root: bool = False, **kwargs: Any) -> Any:
+        """One API call on this repository (``root``: on the API itself, ``/user``)."""
         try:
-            response = self._client.request(method, f"/repos/{self._repo}{path}", **kwargs)
+            response = self._client.request(method, path if root else f"/repos/{self._repo}{path}", **kwargs)
         except httpx.HTTPError as error:
             raise GitHubError(f"GitHub could not be reached ({type(error).__name__})") from None
         if response.status_code >= 300:
@@ -275,5 +279,71 @@ class GitHub:
                     )
         return None
 
+    #: The most of a pull request's review notes kept (characters), and the permissions whose
+    #: holders' words are taken.
+    MAX_REVIEW_NOTES = 4000
+    TRUSTED_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+    def trusted(self, login: str) -> bool:
+        """Whether ``login`` may steer a rebuild with its review (Phase 9, 0b): the token's own
+        account (the owner's, AUTO_UPDATE_AI_LOGIN=same-as-owner) or a collaborator with write,
+        maintain or admin permission. Asked once per login and kept for this client."""
+        cache = self._trusted
+        if login in cache:
+            return cache[login]
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", login):
+            cache[login] = False
+            return False
+        if self._own_login is None:
+            me = self._call("GET", "/user", root=True)
+            self._own_login = str(me.get("login") or "") if isinstance(me, dict) else ""
+        own = self._own_login
+        if own and login.lower() == own.lower():
+            cache[login] = True
+            return True
+        try:
+            answer = self._call("GET", f"/collaborators/{login}/permission")
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            answer = None
+        permission = str((answer or {}).get("permission") or "") if isinstance(answer, dict) else ""
+        cache[login] = permission in self.TRUSTED_PERMISSIONS
+        return cache[login]
+
+    def review_notes(self, number: int) -> str:
+        """What the owner or a writer said on pull request ``number`` (its reviews, its review
+        comments with their file and line, its conversation), one page each, oldest first. A
+        stranger's words are left out: anyone can comment on a public repository. Control
+        characters are dropped; cut to ``MAX_REVIEW_NOTES``."""
+        notes: list[str] = []
+        for path in (
+            f"/pulls/{int(number)}/reviews",
+            f"/pulls/{int(number)}/comments",
+            f"/issues/{int(number)}/comments",
+        ):
+            found = self._call("GET", path, params={"per_page": 50})
+            for item in found if isinstance(found, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                body = _plain(str(item.get("body") or "")).strip()
+                login = str((item.get("user") or {}).get("login") or "")
+                if not body or not self.trusted(login):
+                    continue
+                where = item.get("path")
+                line = item.get("line") or item.get("original_line")
+                prefix = (
+                    f"{_plain(str(where))[:200]}:{int(line)}: " if where and isinstance(line, int) else ""
+                )
+                notes.append(f"- {prefix}{body}")
+        return "\n".join(notes)[: self.MAX_REVIEW_NOTES]
+
     def close(self) -> None:
         self._client.close()
+
+
+def _plain(text: str) -> str:
+    """Text without control characters (but line breaks and tabs) and direction marks."""
+    hidden = {"\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069",
+              "\u200e", "\u200f", "\u061c"}  # fmt: skip
+    return "".join(c for c in text if c in "\n\t" or (c.isprintable() and c not in hidden))

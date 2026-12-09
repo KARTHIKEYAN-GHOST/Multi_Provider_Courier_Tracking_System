@@ -124,6 +124,20 @@ pub fn may_continue(target: &providers::DispatchTarget) -> MayContinue {
 }
 
 async fn open_one(conn: &mut PgConnection, job: &DueJob) -> Result<bool, sqlx::Error> {
+    // The courier's site is not answering (A17): the retry waits until the breaker ends.
+    let deferred = sqlx::query(
+        "UPDATE tracking_jobs j SET next_attempt_at = p.breaker_until
+           FROM providers p
+          WHERE j.id = $1 AND p.id = $2 AND p.breaker_until > clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.provider_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if deferred > 0 {
+        return Ok(false);
+    }
     let target = providers::dispatch_target_by_adapter(conn, job.adapter_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;

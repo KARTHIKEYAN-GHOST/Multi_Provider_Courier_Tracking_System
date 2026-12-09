@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from . import fence
+from . import botwall, fence
 from .contracts import utc_now
 from .errors import AuthInvalid, Blocked, ProviderServerError, RateLimited
 
@@ -179,6 +179,16 @@ def check_status(response: httpx.Response) -> None:
     audit fix that made them retried server errors hid such a move; undone after review).
     """
     status = response.status_code
+    # A bot-protection page (Phase 9, A19) before any other reading of the status: it is no
+    # rate limit or block the courier lifts by itself soon.
+    if status != 200 or "text/html" in response.headers.get("content-type", ""):
+        try:
+            body = response.content
+        except httpx.ResponseNotRead:
+            body = b""
+        vendor = botwall.detect(status, response.headers, body)
+        if vendor is not None:
+            raise Blocked(f"{botwall.PREFIX}{vendor}")
     if status == 429:
         raise RateLimited("the provider asked us to slow down", retry_after_ms=retry_after_ms(response))
     if status in (401, 407):

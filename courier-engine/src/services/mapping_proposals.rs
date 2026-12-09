@@ -72,7 +72,11 @@ pub async fn wanted(pool: &PgPool, limits: Limits) -> Result<Option<Batch>, sqlx
            FROM tracking_events e
            JOIN shipments s ON s.id = e.shipment_id
            JOIN providers p ON p.id = s.provider_id
-          WHERE e.normalized_status = 'UNKNOWN'
+          WHERE e.normalized_status = 'UNKNOWN' AND e.source = 'courier'
+            AND e.withdrawn_at IS NULL
+            -- A wording that still holds a long number or an address (A15: masking could not
+            -- recognise it) never goes to the AI model.
+            AND e.raw_status !~ '[0-9]{7}' AND strpos(e.raw_status, '@') = 0
             AND NOT EXISTS (SELECT 1 FROM provider_status_mappings m
                              WHERE m.provider_id = p.id AND m.raw_status = e.raw_status)
             AND NOT EXISTS (SELECT 1 FROM status_mapping_proposals o
@@ -205,7 +209,8 @@ async fn add(
           WHERE p.code = $2
             AND EXISTS (SELECT 1 FROM tracking_events e JOIN shipments s ON s.id = e.shipment_id
                          WHERE s.provider_id = p.id AND e.raw_status = $3
-                           AND e.normalized_status = 'UNKNOWN')
+                           AND e.normalized_status = 'UNKNOWN' AND e.source = 'courier'
+                           AND e.withdrawn_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM provider_status_mappings m
                              WHERE m.provider_id = p.id AND m.raw_status = $3)
             AND NOT EXISTS (SELECT 1 FROM status_mapping_proposals o

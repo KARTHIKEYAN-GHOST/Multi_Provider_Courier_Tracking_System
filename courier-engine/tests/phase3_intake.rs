@@ -310,8 +310,13 @@ async fn a_plain_user_starts_an_unknown_courier_by_name(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
-    assert_eq!(reply.body["stage"], "searching_site");
-    assert_eq!(reply.body["message"], "Looking for Swift Parcel's website.");
+    // Phase 9: the user is told plainly; the backend step is not theirs to know.
+    assert_eq!(reply.body["stage"], "looking_up");
+    assert_eq!(
+        reply.body["message"],
+        "Looking up your parcel at Swift Parcel."
+    );
+    assert!(reply.body.get("detail_stage").is_none());
     let kinds: Vec<String> =
         sqlx::query_scalar("SELECT kind FROM repair_tasks WHERE adapter_key = 'swiftparcel'")
             .fetch_all(&pool)
@@ -471,7 +476,15 @@ async fn secrets_are_stored_encrypted_held_and_never_echoed(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
-    assert_eq!(reply.body["stage"], "waiting_site_approval");
+    assert_eq!(reply.body["stage"], "looking_up");
+    assert!(
+        reply.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Your login is kept encrypted"),
+        "{:?}",
+        reply.body
+    );
     let mut held: Vec<String> = reply.body["secrets_held"]
         .as_array()
         .unwrap()
@@ -507,7 +520,7 @@ async fn secrets_are_stored_encrypted_held_and_never_echoed(pool: PgPool) {
     assert_eq!(audit["fields"].as_array().unwrap().len(), 7);
     // Read again, the request says the same and shows no value.
     let again = get(&app, &format!("/v1/tracking-requests/{}", reply.id()), &key).await;
-    assert_eq!(again.body["stage"], "waiting_site_approval");
+    assert_eq!(again.body["stage"], "looking_up");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -905,8 +918,9 @@ async fn a_key_for_an_auto_approved_courier_that_needs_a_login_waits_for_confirm
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
-    assert_eq!(reply.body["stage"], "waiting_site_approval");
-    // Held, never released by the automatic approval, and no lookup started with it.
+    assert_eq!(reply.body["stage"], "looking_up");
+    // Held, never released to a site that was neither proven nor secret-safe, and no lookup
+    // started with it.
     let held: bool = sqlx::query_scalar("SELECT held_at IS NOT NULL FROM provider_credentials")
         .fetch_one(&pool)
         .await
@@ -970,20 +984,21 @@ async fn a_link_keeps_only_scheme_and_host_in_plain(pool: PgPool) {
     for (name, link, plain) in [
         (
             "Quokka Post",
-            "https://x.example/track?token=abcSECRET42#f",
-            Some("https://x.example/"),
+            "https://quokkapost.example/track?token=abcSECRET42#f",
+            Some("https://quokkapost.example/"),
         ),
         // A short share token in the path (review of Phase 4).
         (
             "Vole Post",
-            "https://track.vole.example/s/7fSECRET46",
-            Some("https://track.vole.example/"),
+            "https://track.volepost.example/s/7fSECRET46",
+            Some("https://track.volepost.example/"),
         ),
         ("Rhea Post", "https://u:pSECRET43@x.example/", None),
+        // A link whose domain does not carry the name is dropped by the checks (Phase 9).
         (
             "Sable Post",
             "https://x.example/sk-live1234567890abcdefSECRET44/",
-            Some("https://x.example/"),
+            None,
         ),
         ("Tern Post", "http://127.0.0.1/SECRET45", None),
     ] {
@@ -1004,13 +1019,8 @@ async fn a_link_keeps_only_scheme_and_host_in_plain(pool: PgPool) {
                 .await
                 .unwrap();
         assert_eq!(found.as_deref(), plain, "{name}");
-        // Without a readable link, the site is searched for by the name.
-        let expected = if plain.is_some() {
-            "waiting"
-        } else {
-            "searching"
-        };
-        assert_eq!(discovery.as_deref(), Some(expected), "{name}");
+        // A link is only a hint (review of Phase 9): the site is searched for by the name.
+        assert_eq!(discovery.as_deref(), Some("searching"), "{name}");
     }
     for secret in ["SECRET42", "SECRET43", "SECRET44", "SECRET45", "SECRET46"] {
         assert_eq!(
@@ -1021,8 +1031,10 @@ async fn a_link_keeps_only_scheme_and_host_in_plain(pool: PgPool) {
     }
 }
 
+/// Phase 9 (review): a requester's link is only a hint for the search, never the site by
+/// itself; nobody is asked, no domain_waiting alert is raised, and the link itself stays held.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_requesters_link_never_skips_site_approval(pool: PgPool) {
+async fn a_requesters_link_is_kept_as_a_hint_and_the_site_is_searched_for(pool: PgPool) {
     let (_, key) = common::org_admin(&pool, "a@example.com").await;
     let app = app(&pool);
     let reply = track(
@@ -1033,7 +1045,7 @@ async fn a_requesters_link_never_skips_site_approval(pool: PgPool) {
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
-    assert_eq!(reply.body["stage"], "waiting_site_approval");
+    assert_eq!(reply.body["stage"], "looking_up");
     // A path is kept as a secret (review of Phase 4): only the site is readable.
     assert_eq!(reply.body["secrets_held"], json!(["link_full"]));
     let (discovery, found, approved, evidence): (
@@ -1048,18 +1060,32 @@ async fn a_requesters_link_never_skips_site_approval(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(discovery.as_deref(), Some("waiting"));
+    assert_eq!(discovery.as_deref(), Some("searching"));
     assert_eq!(found.as_deref(), Some("https://track.umber.example/"));
     assert_eq!(approved, None);
     assert_eq!(evidence["source"], "requester");
+    assert_eq!(evidence["hint"], "track.umber.example");
     onboarding::open_build_tasks(&pool).await.unwrap();
-    assert_eq!(count(&pool, "repair_tasks").await, 0);
+    let build: String =
+        sqlx::query_scalar("SELECT kind FROM repair_tasks WHERE adapter_key = 'umberexpress'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(build, "discover");
+    let held: bool = sqlx::query_scalar(
+        "SELECT c.held_at IS NOT NULL FROM provider_credentials c
+           JOIN providers p ON p.id = c.provider_id WHERE p.code = 'umberexpress'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(held);
     let alerts: i64 =
         sqlx::query_scalar("SELECT count(*) FROM alerts WHERE kind = 'domain_waiting'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(alerts, 1);
+    assert_eq!(alerts, 0);
 }
 
 // ----------------------------------------------------------------------------- shared shipments
@@ -1196,7 +1222,7 @@ async fn an_org_admin_lists_every_request_of_the_organization_and_nobody_elses(p
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn an_org_admin_reads_a_members_request_but_cannot_cancel_it(pool: PgPool) {
+async fn an_org_admin_reads_and_cancels_a_members_request_but_cannot_refresh_it(pool: PgPool) {
     let (_, a_admin) = common::org_admin_of(&pool, "admin@a.example.com", "Org A").await;
     let (_, a_user) = common::user_of(&pool, "one@a.example.com", "Org A").await;
     let (_, b_admin) = common::org_admin_of(&pool, "admin@b.example.com", "Org B").await;
@@ -1211,15 +1237,16 @@ async fn an_org_admin_reads_a_members_request_but_cannot_cancel_it(pool: PgPool)
     }
     let one = get(&app, &format!("/v1/tracking-requests/{id}"), &a_admin).await;
     assert_eq!(one.body["requested_by"], "one@a.example.com");
-    let cancel = call(
+    // Another organization's admin cannot cancel it (Phase 9, A23).
+    let other = call(
         &app,
         Method::DELETE,
         &format!("/v1/tracking-requests/{id}"),
-        Some(&a_admin),
+        Some(&b_admin),
         None,
     )
     .await;
-    assert_eq!(cancel.status, 404);
+    assert_eq!(other.status, 404);
     let refresh = call(
         &app,
         Method::POST,
@@ -1230,4 +1257,63 @@ async fn an_org_admin_reads_a_members_request_but_cannot_cancel_it(pool: PgPool)
     .await;
     assert_eq!(refresh.status, 404);
     assert_eq!(count(&pool, "active_requests").await, 1);
+    // Their own organization's admin may (Phase 9, A23: a colleague left or is away).
+    let cancel = call(
+        &app,
+        Method::DELETE,
+        &format!("/v1/tracking-requests/{id}"),
+        Some(&a_admin),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.status, 204);
+    assert_eq!(count(&pool, "active_requests").await, 0);
+}
+
+/// Phase 7: numbers hold spaces and symbols now, and the key check still runs first on what
+/// was typed: a real number with spaces passes, a key or token is still refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn numbers_with_symbols_pass_and_keys_are_still_refused(pool: PgPool) {
+    let (_, key) = common::user(&pool, "a@example.com").await;
+    let app = app(&pool);
+    for number in [
+        "1Z999AA10123456784",
+        "IND-67101 (LR)",
+        "AB 12/34#56",
+        "Consignment No. 1234567890",
+    ] {
+        let reply = track(
+            &app,
+            &key,
+            json!({ "provider_code": "dummy", "tracking_number": number }),
+        )
+        .await;
+        assert_eq!(reply.status, 201, "{number}: {:?}", reply.body);
+    }
+    for value in [
+        "sk-live-0123456789abcdefKEY1",
+        "ghp_0123456789abcdefghijABCDEFGHIJ012345",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJLRVkyIn0.c2lnbmF0dXJlS0VZMg",
+        "0123456789abcdef0123456789abcdef",
+        "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "Bearer abcdef0123456789",
+        "token Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0",
+    ] {
+        let reply = track(
+            &app,
+            &key,
+            json!({ "provider_code": "dummy", "tracking_number": value }),
+        )
+        .await;
+        assert_eq!(reply.status, 422, "{value}");
+        assert!(
+            reply.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("looks like a key"),
+            "{value}"
+        );
+        assert!(!reply.body.to_string().contains(value));
+        assert_eq!(rows_holding(&pool, value).await, Vec::<String>::new());
+    }
 }

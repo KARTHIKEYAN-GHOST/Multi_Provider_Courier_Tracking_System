@@ -1023,3 +1023,38 @@ def test_gate_refuses_a_mode_that_differs_from_the_templates(repo: Path, old: st
     ai_commit(repo, "AI: new adapter")
     [reason] = run_gate(repo, start)
     assert migration.name in reason
+
+
+def _with_examples(repo: Path, declared: tuple[str, ...], written: tuple[str, ...]) -> None:
+    """A new courier whose adapter declares ``declared`` and whose migration records ``written``."""
+    from dataclasses import replace
+
+    from ai_repair.scaffold import write_migration
+
+    new_courier(repo)
+    folder = repo / "courier-adapters" / "adapters" / "gatetest"
+    (folder / "adapter.py").write_text(
+        f'"""Test courier."""\n\n\nclass Gate:\n    number_examples = {declared!r}\n'
+    )
+    [migration] = (repo / "courier-engine" / "migrations").glob("*_provider_gatetest.sql")
+    spec = ProviderSpec.from_request(
+        {"code": "gatetest", "name": "Gate Test", "method": "scrape", "hosts": ["gate.example"],
+         "needs_credential": False, "login": False}
+    )  # fmt: skip
+    write_migration(repo, str(migration.relative_to(repo)), replace(spec, number_examples=written))
+    git(repo, "add", "-A")
+
+
+def test_a_migration_recording_the_adapters_number_examples_passes(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    _with_examples(repo, ("GT 1234/A",), ("GT 1234/A",))
+    ai_commit(repo, "AI: new adapter for Gate Test")
+    assert run_gate(repo, start) == []
+
+
+def test_a_migration_whose_examples_differ_from_the_adapters_is_refused(repo: Path) -> None:
+    start = git(repo, "rev-parse", "HEAD")
+    _with_examples(repo, ("GT 1234/A",), ("ZZ 9",))
+    ai_commit(repo, "AI: new adapter for Gate Test")
+    [reason] = run_gate(repo, start)
+    assert "migration" in reason or "_provider_gatetest.sql" in reason

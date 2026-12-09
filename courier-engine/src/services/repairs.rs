@@ -275,7 +275,9 @@ pub async fn record_failure(
                         AND t.finished_at > now() - make_interval(hours => $6))))
             AND (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $2 AND t.kind = 'repair'
-                    AND t.created_at > now() - interval '24 hours') < $7
+                    AND t.created_at > now() - interval '24 hours'
+                    -- A repair ended by an unreachable courier (A17) used up no try.
+                    AND t.failure_reason IS DISTINCT FROM 'the courier could not be reached') < $7
          ON CONFLICT DO NOTHING
          RETURNING id",
     ))
@@ -328,7 +330,9 @@ async fn needs_person(
         fix_pending_at!("$4"),
         "SELECT (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $1 AND t.kind = 'repair'
-                    AND t.created_at > now() - interval '24 hours'),
+                    AND t.created_at > now() - interval '24 hours'
+                    -- A repair ended by an unreachable courier (A17) used up no try.
+                    AND t.failure_reason IS DISTINCT FROM 'the courier could not be reached'),
                 -- Failures counted as the repair's opening counts them: those from while a
                 -- merged fix of this version was not yet seen working are not.
                 (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
@@ -431,7 +435,11 @@ pub struct Sample {
 pub struct TrialNumber {
     pub tracking_number: String,
     /// `found`: the adapter read this shipment before, so the new code must find it too;
-    /// `any`: a number a user is waiting for, whatever the courier answers.
+    /// `failed`: a repair's sample failed on it, so the new code must read it or say not
+    /// found, never fail the same way (Phase 8.5);
+    /// `any`: a number a user is waiting for, whatever the courier answers;
+    /// `requester`: the same, for a site the system chose (Phase 9): its events prove the site
+    /// and are shown to the user at once (`first_result`).
     pub expect: String,
     /// The events stored for it (0 for `any`).
     pub events: i64,
@@ -623,6 +631,9 @@ pub async fn claim_within(
     .bind(WINDOW_HOURS)
     .fetch_one(&mut *tx)
     .await?;
+    // The samples of the version the task repairs (Phase 8.6.4): an older version's failures
+    // may be fixed already. Only when that version left none are older ones given, each
+    // labelled with its version (the repair service says so to the model).
     let samples = sqlx::query_as::<_, Sample>(
         "SELECT f.id, f.adapter_version, f.error_class, f.error_message, f.tracking_number,
                 f.content_type, f.body, f.signal
@@ -630,14 +641,21 @@ pub async fn claim_within(
            JOIN tracking_jobs j ON j.id = f.job_id
            JOIN shipments s ON s.id = j.shipment_id
           WHERE f.adapter_key = $1 AND s.access_scope IN ('public', $3)
+            AND (f.adapter_version = $4
+                 OR NOT EXISTS (SELECT 1 FROM adapter_failure_samples g
+                                 WHERE g.adapter_key = $1 AND g.adapter_version = $4))
           ORDER BY f.created_at DESC, f.id DESC LIMIT $2",
     )
     .bind(&adapter_key)
     .bind(SAMPLES_PER_TASK)
     .bind(&scope)
+    .bind(&adapter_version)
     .fetch_all(&mut *tx)
     .await?;
-    let trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key, &scope).await?;
+    let mut trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key, &scope).await?;
+    if kind == "repair" {
+        add_failed_numbers(&mut trial_numbers, &samples);
+    }
     audit(
         &mut tx,
         Audit {
@@ -665,6 +683,31 @@ pub async fn claim_within(
     }))
 }
 
+/// A repair is also tried, live, with the numbers its samples failed on (Phase 8.5): the
+/// fixed adapter must now read them, or at least say "not found", instead of failing the same
+/// way. They come from the samples handed to this claim (the same scope rule), each once, none
+/// already among the found ones, at most half of `TRIAL_NUMBERS`.
+fn add_failed_numbers(numbers: &mut Vec<TrialNumber>, samples: &[Sample]) {
+    let mut added = 0;
+    for sample in samples {
+        if added >= TRIAL_NUMBERS / 2 {
+            break;
+        }
+        if numbers
+            .iter()
+            .any(|n| n.tracking_number == sample.tracking_number)
+        {
+            continue;
+        }
+        numbers.push(TrialNumber {
+            tracking_number: sample.tracking_number.clone(),
+            expect: "failed".into(),
+            events: 0,
+        });
+        added += 1;
+    }
+}
+
 /// The numbers the finished adapter is tried with. A repair: shipments this courier's adapter
 /// read in the last 7 days (they must still be found). A new adapter: shipments users are
 /// waiting for. Only shared shipments and those of the login's owner `scope` (bug fixes 6a).
@@ -680,10 +723,15 @@ async fn trial_numbers(
     } else if kind == "repair" {
         sqlx::query_as(
             "SELECT s.tracking_number, 'found' AS expect,
-                    (SELECT count(*) FROM tracking_events e WHERE e.shipment_id = s.id) AS events
+                    (SELECT count(*) FROM tracking_events e
+                      WHERE e.shipment_id = s.id AND e.source = 'courier'
+                               AND e.withdrawn_at IS NULL) AS events
                FROM shipments s JOIN adapters a ON a.provider_id = s.provider_id
               WHERE a.key = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
-                AND EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)
+                -- What the courier showed, never what a user recorded by hand (Phase 7.2).
+                AND EXISTS (SELECT 1 FROM tracking_events e
+                             WHERE e.shipment_id = s.id AND e.source = 'courier'
+                               AND e.withdrawn_at IS NULL)
                 AND EXISTS (SELECT 1 FROM tracking_jobs j
                              WHERE j.shipment_id = s.id AND j.outcome = 'SUCCESS'
                                AND j.completed_at > now() - interval '7 days')
@@ -695,10 +743,15 @@ async fn trial_numbers(
         .fetch_all(conn)
         .await
     } else {
+        // A site the system chose is proved with these (Phase 9): `requester`, the numbers
+        // users wait for, never one the site already said it does not know.
         sqlx::query_as(
-            "SELECT s.tracking_number, 'any' AS expect, 0::bigint AS events
+            "SELECT s.tracking_number,
+                    CASE WHEN p.site_approved_by = 'auto' THEN 'requester' ELSE 'any' END AS expect,
+                    0::bigint AS events
                FROM shipments s JOIN providers p ON p.id = s.provider_id
               WHERE p.code = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
+                AND NOT (p.site_approved_by = 'auto' AND s.number_key = ANY(p.proof_numbers))
                 AND EXISTS (SELECT 1 FROM tracking_requests r
                              WHERE r.shipment_id = s.id AND r.status = 'active')
               ORDER BY s.created_at DESC, s.id LIMIT $2",
@@ -718,6 +771,12 @@ pub enum Finish {
     Published {
         commit_sha: String,
         summary: String,
+        /// The build's trial proved the site the system chose: a requester's own number gave
+        /// events and the made-up number was "not found" (Phase 9). Only this marks the site
+        /// proven: a build that published without trying a requester's number (a phone number
+        /// kept private, say) proves nothing (review of Phase 9).
+        #[serde(default)]
+        proven: bool,
     },
     Failed {
         reason: String,
@@ -737,9 +796,9 @@ pub enum Finish {
         #[serde(default)]
         dry_run: bool,
         /// The negative control of a build failed (Phase 4): the automatically approved site
-        /// answered a made-up tracking number with data, or the number could not be checked.
-        /// The site goes back to a platform admin; ignored unless it was approved
-        /// automatically.
+        /// answered a made-up tracking number with data. Since Phase 9 the same as
+        /// `proof: site_answers_anything` (the word of a service from before it); ignored
+        /// unless the site was chosen automatically and is not proven yet.
         #[serde(default)]
         site_unverified: bool,
         /// A new courier answers only with a login, and none the build may use is stored
@@ -750,8 +809,61 @@ pub enum Finish {
         /// the build pauses until a platform admin approves the host (Phase 6).
         #[serde(default)]
         needs_host: Option<String>,
+        /// The courier has no online tracking (Phase 7.1): a search that worked found no site
+        /// of its own, or its site carries no tracking (`discover` tasks), or the AI looked at
+        /// its site and found none (`new_provider` tasks). Never taken for a repair: a live
+        /// courier does not lose its tracking by the AI's word (D11).
+        #[serde(default)]
+        no_online_tracking: Option<NoTracking>,
+        /// The proof of a site the system chose failed (Phase 9, 1.4):
+        /// `site_answers_anything` (it gave data for the made-up number) or `no_events` (the
+        /// requester's numbers never gave events) moves to the next candidate;
+        /// `number_unknown` keeps the site and marks the numbers in `proof_numbers` as not
+        /// known there. Taken only for a new courier whose chosen site is not proven yet.
+        #[serde(default)]
+        proof: Option<String>,
+        #[serde(default)]
+        proof_numbers: Vec<String>,
+        /// The courier answers only with a login, and its site was not confirmed well enough
+        /// to send one to it (Phase 9, 1.3): the courier fails, and nobody's login is sent.
+        #[serde(default)]
+        site_not_trusted: bool,
+        /// The courier's site did not answer the service's probe before a timeout repair
+        /// (Phase 9, A17): nothing for the AI to fix. The try is not counted, and the courier's
+        /// breaker opens a level up.
+        #[serde(default)]
+        courier_unreachable: bool,
+        /// Every requester number met a bot-protection page (A19): a new courier fails for good
+        /// (no automatic rounds); a repair pauses the courier for a day.
+        #[serde(default)]
+        bot_wall: bool,
     },
 }
+
+/// What a task ended by an unreachable courier records (A17). Such tasks are not counted among
+/// the day's repairs.
+pub const COURIER_UNREACHABLE_FAILURE: &str = "the courier could not be reached";
+
+/// Why a new courier failed when its website shows a bot-protection page to every lookup (A19).
+pub const BOT_WALL_FAILURE: &str = "the courier's website blocks automated tracking";
+
+/// What the AI's "no online tracking" for a chosen, unproven site counts as (review of Phase 9):
+/// a wrong candidate, not a courier without tracking. Never a word the service may send.
+const NO_TRACKING_THERE: &str = "no_tracking_there";
+
+/// The proof words the repair service may report.
+pub const PROOF_WORDS: [&str; 3] = ["site_answers_anything", "no_events", "number_unknown"];
+
+/// The verdict "no online tracking", and what it rests on.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoTracking {
+    /// `no_own_site`, `no_tracking_on_site` (the search) or `agent` (the AI).
+    pub kind: String,
+}
+
+/// The verdict kinds the repair service may report.
+pub const NO_TRACKING_KINDS: [&str; 3] = ["no_own_site", "no_tracking_on_site", "agent"];
 
 /// The login kinds a paused build asks for.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -795,10 +907,6 @@ pub const NO_DATA_FOR_NUMBER: &str = "no tracking data for the user's number";
 /// Why an agent-requested host was turned down by a platform admin (Phase 6).
 pub const HOST_REJECTED: &str = "the courier is reached on a host a platform admin did not approve";
 
-/// Why an automatically approved site went back to a platform admin.
-pub const SITE_UNVERIFIED: &str =
-    "the site answered a made-up tracking number with data, or could not be checked";
-
 /// What a courier whose build stopped on a refused login shows to its users.
 pub const LOGIN_REFUSED_BUILD_FAILURE: &str = "the courier refused the stored login; an \
      organization's admin must store a new login for it (store a new login), and the adapter is \
@@ -821,12 +929,25 @@ pub async fn finish(
         Finish::Published {
             commit_sha,
             summary,
+            ..
         } => (
             "published",
             Some(clip(commit_sha, 64)),
             Some(clip(summary, 2000)),
             None,
         ),
+        Finish::Failed {
+            courier_unreachable: true,
+            ..
+        } => (
+            "failed",
+            None,
+            None,
+            Some(COURIER_UNREACHABLE_FAILURE.to_string()),
+        ),
+        Finish::Failed { bot_wall: true, .. } => {
+            ("failed", None, None, Some(BOT_WALL_FAILURE.to_string()))
+        }
         Finish::Failed { reason, .. } => ("failed", None, None, Some(clip(reason, 2000))),
     };
     let dry_run = matches!(outcome, Finish::Failed { dry_run: true, .. });
@@ -860,11 +981,45 @@ pub async fn finish(
     {
         login_refused_by_courier(&mut tx, id, &adapter_key, &kind).await?;
     }
+    // A login is needed, users gave theirs, and the site the system chose is not proven
+    // (Phase 9, 1.3): waiting for a login would wait for ever (theirs is never sent
+    // there), so the courier ends plainly instead, nobody asked.
+    let asks_login = matches!(
+        outcome,
+        Finish::Failed {
+            login_missing: true,
+            ..
+        } | Finish::Failed {
+            needs_login: Some(_),
+            ..
+        }
+    );
+    let untrusted = kind == "new_provider"
+        && asks_login
+        && sqlx::query_scalar::<_, bool>(
+            // Secret-safe is only a ranking hint now (review of Phase 9): every signal of it can
+            // be faked by whoever runs the site, so no requester's login goes to an unproven
+            // chosen site.
+            "SELECT EXISTS (SELECT 1 FROM providers p
+                             WHERE p.code = $1 AND p.site_approved_by = 'auto'
+                               AND p.site_proven_at IS NULL
+                               AND EXISTS (SELECT 1 FROM provider_credentials c
+                                            WHERE c.provider_id = p.id AND c.origin = 'requester'
+                                              AND c.revoked_at IS NULL AND c.held_at IS NOT NULL
+                                              AND NOT c.link_only))",
+        )
+        .bind(&adapter_key)
+        .fetch_one(&mut *tx)
+        .await?;
+    if untrusted {
+        failed_proof(&mut tx, id, &adapter_key, None, &[], true).await?;
+    }
     if let Finish::Failed {
         login_missing: true,
         ..
     } = outcome
         && kind == "new_provider"
+        && !untrusted
     {
         // Only a courier that needs a login: the report cannot hold back any other.
         let waiting = sqlx::query(
@@ -895,6 +1050,7 @@ pub async fn finish(
         ..
     } = outcome
         && kind == "new_provider"
+        && !untrusted
     {
         paused_for_login(&mut tx, id, &adapter_key, &canonical_kinds(&asked.kinds)).await?;
     }
@@ -906,36 +1062,68 @@ pub async fn finish(
     {
         paused_for_host(&mut tx, id, &adapter_key, host).await?;
     }
+    // The AI found no tracking on an unconfirmed chosen site: the next candidate was chosen.
+    let mut moved_on = false;
     if let Finish::Failed {
-        site_unverified: true,
+        no_online_tracking: Some(verdict),
+        reason,
+        ..
+    } = outcome
+    {
+        moved_on |=
+            no_tracking_verdict(&mut tx, id, &adapter_key, &kind, &verdict.kind, reason).await?;
+    }
+    if let Finish::Failed {
+        proof,
+        proof_numbers,
+        site_unverified,
+        site_not_trusted,
         ..
     } = outcome
         && kind == "new_provider"
     {
-        // Only an automatically approved site goes back: a person approved any other, and a
-        // made-up number answered there is the adapter's problem, not the site's. The try is
-        // not counted (a new build round starts when it is approved again), and the update of
-        // `discovery` raises the `domain_waiting` alert.
-        let back = sqlx::query(
-            "UPDATE providers
-                SET discovery = 'waiting', discovered_url = tracking_url, tracking_url = NULL,
-                    hosts = '{}', domain = NULL, site_approved_by = NULL,
-                    discovery_evidence = COALESCE(discovery_evidence, '{}'::jsonb)
-                                         || jsonb_build_object('auto_approval', $2::text),
-                    build_started_at = now(), updated_at = now()
-              WHERE code = $1 AND status = 'building' AND site_approved_by = 'auto'
-                AND tracking_url IS NOT NULL",
+        // `site_unverified` is the word of a service from before Phase 9.
+        let proof = proof
+            .as_deref()
+            .or(site_unverified.then_some("site_answers_anything"));
+        failed_proof(
+            &mut tx,
+            id,
+            &adapter_key,
+            proof,
+            proof_numbers,
+            *site_not_trusted,
         )
-        .bind(&adapter_key)
-        .bind(SITE_UNVERIFIED)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if back > 0 {
-            tracing::warn!(task_id = %id, adapter = %adapter_key,
-                "the automatically approved site failed its check; it waits for a platform admin");
-        }
+        .await?;
     }
+    if let Finish::Failed {
+        courier_unreachable,
+        bot_wall,
+        ..
+    } = outcome
+        && (*courier_unreachable || *bot_wall)
+    {
+        courier_not_answering(&mut tx, id, &adapter_key, &kind, *bot_wall).await?;
+    }
+    if let Finish::Published { proven: true, .. } = outcome
+        && kind == "new_provider"
+    {
+        // The build passed its trial with the requester's number and the made-up one: the
+        // site the system chose is proven (Phase 9). Nothing for a site a person approved.
+        super::discovery::proven(&mut tx, id, &adapter_key).await?;
+    }
+    // A failed proof moved the courier to its next candidate: built at once, not after the
+    // background loop's next pass (the user waits).
+    let next_site = kind == "new_provider"
+        && matches!(
+            outcome,
+            Finish::Failed { proof: Some(_), .. }
+                | Finish::Failed {
+                    site_unverified: true,
+                    ..
+                }
+        )
+        || moved_on;
     audit(
         &mut tx,
         Audit {
@@ -956,7 +1144,237 @@ pub async fn finish(
     )
     .await?;
     tx.commit().await?;
+    if next_site && let Err(error) = super::onboarding::open_build_tasks(pool).await {
+        tracing::error!(%error, adapter = %adapter_key, "the next candidate's build is asked for later");
+    }
     Ok(true)
+}
+
+/// The service found the courier's site not answering (A17) or behind a bot wall (A19). A
+/// repair's courier pauses (its breaker opens a level up, or for a day); a new courier behind a
+/// bot wall fails for good: the system does not get past such pages, and trying again in a
+/// round would meet the same wall.
+async fn courier_not_answering(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    adapter_key: &str,
+    kind: &str,
+    bot_wall: bool,
+) -> Result<(), sqlx::Error> {
+    let provider: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM providers p
+          WHERE p.code = $1
+             OR p.id = (SELECT a.provider_id FROM adapters a WHERE a.key = $1)
+          LIMIT 1",
+    )
+    .bind(adapter_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(provider_id) = provider else {
+        return Ok(());
+    };
+    if kind == "new_provider" && bot_wall {
+        sqlx::query(
+            "UPDATE providers SET status = 'failed', build_failure = $2, next_round_at = NULL,
+                                  bot_wall_since = COALESCE(bot_wall_since, now()), updated_at = now()
+              WHERE id = $1 AND status = 'building'",
+        )
+        .bind(provider_id)
+        .bind(BOT_WALL_FAILURE)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        super::breaker::service_found(conn, provider_id, bot_wall).await?;
+    }
+    tracing::warn!(%task_id, adapter = %adapter_key, bot_wall,
+        "the courier's site is not answering; nothing for the AI to fix");
+    Ok(())
+}
+
+/// A new courier's build reported its site's proof failed, or that its login cannot be sent
+/// to an unconfirmed site (Phase 9, 1.3 and 1.4). Taken only while the courier's site was
+/// chosen by the system and is not proven yet; for any other courier the task is an ordinary
+/// failure. None of these counts as a failed try: the courier's round starts again
+/// (`build_started_at`).
+///
+/// Returns true only for the AI's "no tracking there" on the last candidate when every
+/// candidate of this round said the same (Phase 10, B2): the caller then marks the courier as
+/// having no online tracking instead of searching again.
+async fn failed_proof(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    adapter_key: &str,
+    proof: Option<&str>,
+    proof_numbers: &[String],
+    site_not_trusted: bool,
+) -> Result<bool, sqlx::Error> {
+    if proof.is_none() && !site_not_trusted {
+        return Ok(false);
+    }
+    let courier: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM providers
+          WHERE code = $1 AND status = 'building' AND site_approved_by = 'auto'
+            AND site_proven_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id)
+          FOR UPDATE",
+    )
+    .bind(adapter_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(provider_id) = courier else {
+        tracing::warn!(%task_id, adapter = %adapter_key,
+            "a proof result is not taken for a courier whose site is not an unproven chosen one");
+        return Ok(false);
+    };
+    if site_not_trusted {
+        // Nobody is asked and nothing is retried by itself: the login is never sent there.
+        sqlx::query(
+            "UPDATE providers SET status = 'failed', build_failure = $2, next_round_at = NULL,
+                                  updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(provider_id)
+        .bind(super::discovery::SITE_NOT_TRUSTED_FAILURE)
+        .execute(&mut *conn)
+        .await?;
+        tracing::warn!(%task_id, adapter = %adapter_key,
+            "the courier needs a login and its site is not confirmed; the login is not sent");
+        return Ok(false);
+    }
+    match proof {
+        Some(why @ ("site_answers_anything" | "no_events" | NO_TRACKING_THERE)) => {
+            let words = match why {
+                "no_events" => "the requester's numbers gave no events there",
+                NO_TRACKING_THERE => super::discovery::NO_TRACKING_THERE_WORDS,
+                _ => "it answered a made-up tracking number with data",
+            };
+            // Recorded for this round only, never rejected for good (review of Phase 9): a
+            // site that was down during its build, or a build that went wrong, is tried again
+            // in the courier's next round.
+            if super::discovery::next_candidate(&mut *conn, provider_id, words, false)
+                .await?
+                .is_none()
+            {
+                // Every site this round found was looked at by the AI and none has tracking:
+                // the courier has none, said plainly and looked at again later (Phase 10, B2;
+                // searching again for ever told the user nothing). Any other failure among
+                // them (a site that was down, a wrong proof) leaves it to the next round.
+                if why == NO_TRACKING_THERE
+                    && super::discovery::take_round_without_tracking(&mut *conn, provider_id)
+                        .await?
+                {
+                    tracing::warn!(%task_id, adapter = %adapter_key,
+                        "no candidate site of this courier has tracking");
+                    return Ok(true);
+                }
+                super::discovery::none_left(&mut *conn, provider_id).await?;
+            }
+            tracing::warn!(%task_id, adapter = %adapter_key, proof = why,
+                "the chosen site failed its proof; the next candidate is tried");
+        }
+        Some("number_unknown") => {
+            // Only numbers of this courier's waiting shipments the build may have tried: the
+            // service's list is matched against them, never stored as it came.
+            let keys: Vec<String> = sqlx::query_scalar(
+                "UPDATE shipments s SET not_found_checks = GREATEST(s.not_found_checks, 1)
+                  WHERE s.provider_id = $1 AND s.archived_at IS NULL
+                    AND s.tracking_number = ANY($2)
+                    AND EXISTS (SELECT 1 FROM tracking_requests r
+                                 WHERE r.shipment_id = s.id AND r.status = 'active')
+                 RETURNING s.number_key",
+            )
+            .bind(provider_id)
+            .bind(proof_numbers.iter().take(10).cloned().collect::<Vec<_>>())
+            .fetch_all(&mut *conn)
+            .await?;
+            sqlx::query(
+                "UPDATE providers SET build_started_at = now(), updated_at = now(),
+                        proof_numbers = (SELECT COALESCE(array_agg(k), '{}') FROM
+                                          (SELECT DISTINCT unnest(proof_numbers || $2::text[]) AS k
+                                            LIMIT 50) x)
+                  WHERE id = $1",
+            )
+            .bind(provider_id)
+            .bind(&keys)
+            .execute(&mut *conn)
+            .await?;
+            tracing::warn!(%task_id, adapter = %adapter_key, numbers = keys.len(),
+                "the chosen site does not know the requester's numbers; it waits for another");
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// The repair service says the courier has no online tracking (Phase 7.1). Taken only from
+/// the search for a new courier's site (no own site; its site has no tracking) and from the
+/// AI building a new courier; for a repair it is ignored (D11) and the task is an ordinary
+/// failure. A courier with an adapter is never marked (`onboarding::mark_no_tracking`). A
+/// taken verdict does not count as a failed try.
+async fn no_tracking_verdict(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    adapter_key: &str,
+    kind: &str,
+    verdict: &str,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    use super::onboarding::{self, NoTrackingBy};
+    if (kind, verdict) == ("new_provider", "agent") {
+        // A site the system chose and nobody confirmed is only the best candidate: the AI
+        // finding no tracking there says the candidate is wrong, not that the courier has no
+        // tracking (review of Phase 9). The next candidate is tried, as after a failed proof;
+        // only a confirmed site (a person's, or a proven one) marks the whole courier, and so
+        // does the last candidate when every one of this round said so (Phase 10, B2).
+        let unconfirmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM providers
+                             WHERE code = $1 AND status = 'building' AND site_approved_by = 'auto'
+                               AND site_proven_at IS NULL)",
+        )
+        .bind(adapter_key)
+        .fetch_one(&mut *conn)
+        .await?;
+        if unconfirmed
+            && !failed_proof(
+                conn,
+                task_id,
+                adapter_key,
+                Some(NO_TRACKING_THERE),
+                &[],
+                false,
+            )
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    let (by, why) = match (kind, verdict) {
+        ("discover", "no_own_site") => (NoTrackingBy::Discovery, onboarding::NO_OWN_SITE.into()),
+        ("discover", "no_tracking_on_site") => (
+            NoTrackingBy::Discovery,
+            onboarding::NO_TRACKING_ON_SITE.into(),
+        ),
+        ("new_provider", "agent") => (
+            NoTrackingBy::Agent,
+            format!(
+                "{}: {}",
+                onboarding::AGENT_NO_TRACKING,
+                clip(&crate::text::shown(reason), 400)
+            ),
+        ),
+        _ => {
+            tracing::warn!(%task_id, adapter = %adapter_key, kind, verdict,
+                "a verdict of no online tracking is not taken for this task");
+            return Ok(false);
+        }
+    };
+    if onboarding::mark_no_tracking(&mut *conn, adapter_key, &why, by).await? {
+        sqlx::query("UPDATE repair_tasks SET no_online_tracking = true WHERE id = $1")
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(false)
 }
 
 /// A new courier's build pauses for a login (Phase 6): the agent found the courier answers
@@ -1114,11 +1532,12 @@ async fn unrecorded(
 /// links to no pull request for days is reported as never linked (bug fixes 6c).
 pub async fn awaiting_review(
     pool: &PgPool,
-) -> Result<Vec<(Uuid, String, String, Option<Timestamp>)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, String, String, Option<Timestamp>, String)>, sqlx::Error> {
     sqlx::query_as(
         // Newest first: a task GitHub never links to a pull request (its branch deleted, say)
         // must not keep newer ones from being asked about. Only full commit ids can be asked.
-        "SELECT id, adapter_key, commit_sha, finished_at FROM repair_tasks
+        // The kind tells the service whose review notes to read (a new courier's, Phase 9).
+        "SELECT id, adapter_key, commit_sha, finished_at, kind FROM repair_tasks
           WHERE status = 'published' AND merged_at IS NULL AND commit_sha ~ '^[0-9a-f]{40}$'
           ORDER BY finished_at DESC, id LIMIT 200",
     )
@@ -1276,8 +1695,33 @@ pub async fn not_merged(
     commit_sha: &str,
     reason: &str,
 ) -> Result<Reported, sqlx::Error> {
-    end_unmerged(pool, id, commit_sha, reason, "pull_request_closed").await
+    not_merged_with_review(pool, id, commit_sha, reason, None).await
 }
+
+/// [`not_merged`], with the notes a trusted reviewer left on the closed pull request (Phase 9,
+/// 0b). A new courier closed for the first time is built once more from those notes, unseen by
+/// its users (their stage does not change); a second close ends as before.
+pub async fn not_merged_with_review(
+    pool: &PgPool,
+    id: Uuid,
+    commit_sha: &str,
+    reason: &str,
+    review_notes: Option<&str>,
+) -> Result<Reported, sqlx::Error> {
+    let notes = review_notes.map(|n| clip(&crate::text::shown(n), MAX_REVIEW_NOTES));
+    end_unmerged(
+        pool,
+        id,
+        commit_sha,
+        reason,
+        "pull_request_closed",
+        Some(notes),
+    )
+    .await
+}
+
+/// The most of a reviewer's notes kept for the rebuild (characters).
+pub const MAX_REVIEW_NOTES: usize = 4000;
 
 /// GitHub has linked no pull request, open or closed, to a published task's commit for days
 /// (its branch deleted, the pull request never opened): nobody can review or merge it, and it
@@ -1289,7 +1733,7 @@ pub async fn never_linked(
     commit_sha: &str,
     reason: &str,
 ) -> Result<Reported, sqlx::Error> {
-    end_unmerged(pool, id, commit_sha, reason, "pull_request_not_found").await
+    end_unmerged(pool, id, commit_sha, reason, "pull_request_not_found", None).await
 }
 
 async fn end_unmerged(
@@ -1298,6 +1742,9 @@ async fn end_unmerged(
     commit_sha: &str,
     reason: &str,
     audit_reason: &'static str,
+    // Some: a pull request a person closed (with their notes, perhaps none), which may be
+    // rebuilt once; None: no pull request was ever found, nothing to rebuild from.
+    review: Option<Option<String>>,
 ) -> Result<Reported, sqlx::Error> {
     let reason = clip(reason, 2000);
     let mut tx = pool.begin().await?;
@@ -1319,8 +1766,26 @@ async fn end_unmerged(
         tx.commit().await?;
         return Ok(why);
     };
+    let mut rebuilt = false;
     if kind == "new_provider" {
-        stop_building(&mut tx, &adapter_key, &reason).await?;
+        if let Some(notes) = &review {
+            rebuilt = sqlx::query(
+                "UPDATE providers p SET review_rebuilds = 1, review_notes = $2,
+                                        build_started_at = now(), build_failure = NULL,
+                                        updated_at = now()
+                  WHERE p.code = $1 AND p.status = 'building' AND p.review_rebuilds = 0
+                    AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)",
+            )
+            .bind(&adapter_key)
+            .bind(notes.as_deref().filter(|n| !n.trim().is_empty()))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
+        }
+        if !rebuilt {
+            stop_building(&mut tx, &adapter_key, &reason).await?;
+        }
     }
     audit(
         &mut tx,
@@ -1339,6 +1804,12 @@ async fn end_unmerged(
     .await?;
     tx.commit().await?;
     tracing::warn!(repair_task_id = %id, adapter = %adapter_key, reason = audit_reason, "the AI's pull request ended without being merged");
+    if rebuilt {
+        tracing::info!(adapter = %adapter_key, "the closed pull request is built once more from its review");
+        if let Err(error) = super::onboarding::open_build_tasks(pool).await {
+            tracing::error!(%error, adapter = %adapter_key, "the rebuild is asked for later");
+        }
+    }
     Ok(Reported::Recorded)
 }
 
@@ -1414,7 +1885,10 @@ async fn found_before(conn: &mut PgConnection, job_id: Uuid) -> Result<bool, sql
         "SELECT EXISTS (SELECT 1 FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
                          WHERE j.id = $1 AND s.terminal_at IS NULL
                            AND s.last_event_at > now() - make_interval(days => $2)
-                           AND EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id))",
+                           -- Shown by the courier, not recorded by a user (Phase 7.2).
+                           AND EXISTS (SELECT 1 FROM tracking_events e
+                                        WHERE e.shipment_id = s.id AND e.source = 'courier'
+                               AND e.withdrawn_at IS NULL))",
     )
     .bind(job_id)
     .bind(FOUND_BEFORE_DAYS)
@@ -1474,6 +1948,10 @@ pub struct NewProvider {
     /// requester's link): the service fetches it over `/repair-tasks/{id}/link`.
     #[serde(default)]
     pub has_link: bool,
+    /// Phase 9 (0b): the owner closed the earlier pull request with these review notes
+    /// (trusted reviewers only, scrubbed); the one rebuild follows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_notes: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1808,4 +2286,168 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<TaskRow>, sqlx::Error
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+/// What became of a build's first result (Phase 9, 0b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstResult {
+    /// Stored for this many shipments, with this many new events in all.
+    Stored { shipments: usize, events: u64 },
+    /// No running new-courier task with this claim, or no waiting shipment of its courier with
+    /// this number that the build may have looked up.
+    Unknown,
+    /// The body broke the contract's rules for a result.
+    Invalid(String),
+}
+
+/// The events of a first result must be text a terminal may show: no control character (but
+/// a line break or a tab in a description) and no direction mark. Checked on every string the
+/// result carries, at any depth.
+fn shows_safely(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text
+            .chars()
+            .all(|c| matches!(c, '\n' | '\t') || !crate::text::unsafe_to_show(c)),
+        Value::Array(items) => items.iter().all(shows_safely),
+        Value::Object(map) => map.values().all(shows_safely),
+        _ => true,
+    }
+}
+
+/// The trial of a new courier's build read the requester's own number: its events are shown
+/// to the user at once, before the pull request is reviewed (Phase 9, 0b; P6). Only for the
+/// running new-courier task held by `claim_token`, only for a waiting shipment of its courier
+/// with this number that the build may have looked up (shared, or of the login's owner), and
+/// checked exactly like a worker's result. The events are stored as the courier's, marked as
+/// the build's (`origin = 'build_trial'`); the deployed adapter later finds them again under
+/// the same key. No lookup is scheduled: automatic refreshes start once the reviewed adapter
+/// runs.
+pub async fn first_result(
+    pool: &PgPool,
+    task_id: Uuid,
+    claim_token: Uuid,
+    body: &Value,
+) -> Result<FirstResult, sqlx::Error> {
+    use crate::messaging::contracts::{ProviderEvent, has_nul, validate as checks};
+    let invalid = |why: &str| Ok(FirstResult::Invalid(why.to_string()));
+    let Some(fields) = body.as_object() else {
+        return invalid("the body must be an object");
+    };
+    if fields
+        .keys()
+        .any(|k| !matches!(k.as_str(), "tracking_number" | "events" | "shipment"))
+    {
+        return invalid("only tracking_number, events and shipment");
+    }
+    let Some(number) = body
+        .get("tracking_number")
+        .and_then(Value::as_str)
+        .filter(|n| checks::is_tracking_number(n))
+    else {
+        return invalid("tracking_number: a tracking number");
+    };
+    let events_value = body.get("events").cloned().unwrap_or(Value::Null);
+    if let Err(error) = checks::events(&events_value, "payload") {
+        return invalid(&error.to_string());
+    }
+    let shipment = body.get("shipment").filter(|s| !s.is_null());
+    if let Some(shipment) = shipment
+        && let Err(error) = checks::shipment(shipment)
+    {
+        return invalid(&error.to_string());
+    }
+    if has_nul(body) || !shows_safely(body) {
+        return invalid("a control character or a direction mark in the result");
+    }
+    let Ok(events) = serde_json::from_value::<Vec<ProviderEvent>>(events_value) else {
+        return invalid("events: as a worker's result has them");
+    };
+    if events.is_empty() {
+        return invalid("events: at least one");
+    }
+    let mut tx = pool.begin().await?;
+    let task: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT adapter_key, login_scope FROM repair_tasks
+          WHERE id = $1 AND kind = 'new_provider' AND status = 'running' AND claim_token = $2
+          FOR SHARE",
+    )
+    .bind(task_id)
+    .bind(claim_token)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((code, scope)) = task else {
+        return Ok(FirstResult::Unknown);
+    };
+    let shipments: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT s.id, s.provider_id FROM shipments s JOIN providers p ON p.id = s.provider_id
+          WHERE p.code = $1 AND s.tracking_number = $2 AND s.archived_at IS NULL
+            -- Read with an organization's own login: only that organization's shipments. A
+            -- shared shipment gets only what the platform's login (or none) read (review of
+            -- Phase 9: another organization's account must not fill a shared shipment).
+            AND s.access_scope = CASE WHEN $3 IN ('public', 'none') THEN 'public' ELSE $3 END
+            AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
+            AND EXISTS (SELECT 1 FROM tracking_requests r
+                         WHERE r.shipment_id = s.id AND r.status = 'active')
+          ORDER BY s.id FOR UPDATE OF s",
+    )
+    .bind(&code)
+    .bind(number)
+    .bind(scope.as_deref().unwrap_or("none"))
+    .fetch_all(&mut *tx)
+    .await?;
+    if shipments.is_empty() {
+        return Ok(FirstResult::Unknown);
+    }
+    let mut stored = 0;
+    for (shipment_id, provider_id) in &shipments {
+        stored += super::events::store_courier_events(
+            &mut tx,
+            *shipment_id,
+            *provider_id,
+            None,
+            &events,
+            super::events::EventOrigin::BuildTrial,
+        )
+        .await?
+        .new;
+        if let Some(details) = shipment.filter(|d| d.is_object()) {
+            super::events::store_details(&mut tx, *shipment_id, details).await?;
+        }
+        sqlx::query(
+            "UPDATE shipments SET first_result_at = COALESCE(first_result_at, now()),
+                                  not_found_checks = 0, number_not_found_at = NULL
+              WHERE id = $1",
+        )
+        .bind(shipment_id)
+        .execute(&mut *tx)
+        .await?;
+        super::events::recompute_shipment_status(&mut tx, *shipment_id).await?;
+    }
+    // The service sends a first result only from a trial that proved the chosen site (the
+    // requester's number gave events, the made-up one was not found first and last): the site
+    // is proven now, not only when the pull request is reported (Phase 10, R2). A task claimed
+    // again after its pull request was opened reports that pull request without a trial, and
+    // the proof would otherwise be lost.
+    super::discovery::proven(&mut tx, task_id, &code).await?;
+    audit(
+        &mut tx,
+        Audit {
+            actor_type: "worker",
+            actor_id: Some("ai-repair".into()),
+            action: "shipment.first_result",
+            allowed: true,
+            details: Some(json!({
+                "task_id": task_id, "adapter_key": code,
+                "shipment_ids": shipments.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                "new_events": stored,
+            })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(FirstResult::Stored {
+        shipments: shipments.len(),
+        events: stored,
+    })
 }

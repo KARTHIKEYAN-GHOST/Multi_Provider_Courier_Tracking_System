@@ -41,6 +41,19 @@ def test_a_trial_number_is_found_however_it_is_written(written: str) -> None:
     assert leaks_with_number().find(f"x = '{written}'") == "trial number 1"
 
 
+@pytest.mark.parametrize(
+    "written",
+    ["IND%2067101%2FA%237", "IND+67101%2FA%237", "ind%2067101%2fa%237", "IND 67101/A#7",
+     "IND&#32;67101&#47;A&#35;7", "IND 67101&#x2F;A&#x23;7"],
+)  # fmt: skip
+def test_a_number_with_a_space_slash_and_hash_is_found_encoded_escaped_and_without_its_symbols(
+    written: str,
+) -> None:
+    leaks = leaks_with_number("IND 67101/A#7")
+    assert leaks.find(f"url = '{written}'") == "trial number 1", written
+    assert leaks_with_number("IND 67101/A#7").find("x = 'IND67101A7'") == "trial number 1"
+
+
 def test_a_short_number_is_found_only_as_a_whole_word() -> None:
     leaks = leaks_with_number("A12")
     assert leaks.find("number A12 here") == "trial number 1"

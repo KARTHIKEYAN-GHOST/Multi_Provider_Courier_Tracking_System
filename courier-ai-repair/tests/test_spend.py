@@ -135,7 +135,12 @@ class Engine:
         login_refused: bool = False,
         login_missing: bool = False,
         dry_run: bool = False,
-        site_unverified: bool = False,
+        proof: str | None = None,
+        proof_numbers: list[str] | None = None,
+        site_not_trusted: bool = False,
+        no_online_tracking: object = None,
+        courier_unreachable: bool = False,
+        bot_wall: bool = False,
     ) -> None:
         self.calls.append(("failed", reason))
 

@@ -111,7 +111,7 @@ class Engine:
     def awaiting_review(self) -> list[AwaitingReview]:
         return list(self.tasks)
 
-    def not_merged(self, task_id: str, pull_request: str, commit_sha: str) -> bool:
+    def not_merged(self, task_id: str, pull_request: str, commit_sha: str, review_notes: str = "") -> bool:
         return self._tell((task_id, pull_request, commit_sha))
 
     def merged(self, task_id: str, commit_sha: str) -> bool:

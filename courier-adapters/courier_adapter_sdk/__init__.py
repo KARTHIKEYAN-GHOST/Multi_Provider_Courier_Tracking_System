@@ -1,5 +1,6 @@
 """Courier Adapter SDK: the worker runtime and message contracts for courier adapters."""
 
+from . import dates
 from .base import Adapter, Answer, TrackingResult, TrackRequest
 from .context import JobContext
 from .contracts import Location, RawResponse, ShipmentDetails, TrackingEvent, Weight
@@ -63,6 +64,7 @@ __all__ = [
     "Weight",
     "WrongShipment",
     "captcha_required",
+    "dates",
     "login_required",
     "otp_required",
     "relogin_required",

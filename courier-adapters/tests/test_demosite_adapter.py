@@ -326,3 +326,26 @@ def test_the_sites_verification_endpoints_validate_their_input(site: str) -> Non
     token = find_verification(httpx.get(f"{site}/track", params={"number": "DEMO-OTP-8"}).text)
     assert token is not None
     assert httpx.get(f"{site}/captcha/{token.token}.png").status_code == 404
+
+
+async def test_a_number_with_symbols_reaches_the_site_as_one_encoded_parameter() -> None:
+    """Phase 7, hostile: "&", "?", "#", "/" and a space in a number must not cut the address
+    or add a parameter of their own."""
+    number = "A&B?C#D/E F"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=render("DEMO-NOTFOUND-1").body, headers={"content-type": "text/html"})
+
+    adapter = DemoSiteAdapter(base_url="http://127.0.0.1:8090", transport=httpx.MockTransport(handler))
+    ctx = JobContext(new_id(), 1, new_id(), 0, new_id(), get_logger())
+    try:
+        with pytest.raises(ShipmentNotFound):
+            await adapter.track(TrackRequest("demosite", number), ctx)
+    finally:
+        await ctx._close(1.0)
+    [request] = seen
+    assert request.url.path == "/track"
+    assert request.url.query.decode() in ("number=A%26B%3FC%23D%2FE+F", "number=A%26B%3FC%23D%2FE%20F")
+    assert dict(request.url.params) == {"number": number}

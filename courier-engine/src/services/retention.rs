@@ -14,7 +14,7 @@
 //! run by several Engine instances at once.
 
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -208,7 +208,8 @@ pub const HELD_SECRET_DAYS: i32 = 30;
 pub const HELD_SECRET_FAILED_DAYS: i32 = 7;
 
 /// Deletes held secrets nobody released: older than `HELD_SECRET_DAYS`, or of a courier that
-/// has been failed for `HELD_SECRET_FAILED_DAYS`. A secret a user typed is not kept for ever
+/// has been failed (with no automatic round to come) or without online tracking for
+/// `HELD_SECRET_FAILED_DAYS`. A secret a user typed is not kept for ever
 /// on the chance of an approval. Deleted, not only revoked (Phase 6, L3): a revoked row still
 /// held the ciphertext. A held row was never handed to a lookup, so no attempt points at it.
 pub async fn delete_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
@@ -218,7 +219,11 @@ pub async fn delete_stale_held(pool: &PgPool, batch: i64) -> Result<u64, sqlx::E
              SELECT c.id FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
               WHERE c.held_at IS NOT NULL
                 AND (c.held_at < clock_timestamp() - $1 * interval '1 day'
-                     OR (p.status = 'failed'
+                     -- Not while an automatic round is still to come (Phase 7.4): its site
+                     -- may yet be approved. A courier with no online tracking keeps none
+                     -- for long either (Phase 7.1).
+                     OR (p.status IN ('failed', 'no_online_tracking')
+                         AND p.next_round_at IS NULL
                          AND p.updated_at < clock_timestamp() - $2 * interval '1 day'))
               LIMIT $3 FOR UPDATE OF c SKIP LOCKED)",
     )
@@ -320,4 +325,157 @@ pub async fn run_maintenance(
         }
     }
     Ok(report)
+}
+
+/// Rows rewritten per maintenance pass by the one-time steps below: small, so a pass stays short
+/// while they work through a large table.
+pub const REWRITE_BATCH: i64 = 500;
+
+/// A12: shipments stored before Phase 9 get the new number key (look-alike letters, other
+/// scripts' digits and symbols folded), computed here in Rust so the Unicode rules live in one
+/// place. Returns how many were rewritten; 0 once none is left.
+pub async fn rekey_shipments(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, tracking_number FROM shipments WHERE number_key_version = 1
+          ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(batch)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, number) in &rows {
+        sqlx::query("UPDATE shipments SET number_key = $2, number_key_version = 2 WHERE id = $1")
+            .bind(id)
+            .bind(crate::domain::tracking_number::match_key(number))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len() as u64)
+}
+
+/// An unmasked courier event (stored before Phase 9), with what masking needs.
+#[derive(sqlx::FromRow)]
+struct Unmasked {
+    id: Uuid,
+    raw_status: String,
+    raw_description: Option<String>,
+    location: Option<serde_json::Value>,
+    access_scope: String,
+    tracking_number: String,
+}
+
+/// A15: courier events stored before Phase 9 are masked once, as new ones are: the wording
+/// always, the description and place on a shipment others may share. Two events that become
+/// the same are one: the younger is deleted. Returns how many were looked at.
+pub async fn mask_stored_events(pool: &PgPool, batch: i64) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let rows: Vec<Unmasked> = sqlx::query_as(
+        "SELECT e.id, e.raw_status, e.raw_description, e.location,
+                s.access_scope, s.tracking_number
+           FROM tracking_events e JOIN shipments s ON s.id = e.shipment_id
+          WHERE e.masked_version = 0 AND e.source = 'courier'
+          ORDER BY e.id LIMIT $1 FOR UPDATE OF e SKIP LOCKED",
+    )
+    .bind(batch)
+    .fetch_all(&mut *tx)
+    .await?;
+    mask_rows(&mut tx, &rows).await?;
+    tx.commit().await?;
+    Ok(rows.len() as u64)
+}
+
+/// The unmasked events of one shipment are masked now, before a new answer is matched
+/// against them (review of Phase 9): a new answer is masked before its keys are made, so an
+/// old event still holding a phone number or name matched neither key, was stored a second
+/// time and withdrawn as missing until the background pass reached it. The caller holds the
+/// shipment row lock.
+pub(crate) async fn mask_shipment_events(
+    conn: &mut PgConnection,
+    shipment_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let rows: Vec<Unmasked> = sqlx::query_as(
+        "SELECT e.id, e.raw_status, e.raw_description, e.location,
+                s.access_scope, s.tracking_number
+           FROM tracking_events e JOIN shipments s ON s.id = e.shipment_id
+          WHERE e.shipment_id = $1 AND e.masked_version = 0 AND e.source = 'courier'
+          ORDER BY e.id FOR UPDATE OF e",
+    )
+    .bind(shipment_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    mask_rows(conn, &rows).await
+}
+
+async fn mask_rows(conn: &mut PgConnection, rows: &[Unmasked]) -> Result<(), sqlx::Error> {
+    for row in rows {
+        let mask =
+            |text: &str| crate::text::mask_personal(text, Some(&row.tracking_number)).into_owned();
+        let shared = !crate::db::providers::scope_is_private(&row.access_scope);
+        let raw_status = mask(&row.raw_status);
+        let (raw_description, location) = if shared {
+            let mut location = row.location.clone();
+            if let Some(place) = location.as_mut()
+                && let Some(raw) = place.get("raw").and_then(|r| r.as_str()).map(mask)
+            {
+                place["raw"] = serde_json::Value::String(raw);
+            }
+            (row.raw_description.as_deref().map(mask), location)
+        } else {
+            (row.raw_description.clone(), row.location.clone())
+        };
+        if raw_status == row.raw_status
+            && raw_description == row.raw_description
+            && location == row.location
+        {
+            sqlx::query("UPDATE tracking_events SET masked_version = 1 WHERE id = $1")
+                .bind(row.id)
+                .execute(&mut *conn)
+                .await?;
+            continue;
+        }
+        // The same event stored twice once masked: the older one stays.
+        let twin: Option<Uuid> = sqlx::query_scalar(
+            "SELECT o.id FROM tracking_events e, tracking_events o
+              WHERE e.id = $1 AND o.shipment_id = e.shipment_id AND o.id <> e.id
+                AND o.dedupe_key = tracking_event_key_v2($2, e.occurred_at, $3, $4,
+                                                         e.time_precision)",
+        )
+        .bind(row.id)
+        .bind(&raw_status)
+        .bind(&raw_description)
+        .bind(&location)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(twin) = twin {
+            let younger = twin.max(row.id);
+            sqlx::query("DELETE FROM tracking_events WHERE id = $1")
+                .bind(younger)
+                .execute(&mut *conn)
+                .await?;
+            if younger == row.id {
+                continue;
+            }
+        }
+        sqlx::query(
+            "UPDATE tracking_events e SET
+                 raw_status = $2, raw_description = $3, location = $4,
+                 normalized_status = COALESCE((SELECT m.normalized_status
+                                                 FROM provider_status_mappings m
+                                                 JOIN shipments s ON s.provider_id = m.provider_id
+                                                WHERE s.id = e.shipment_id AND m.raw_status = $2),
+                                              e.normalized_status),
+                 dedupe_key = tracking_event_key_v2($2, e.occurred_at, $3, $4, e.time_precision),
+                 match_key = event_match_key($2, $3, e.occurred_at, e.time_precision),
+                 masked_version = 1
+              WHERE e.id = $1",
+        )
+        .bind(row.id)
+        .bind(&raw_status)
+        .bind(&raw_description)
+        .bind(&location)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }

@@ -16,6 +16,7 @@ The contract between the Rust Engine and the Python adapters. Nothing here is co
 - **Fixture names** are `<message type>.<case>.json`, for example `job.result.success.json`.
 - **Versioning.** The major version is in the directory (`v1`), in the routing key (`job.track.v1.dummy`) and in `schema_version` (`1.x`). A minor version may only add optional fields. Consumers ignore unknown fields and reject an unknown major version.
 - **Formats** (UUID, timestamp) are written as `pattern`, not `format`, so every validator enforces them. Timestamps are UTC with a `Z` suffix; UUIDs are lowercase.
+- **Tracking numbers** are any printable text of 1 to 100 characters as the courier prints it (spaces, brackets, symbols, any script). The `trackingNumber` pattern refuses control, invisible and text-direction characters, line breaks and a space at either end; the Engine's `domain/tracking_number.rs` is the authority and is stricter, and the adapter SDK's `TrackingNumber` mirrors it.
 - **Size.** A message is at most 256 KiB (`limits.max_message_bytes`), enforced by publishers and consumers in code.
 - **Secrets** never appear in a message.
 

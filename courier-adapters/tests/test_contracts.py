@@ -139,3 +139,61 @@ def test_generated_ids_are_lowercase_version_7_and_time_ordered() -> None:
     assert len(set(ids)) == 200
     assert all(i == i.lower() and i[14] == "7" and i[19] in "89ab" for i in ids)
     assert ids[0][:8] <= ids[-1][:8]
+
+
+# The samples the Engine's tracking_number.rs tests accept and refuse: a worker must never
+# refuse a number the Engine stored and sent.
+ENGINE_ACCEPTED_NUMBERS = [
+    "IND-67101",
+    "AB 12/34#56 (X) + \\ : , & ' @",
+    "क्र १२३४",
+    "٤٥٦٧",
+    "ABä",
+    "STRAßE",
+    "(LR)",
+    "A" * 100,
+    "१" * 100,
+]
+ENGINE_REFUSED_NUMBERS = [
+    "",
+    " AB",
+    "AB ",
+    "AB  12",
+    "AB\u00a012",
+    "AB\n1",
+    "AB\t1",
+    "AB\x001",
+    "AB\x1b1",
+    "AB\u202e1",
+    "AB\u20661",
+    # Unassigned, but in the block the Engine and the database refuse (review of Phase 7.3).
+    "AB\u20651",
+    "AB\u200b1",
+    "AB\u200d1",
+    "AB\ufeff1",
+    "AB\u00ad1",
+    "AB\ue0001",
+    "AB\u20281",
+    "AB\ufdd01",
+    "AB\ufffe1",
+    "A" * 101,
+    "ä" * 101,
+]
+
+
+def _track_with(number: str) -> bytes:
+    produced = json.loads((FIXTURES / "produced" / "job.track.engine.json").read_bytes())
+    produced["payload"]["tracking_number"] = number
+    return json.dumps(produced).encode()
+
+
+@pytest.mark.parametrize("number", ENGINE_ACCEPTED_NUMBERS)
+def test_a_number_the_engine_accepts_is_accepted_by_the_sdk(number: str) -> None:
+    message = JobTrackEnvelope.model_validate_json(_track_with(number))
+    assert message.payload.tracking_number == number
+
+
+@pytest.mark.parametrize("number", ENGINE_REFUSED_NUMBERS)
+def test_a_number_the_engine_refuses_is_refused_by_the_sdk(number: str) -> None:
+    with pytest.raises(ValidationError):
+        JobTrackEnvelope.model_validate_json(_track_with(number))
