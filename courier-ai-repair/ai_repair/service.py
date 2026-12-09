@@ -126,6 +126,18 @@ class TrialProgress:
         return True
 
 
+def waiting_cases(task: Task, spec: ProviderSpec) -> list[Case]:
+    """A new courier's trial numbers, the ones users wait for. "requester" (their results may
+    reach the users before the merge) only when both the Engine's numbers and the build's spec
+    say so: a site the system chose (proved first, Phase 9) or one the operator or a platform
+    admin set (2026-12-09). Otherwise "any": looked up, but nothing is sent."""
+    trusted = spec.verify_site or spec.site_trusted
+    return [
+        Case(n.tracking_number, "requester" if n.expect == "requester" and trusted else "any")
+        for n in task.trial_numbers
+    ]
+
+
 def probe_number(cases: list[Case]) -> str | None:
     """A new courier's invented number of the shape of a number users wait for (2026-12-09):
     the agent looks it up to see how the courier answers a number it does not know. Never one
@@ -547,6 +559,7 @@ class Repairer:
         ask_method: bool = False,
         domain: str | None = None,
         verify_site: bool = False,
+        site_trusted: bool = False,
         doc_hosts: set[str] | None = None,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths.
@@ -557,7 +570,9 @@ class Repairer:
         ``domain`` (Phase 4): the courier's approved registrable domain; the agent and the trial
         may reach any host under it without secrets, and the code may name such hosts.
         ``verify_site``: the site was approved automatically; the trial adds a made-up number
-        that must be answered "not found" (the negative control)."""
+        that must be answered "not found" (the negative control). ``site_trusted``: the operator
+        or a platform admin set the site; a passing trial's results for the requesters' numbers
+        go to the users at once (2026-12-09)."""
         settings = self._settings
         # The address the trial and the workers use may be set by the operator (below).
         operator = self._operator_address(key, existing=bool(before))
@@ -703,6 +718,9 @@ class Repairer:
                 log.warning("bot_wall", adapter=key)
                 raise TaskFailed("the courier's website blocks automated tracking", bot_wall=True)
             proof_note = self._prove(key, tried, report) if verify_site else None
+            self._share_trusted(
+                report, cases or [], new=not before, verify_site=verify_site, trusted=site_trusted
+            )
             self._trial_counts = dict(report.counts)
             self._trial_note = report.note() + (
                 " (the courier could not always be asked)" if report.inconclusive else ""
@@ -892,6 +910,17 @@ class Repairer:
         except Exception as error:  # a lost early result only means the user waits longer
             log.warning("early_result_not_sent", task=task.id, error=type(error).__name__)
 
+    def _share_trusted(
+        self, report: Report, cases: list[Case], *, new: bool, verify_site: bool, trusted: bool
+    ) -> None:
+        """A new courier at a site the operator or a platform admin set (2026-12-09): nothing to
+        prove, so a passing trial's results for the requesters' numbers go to the users at once,
+        before the merge. Only the Engine's numbers (``cases``), never the agent's own; never
+        for a site the system chose (``_prove`` decides there) or a repair."""
+        if not trusted or verify_site or not new or not report.ok:
+            return
+        self._send_first_results(report, {case.number for case in cases if case.expect == "requester"})
+
     def _send_first_results(self, report: Report, requester: set[str]) -> None:
         """Each requester's first result, once, to the Engine (failures logged, never fatal).
         Only the numbers the Engine sent as the requester's: never the made-up one or one the
@@ -904,7 +933,9 @@ class Repairer:
                 continue
             self._first_sent.add(number)
             try:
-                self._engine.first_result(task, number, result)
+                if self._engine.first_result(task, number, result):
+                    # No number or data in the log: the task's id and how many events only.
+                    log.info("first_result_sent", task=task.id, events=len(result.get("events") or []))
             except Exception as error:  # a lost first result only means the user waits longer
                 log.warning("first_result_not_sent", task=task.id, error=type(error).__name__)
 
@@ -1068,11 +1099,11 @@ class Repairer:
         # query (5a).
         origin = tracking_origin(spec.tracking_url)
         origins = {origin} if origin is not None else set()
-        # A site the system chose is proved with the requesters' numbers (Phase 9).
-        cases = [
-            Case(n.tracking_number, "requester" if n.expect == "requester" and spec.verify_site else "any")
-            for n in task.trial_numbers
-        ]
+        # A site the system chose is proved with the requesters' numbers (Phase 9); at a site
+        # the operator or a platform admin set they are the requesters' too, and their trial
+        # results go to the users at once (2026-12-09). Both the task's numbers and the spec
+        # must say so: a site found by a search is never trusted without its proof.
+        cases = waiting_cases(task, spec)
         summary, paths = self._agent_until_accepted(
             ws,
             key,
@@ -1086,6 +1117,7 @@ class Repairer:
             ask_method=True,
             domain=spec.domain,
             verify_site=spec.verify_site,
+            site_trusted=spec.site_trusted,
             doc_hosts=set(spec.doc_hosts),
         )
         # How the courier is tracked is what the adapter does, whatever was said when it was

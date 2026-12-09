@@ -793,3 +793,185 @@ async fn a_first_result_proves_a_site_a_search_named(pool: PgPool) {
     assert_eq!(reply.status, 204, "{:?}", reply.body);
     assert!(proven(pool.clone(), code.clone()).await);
 }
+
+/// "Demo Rapid" as the operator adds it (a row in the database, docs/manual-test.md test 6),
+/// with the site approved by `approved_by` (None: the operator's own row), and a user's
+/// request for DR123456: (user's key, request id).
+async fn operator_courier(
+    pool: &PgPool,
+    app: &Router,
+    approved_by: Option<&str>,
+) -> (String, String) {
+    let (_, user) = common::user_of(pool, "u@acme.example.com", "Acme").await;
+    sqlx::query(
+        "INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms,
+                                result_grace_ms, max_attempts, retry_base_ms, retry_max_ms, status,
+                                tracking_url, hosts, notes, scraping_authorized,
+                                permission_recorded_at, site_approved_by)
+         VALUES (gen_random_uuid(), 'demorapid', 'Demo Rapid', 'scrape', 20000, 900000, 30000, 3,
+                 5000, 300000, 'building', 'http://127.0.0.1:18090/track?number=DEMO-OK-1',
+                 '{127.0.0.1}', 'Website on this machine.', true, now(), $1)",
+    )
+    .bind(approved_by)
+    .execute(pool)
+    .await
+    .unwrap();
+    let request = call(
+        app,
+        Method::POST,
+        "/v1/tracking-requests",
+        Some(&user),
+        Some(json!({ "provider_code": "demorapid", "tracking_number": "DR123456" })),
+    )
+    .await;
+    assert_eq!(request.status, 201, "{:?}", request.body);
+    assert_eq!(onboarding::open_build_tasks(pool).await.unwrap(), 1);
+    (user, request.id())
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_courier_whose_site_the_operator_set_shows_the_trials_result_to_the_waiting_user_at_once(
+    pool: PgPool,
+) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (user, id) = operator_courier(&pool, &app, None).await;
+    let (build, token, body) = claim(&internal).await;
+    assert_eq!(body["kind"], "new_provider", "{body}");
+    // The waiting user's number is the requester's, and the site needs no proof: the service
+    // then sends the trial's result for it at once.
+    let numbers = body["trial_numbers"].as_array().unwrap();
+    assert_eq!(numbers.len(), 1, "{body}");
+    assert_eq!(numbers[0]["tracking_number"], "DR123456");
+    assert_eq!(numbers[0]["expect"], "requester");
+    assert_eq!(body["request"]["verify_site"], false, "{body}");
+    assert_eq!(body["request"]["site_trusted"], true, "{body}");
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "first-result",
+        first("DR123456", events()),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &user).await;
+    assert_eq!(shown.body["stage"], "first_result", "{:?}", shown.body);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_courier_a_platform_admin_approved_is_trusted_as_the_operators_is(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    operator_courier(&pool, &app, Some("admin")).await;
+    let (_, _, body) = claim(&internal).await;
+    assert_eq!(body["trial_numbers"][0]["expect"], "requester", "{body}");
+    assert_eq!(body["request"]["site_trusted"], true, "{body}");
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_address_an_organization_typed_in_itself_gets_no_first_result_before_the_merge(
+    pool: PgPool,
+) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    operator_courier(&pool, &app, Some("adder")).await;
+    let (build, token, body) = claim(&internal).await;
+    assert_eq!(body["trial_numbers"][0]["expect"], "any", "{body}");
+    assert_eq!(body["request"]["site_trusted"], false, "{body}");
+    // Refused by the Engine too, whatever the service sends.
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "first-result",
+        first("DR123456", events()),
+    )
+    .await;
+    assert_eq!(reply.status, 404, "{:?}", reply.body);
+    assert_eq!(stored_events(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_site_the_system_chose_is_still_proved_and_not_trusted(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (_, _, _, _, _) = building(&pool, &app, &internal).await;
+    let request: Value = sqlx::query_scalar(
+        "SELECT request FROM repair_tasks WHERE kind = 'new_provider' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(request["verify_site"], true, "{request}");
+    assert_eq!(request["site_trusted"], false, "{request}");
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_dry_run_build_is_no_failed_try_and_the_courier_is_not_built_again(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (user, id) = operator_courier(&pool, &app, None).await;
+    let (build, token, _) = claim(&internal).await;
+    let reply = post(
+        &internal,
+        build,
+        &token,
+        "result",
+        json!({ "status": "failed", "dry_run": true,
+                "reason": "dry run: checked and committed locally, not pushed" }),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    // Long after the retry time of a failed try: still no new build, and no "did not work".
+    sqlx::query("UPDATE repair_tasks SET finished_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(onboarding::open_build_tasks(&pool).await.unwrap(), 0);
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM repair_tasks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM providers WHERE code = 'demorapid'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "building", "a dry run never gives the courier up");
+    sqlx::query("UPDATE repair_tasks SET finished_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &user).await;
+    let message = shown.body["message"].as_str().unwrap();
+    assert!(!message.contains("did not work"), "{message}");
+    assert!(shown.body["next_try_at"].is_null(), "{:?}", shown.body);
+    // An admin's retry starts a new round: built once more.
+    assert_eq!(
+        onboarding::retry_provider(&pool, "demorapid")
+            .await
+            .unwrap(),
+        onboarding::Retried::Started
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM repair_tasks WHERE kind = 'new_provider' AND status = 'pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_courier_that_is_being_built_is_not_retried_by_an_admin(pool: PgPool) {
+    let app = app(&pool);
+    operator_courier(&pool, &app, None).await;
+    assert_eq!(
+        onboarding::retry_provider(&pool, "demorapid")
+            .await
+            .unwrap(),
+        onboarding::Retried::NotFailed
+    );
+}

@@ -1591,6 +1591,76 @@ def test_the_made_up_numbers_answer_never_reaches_the_engine(settings: Settings)
     assert [call[1][0] for call in engine.calls] == [REQUESTER]  # type: ignore[index]
 
 
+# ------------------------------------------- 2026-12-09: a site the operator or an admin set
+
+TRUSTED_CASES = [Case(REQUESTER, "requester"), Case(AGENTS, "agent")]
+
+
+def test_a_trial_of_a_courier_whose_site_an_operator_set_sends_the_waiting_users_result_at_once(
+    settings: Settings,
+) -> None:
+    repairer, engine = proving(settings)
+    report = proven_report()
+    report.first_results[AGENTS] = {"events": [{"raw_status": "y", "occurred_at": "2026-12-01T08:00:00Z"}]}
+    repairer._share_trusted(report, TRUSTED_CASES, new=True, verify_site=False, trusted=True)
+    # Only the Engine's number, never the agent's own; and once.
+    assert engine.calls == [("first_result", (REQUESTER, FIRST))]
+    repairer._share_trusted(proven_report(), TRUSTED_CASES, new=True, verify_site=False, trusted=True)
+    assert len(engine.calls) == 1
+
+
+def test_a_trial_at_a_site_the_system_chose_still_sends_nothing_before_the_proof(settings: Settings) -> None:
+    repairer, engine = proving(settings)
+    # The spec of a site a search found is never trusted; and even if it said so, the proof
+    # (``_prove``) decides for it.
+    repairer._share_trusted(proven_report(), TRUSTED_CASES, new=True, verify_site=True, trusted=False)
+    repairer._share_trusted(proven_report(), TRUSTED_CASES, new=True, verify_site=True, trusted=True)
+    assert engine.calls == []
+
+
+def test_a_failing_trial_a_repair_or_an_untrusted_site_sends_nothing_at_once(settings: Settings) -> None:
+    repairer, engine = proving(settings)
+    failing = proven_report()
+    failing.problems = ["the adapter could not be run"]
+    repairer._share_trusted(failing, TRUSTED_CASES, new=True, verify_site=False, trusted=True)
+    repairer._share_trusted(proven_report(), TRUSTED_CASES, new=False, verify_site=False, trusted=True)
+    repairer._share_trusted(proven_report(), TRUSTED_CASES, new=True, verify_site=False, trusted=False)
+    # A number the Engine marked "any" (an organization's own address) is never sent.
+    repairer._share_trusted(
+        proven_report(), [Case(REQUESTER, "any")], new=True, verify_site=False, trusted=True
+    )
+    assert engine.calls == []
+
+
+def _build_task(expect: str) -> Task:
+    return Task(
+        "t10", "new_provider", "demorapid", None, 1, {},
+        trial_numbers=[TrialNumber(REQUESTER, expect, 0)], claim_token="c10",
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("expect", "given", "kind"),
+    [
+        ("requester", {"site_trusted": True}, "requester"),  # the operator's or an admin's site
+        ("requester", {"verify_site": True}, "requester"),  # a site the system chose (Phase 9)
+        ("requester", {}, "any"),  # the spec does not trust it: the Engine's word alone is not enough
+        ("any", {"site_trusted": True}, "any"),  # the Engine does not trust it now
+        ("requester", {"site_trusted": True, "verify_site": True}, "requester"),  # proved, never trusted
+    ],
+)
+def test_the_waiting_users_numbers_are_the_requesters_only_when_the_engine_and_the_spec_both_trust_the_site(
+    expect: str, given: dict[str, bool], kind: str
+) -> None:
+    from ai_repair.scaffold import ProviderSpec
+
+    spec = ProviderSpec.from_request(
+        {"code": "demorapid", "name": "Demo Rapid", "method": "scrape", "hosts": ["127.0.0.1"], **given}
+    )
+    assert [case.expect for case in service.waiting_cases(_build_task(expect), spec)] == [kind]
+    assert not (spec.site_trusted and spec.verify_site)
+
+
 def test_the_first_result_and_the_proof_reach_the_engine_with_the_claim() -> None:
     from ai_repair.engine import EngineClient
 

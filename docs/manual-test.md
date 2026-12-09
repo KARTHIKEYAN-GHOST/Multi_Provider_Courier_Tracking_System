@@ -243,21 +243,35 @@ VALUES (gen_random_uuid(), 'demorapid', 'Demo Rapid', 'scrape', 20000, 900000, 3
   true, now());
 SQL
 X=$(track demorapid DEMO-TRANSIT-2 | id_of)
-show $X      # courier status: building (the request waits)
+show $X      # "Looking up your parcel at Demo Rapid." (users never see backend steps; about 3-4 minutes later the first result)
 sleep 30; tasks   # new_provider | demorapid | running
 ```
 
 The address of a courier on this machine can only be set in the database: the API and
-`admin add-provider` refuse local addresses on purpose.
+`admin add-provider` refuse local addresses on purpose. A site set this way (its
+`site_approved_by` stays empty), or one a platform admin approved, needs no proof: the build
+tries no made-up number, and the trial's result for the waiting user's number is shown to the
+user at once, before the pull request is merged. A site a search found (test 5) is still proved
+first, and an address an organization typed in itself gets no result before the merge.
 
 1. In T2 the agent explores the site, writes the adapter, its tests and a fixture, runs them
-   in the sandbox, tries the adapter on real numbers (`trial_run … ok=True`) and opens a pull
-   request (about 2 minutes). `tasks` shows `published` and the commit.
+   in the sandbox and tries the adapter on the numbers (`trial_run … ok=True`, about 3–4
+   minutes). Right after a passing trial T2 logs `first_result_sent`, and `show $X` turns
+   `first_result` with the 3 events of DEMO-TRANSIT-2 ("First result; it is checked again by
+   itself."). Then the agent opens a pull request; `tasks` shows `published` and the commit.
+   The agent works from the branch on GitHub (`live-test`, set by `AI_REPAIR_PUSH_BRANCH`),
+   not from this checkout.
 2. Review and merge the pull request on GitHub: its base is `live-test`, never `main`.
 3. T3: "new on GitHub", "checking: make check-update" (about 4 minutes), "deploying", "done:
    this device runs …".
 4. `show $X` turns `COMPLETED` by itself; `stored DEMO-TRANSIT-2` shows the raw page and the
    events.
+
+With `TEST_STACK_AI_DRY_RUN=true` the agent stops after step 1 (T2: `dry_run_not_pushed`;
+`tasks`: `dry run`), and the first result is shown all the same. A dry run is no failed try:
+the courier stays `building`, nothing is built again by itself and the user is not told that
+a try did not work. To build it again (after turning the dry run off, say):
+`admin retry-provider --code demorapid`.
 
 ### 7. A courier that needs a login
 
