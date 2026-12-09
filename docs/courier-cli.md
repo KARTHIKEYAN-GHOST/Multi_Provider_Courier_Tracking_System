@@ -66,7 +66,7 @@ reader. What happens with the courier's name:
   lookup goes on by itself. `courier list` shows where it stands.
 
 In a terminal, `track` waits for the answer (Phase 10): while the parcel is being looked up it
-asks again every 5 seconds, for 10 minutes at most, says each new message once, and prints the
+asks again every 5 seconds, for 30 minutes at most, says each new message once, and prints the
 history (with each event's place) as soon as there is one: the first result, the status, or a
 plain error. Ctrl+C stops the waiting only; the lookup goes on, and `courier show <id>` shows it
 later. Outside a terminal, and with `--json`, it answers once and returns.

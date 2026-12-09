@@ -22,7 +22,6 @@ import pytest
 
 from ai_repair.agent import Agent, AgentGaveUp, BadAction, Net, Toolbox, parse_action
 from ai_repair.agent.browser import Browser, BrowserUnavailable, page_data, page_hidden
-from ai_repair.agent.loop import _shortened
 from ai_repair.agent.net import NetRefused, origins_in
 from ai_repair.config import Settings
 from ai_repair.engine import Task
@@ -233,6 +232,49 @@ def toolbox(tmp_path: Path, handler: object = None, problem: str | None = None) 
 
 def run(tools: Toolbox, reply: str) -> str:
     return tools.run(parse_action(reply))[0]
+
+
+def test_edit_file_changes_one_part_of_an_adapter_file(tmp_path: Path) -> None:
+    tools = toolbox(tmp_path)
+    good = f"{ADAPTERS}/acme/adapter.py"
+    run(tools, act("write_file", path=good, content="A = 1\nB = 2\nC = 2\n"))
+    assert run(tools, act("edit_file", path=good, old="A = 1", new="A = 10")).startswith("written:")
+    assert (tmp_path / good).read_text() == "A = 10\nB = 2\nC = 2\n"
+    # A part that occurs twice, or not at all, changes nothing.
+    assert "occurs 2 times" in run(tools, act("edit_file", path=good, old="= 2", new="= 3"))
+    assert "does not occur" in run(tools, act("edit_file", path=good, old="D = 4", new="D = 5"))
+    assert (tmp_path / good).read_text() == "A = 10\nB = 2\nC = 2\n"
+    # The result must still be Python, like any file written.
+    assert "not valid Python" in run(tools, act("edit_file", path=good, old="B = 2", new="def broken(:"))
+    assert (tmp_path / good).read_text() == "A = 10\nB = 2\nC = 2\n"
+    assert "no file" in run(tools, act("edit_file", path=f"{ADAPTERS}/acme/parser.py", old="x", new="y"))
+    with pytest.raises(BadAction):
+        run(tools, act("edit_file", path=good, old="", new="x"))
+
+
+def test_edit_file_never_reads_or_changes_a_file_outside_the_adapter(tmp_path: Path) -> None:
+    """Hostile: edit_file must not become a way to change, or learn about, files write_file
+    may not write (the SDK, another adapter, the CI, a secret)."""
+    tools = toolbox(tmp_path)
+    for path, text in (
+        (f"{ADAPTERS}/other/adapter.py", "KEY = 1\n"),
+        ("courier-adapters/courier_adapter_sdk/worker.py", "KEY = 1\n"),
+        (".env", "KEY = 1\n"),
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    for path in (
+        f"{ADAPTERS}/other/adapter.py",
+        f"{ADAPTERS}/acme/../other/adapter.py",
+        "courier-adapters/courier_adapter_sdk/worker.py",
+        ".env",
+        "../outside.py",
+    ):
+        answer = run(tools, act("edit_file", path=path, old="KEY = 1", new="KEY = 2"))
+        assert answer.startswith("Not written: only these files"), path
+        assert "occur" not in answer, "nothing is said about the file's content"
+    assert (tmp_path / ADAPTERS / "other" / "adapter.py").read_text() == "KEY = 1\n"
+    assert (tmp_path / ".env").read_text() == "KEY = 1\n"
 
 
 def test_files_are_written_only_where_the_adapter_lives(tmp_path: Path) -> None:
@@ -514,21 +556,6 @@ def test_a_model_that_stays_silent_ends_the_task_instead_of_using_up_every_step(
     with pytest.raises(AgentGaveUp, match=r"no answer 3 times in a row.*rate limit"):
         agent.run("the task", toolbox(tmp_path))
     assert agent.steps == 4
-
-
-def test_old_results_are_shortened_and_the_task_is_kept() -> None:
-    messages = [{"role": "user", "content": "TASK " + "t" * 5000}]
-    for number in range(10):
-        messages += [
-            {"role": "assistant", "content": f"action {number}"},
-            {"role": "user", "content": f"result {number} " + "r" * 5000},
-        ]
-    short = _shortened(messages)
-    assert len(short) == len(messages)
-    assert short[0] == messages[0], "the task is never cut"
-    assert short[-12:] == messages[-12:], "the last six exchanges stay whole"
-    assert all(len(m["content"]) < 500 for m in short[1:-12])
-    assert short[2]["content"].startswith("result 0")
 
 
 # ----------------------------------------------------------------------------- whole tasks
@@ -2148,3 +2175,36 @@ def test_the_ai_is_told_to_keep_a_sign_in_across_lookups() -> None:
     assert "In resume, open the page again: cookies and local storage of the paused lookup are restored." in (
         " ".join(prompts._RULES.split())
     )
+
+
+def test_run_checks_reminds_of_the_invented_number_until_it_was_looked_up(tmp_path: Path) -> None:
+    """A new courier (2026-12-09, SkyKing): the agent asks the courier about an invented number
+    of the users' numbers' shape, to see its "not found" answer, before the adapter is written."""
+    answered = lambda request: httpx.Response(200, json=[])  # noqa: E731
+    net = Net({"api.acme.example"}, pause_s=0)
+    tools = Toolbox(
+        Folder(tmp_path), "acme", net, lambda saved: None, transport=httpx.MockTransport(answered),
+        probe="990012345",
+    )  # fmt: skip
+    assert "the invented number 990012345 was not looked up yet" in run(tools, act("run_checks"))
+    run(tools, act("http", url="https://api.acme.example/track?cnote=990012399"))
+    assert "not looked up yet" in run(tools, act("run_checks")), "another number is not it"
+    run(tools, act("http", url="https://api.acme.example/track?cnote=990012345"))
+    assert run(tools, act("run_checks")) == "All checks passed. Use finish to hand the work in."
+
+
+def test_the_invented_number_counts_when_sent_in_a_form_or_an_xml_body(tmp_path: Path) -> None:
+    net = Net({"api.acme.example"}, pause_s=0)
+    answered = httpx.MockTransport(lambda request: httpx.Response(200, text="<none/>"))
+    in_form = Toolbox(
+        Folder(tmp_path / "a"), "acme", net, lambda s: None, transport=answered, probe="990012345"
+    )
+    run(in_form, act("http", method="POST", url="https://api.acme.example/t", form={"awb": "990012345"}))
+    assert "not looked up yet" not in run(in_form, act("run_checks"))
+    in_xml = Toolbox(
+        Folder(tmp_path / "b"), "acme", net, lambda s: None, transport=answered, probe="990012345"
+    )
+    run(in_xml, act("http", method="POST", url="https://api.acme.example/t", xml="<n>990012345</n>"))
+    assert "not looked up yet" not in run(in_xml, act("run_checks"))
+    without = Toolbox(Folder(tmp_path / "c"), "acme", net, lambda s: None, transport=answered)
+    assert "invented number" not in run(without, act("run_checks")), "a repair has none"

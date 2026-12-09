@@ -549,7 +549,7 @@ async fn no_candidate_left_fails_the_courier_with_a_retry_round(pool: PgPool) {
         shown.body["message"]
             .as_str()
             .unwrap()
-            .contains("The next try is on"),
+            .contains("The next try is after"),
         "{:?}",
         shown.body
     );

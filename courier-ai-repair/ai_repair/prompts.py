@@ -21,7 +21,7 @@ from .scaffold import SIGN_IN_EXAMPLE
 _RULES = """Rules. Work that breaks one is rejected automatically.
 - Write only files under courier-adapters/adapters/<key>/ and the test files \
 courier-adapters/tests/test_<key>_adapter.py and test_<key>_repairs.py. write_file always takes \
-the whole file.
+the whole file; edit_file changes one part of a file already written.
 - The repository is public. Real pages and answers (the task's samples, what you keep with \
 save_page) stay on this machine as local:<name> and are never committed. The only fixtures \
 committed are the ones you write with write_fixture: the same structure as a kept page (its tags, \
@@ -143,7 +143,39 @@ def _block(title: str, text: str) -> str:
 
 
 def _files(files: dict[str, str]) -> str:
-    return "\n\n".join(f"=== {path} ===\n{content}" for path, content in sorted(files.items()))
+    """The files, each between its name and an end line (``brief`` recognises them)."""
+    return "\n\n".join(
+        f"=== {path} ===\n{content}\n=== end of {path} ===" for path, content in sorted(files.items())
+    )
+
+
+#: A file of ``_files``: its name, its text, and the end line naming it again.
+_FILE_BLOCK = re.compile(r"=== (\S+) ===\n(.*?)\n=== end of \1 ===", re.DOTALL)
+#: A recorded answer the task shows, also kept on this machine as local:<name>.
+_ANSWER_BLOCK = re.compile(
+    r"<<<UNTRUSTED DATA: (?:provider|example) answer ([A-Za-z0-9_-]{1,80})>>>\n"
+    r".*?\n<<<END OF UNTRUSTED DATA>>>",
+    re.DOTALL,
+)
+
+
+def brief(task: str) -> str:
+    """The task without its long parts, for the steps after the first few (the agent's loop):
+    each file becomes a line saying how to read it again, and so does each recorded answer
+    that is kept on this machine. The rest (what to do, the hosts, the rules) stays as it is."""
+
+    def file_line(match: re.Match[str]) -> str:
+        path, text = match.group(1), match.group(2)
+        return (
+            f"=== {path} === ({len(text)} characters, shown in the first steps: read_file "
+            f'"{path}" to see it again)'
+        )
+
+    def answer_line(match: re.Match[str]) -> str:
+        name = match.group(1)
+        return f"(the answer kept as local:{name}, shown in the first steps: read_local to see it again)"
+
+    return _ANSWER_BLOCK.sub(answer_line, _FILE_BLOCK.sub(file_line, task))
 
 
 def as_text(body: Any, limit: int = 30_000) -> str:
@@ -411,9 +443,20 @@ credentials: POST the token address with `{{login.client_id}}`/`{{login.client_s
 `Bearer {{captured.access_token}}`.
 - Keep one real answer on this machine with save_page, then write an invented copy of it with \
 write_fixture and test the adapter against that.
-- Be sparing with the courier's site: a few page views, at most two tracking lookups. Use only a \
-consignment number given in the task; if none is given, make one lookup with an invented number to \
-see the "not found" answer and do not guess further numbers.
+- Be sparing with the courier's site: a few page views, at most three tracking lookups. Use only a \
+consignment number given in the task, and one invented number (below); never guess further numbers.
+- Find the "not found" answer before you write the adapter: once you know the request that brings \
+the tracking answer, make the same request (the same address, headers and captured key) with an \
+invented number of the same shape (the task gives one; otherwise change a few digits of a real \
+one). Note exactly what the courier answers for a number it does not know: an empty list or \
+object, a message, a status field, an HTTP status. The adapter raises ShipmentNotFound for that \
+answer (never an empty result, never an event), and a test reads an invented copy of it. The \
+trial run looks up a made-up number too and fails while the adapter reads it as tracking data.
+- Results of older steps are shortened to their first lines and the task's long parts to a \
+pointer (read them again with read_file or read_local). Write what you will need later into \
+"note" (any action takes it, one or two sentences: the data request, its headers, how the key is \
+got, what a not-found answer looks like): notes are kept (of older steps, their first 200 \
+characters), so put the most important first.
 - If the site shows a CAPTCHA or asks for a one-time code, never try to solve or bypass it. Read \
 courier-adapters/adapters/demosite/adapter.py with read_file and write the adapter the same way: \
 it hands the challenge to a person through the SDK.
@@ -421,7 +464,12 @@ it hands the challenge to a person through the SDK.
 says it is available): only for a code the courier sent, a CAPTCHA, or a sign-in the stored login \
 cannot give. Never for the stored login itself, never to get around a block. The answer comes \
 back as a placeholder ({{answer.code}}, {{answer.<name>}}); you never see it.
-- run_checks tells you what is still wrong. finish is accepted only when the checks pass.
+- run_checks tells you what is still wrong, and runs the trial against the courier once the \
+rest passes. Run it as soon as the adapter and its test are written, and fix what it says with \
+edit_file (not by reading and writing whole files again). finish is accepted only when the \
+checks pass.
+- Before the reference files are shortened (after the first three steps), note in "note" what \
+you need from them; read one again only when you write the adapter from it.
 
 """
     + _RULES

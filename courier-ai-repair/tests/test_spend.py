@@ -141,8 +141,11 @@ class Engine:
         no_online_tracking: object = None,
         courier_unreachable: bool = False,
         bot_wall: bool = False,
+        token_cap: bool = False,
     ) -> None:
         self.calls.append(("failed", reason))
+        if token_cap:
+            self.calls.append(("token_cap", token_cap))
 
 
 class SpendsItAll:
@@ -158,15 +161,27 @@ class SpendsItAll:
         try:
             self.metered.complete("rules", [])
         except BudgetUsedUp as error:
-            raise TaskFailed(f"the AI model could not be used: {error}") from None
+            raise TaskFailed(f"the AI model could not be used: {error}", token_cap=True) from None
 
 
 def test_a_task_that_spent_its_budget_fails_and_its_usage_is_reported_first() -> None:
     engine = Engine()
     run_once(engine, SpendsItAll())  # type: ignore[arg-type]
-    assert [call[0] for call in engine.calls] == ["usage", "failed"]
+    assert [call[0] for call in engine.calls] == ["usage", "failed", "token_cap"]
     assert engine.calls[0][1] == (900, 200)
     assert "token cap" in engine.calls[1][1]
+    assert engine.calls[2][1] is True, "the Engine is told the cap stopped it, so the try is not counted"
+
+
+def test_the_engine_is_told_a_token_cap_stopped_the_task_and_nothing_else_is() -> None:
+    sent: list[dict[str, Any]] = []
+    client = EngineClient("http://engine.example", "t" * 64)
+    client._finish = lambda task, body: sent.append(body)  # type: ignore[method-assign]
+    task = Engine().claim()
+    client.failed(task, "the AI model could not be used: the cap", token_cap=True)
+    client.failed(task, "tests did not pass")
+    assert sent[0]["token_cap"] is True
+    assert "token_cap" not in sent[1], "an ordinary failure never claims the cap stopped it"
 
 
 def test_an_earlier_tasks_usage_is_never_reported_for_the_next_one() -> None:

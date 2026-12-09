@@ -198,7 +198,10 @@ def test_the_api_gets_the_conversation_with_adaptive_thinking_and_the_effort() -
     ]
     assert model.complete("rules", turns) == '{"action": "finish"}'
     (request,) = client.calls
-    assert (request["model"], request["system"], request["max_tokens"]) == ("claude-opus-5-5", "rules", 9000)
+    assert (request["model"], request["max_tokens"]) == ("claude-opus-5-5", 9000)
+    # The instructions and the conversation are cached: a step pays in full only what is new.
+    assert request["system"] == [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}]
+    assert request["cache_control"] == {"type": "ephemeral"}
     assert request["thinking"] == {"type": "adaptive"}
     assert request["output_config"] == {"effort": "xhigh"}
     assert [m["role"] for m in request["messages"]] == ["user", "assistant", "user"], "turns alternate"

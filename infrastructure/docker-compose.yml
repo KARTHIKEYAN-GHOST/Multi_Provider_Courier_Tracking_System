@@ -350,6 +350,10 @@ services:
       AI_REPAIR_DRY_RUN: ${AI_REPAIR_DRY_RUN:-false}
       # Wait after an empty claim; after a finished task the next claim is made at once.
       AI_REPAIR_POLL_S: ${AI_REPAIR_POLL_S:-10}
+      # Actions the agent may take on one task (empty: 80), and the hard ceiling it may reach
+      # while its trial runs keep reading more numbers right (empty: 120).
+      AI_REPAIR_AGENT_MAX_STEPS: ${AI_REPAIR_AGENT_MAX_STEPS:-}
+      AI_REPAIR_AGENT_STEP_CEILING: ${AI_REPAIR_AGENT_STEP_CEILING:-}
       # How often unmapped status wordings are looked for, for the AI to propose (Review_1 3c).
       AI_REPAIR_MAPPING_CHECK_S: ${AI_REPAIR_MAPPING_CHECK_S:-1800}
       # Finding the site of a courier added by its name only (Phase 9): Wikidata, domains made

@@ -39,6 +39,7 @@ from typing import Any
 import httpx
 
 from .agent.net import Net, NetRefused, checked_transport, header_refused
+from .agent.tools import untrusted
 from .sandbox import BROWSER_ADDRESS_SPACE_BYTES, Sandbox, browser_roots
 
 HARNESS = Path(__file__).with_name("trial_harness.py")
@@ -81,6 +82,9 @@ STATUS_CODES = frozenset(
 _OUTCOMES = frozenset({"events", "not_found", "person", "error", "crash"})
 #: Strings the courier returned, as the shape gives them: how short and long, how many.
 _MIN_STRING, _MAX_STRING, _MAX_STRINGS = 6, 200, 500
+#: What the courier answered for the made-up number, shown to the agent when the adapter read
+#: it as tracking data: this much of the answer, at most.
+_CONTROL_EXCERPT = 600
 
 
 @dataclass(frozen=True)
@@ -231,6 +235,11 @@ class Report:
     bot_walls: set[str] = field(default_factory=set)
     #: (expect, events) of each looked-up case (Phase 6): what ``found_for_requester`` reads.
     found: list[tuple[str, int]] = field(default_factory=list)
+    #: How many lookups the adapter read right: a number that gave events, and, once one did,
+    #: each ask of the made-up number answered "not found" (an adapter that answers "not found"
+    #: to everything reads nothing). A later trial that reads more is progress (the agent then
+    #: gets more steps).
+    read: int = 0
 
     @property
     def behind_bot_wall(self) -> bool:
@@ -352,6 +361,11 @@ class Trial:
         refused: list[str] = []
         #: Numbers (1, 2 …) whose requests went wrong, as seen here (not as the adapter says).
         troubled: set[int] = set()
+        #: The made-up number's lookups (by their place, 1, 2 …), and what the courier last
+        #: answered a request that sent it: (status, content type, text). Shown to the agent
+        #: when the adapter reads that answer as tracking data.
+        controls = {i: case.number for i, case in enumerate(cases, 1) if case.expect == "absent"}
+        control_answers: dict[int, tuple[Any, str, str]] = {}
         # Every connection goes to the address the net checked when connecting (DNS rebinding).
         transport = self._transport or checked_transport(net)
         with httpx.Client(
@@ -372,9 +386,11 @@ class Trial:
                 unreachable = str(answered.get("refused", "")).startswith(_UNREACHABLE)
                 slow = time.monotonic() - began > _SLOW_S  # several slow answers time a lookup out
                 troubling = _TROUBLED_STATUS - (_REDIRECTS if from_page else frozenset())
+                case = request.get("case")
                 if unreachable or (status is not None and int(status) in troubling) or slow:
-                    case = request.get("case")
                     troubled.add(case if isinstance(case, int) else 0)
+                if isinstance(case, int) and case in controls and _carries(request, controls[case]):
+                    control_answers[case] = _answer_text(answered)
                 return answered
 
             config = json.dumps(
@@ -412,6 +428,7 @@ class Trial:
             report.lines.append("the adapter could not be run")
             return report
         seen_data = False
+        control_right = 0
         for i, (case, outcome) in enumerate(zip(cases, outcomes, strict=True), 1):
             if not isinstance(outcome, dict):
                 outcome = {"outcome": "crash", "class": "?"}
@@ -421,10 +438,13 @@ class Trial:
             if case.expect == "absent":
                 # Never the agent's to fix (Phase 4): reported; the site itself is in doubt.
                 report.lines.append(f"trial number {i}: {line}")
+                control_right += problem is None
                 if problem:
                     report.site_unverified = True
-                    report.control_data |= outcome.get("outcome") == "events"
-                    report.problems.append(f"trial number {i} (a made-up number): {problem}")
+                    data = outcome.get("outcome") == "events"
+                    report.control_data |= data
+                    shown_answer = _control_note(control_answers.get(i), shown) if data else ""
+                    report.problems.append(f"trial number {i} (a made-up number): {problem}{shown_answer}")
                 continue
             if case.expect in ("any", "requester"):
                 report.waiting_numbers.append(case.number)
@@ -448,6 +468,7 @@ class Trial:
             )
             # A person being asked is no data (Phase 6): only events, after an answer too.
             seen_data |= outcome.get("outcome") == "events"
+            report.read += outcome.get("outcome") == "events" and problem is None
             report.lines.append(f"trial number {i}: {line}")
             report.inconclusive |= inconclusive
             if inconclusive and i not in troubled:
@@ -458,6 +479,8 @@ class Trial:
                 )
             if problem:
                 report.problems.append(shown(f"trial number {i} ({_expected(case)}): {problem}"))
+        if report.read:
+            report.read += control_right
         if login_needed and fields and not self._login_sent:
             report.problems.append(
                 "the courier needs its stored login, but the adapter never sent it: sign in with "
@@ -665,10 +688,21 @@ def _fill_json(value: Any, fill: Callable[[str], str]) -> Any:
     return value
 
 
+def _far_digit(digits: list[int]) -> int | None:
+    """Where ``invented_like`` changes a higher digit of a number with seven digits or more:
+    the seventh from the end (a million's place), or the third when there are fewer than nine,
+    so the first two digits stay (a courier's prefix, a year's "20") and with them the shape.
+    None with fewer than seven digits: then only the last four change."""
+    if len(digits) < 7:
+        return None
+    return digits[max(2, len(digits) - 7)]
+
+
 def invented_like(number: str, known: list[str]) -> str:
     """A made-up tracking number of the same shape as ``number`` (Phase 4, the negative
     control): the same length, letters and separators, its last four digits (all of them when
-    it has fewer) drawn at random; without digits, its last four letters. Never one of the
+    it has fewer) drawn at random, and with seven digits or more one higher digit unlike every
+    known number's (``_far_digit``); without digits, its last four letters. Never one of the
     ``known`` numbers."""
     rng = secrets.SystemRandom()
     known_folded = {n.casefold() for n in known} | {number.casefold()}
@@ -677,8 +711,25 @@ def invented_like(number: str, known: list[str]) -> str:
     places = digits[-4:] if digits else letters[-4:]
     if not places:
         raise ValueError("the number has neither digits nor letters to vary")
+    # Couriers hand out numbers in sequence, often in blocks per branch: a number near a real
+    # shipment is likely real too (someone else's parcel), and the site rightly answers it with
+    # data. 10,000 away was not enough (2026-12-09, SkyKing: five of six such 9-digit numbers
+    # were real parcels; numbers with another third digit were all unknown). So a higher digit
+    # differs from every known number's there too (by two or more when it can).
+    far = _far_digit(digits)
+    taken = {other[far] for other in [number, *known] if far is not None and len(other) == len(number)}
+    taken_digits = [int(d) for d in taken if d.isdigit()]
+    # Two apart from each, so the numbers differ by more than that digit's place value (a
+    # million for nine digits or more), whatever the digits after it are.
+    spare = [d for d in "0123456789" if all(abs(int(d) - t) >= 2 for t in taken_digits)] or [
+        d for d in "0123456789" if d not in taken
+    ]
+    if far is None:
+        spare = []
     for _ in range(1000):
         chars = list(number)
+        if far is not None and spare:
+            chars[far] = rng.choice(spare)
         for i in places:
             if chars[i].isdigit():
                 chars[i] = rng.choice("0123456789")
@@ -689,6 +740,47 @@ def invented_like(number: str, known: list[str]) -> str:
         if made.casefold() not in known_folded:
             return made
     raise ValueError("no made-up number differs from every known one")
+
+
+def _answer_text(answered: dict[str, Any]) -> tuple[Any, str, str]:
+    """(status, content type, text) of an answer passed back into the sandbox; an answer that
+    is not text is described by its size only."""
+    kind = ""
+    for header in answered.get("headers") or []:
+        if isinstance(header, list) and len(header) == 2 and str(header[0]).lower() == "content-type":
+            kind = str(header[1])[:100]
+    if "status" not in answered:
+        return None, kind, f"(no answer: {str(answered.get('refused', 'not reached'))[:100]})"
+    try:
+        body = base64.b64decode(str(answered.get("body", "")))
+    except (binascii.Error, ValueError):
+        body = b""
+    if not any(part in kind.lower() for part in _TEXT) and body:
+        return answered.get("status"), kind, f"({len(body)} bytes that are not text)"
+    return answered.get("status"), kind, body[: _CONTROL_EXCERPT * 4].decode("utf-8", errors="replace")
+
+
+def _control_note(seen: tuple[Any, str, str] | None, shown: Callable[[str], str]) -> str:
+    """What the courier answered for the made-up number, for the agent: the adapter read it as
+    tracking data, so most likely it is the courier's "not found". ``shown`` hides logins and
+    names the numbers (trial number 1 ...). The answer is the courier's: an untrusted block."""
+    if seen is None:
+        return (
+            ". No request of the adapter sent the made-up number: the adapter must ask the courier "
+            "about the number it is given"
+        )
+    status, kind, text = seen
+    text = shown(text)
+    cut = text[:_CONTROL_EXCERPT] + (" [...]" if len(text) > _CONTROL_EXCERPT else "")
+    return (
+        f". The courier answered the request that sent it with HTTP {status} ({shown(kind) or 'no type'}):\n"
+        + untrusted("the courier's answer for the made-up number", cut)
+        + "\nThat is most likely how the courier answers a number it does not know: make the adapter "
+        "raise ShipmentNotFound for exactly this answer (not an empty result, not an event), and test "
+        "it with an invented copy of it. Only if it plainly is a real shipment (its own places, dates "
+        "and scans), the made-up number happened to be someone's parcel: change nothing for it and "
+        "copy none of it; the next trial uses another made-up number"
+    )
 
 
 def with_negative_control(tried: list[Case], invented: str) -> list[Case]:

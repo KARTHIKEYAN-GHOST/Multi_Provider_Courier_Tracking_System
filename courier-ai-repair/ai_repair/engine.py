@@ -410,8 +410,12 @@ class EngineClient:
         no_online_tracking: str | None = None,
         courier_unreachable: bool = False,
         bot_wall: bool = False,
+        token_cap: bool = False,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
+        if token_cap:
+            # The day's AI token cap stopped the work: the Engine does not count the try.
+            body["token_cap"] = True
         if courier_unreachable:
             # Phase 9, A17: the site did not answer the probe; the try is not counted.
             body["courier_unreachable"] = True

@@ -349,7 +349,8 @@ class AnthropicModel:
     """Claude through Anthropic's Messages API with an API key (the official SDK).
 
     Thinking is adaptive (always on for Claude Opus 5.5); ``effort`` sets how deep. The
-    answer is streamed, so a long one never runs into a request timeout.
+    answer is streamed, so a long one never runs into a request timeout. The instructions and
+    the conversation are marked for Anthropic's prompt cache.
     """
 
     def __init__(
@@ -379,7 +380,11 @@ class AnthropicModel:
             with self._client.messages.stream(
                 model=self.name,
                 max_tokens=self._max_tokens,
-                system=system,
+                # The instructions are the same at every step, and the conversation only grows
+                # at its end (the agent's loop keeps its start fixed): both are cached, so a
+                # step pays the full price only for what is new (prompt caching).
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                cache_control={"type": "ephemeral"},
                 thinking={"type": "adaptive"},
                 output_config={"effort": self._effort},  # type: ignore[arg-type]
                 messages=_alternating(messages),  # type: ignore[arg-type]

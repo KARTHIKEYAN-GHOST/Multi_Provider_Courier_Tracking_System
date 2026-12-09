@@ -81,8 +81,12 @@ class Settings(BaseSettings):
     ai_repair_dry_run: bool = False
 
     #: How many actions the agent may take on one task, and how many requests it may make
-    #: to the courier's site while doing so.
-    ai_repair_agent_max_steps: int = Field(default=40, ge=5, le=200)
+    #: to the courier's site while doing so. 40 were too few for a site whose tracking request
+    #: needs a key fetched first (SkyKing, 2026-12-08).
+    ai_repair_agent_max_steps: int = Field(default=80, ge=5, le=200)
+    #: The hard ceiling: while the trial runs read more lookups right than before, the agent
+    #: gets 20 more steps at a time, never more than this many in all.
+    ai_repair_agent_step_ceiling: int = Field(default=120, ge=5, le=300)
     ai_repair_agent_max_requests: int = Field(default=60, ge=0, le=500)
     #: false = the agent works without a browser (plain HTTP only).
     ai_repair_agent_browser: bool = True
@@ -94,7 +98,8 @@ class Settings(BaseSettings):
     #: Where the trial run reaches the courier when the workers are pointed elsewhere than the
     #: adapter's own address (a test stack, a container network). ``<KEY>_BASE_URL`` in this
     #: service's environment wins for that adapter, as it does for its worker; this is the
-    #: address for every adapter without one. Empty: the adapter's own address.
+    #: address for every adapter already in the repository without one, never for a new
+    #: courier's (it is a real courier's site). Empty: the adapter's own address.
     ai_repair_trial_base_url: str = ""
 
     #: Finding the site of a courier added by its name only (Phase 9): Wikidata (no key),

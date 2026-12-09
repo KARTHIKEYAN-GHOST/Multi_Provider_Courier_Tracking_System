@@ -276,8 +276,10 @@ pub async fn record_failure(
             AND (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = $2 AND t.kind = 'repair'
                     AND t.created_at > now() - interval '24 hours'
-                    -- A repair ended by an unreachable courier (A17) used up no try.
-                    AND t.failure_reason IS DISTINCT FROM 'the courier could not be reached') < $7
+                    -- A repair ended by an unreachable courier (A17), or by the day's AI token
+                    -- cap, used up no try.
+                    AND t.failure_reason IS DISTINCT FROM 'the courier could not be reached'
+                    AND t.failure_reason IS DISTINCT FROM $11) < $7
          ON CONFLICT DO NOTHING
          RETURNING id",
     ))
@@ -291,6 +293,7 @@ pub async fn record_failure(
     .bind(crate::db::providers::VERIFY_WAIT_HOURS as i32)
     .bind(LOW_VOLUME_THRESHOLD)
     .bind(LOW_VOLUME_DAYS)
+    .bind(TOKEN_CAP_FAILURE)
     .fetch_optional(&mut *conn)
     .await?;
     if opened.is_none() {
@@ -837,12 +840,23 @@ pub enum Finish {
         /// (no automatic rounds); a repair pauses the courier for a day.
         #[serde(default)]
         bot_wall: bool,
+        /// The day's AI token cap stopped the work before it had what a whole build needs
+        /// (2026-12-09): not the courier's fault, and not the adapter's. The try is not counted
+        /// (a new courier is not marked failed for it, nor does a repair use up one of the
+        /// day's); the next one starts once the cap lets a task be handed out again. The
+        /// service does not say so for a task that had enough and still ran out.
+        #[serde(default)]
+        token_cap: bool,
     },
 }
 
 /// What a task ended by an unreachable courier records (A17). Such tasks are not counted among
 /// the day's repairs.
 pub const COURIER_UNREACHABLE_FAILURE: &str = "the courier could not be reached";
+
+/// What a task stopped by the day's AI token cap records. Such tasks use up no try.
+pub const TOKEN_CAP_FAILURE: &str =
+    "the day's AI token cap was reached; the work goes on when the cap allows it again";
 
 /// Why a new courier failed when its website shows a bot-protection page to every lookup (A19).
 pub const BOT_WALL_FAILURE: &str = "the courier's website blocks automated tracking";
@@ -948,6 +962,9 @@ pub async fn finish(
         Finish::Failed { bot_wall: true, .. } => {
             ("failed", None, None, Some(BOT_WALL_FAILURE.to_string()))
         }
+        Finish::Failed {
+            token_cap: true, ..
+        } => ("failed", None, None, Some(TOKEN_CAP_FAILURE.to_string())),
         Finish::Failed { reason, .. } => ("failed", None, None, Some(clip(reason, 2000))),
     };
     let dry_run = matches!(outcome, Finish::Failed { dry_run: true, .. });

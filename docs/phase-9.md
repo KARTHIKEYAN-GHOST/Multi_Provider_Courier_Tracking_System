@@ -175,7 +175,11 @@ found ("Tried live before publishing: trial number 1: 5 events; ...").
 
 Where the workers reach the courier at another address than the adapter's own (a test
 stack, a container network), the trial uses the same: `<KEY>_BASE_URL` in the service's
-environment, or `AI_REPAIR_TRIAL_BASE_URL` for every adapter.
+environment, or `AI_REPAIR_TRIAL_BASE_URL` for every adapter already in the repository. A new
+courier's trial never takes `AI_REPAIR_TRIAL_BASE_URL` (2026-12-09: the test stack set it to
+the demo site, so SkyKing's correct adapter was tried there and failed); the test stack now sets
+`<KEY>_BASE_URL` for the demo couriers only. When the trial's address is not the courier's own,
+the agent is told.
 
 ### Publishing (`ai_repair/workspace.py`)
 
@@ -405,8 +409,17 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
   pages the agent reads live while it works go to the model as they are.
 - **A new provider's adapter is untested against the real courier**, exactly like the
   hand-written ones were, apart from the trial run. The credential gate still applies.
-- **Cost.** Every step sends the task and the recent steps to the model. Forty steps at
-  most per task (`AI_REPAIR_AGENT_MAX_STEPS`), one task per adapter at a time, six hours between failed
+- **Cost.** Every step sends the task and the recent steps to the model: the last step whole,
+  the two before it cut, the next eight as one line each, and the ones before those summed up,
+  eight at a time, in one short line each (with the start of the agent's note); the task's long
+  parts (reference files, recorded answers) only in the first three steps. Fixes are made with
+  `edit_file`, not by writing whole files again. Claude counts about 2.5 characters per token
+  here, and the instructions alone are about 20,000 characters, so every step costs at least
+  about 9,000 tokens: an 80-step build sends roughly 1-1.4M tokens (the token caps count tokens
+  read from the prompt cache in full). A build stopped by the day's token cap with less than
+  2M tokens left to spend uses up no try; one that had that much and still ran out does. Eighty
+  steps per task (`AI_REPAIR_AGENT_MAX_STEPS`), up to 120 while the trial runs keep improving
+  (`AI_REPAIR_AGENT_STEP_CEILING`), one task per adapter at a time, six hours between failed
   attempts. Set a spending limit on the OpenRouter key.
 
 ## Settings
@@ -422,13 +435,14 @@ new queues, so the Engine must be rebuilt and restarted as well (both are compil
 | `AI_REPAIR_BRANCH_PREFIX` | `ai-repair/` | where its own branches go |
 | `AI_REPAIR_REVIEW_CHECK_S` | `300` | seconds between looks for its pull requests closed without merging |
 | `AI_REPAIR_DRY_RUN` | `false` | `true`: everything except the push and the pull request |
-| `AI_REPAIR_AGENT_MAX_STEPS` | `40` | actions the agent may take on one task |
+| `AI_REPAIR_AGENT_MAX_STEPS` | `80` | actions the agent may take on one task |
+| `AI_REPAIR_AGENT_STEP_CEILING` | `120` | the most actions, reached 20 at a time while each trial run reads more numbers right than the one before |
 | `AI_REPAIR_POLL_S` | `10` | seconds to wait after the Engine had no task (after a task it asks again at once) |
 | `AI_REPAIR_ENGINE_URL` | `http://127.0.0.1:8081` | the Engine's internal API |
 | `AI_REPAIR_SANDBOX_TIMEOUT_S` | `300` | limit for one check |
 | `AI_REPAIR_TRIAL` | `true` | `false`: no trial run before publishing |
 | `AI_REPAIR_TRIAL_MAX_REQUESTS` | `30` | requests one trial run may make to the courier |
-| `AI_REPAIR_TRIAL_BASE_URL` | empty | where the trial reaches the courier if not at the adapter's own address (`<KEY>_BASE_URL` wins) |
+| `AI_REPAIR_TRIAL_BASE_URL` | empty | where the trial reaches the courier if not at the adapter's own address (`<KEY>_BASE_URL` wins); adapters already in the repository only, never a new courier |
 
 ## Tests
 

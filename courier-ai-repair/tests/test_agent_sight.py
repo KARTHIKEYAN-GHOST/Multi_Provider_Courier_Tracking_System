@@ -163,7 +163,7 @@ def test_find_on_a_five_megabyte_page_returns_twenty_places_quickly(tmp_path: Pa
     page = ("x" * 995 + "Needle") * 5_000
     tools = sky_tools(tmp_path, [], browser=PageBrowser(page=page))
     started = time.monotonic()
-    found = run(tools, act("find", **{"in": "page"}, text="needle", around=300))
+    found = run(tools, act("find", **{"in": "page"}, text="needle", around=250))
     assert time.monotonic() - started < 2
     assert found.count("\nat ") == 20
     assert "stopped at 20 places" in found
@@ -173,7 +173,7 @@ def test_page_html_offset_shows_the_requested_window_with_its_position(tmp_path:
     page = "".join(f"<p>{n}</p>" for n in range(10_000))
     tools = sky_tools(tmp_path, [], browser=PageBrowser(page=page))
     shown = run(tools, act("page_html", offset=30_000))
-    assert f"chars 30000-50000 of {len(page)}" in shown
+    assert f"chars 30000-41000 of {len(page)}" in shown
     assert page[30_000:30_100] in shown
     # Beyond the end: the window is kept inside the page.
     assert f"chars {len(page)}-{len(page)} of {len(page)}" in run(tools, act("page_html", offset=10**9))
@@ -185,9 +185,9 @@ def test_http_part_shows_the_rest_of_a_long_answer(tmp_path: Path) -> None:
     tools = sky_tools(tmp_path, [], answers={"/long": httpx.Response(200, text=text)})
     first = run(tools, act("http", url=f"https://{OWN_HOST}/long"))
     assert "[... cut: use http_part ...]" in first
-    rest = run(tools, act("http_part", offset=15_000))
-    assert f"chars 15000-30000 of {len(text)}" in rest
-    assert text[15_000:15_200] in rest
+    rest = run(tools, act("http_part", offset=10_000))
+    assert f"chars 10000-20000 of {len(text)}" in rest
+    assert text[10_000:10_200] in rest
 
 
 # ----------------------------------------------------------------------------- the page's own requests
@@ -263,8 +263,8 @@ def test_read_local_shows_a_long_kept_page_in_parts(tmp_path: Path) -> None:
     run(tools, act("save_page", name="rows", source="http", tracking_number=NUMBER))
     kept = (tools.local["rows"].file).read_text()
     first = run(tools, act("read_local", name="rows"))
-    assert f"chars 0-19000 of {len(kept)}" in first
-    assert "chars 19000-" in run(tools, act("read_local", name="rows", offset=19_000))
+    assert f"chars 0-11000 of {len(kept)}" in first
+    assert "chars 11000-" in run(tools, act("read_local", name="rows", offset=11_000))
 
 
 def test_requests_never_show_cookie_authorization_proxy_or_api_key_headers() -> None:
@@ -324,7 +324,7 @@ def test_requests_do_not_read_an_answer_over_two_megabytes() -> None:
     assert not page.read, "a page is read with page_html, not kept"
 
 
-def test_one_step_shows_at_most_twenty_thousand_untrusted_characters(tmp_path: Path) -> None:
+def test_one_step_shows_at_most_twelve_thousand_untrusted_characters(tmp_path: Path) -> None:
     browser = PageBrowser()
     for n in range(1, 51):
         body = json.dumps({"n": n, "pad": "y" * 3_000})
@@ -334,7 +334,7 @@ def test_one_step_shows_at_most_twenty_thousand_untrusted_characters(tmp_path: P
     shown = run(sky_tools(tmp_path, [], browser=browser), act("requests"))
     inside = shown[shown.index(">>>\n") + 4 : shown.rindex("\n<<<END OF UNTRUSTED DATA>>>")]
     assert inside.endswith("[... cut: use offset/find ...]")
-    assert len(inside) <= 20_000 + len("\n[... cut: use offset/find ...]")
+    assert len(inside) <= 12_000 + len("\n[... cut: use offset/find ...]")
 
 
 # ----------------------------------------------------------------------------- capture (hostile)
@@ -740,3 +740,20 @@ def test_hide_covers_base64_of_user_colon_password(tmp_path: Path) -> None:
         "Authorization: Basic {{login.username}}:{{login.password}}"
     )
     assert tools.carries_secret(basic)
+
+
+def test_the_list_of_requests_shows_an_answer_once_and_only_names_it_after(tmp_path: Path) -> None:
+    """Token use (2026-12-09): an answer listed before is not sent again unless asked for."""
+    browser = PageBrowser()
+    body = json.dumps({"rows": "q" * 2_000})
+    browser.requests.append(
+        PageRequest(1, "GET", f"{TRACK}?n=1", 200, OWN_HOST, {}, "application/json", body)
+    )
+    tools = sky_tools(tmp_path, [], browser=browser)
+    first = run(tools, act("requests"))
+    assert '{"rows": "qqq' in first
+    assert f"[... {len(body)} characters: requests n=1]" in first
+    again = run(tools, act("requests"))
+    assert f"answer: {len(body)} characters, shown before (requests n=1)" in again
+    assert "qqq" not in again
+    assert "q" * 1_900 in run(tools, act("requests", n=1)), "asked for, it is shown whole"
