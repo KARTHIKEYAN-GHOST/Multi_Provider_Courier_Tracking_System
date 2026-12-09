@@ -438,23 +438,27 @@ macro_rules! request_select {
                 j.created_at AS job_created_at, j.completed_at AS job_completed_at,
                 p.discovery, p.waiting_for_login, p.build_failure,
                 t.status AS task_status, t.merged_at AS task_merged_at,
+                -- An expired challenge waits for nobody (2026-12-09).
                 EXISTS (SELECT 1 FROM human_interventions hi
                           JOIN tracking_jobs hj ON hj.id = hi.job_id
-                         WHERE hj.shipment_id = s.id AND hi.status = 'pending') AS needs_person,
+                         WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                           AND hi.expires_at > clock_timestamp()) AS needs_person,
                 (SELECT hi.kind FROM human_interventions hi
                    JOIN tracking_jobs hj ON hj.id = hi.job_id
                   WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                    AND hi.expires_at > clock_timestamp()
                   ORDER BY hi.created_at DESC, hi.id DESC LIMIT 1) AS needs_person_kind,
                 -- Who may answer, as `interventions::visible_to_caller` says, for the requester.
                 EXISTS (SELECT 1 FROM human_interventions hi
                           JOIN tracking_jobs hj ON hj.id = hi.job_id
                          WHERE hj.shipment_id = s.id AND hi.status = 'pending'
+                           AND hi.expires_at > clock_timestamp()
                            AND u.status = 'active'
                            AND (u.role = 'admin'
                                 OR (hi.organization_id IS NOT NULL
                                     AND hi.organization_id = u.organization_id
                                     AND (u.role = 'org_admin' OR hi.requester_id = u.id))
-                                OR (hi.organization_id IS NULL AND hi.kind = 'captcha'
+                                OR (hi.organization_id IS NULL AND hi.kind IN ('captcha', 'otp')
                                     AND hi.requester_id = u.id))) AS requester_answers,
                 EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
                          WHERE ra.provider_id = p.id AND rt.kind = 'repair'
@@ -705,6 +709,52 @@ pub async fn shipment_id_for_request(
     )
     .bind(request_id)
     .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Any user's active request, with who asked: a platform admin's view (2026-12-09: the
+/// platform's admins answer the challenges of every request, so they read every request).
+pub async fn find_request_any(
+    pool: &PgPool,
+    request_id: Uuid,
+) -> Result<Option<RequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, RequestRow>(concat!(
+        request_select!("u.email"),
+        " WHERE r.status = 'active' AND r.id = $1"
+    ))
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Every user's active requests, newest first, with who asked: a platform admin's view.
+pub async fn list_all_requests(
+    pool: &PgPool,
+    before: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<RequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, RequestRow>(concat!(
+        request_select!("u.email"),
+        " WHERE r.status = 'active'
+            AND ($1::uuid IS NULL OR r.id < $1) ORDER BY r.id DESC LIMIT $2"
+    ))
+    .bind(before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The shipment of any user's active request: a platform admin reads its events, jobs and
+/// challenges.
+pub async fn shipment_id_for_any_request(
+    pool: &PgPool,
+    request_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT shipment_id FROM tracking_requests WHERE id = $1 AND status = 'active'",
+    )
+    .bind(request_id)
     .fetch_optional(pool)
     .await
 }

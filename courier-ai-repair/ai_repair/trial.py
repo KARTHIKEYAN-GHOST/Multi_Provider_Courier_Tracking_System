@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import random
 import re
 import secrets
 import time
@@ -39,7 +40,7 @@ from typing import Any
 import httpx
 
 from .agent.net import Net, NetRefused, checked_transport, header_refused
-from .agent.tools import untrusted
+from .agent.tools import NOBODY_ASKED, untrusted
 from .sandbox import BROWSER_ADDRESS_SPACE_BYTES, Sandbox, browser_roots
 
 HARNESS = Path(__file__).with_name("trial_harness.py")
@@ -114,6 +115,9 @@ class Shape:
     fields: frozenset[str] = frozenset()
     statuses: frozenset[str] = frozenset()
     strings: frozenset[str] = frozenset()
+    #: For a crash: the adapter's own error and trace, or why the run could not give a result
+    #: (2026-12-09: a replay that crashed said only "crash (?)"). For the agent only.
+    detail: str = ""
 
 
 def shape_of(outcome: Any) -> Shape:
@@ -124,7 +128,11 @@ def shape_of(outcome: Any) -> Shape:
     kind = outcome.get("outcome") if outcome.get("outcome") in _OUTCOMES else "crash"
     error = _word(outcome.get("class", "")) if kind in ("error", "crash") else ""
     if kind != "events":
-        return Shape(str(kind), error)
+        detail = ""
+        if kind == "crash":
+            message, trace = str(outcome.get("message", ""))[:300], str(outcome.get("trace", ""))[-1500:]
+            detail = f"{error}: {message}\n{trace}"
+        return Shape(str(kind), error, detail=detail.strip())
     found = outcome.get("shape")
     found = found if isinstance(found, dict) else {}
     listed = {name: found.get(name) for name in ("fields", "statuses", "strings")}
@@ -179,9 +187,12 @@ def replay_answer(pages: list[Replayed], request: dict[str, Any]) -> dict[str, A
     """A replay's answer to one request from inside the sandbox (``Trial.replay``): the page
     of the lookup it is for, when it is the page's request; otherwise an empty answer."""
     case = request.get("case")
-    if not isinstance(case, int) or not 1 <= case <= len(pages):
+    if not isinstance(case, int) or not 0 <= case <= len(pages) or not pages:
         return {"refused": "not reached"}
-    page = pages[case - 1]
+    # A request the adapter makes before its first lookup (in ``startup``, case 0) is answered
+    # like one of the first page's (2026-12-09: it was refused, and the replay said only
+    # "crash"): the page where it asks for it, an empty answer of its type otherwise.
+    page = pages[max(case, 1) - 1]
     try:
         path = urllib.parse.urlsplit(str(request.get("url", ""))).path
     except ValueError:
@@ -208,6 +219,62 @@ def _replay_path(path: str, number: str) -> str:
     return path.rstrip("/")
 
 
+#: Lines of a run's error output that are the log of the SDK or of the browser, not the
+#: adapter's failure (2026-12-09: the agent was shown structlog lines instead of the error).
+_NOISE = re.compile(
+    r"^\s*(?:\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\S*\s+\[\s*(?:debug|info|warning|warn)\s*\]"
+    r"|\{\s*\"event\"\s*:|\[\d+/\d+\.\d+:(?:INFO|WARNING|VERBOSE\d*):|\[\s*(?:debug|info|warning)\s*\]"
+    r"|Fontconfig |DevTools listening)",
+    re.IGNORECASE,
+)
+#: Each lookup may take this long inside the run (trial_harness.LOOKUP_TIMEOUT_S); the run as a
+#: whole this long besides (starting the adapter, a browser), at most ``_MAX_RUN_S``.
+LOOKUP_S, _STARTUP_S, _BROWSER_STARTUP_S, _MAX_RUN_S = 60.0, 60.0, 120.0, 1800.0
+#: The error class the harness gives when the browser itself could not be started: the
+#: machine's trouble, not the adapter's (2026-12-09).
+BROWSER_UNAVAILABLE = "TrialBrowserUnavailable"
+
+
+def errors_only(output: str, limit: int = 1500) -> str:
+    """The end of a run's error output without the lines of the SDK's and the browser's own log:
+    from the last Python traceback when there is one."""
+    lines = [line for line in output.splitlines() if not _NOISE.match(line)]
+    text = "\n".join(lines)
+    at = text.rfind("Traceback (most recent call last)")
+    if at >= 0:
+        text = text[at:]
+    return text[-limit:].strip()
+
+
+def run_failure(run: Any, outcomes: Any, done: int, total: int, timeout_s: float) -> tuple[str, bool]:
+    """Why a run gave no result for every number, for the agent, and whether it is the machine's
+    trouble (time, memory, the browser) rather than a bug of the adapter: (text, environment).
+    ``done``: how many lookups had ended (the harness reports each)."""
+    if isinstance(outcomes, dict) and outcomes.get("crash"):
+        crash = str(outcomes.get("crash"))
+        trace = str(outcomes.get("trace", ""))
+        if crash.startswith("MemoryError"):
+            return "the run ran out of memory (the adapter, or the page it loads, uses too much)", True
+        where = "before its first lookup (import, __init__ or startup)" if done == 0 else "after its lookups"
+        return f"the adapter crashed {where}: {crash}\n{trace}".strip(), False
+    output = str(getattr(run, "output", "") or "")
+    first = output.split("\n", 1)[0]
+    looking = f" while it looked up trial number {done + 1}" if done < total else ""
+    if first.startswith("the run did not finish within"):
+        return (
+            f"the run was stopped after {int(timeout_s)} s{looking} ({done} of {total} lookups had "
+            f"ended): each lookup may take at most {int(LOOKUP_S)} s. Make fewer or faster requests "
+            "(no waiting for 'networkidle' or fixed sleeps; wait for the element that holds the "
+            "answer)",
+            True,
+        )
+    if "MemoryError" in output or "Cannot allocate memory" in output:
+        return f"the run ran out of memory{looking}", True
+    detail = errors_only(output)
+    why = first if first.startswith("the run ") else "it ended without a result"
+    return f"{why}{looking}" + (f":\n{detail}" if detail and detail != first else ""), False
+
+
 @dataclass
 class Report:
     problems: list[str] = field(default_factory=list)
@@ -221,6 +288,11 @@ class Report:
     #: The negative control failed: the site answered a made-up number with data, or the
     #: number could not be checked (Phase 4). The site itself is in doubt, not the adapter.
     site_unverified: bool = False
+    #: A challenge of a real number reached no person in this run (2026-12-09): such a
+    #: failure is not the adapter's, and is not counted as the same failure again.
+    unasked: bool = False
+    #: How many asks of the made-up number were answered "not found" (the proof of a site).
+    controls_passed: int = 0
     #: The site answered the made-up number with data, first or last ask (Phase 9: the site
     #: answers anything; the next candidate is tried).
     control_data: bool = False
@@ -235,6 +307,9 @@ class Report:
     bot_walls: set[str] = field(default_factory=set)
     #: (expect, events) of each looked-up case (Phase 6): what ``found_for_requester`` reads.
     found: list[tuple[str, int]] = field(default_factory=list)
+    #: The run met the machine's own trouble (time, memory, the browser would not start), not
+    #: an answer of the courier's or a bug of the adapter's (2026-12-09).
+    environment: bool = False
     #: How many lookups the adapter read right: a number that gave events, and, once one did,
     #: each ask of the made-up number answered "not found" (an adapter that answers "not found"
     #: to everything reads nothing). A later trial that reads more is progress (the agent then
@@ -265,6 +340,61 @@ class Report:
         if not self.lines:
             return "not tried (no tracking number to try)"
         return "; ".join(self.lines)
+
+
+def _fingerprint(outcome: dict[str, Any]) -> str:
+    """What identifies a lookup's events (from inside the sandbox, a digest of their times,
+    statuses and places), or "" when there is none."""
+    value = outcome.get("print")
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16,64}", value) else ""
+
+
+def _same_page(
+    a: tuple[Any, str, str] | None, a_number: str, b: tuple[Any, str, str] | None, b_number: str
+) -> bool:
+    """Whether two answers are the same page but for the number each was asked for."""
+    if a is None or b is None or not a[2] or not b[2]:
+        return False
+
+    def plain(text: str, number: str) -> str:
+        return " ".join(re.sub(re.escape(number), "{n}", text, flags=re.IGNORECASE).split())
+
+    return plain(a[2], a_number) == plain(b[2], b_number)
+
+
+def _echoes(
+    i: int,
+    outcome: dict[str, Any],
+    answer: tuple[Any, str, str] | None,
+    cases: list[Case],
+    outcomes: list[Any],
+    real_answers: dict[int, tuple[Any, str, str]],
+) -> bool:
+    """Whether the data the made-up number (case ``i``) got is a real number's own data again:
+    the same events (``_fingerprint``), or the same page but for the number. Different data
+    is another shipment (2026-12-09): only an echo shows a site that answers anything. Without
+    a fingerprint or a page to compare, it counts as an echo, as before."""
+    mine = _fingerprint(outcome)
+    compared = False
+    for j, (case, other) in enumerate(zip(cases, outcomes, strict=False), 1):
+        if not isinstance(other, dict) or other.get("outcome") != "events":
+            continue
+        if case.expect == "absent":
+            # Two different made-up numbers given the very same events: an echo (review of
+            # 2026-12-10: a site that answers every number with the same invented history).
+            if case.number != cases[i - 1].number and mine and mine == _fingerprint(other):
+                return True
+            continue
+        theirs = _fingerprint(other)
+        if mine and theirs:
+            compared = True
+            if mine == theirs:
+                return True
+        if j in real_answers and answer is not None:
+            compared = True
+            if _same_page(answer, cases[i - 1].number, real_answers[j], case.number):
+                return True
+    return not compared
 
 
 #: The problem a new courier's trial reports when no user's number gave data (Phase 6); the
@@ -298,8 +428,14 @@ class Trial:
         env: dict[str, str] | None = None,
         browser: bool = False,
         ask: Callable[[dict[str, Any]], Any] | None = None,
+        why_not_asked: Callable[[], str] | None = None,
     ) -> None:
         self._sandbox, self._python, self._new_net = sandbox, python, net
+        #: Why the last challenge was put to nobody (the task's questions used up, nobody to
+        #: ask, no answer in time): told to the agent (2026-12-09).
+        self._why_not_asked = why_not_asked or (lambda: "nobody can be asked here")
+        #: The challenges of the current run that reached no person: (case, why).
+        self._unasked: list[tuple[int, str]] = []
         self._hide, self._timeout_s, self._transport = hide, timeout_s, transport
 
         def filled(text: str) -> str:
@@ -366,6 +502,14 @@ class Trial:
         #: when the adapter reads that answer as tracking data.
         controls = {i: case.number for i, case in enumerate(cases, 1) if case.expect == "absent"}
         control_answers: dict[int, tuple[Any, str, str]] = {}
+        #: The last answer to a request that sent a real case's own number (only in memory):
+        #: a made-up number answered with the very same page is an echo (2026-12-09).
+        real_answers: dict[int, tuple[Any, str, str]] = {}
+        self._unasked = []
+        #: What each ended lookup gave, as the harness reports it (``progress``): a run stopped
+        #: half-way still says which number it was at. And the time spent waiting for people.
+        progress: list[Any] = []
+        waited = [0.0]
         # Every connection goes to the address the net checked when connecting (DNS rebinding).
         transport = self._transport or checked_transport(net)
         with httpx.Client(
@@ -373,8 +517,23 @@ class Trial:
         ) as client:
 
             def answer(request: dict[str, Any]) -> dict[str, Any]:
+                if "progress" in request:
+                    progress.append(request.get("progress"))
+                    return {}
                 if "ask" in request:
-                    return self._put_to_person(request.get("ask"))
+                    if request.get("case") in controls:
+                        # Never a person's time for a made-up number (2026-12-09: the control
+                        # runs for every new courier; a portal texted the requester a code for it).
+                        return {}
+                    began = time.monotonic()
+                    try:
+                        put = self._put_to_person(request.get("ask"))
+                        if not put and isinstance(request.get("case"), int):
+                            self._unasked.append((request["case"], self._why_not_asked()))
+                        return put
+                    finally:
+                        # Waiting for a person is no time of the run's (2026-12-09).
+                        waited[0] += time.monotonic() - began
                 began = time.monotonic()
                 # What a page asks for by itself (a counter, an advert on another host) is
                 # refused as in the worker, but is no mistake of the adapter's.
@@ -391,6 +550,12 @@ class Trial:
                     troubled.add(case if isinstance(case, int) else 0)
                 if isinstance(case, int) and case in controls and _carries(request, controls[case]):
                     control_answers[case] = _answer_text(answered)
+                elif (
+                    isinstance(case, int)
+                    and 0 < case <= len(cases)
+                    and _carries(request, cases[case - 1].number)
+                ):
+                    real_answers[case] = _answer_text(answered)
                 return answered
 
             config = json.dumps(
@@ -403,11 +568,13 @@ class Trial:
                     "results_for": [case.number for case in cases if case.expect == "requester"],
                 }
             )
+            timeout_s = self._run_timeout(len(cases))
             run, outcomes = self._sandbox.converse(
                 [self._python, "-c", HARNESS.read_text(), key, config],
                 repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
-                timeout_s=min(self._timeout_s, 60.0 * len(cases) + 60.0),
+                timeout_s=timeout_s,
                 address_space=BROWSER_ADDRESS_SPACE_BYTES if self._browser else None,
+                paused=lambda: waited[0],
             )  # fmt: skip
         names = {case.number: f"trial number {i}" for i, case in enumerate(cases, 1)}
 
@@ -422,10 +589,16 @@ class Trial:
                 + shown(", ".join(sorted(set(refused))))[:300]
             )
         if not isinstance(outcomes, list) or len(outcomes) != len(cases):
-            crash = outcomes.get("crash") if isinstance(outcomes, dict) else None
-            detail = f"{crash}\n{outcomes.get('trace', '')}" if crash else run.output[-1500:]
-            report.problems.append("the adapter could not be run: " + shown(str(detail))[:2000])
-            report.lines.append("the adapter could not be run")
+            done = len(progress)
+            why, environment = run_failure(run, outcomes, done, len(cases), timeout_s)
+            report.environment = environment
+            if environment:
+                report.problems.append("the trial could not finish here (" + shown(why)[:1500] + ")")
+            else:
+                report.problems.append("the adapter could not be run: " + shown(why)[:2500])
+            report.lines.append(
+                "the trial could not finish here" if environment else "the adapter could not be run"
+            )
             return report
         seen_data = False
         control_right = 0
@@ -435,10 +608,39 @@ class Trial:
             # Only numbers and names (_word) from inside the sandbox: the line goes into the
             # commit message and the pull request.
             line, problem, inconclusive = _judge(case, outcome)
+            asks = outcome.get("outcome") == "person"
+            if (
+                case.expect == "absent"
+                and problem is not None
+                and (asks or (control_right and outcome.get("outcome") == "error"
+                              and outcome.get("class") in INCONCLUSIVE))
+            ):  # fmt: skip
+                # The made-up number met a one-time code or a CAPTCHA (never put to a person:
+                # see ``answer``), or a slow courier after a first "not found": no data, so no
+                # sign of a site that answers anything; but no proof either (``controls_passed``
+                # counts only "not found"). 2026-12-09: the control runs for every new courier,
+                # also one whose sign-in asks a person on every new session.
+                line = "not checked (" + ("asks a person" if asks else "inconclusive") + ")"
+                report.inconclusive = True
+                report.lines.append(f"trial number {i}: {line}")
+                continue
+            if (
+                case.expect == "absent"
+                and outcome.get("outcome") == "events"
+                and not _echoes(i, outcome, control_answers.get(i), cases, outcomes, real_answers)
+            ):
+                # Data for the made-up number, but not the same as a real number's: at a courier
+                # with short numbers in sequence it is someone else's real parcel (2026-12-09,
+                # six-digit dockets). No sign of a site that answers anything, and no proof
+                # either (``controls_passed``).
+                report.inconclusive = True
+                report.lines.append(f"trial number {i}: data of another shipment (made-up number)")
+                continue
             if case.expect == "absent":
                 # Never the agent's to fix (Phase 4): reported; the site itself is in doubt.
                 report.lines.append(f"trial number {i}: {line}")
                 control_right += problem is None
+                report.controls_passed += problem is None
                 if problem:
                     report.site_unverified = True
                     data = outcome.get("outcome") == "events"
@@ -471,7 +673,20 @@ class Trial:
             report.read += outcome.get("outcome") == "events" and problem is None
             report.lines.append(f"trial number {i}: {line}")
             report.inconclusive |= inconclusive
-            if inconclusive and i not in troubled:
+            if outcome.get("outcome") == "crash" and outcome.get("class") == BROWSER_UNAVAILABLE:
+                report.environment = True
+                problem = (
+                    "the browser could not be started for the trial (the machine's trouble, not the "
+                    f"adapter's): {str(outcome.get('message', ''))[:300]}. If the data can be fetched "
+                    "without a browser (the page's own data request with ctx.http()), do that"
+                )
+            elif inconclusive and i not in troubled and outcome.get("class") == "Timeout":
+                problem = (
+                    f"the lookup took longer than {int(LOOKUP_S)} s and was stopped, though the courier "
+                    "answered every request in time: make fewer or faster requests (no waiting for "
+                    "'networkidle' or fixed sleeps)"
+                )
+            elif inconclusive and i not in troubled:
                 problem = (
                     f"the adapter reported {outcome.get('class')}, but every answer the courier gave "
                     "for this number was an ordinary one (no redirect, 403, 429, 5xx, timeout or "
@@ -485,6 +700,14 @@ class Trial:
             report.problems.append(
                 "the courier needs its stored login, but the adapter never sent it: sign in with "
                 "`await ctx.credentials()` on every lookup, at the address the courier was added with"
+            )
+        for i, why in self._unasked:
+            if i in controls:
+                continue
+            report.unasked = True
+            report.problems.append(
+                f"trial number {i}: the adapter asked a person, but {NOBODY_ASKED} ({why}); its "
+                "lookup could not go on"
             )
         if new and not report.found_for_requester:
             report.problems.append(
@@ -539,19 +762,41 @@ class Trial:
         if not pages:
             return []
 
+        progress: list[Any] = []
+
         def answer(request: dict[str, Any]) -> dict[str, Any]:
+            if "progress" in request:
+                progress.append(request.get("progress"))
+                return {}
             return replay_answer(pages, request)
 
         config = json.dumps({"numbers": [page.number for page in pages], "fields": fields, "replay": True})
-        _, outcomes = self._sandbox.converse(
+        timeout_s = self._run_timeout(len(pages))
+        run, outcomes = self._sandbox.converse(
             [self._python, "-c", HARNESS.read_text(), key, config],
             repo=repo, cwd=repo / "courier-adapters", answer=answer, env=self._env,
-            timeout_s=min(self._timeout_s, 60.0 * len(pages) + 60.0),
+            timeout_s=timeout_s,
             address_space=BROWSER_ADDRESS_SPACE_BYTES if self._browser else None,
         )  # fmt: skip
-        if not isinstance(outcomes, list) or len(outcomes) != len(pages):
-            return [Shape("crash", "?") for _ in pages]
-        return [shape_of(outcome) for outcome in outcomes]
+        if isinstance(outcomes, list) and len(outcomes) == len(pages):
+            return [shape_of(outcome) for outcome in outcomes]
+        # The whole run failed: what each page that was read gave, and for the rest why (the
+        # adapter's crash and trace, or the run's own trouble), never "?" alone (2026-12-09).
+        why, _ = run_failure(run, outcomes, len(progress), len(pages), timeout_s)
+        name = "?"
+        if isinstance(outcomes, dict) and outcomes.get("crash"):
+            name = _word(str(outcomes.get("crash")).split(":", 1)[0])
+        elif why.startswith("the run was stopped"):
+            name = "RunTimeout"
+        read = [shape_of(outcome) for outcome in progress[: len(pages)]]
+        return read + [Shape("crash", name, detail=why[:3000]) for _ in pages[len(read) :]]
+
+    def _run_timeout(self, lookups: int) -> float:
+        """How long one run may take: each lookup its own time and the start (a browser's
+        longer), never less than the sandbox's time for a check (2026-12-09: 300 s for five
+        browser lookups stopped runs that were still working)."""
+        startup = _BROWSER_STARTUP_S if self._browser else _STARTUP_S
+        return min(max(self._timeout_s, (LOOKUP_S + 15.0) * lookups + startup), _MAX_RUN_S)
 
     # ------------------------------------------------------------------ one request
 
@@ -698,13 +943,14 @@ def _far_digit(digits: list[int]) -> int | None:
     return digits[max(2, len(digits) - 7)]
 
 
-def invented_like(number: str, known: list[str]) -> str:
+def invented_like(number: str, known: list[str], seed: str | None = None) -> str:
     """A made-up tracking number of the same shape as ``number`` (Phase 4, the negative
     control): the same length, letters and separators, its last four digits (all of them when
     it has fewer) drawn at random, and with seven digits or more one higher digit unlike every
     known number's (``_far_digit``); without digits, its last four letters. Never one of the
-    ``known`` numbers."""
-    rng = secrets.SystemRandom()
+    ``known`` numbers. With ``seed`` the same number comes out every time (2026-12-09: one task's
+    trials use the same made-up number, so their verdicts do not flip from one to the next)."""
+    rng: random.Random = random.Random(seed) if seed is not None else secrets.SystemRandom()
     known_folded = {n.casefold() for n in known} | {number.casefold()}
     digits = [i for i, c in enumerate(number) if c.isdigit()]
     letters = [i for i, c in enumerate(number) if c.isascii() and c.isalpha()]
@@ -783,13 +1029,36 @@ def _control_note(seen: tuple[Any, str, str] | None, shown: Callable[[str], str]
     )
 
 
-def with_negative_control(tried: list[Case], invented: str) -> list[Case]:
+def with_negative_control(tried: list[Case], invented: str, implausible: str | None = None) -> list[Case]:
     """The trial's cases with the made-up number asked for twice: first, before any real
     number, and last, after them (review of Phase 4). A spoof site that answers "not found"
     only the first time it sees a number (the real numbers reach it several times, from the
-    agent and then the trial) answers the second ask with data and fails the control."""
+    agent and then the trial) answers the second ask with data and fails the control.
+    ``implausible`` (``implausible_like``), asked before the last: at a courier whose short
+    numbers run in sequence, a made-up number of the same shape is often a real parcel; a
+    number of zeros is not, and only a "not found" proves the site (review of 2026-12-10)."""
     control = Case(invented, "absent")
-    return [control, *tried[:3], control]
+    extra = [Case(implausible, "absent")] if implausible else []
+    return [control, *tried[:3], *extra, control]
+
+
+def implausible_like(number: str, known: list[str]) -> str | None:
+    """A number of ``number``'s shape no courier hands out: its letters and separators kept,
+    its digits zeros but the last, a 1 (a 2 if that is taken): "SK482913" -> "SK000001".
+    Deterministic. None for a number without digits."""
+    digits = [i for i, c in enumerate(number) if c.isdigit()]
+    if not digits:
+        return None
+    folded = {n.casefold() for n in [number, *known]}
+    for last in "123456789":
+        chars = list(number)
+        for i in digits:
+            chars[i] = "0"
+        chars[digits[-1]] = last
+        made = "".join(chars)
+        if made.casefold() not in folded:
+            return made
+    return None
 
 
 def _expected(case: Case) -> str:
@@ -875,4 +1144,5 @@ def _judge(case: Case, outcome: dict[str, Any]) -> tuple[str, str | None, bool]:
     if kind == "error":
         return name, f"{name}: {message}", False
     trace = str(outcome.get("trace", ""))
-    return f"crash ({name})", f"the adapter crashed: {name}: {message}\n{trace}", False
+    where = " in resume, after the person answered" if outcome.get("answered") else ""
+    return f"crash ({name})", f"the adapter crashed{where}: {name}: {message}\n{trace}", False

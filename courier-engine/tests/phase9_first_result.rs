@@ -452,7 +452,7 @@ async fn a_name_alone_finds_the_courier_and_asks_for_a_number(pool: PgPool) {
         }
     };
     // A live courier: ready.
-    let reply = find(json!({ "provider_name": "dummy" })).await;
+    let reply = find(json!({ "new_courier": true, "provider_name": "dummy" })).await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["state"], "ready");
     assert!(
@@ -462,7 +462,7 @@ async fn a_name_alone_finds_the_courier_and_asks_for_a_number(pool: PgPool) {
             .ends_with("send a tracking number to track.")
     );
     // An unknown one: looked for, and said so plainly.
-    let reply = find(json!({ "provider_name": "Sky King" })).await;
+    let reply = find(json!({ "new_courier": true, "provider_name": "Sky King" })).await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["state"], "looking");
     assert_eq!(reply.body["message"], "Looking for Sky King's tracking.");
@@ -489,9 +489,9 @@ async fn a_name_alone_finds_the_courier_and_asks_for_a_number(pool: PgPool) {
     );
     // Bad input is refused plainly.
     for body in [
-        json!({ "provider_name": "" }),
-        json!({ "provider_name": "x".repeat(201) }),
-        json!({ "provider_name": "Sky King", "tracking_number": "1" }),
+        json!({ "new_courier": true, "provider_name": "" }),
+        json!({ "new_courier": true, "provider_name": "x".repeat(201) }),
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "1" }),
     ] {
         assert_eq!(find(body).await.status, 422);
     }
@@ -512,7 +512,7 @@ async fn a_name_alone_creates_no_shipment_and_no_build_task(pool: PgPool) {
         Method::POST,
         "/v1/couriers/find",
         Some(&key),
-        Some(json!({ "provider_name": "Sky King" })),
+        Some(json!({ "new_courier": true, "provider_name": "Sky King" })),
     )
     .await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
@@ -528,7 +528,7 @@ async fn a_name_alone_creates_no_shipment_and_no_build_task(pool: PgPool) {
         Method::POST,
         "/v1/couriers/find",
         Some(&key),
-        Some(json!({ "provider_name": "sky king" })),
+        Some(json!({ "new_courier": true, "provider_name": "sky king" })),
     )
     .await;
     assert_eq!(common::count(&pool, "repair_tasks").await, 1);
@@ -548,7 +548,7 @@ async fn a_number_given_later_starts_the_build_with_that_number(pool: PgPool) {
         Method::POST,
         "/v1/couriers/find",
         Some(&key),
-        Some(json!({ "provider_name": "Sky King" })),
+        Some(json!({ "new_courier": true, "provider_name": "Sky King" })),
     )
     .await;
     let (task, token, _) = claim(&internal).await;
@@ -566,7 +566,7 @@ async fn a_number_given_later_starts_the_build_with_that_number(pool: PgPool) {
         Method::POST,
         "/v1/tracking-requests",
         Some(&key),
-        Some(json!({ "provider_name": "Sky King", "tracking_number": "SK123456" })),
+        Some(json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456" })),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);

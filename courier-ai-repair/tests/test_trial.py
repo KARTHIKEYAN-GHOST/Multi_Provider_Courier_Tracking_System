@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -1238,3 +1239,154 @@ def test_a_short_number_changes_only_its_last_digits() -> None:
         made = trial_module.invented_like("990012", ["990012"])
         assert made[:2] == "99"
         assert made != "990012"
+
+
+# ------------------------------------------- 2026-12-09: the agent is told why a run failed
+
+
+class StoppedRun:
+    """In place of the sandbox: a run that ends without a result for every number."""
+
+    def __init__(self, output: str, outcomes: object = None, progress: int = 0) -> None:
+        self.output, self.outcomes, self.progress = output, outcomes, progress
+
+    def converse(
+        self, *args: object, answer: Callable[[dict[str, object]], object], **kwargs: object
+    ) -> object:
+        for i in range(self.progress):
+            answer({"progress": {"outcome": "not_found"}, "case": i + 1})
+        return type("Run", (), {"output": self.output})(), self.outcomes
+
+
+def stopped(sandbox: object, cases: list[Case]) -> Report:
+    made = Trial(
+        sandbox, "python", lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),  # type: ignore[arg-type]
+        holds=lambda text: False, timeout_s=10,
+    )  # fmt: skip
+    return made.run(Path("/nonexistent"), "x", cases, [], new=False)
+
+
+NOISE = (
+    "2026-12-09 10:11:12 [info     ] lookup_started   job=trial\n"
+    '{"event": "browser_page", "level": "info"}\n'
+    "[1209/101112.123:WARNING:sandbox_linux.cc(400)] noise\n"
+)
+
+
+def test_a_run_stopped_by_its_time_says_so_and_where_it_was_not_the_log() -> None:
+    report = stopped(StoppedRun(f"the run did not finish within 200 seconds\n{NOISE}", progress=1),
+                     [Case(NUMBER), Case("ACME-0815-REAL")])  # fmt: skip
+    assert report.environment
+    (problem,) = report.problems
+    assert "stopped after" in problem
+    assert "trial number 2" in problem
+    assert "1 of 2" in problem
+    for noise in ("lookup_started", "browser_page", "sandbox_linux"):
+        assert noise not in problem
+    assert NUMBER not in problem
+
+
+def test_a_crash_before_the_first_lookup_shows_the_error_and_its_trace() -> None:
+    trace = "Traceback (most recent call last):\n  File \"adapter.py\", line 7, in __init__\nKeyError: 'base'"
+    report = stopped(StoppedRun(NOISE, {"crash": "KeyError: 'base'", "trace": trace}), [Case(NUMBER)])
+    assert not report.environment
+    (problem,) = report.problems
+    assert "could not be run" in problem
+    assert "before its first lookup" in problem
+    assert "line 7, in __init__" in problem
+
+
+def test_a_run_that_ends_without_a_result_shows_its_traceback_without_the_log_noise() -> None:
+    output = f'{NOISE}Traceback (most recent call last):\n  File "x.py", line 1\nRuntimeError: boom\n{NOISE}'
+    assert trial_module.errors_only(output).startswith("Traceback")
+    assert "lookup_started" not in trial_module.errors_only(output)
+    report = stopped(StoppedRun(output), [Case(NUMBER)])
+    assert "RuntimeError: boom" in report.problems[0]
+
+
+def test_a_replay_that_crashes_says_why_not_question_mark() -> None:
+    trace = "Traceback (most recent call last):\nLookupError: no adapter class with key 'x'"
+    made = Trial(StoppedRun("", {"crash": "LookupError: no adapter class", "trace": trace}),  # type: ignore[arg-type]
+                 "python", lambda: Net(set()), holds=lambda text: False, timeout_s=10)  # fmt: skip
+    pages = [trial_module.Replayed("<p/>", "text/html", "TRACKING0001")] * 2
+    shapes = made.replay(Path("/nonexistent"), "x", pages, [])
+    assert [shape.error for shape in shapes] == ["LookupError", "LookupError"]
+    assert "no adapter class" in shapes[0].detail
+
+
+def test_a_request_made_before_the_first_lookup_is_answered_in_a_replay() -> None:
+    pages = [trial_module.Replayed("<page/>", "text/html", "INV-4711", None)]
+    answered = trial_module.replay_answer(pages, request("https://courier.example/token", case=0))
+    assert answered["status"] == 200
+    assert replayed_body(answered) == b"<page/>"
+
+
+def test_a_lookup_stopped_by_its_own_time_is_not_called_a_slow_courier() -> None:
+    timed_out = {"outcome": "error", "class": "Timeout", "message": "the lookup took too long"}
+    made = Trial(
+        Outcomes([timed_out]), "python", lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),  # type: ignore[arg-type]
+        holds=lambda text: False,
+    )  # fmt: skip
+    report = made.run(Path("/nonexistent"), "x", [Case(NUMBER)], [], new=False)
+    assert any("took longer than 60 s" in problem for problem in report.problems)
+
+
+def control_report(outcomes: list[Any]) -> Report:
+    made = Trial(
+        Outcomes(outcomes), "python", lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),  # type: ignore[arg-type]
+        holds=lambda text: False,
+    )  # fmt: skip
+    cases = trial_module.with_negative_control([Case(NUMBER, "requester")], "ACME-4712-REAL")
+    return made.run(Path("/nonexistent"), "x", cases, [], new=True)
+
+
+def test_a_control_that_meets_a_one_time_code_is_no_doubt_and_no_proof() -> None:
+    """2026-12-09: the control runs for every new courier, also one whose sign-in asks a person
+    for a code on every new session; a made-up number is never put to a person."""
+    found = {"outcome": "events", "events": 2}
+    asks = {"outcome": "person", "kind": "otp"}
+    report = control_report([{"outcome": "not_found"}, found, asks])
+    assert report.ok, report.problems
+    assert not report.site_unverified
+    assert report.controls_passed == 1
+    assert "not checked (asks a person)" in report.note()
+    report = control_report([asks, found, asks])
+    assert report.ok, report.problems
+    assert report.controls_passed == 0, "no proof of the site"
+    # A slow courier on the made-up number counts only after a first "not found".
+    slow = {"outcome": "error", "class": "NetworkTimeout", "message": ""}
+    assert control_report([{"outcome": "not_found"}, found, slow]).ok
+    assert control_report([slow, found, slow]).site_unverified
+    # Data on the closing ask is still a site that answers anything.
+    assert control_report([{"outcome": "not_found"}, found, found]).control_data
+
+
+def test_a_made_up_number_is_never_put_to_a_person() -> None:
+    put: list[object] = []
+
+    class Asking:
+        def converse(
+            self, *args: object, answer: Callable[[dict[str, object]], object], **kw: object
+        ) -> object:
+            control = answer({"case": 1, "ask": {"kind": "otp", "prompt": "code?"}})
+            real = answer({"case": 2, "ask": {"kind": "otp", "prompt": "code?"}})
+            assert control == {}
+            assert real == {"answer": "123456"}
+            outcomes = [
+                {"outcome": "not_found"},
+                {"outcome": "events", "events": 1},
+                {"outcome": "not_found"},
+            ]
+            return type("Run", (), {"output": ""})(), outcomes
+
+    def asked(question: object) -> str:
+        put.append(question)
+        return "123456"
+
+    made = Trial(
+        Asking(), "python", lambda: Net({"127.0.0.1"}, LOCAL, pause_s=0),  # type: ignore[arg-type]
+        holds=lambda text: False, ask=asked,
+    )  # fmt: skip
+    cases = trial_module.with_negative_control([Case(NUMBER, "requester")], "ACME-4712-REAL")
+    assert made.run(Path("/nonexistent"), "x", cases, [], new=True).ok
+    assert len(put) == 1

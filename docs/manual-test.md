@@ -28,13 +28,24 @@ test couriers into `main` is how `demonova` and `demoshield` got there on 2026-1
 1. Nothing else may use the ports 18080, 18081 and 18090 (`ss -ltn | grep -E
    ':180(80|81|90)'` prints nothing). An earlier test stack: `TEST_STACK_NAME=<its name>
    infrastructure/test-stack/stack.sh stop`.
-2. A temporary branch from an up-to-date `main`, on GitHub too; the checkout stays on it
-   during the run (the automatic update follows the branch the checkout is on):
+2. A temporary branch that is exactly GitHub's `main`, on GitHub too; the checkout stays on
+   it during the run (the automatic update follows the branch the checkout is on). Paste the
+   lines one by one; each is safe to run again:
 
    ```bash
-   git switch main && git pull
-   git switch -c live-test && git push -u origin live-test
+   git stash push -m live-test-env -- .env.example      # your own .env.example, set aside (never shown)
+   git switch main && git pull --ff-only
+   git push --force origin origin/main:refs/heads/live-test   # GitHub's main, never your local main
+   git fetch origin
+   git switch -C live-test origin/live-test
+   ref=$(git stash list --format='%gd %s' | awk '/live-test-env/ {print $1; exit}'); [ -z "$ref" ] || git stash pop "$ref"
+   [ "$(git log -1 --format=%H)" = "$(git rev-parse origin/main)" ] && echo "OK: live-test is origin/main" || echo "STOP: live-test is not origin/main"
    ```
+
+   The last line must say `OK`. `git pull --ff-only` refuses when your local `main` has
+   commits GitHub's has not: then nothing was changed; ask before going on. The stash line
+   says "No local changes to save" when `.env.example` is unchanged; the line that brings it
+   back then does nothing. A `live-test` left from an earlier run is replaced by the push.
 3. Once, in `.env`: `AI_REPAIR_MODEL_SUPPLIER=claude-code`, `CLAUDE_CODE_OAUTH_TOKEN`,
    `AI_REPAIR_GITHUB_REPO`, `AI_REPAIR_GITHUB_TOKEN`, `AUTO_UPDATE_AI_LOGIN` (`same-as-owner`
    when the token is your own account). `TAVILY_API_KEY` is optional (Phase 9): without it the
@@ -117,6 +128,24 @@ answer <captcha id> <5 digits>
 There is no web page any more: the challenges are answered through the API. The code is at
 http://127.0.0.1:18090/inbox?number=DEMO-OTP-1 (the courier's pretend phone); the CAPTCHA's 5
 digits are in its picture. Each answer says `HTTP 202`; `show $O; show $K` are `COMPLETED`.
+
+The same with the `courier` tool, as a user does it (2026-12-09), each in one command:
+
+```bash
+courier track demosite DEMO-CAPTCHA-2   # shows the picture and asks "Answer:"; then prints the history
+courier track demosite DEMO-OTP-2       # asks "Answer:"; the code is at /inbox?number=DEMO-OTP-2
+courier track dummy DUMMY-LOGIN-2       # asks username (visible) and password (hidden); try a wrong one
+                                        # first: the new challenge is asked at once, then the result
+```
+
+Nothing tells you to run another command; a wrong picture answer brings a new picture in the
+same command. A one-time code is yours to type even when the lookup uses the service's own
+account (2026-12-09), up to the job's own challenge limit; after 3 wrong codes by you, or 10 by
+everyone, at one courier within an hour, the next codes there go to the staff (2026-12-10); a sign-in on the service's own account (no organization's) is the
+staff's ("Demo Portal asks the service's staff to sign in; the lookup goes on by itself once
+they do."): `courier track` says so once and keeps waiting; answer it from another
+terminal as the platform admin, `courier answer <request id>` (a platform admin reads and
+answers every request, and the start of its id is enough).
 
 ### 3. A person signs in for a lookup
 
@@ -208,7 +237,11 @@ _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
   -d '{"provider_code":"dummy","tracking_number":"AB\u202e12"}' | _ts_json        # 422: names the rule, not the value
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
-  -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456",
+  -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456"}' | _ts_json
+# 409 unknown_courier: "No courier named Pigeon Post is known yet. Add it as a new courier?"
+# Nothing is started until the user says so (2026-12-09):
+_ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
+  -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456","new_courier":true,
        "extras":{"api_key":"demo-key-1","link":"https://pigeon.example/track?t=SECRET"}}' | _ts_json
 # stage looking_up, secrets_held ["api_key","link_full"]; nothing of the values anywhere.
 # pigeon.example does not carry the name "Pigeon Post": the checks drop the link and the
@@ -220,6 +253,13 @@ _ts_curl -s "$E/tracking-requests?scope=organization" | _ts_json   # the admin o
 
 The search for the made-up "Pigeon Post" finds no site carrying its name; the courier fails
 for now and would try again by itself after a day (the test stack is thrown away first).
+
+A name nearly like a known courier's ("Demo Sitte", "Dumy Couer") answers 409 `did_you_mean`
+with the couriers it may be, live ones first, each with its `status`; a courier that failed or
+has no online tracking is offered only on its exact name. Sending the pick back with the typed
+name (`provider_code` and `provider_name`) remembers that spelling for your organization: the
+next time anyone of it types it, it is that courier, without asking. The `courier` tool does
+this for you (`courier track "Demo Sitte" DEMO-OK-7`, pick 1).
 
 The user's stage is plain (`looking_up`, `first_result`, `tracked`, `not_available` ...);
 only a platform admin also gets `detail_stage` (`searching_site`, `building`,
@@ -293,38 +333,32 @@ VALUES (gen_random_uuid(), 'demoportal', 'Demo Portal', 'scrape', 20000, 900000,
   'Courier website on this machine (port 18090). Its tracking page GET /portal/track?number=<number> is shown only to a signed-in account.',
   true, now(), 'admin', (SELECT id FROM organizations WHERE name = 'Manual Traders'));
 SQL
-courier track demoportal PORTAL-OK-1
+courier track demoportal PORTAL-OK-1      # one command: everything below is asked in it
 ```
 
-1. The agent finds the sign-in and stops: `courier track` stops waiting and says
-   `Demo Portal needs your login (email or username, password). Give it with: courier login-for <id>`.
-   (`courier list`: stage `needs_login`.)
-2. Give it (the e-mail is typed visibly, the password hidden; `portal_password` in T4 prints
-   this stack's demo password to paste):
+Keep a fifth terminal open in the same folder with `. infrastructure/test-stack/api.sh`
+(and `export TEST_STACK_NAME=...` as in every terminal): T4 is busy with `courier track`, and
+the passwords and codes are read in T5.
 
-   ```bash
-   courier login-for <id>        # Username / email: ops@demo-portal.example, Password: <PORTAL_PW>
-   ```
-
-   "Stored encrypted." The build starts again by itself (T2: a new task), signs in with the
-   placeholders and meets the code step.
-3. The build asks you for the code: `courier show <id>` (or `courier track demoportal
-   PORTAL-OK-1` again) says `Demo Portal sent a code to your phone or email. Answer with:
-   courier answer <id>`; `courier challenges` lists it (purpose: build, with the warning that
-   the AI wrote it). Read the code on the portal's pretend phone and answer with the request's
-   id (the challenge's id works too):
-
-   ```bash
-   portal_inbox                  # the newest code first
-   courier answer <request id>   # type the 6 digits
-   ```
-
-4. The agent goes on with `{{answer.code}}` (it never sees the code), writes the adapter, and
-   the trial signs in again: a new code is texted, and you are asked once more (T2:
-   `trial_asked_a_person`). Answer it the same way. The first result reaches you:
-   `courier show <id>` turns `first_result` with the five scans, and says the status as
-   provisional until the new adapter's mappings are in (`Status: delivered (provisional: Demo
-   Portal says "delivered"; ...)`). Merge the pull request as in test 6.
+1. The agent finds the sign-in and stops. `courier track` says `Demo Portal needs your login
+   (email or username, password). The lookup starts by itself once it is given.` and asks for
+   it right there: `Username / email:` (typed visibly) and `Password (hidden):`. `portal_password`
+   in T5 prints this stack's demo password to paste. "Stored encrypted."; the build starts again
+   by itself (T2: a new task), signs in with the placeholders and meets the code step.
+   `courier track` keeps waiting; a line every minute says it is still working.
+2. The build asks for the code: `courier track` says `Demo Portal asks for a one-time code sent
+   to you.`, shows the question with the warning that the AI wrote it, and asks `Answer:`.
+   Read the code on the portal's pretend phone (`portal_inbox` in T5, the newest first) and
+   type the 6 digits.
+3. The agent goes on with `{{answer.code}}` (it never sees the code), writes the adapter, and
+   the trial signs in again: a new code is texted, and `courier track` asks once more (T2:
+   `trial_asked_a_person`). Answer it the same way. The first result is printed by itself:
+   `first_result` with the five scans, the status said as provisional until the new adapter's
+   mappings are in (`Status: delivered (provisional: Demo Portal says "delivered"; ...)`), and
+   the history. Nothing else is to be run. Merge the pull request as in test 6.
+4. Ctrl+C while it waits stops only the waiting; `courier show <id>` shows where it stands and
+   `courier answer <id>` / `courier login-for <id>` (its `Next` line) answer from another
+   terminal, then wait for the result the same way.
 5. Nowhere in plain text: `git show <commit> | grep -c "$(portal_password)"` gives 0; the
    codes are not in T2's log, the agent's prompts, the commit or the database (`tdb -c
    "SELECT count(*) FROM human_interventions WHERE prompt LIKE '%<code>%'"` gives 0; the
@@ -345,9 +379,10 @@ SQL
 courier track demoportalpic PORTAL-CAPTCHA-1
 ```
 
-`courier track` stops with `Demo Portal Check shows a picture check to read. Answer with:
-courier answer <id>`; `courier answer <id>` shows the picture (in the terminal, or saved) and
-takes the 5 digits. The trial asks once more with its own picture. Covered automatically by
+`courier track` says `Demo Portal Check asks for a picture check.`, shows the picture (in the
+terminal, or saved and opened) and asks for the 5 digits right there. The trial asks once more
+with its own picture, also in the same command; a wrong answer brings a new picture, asked
+too. Then the result is printed. Covered automatically by
 `courier-ai-repair/tests/test_first_build_behind_login.py` (the AI service with a scripted
 model against the real portal) and `courier-engine/tests/first_build_asks_the_requester.rs`
 (the Engine's API: the pause, the questions to the requester, another organization refused).
@@ -401,8 +436,8 @@ With `demosecure` and no login of the user's organization (nor the platform's):
 ```bash
 track demosecure DEMO-OK-7                     # 409 needs_login, "request_id", "kinds", "next"
 list | grep demosecure                         # the request is there, stage needs_login
-courier login-for <request id>                 # asks only the kinds named, hidden; "Stored encrypted."
-sleep 70; show <request id>                    # the lookup ran with the organization's own login
+courier login-for <request id>                 # asks only the kinds named, hidden; "Stored encrypted.",
+                                               # then waits and prints the result (the organization's own login)
 ```
 
 A build that finds the courier answers only with a login pauses (`needs_login`, the kinds the
@@ -465,7 +500,7 @@ All 422 (not https, an IP address, not a public name, another port). Nothing is 
 
 ```bash
 admin no-tracking --code demosecure --reason "manual test"          # 409 if it has an adapter
-courier track "Phone Only Carriers" "PO 77"                           # a new courier by name
+courier track "Phone Only Carriers" "PO 77"                           # "No courier named ... is known yet." Add it? y
 admin no-tracking --code phoneonlycarriers                           # prints the re-check day
 courier show <id>                                                    # stage no_online_tracking
 courier update <id> "Reached Chennai hub (phoned)" --status in_transit --place Chennai

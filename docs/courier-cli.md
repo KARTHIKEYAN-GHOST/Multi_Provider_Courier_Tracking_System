@@ -58,19 +58,35 @@ a refresh (`POST /v1/tracking-requests/{id}/refresh`) asks once more. This never
 reader. What happens with the courier's name:
 
 - A name the system knows: the parcel is looked up.
-- A name it nearly knows: it asks "Did you mean one of these couriers?" and lists them. Pick one by its
-  number, or `n` for "none of these: a new courier". Outside a terminal it prints them and
-  exits with code 3.
-- A name nobody knows: the courier is started. The system finds its website by itself, proves
+- A name it nearly knows (a typo in a word, words run together or split, "Limited" or "Pvt
+  Ltd" left out or added): it asks "Did you mean one of these couriers?" and lists them, live
+  couriers first, one still being set up marked so. Pick one by its number, or `n` for "none
+  of these: a new courier". Outside a terminal it prints them and exits with code 3. The
+  spelling you picked a courier for is remembered for your organization: next time it finds
+  that courier without asking. A courier that failed or has no online tracking is offered
+  only on its exact name.
+- A name nobody knows: it says "No courier named ... is known yet." and asks "Add it as a new
+  courier? [y/N]" (outside a terminal: exit code 3, nothing started; `n` in the list above is
+  the same yes). Then the courier is started. The system finds its website by itself, proves
   it with your number, and learns to read its tracking; nobody has to approve anything. You see
   the first result as soon as the system has read your parcel (stage `first_result`), and the
   lookup goes on by itself. `courier list` shows where it stands.
 
-In a terminal, `track` waits for the answer (Phase 10): while the parcel is being looked up it
-asks again every 5 seconds, for 30 minutes at most, says each new message once, and prints the
-history (with each event's place) as soon as there is one: the first result, the status, or a
-plain error. Ctrl+C stops the waiting only; the lookup goes on, and `courier show <id>` shows it
-later. Outside a terminal, and with `--json`, it answers once and returns.
+In a terminal, `track` does everything in one command (2026-12-09): while the parcel is being
+looked up it asks again every 5 seconds, for 45 minutes of waiting at most (a new courier's
+first build can take 10 to 20), says each new message once and, while nothing changes, a short
+"Still working on it" line each minute. Whatever the courier asks for on the way is asked right
+there, as a website would: a picture check (shown in the terminal, or saved and opened), a
+one-time code sent to you, a sign-in (the email or username visibly, the password hidden), your
+login when the courier needs one, and the questions the first build of a new courier asks you
+(with the warning that the AI wrote them). A wrong answer brings a new question, which is asked
+too; an expired one is not. One that only the service's staff may answer (on the service's own
+account) is said once, and the waiting goes on. The history (with each event's place) is
+printed as soon as there is one: the first result, the status, or a plain error. Waiting stops
+early only when nothing will change within the wait (a next try hours away). Ctrl+C stops the
+waiting only; the lookup goes on, and `courier show <id>` shows it later (its `Next` line names
+the command that gives what it waits for). Outside a terminal, and with `--json`, it answers
+once and returns, and asks nothing.
 
 A name alone (`courier track "Sky King"`, no number) finds the courier, or starts finding it,
 and asks for a number: "Found Sky King (skyking.example); send a tracking number to track." In
@@ -102,8 +118,8 @@ lookup goes on without it.
 
 A courier that needs a login your organization has not given (nor the platform) answers
 `needs_login`. **The request is kept**: it starts by itself once the login is given. In a
-terminal, `track` asks "Give it now? [y/N]" and runs `login-for`; otherwise it prints the
-command:
+terminal, `track` asks for it right there (as `login-for` does) and waits for the result;
+otherwise it prints the command:
 
 ```
 Request 0193a1b2-... is kept. this courier needs a login, and your organization has none stored; ...
@@ -123,7 +139,8 @@ for everything `--extra` asks for, except more tracking numbers. Values are neve
 command line. They are stored encrypted in your organization's scope, never another
 organization's, and released at once where the courier's site is trusted: a platform admin
 approved it, it is your organization's own address, or the system proved it (Phase 9). The answer prints "Stored encrypted." and the request's
-new stage. A platform admin (no organization) is told to store the platform's login with
+new stage; in a terminal the result is then waited for and printed, as `track` does. A
+platform admin (no organization) is told to store the platform's login with
 `courier-admin set-credential` instead: a typed secret never becomes everyone's login. At most
 10 per request and day.
 
@@ -132,6 +149,7 @@ new stage. A platform admin (no organization) is told to store the platform's lo
 ```
 courier list               # your requests: ID, COURIER, NUMBER, STAGE, LAST UPDATE
 courier list --all         # an organization's admin: every request of the organization, with BY
+                           # (a platform admin: every user's)
 courier show 0193a1b2      # one request (an id, or its start as courier list shows it) and its history
 courier show 0193a1b2 --detail   # a platform admin: also the system's own step behind it
 ```
@@ -141,12 +159,12 @@ and reviewing the reader, repairs) is not yours to follow. It is one of:
 
 | Stage | Meaning |
 |---|---|
-| `looking_up` | your parcel is being looked up (the system may still be learning the courier; a held login is said to go only to the courier's own website) |
+| `looking_up` | your parcel is being looked up (the system may still be learning the courier; a held login is said to go only to the courier's own website). When the system could not learn the courier yet, it says so and when it tries again by itself; `courier track` then stops waiting and says where the result comes. Times are shown in your computer's local time |
 | `first_result` | the system read your parcel while learning the courier: the status shown; it is checked again by itself |
 | `tracked` | the parcel's status and last update |
-| `needs_login` | the courier needs your login: give it with `courier login-for <id>` (the kinds asked for are shown). Also while a new courier is first built: the build waits for it (2026-12-09) |
+| `needs_login` | the courier needs your login (the kinds asked for are shown): `courier track` asks for it; else `courier login-for <id>`. Also while a new courier is first built: the build waits for it (2026-12-09) |
 | `login_refused` | the courier refused the stored login |
-| `needs_person` | the courier asks a person for a one-time code, a picture check or a login: run `courier challenges` when it is yours to answer; one on the service's own account is answered by its staff, and the message says so. While a new courier is first built, its build asks you the same way: `<courier> sent a code to your phone or email. Answer with: courier answer <id>` (2026-12-09) |
+| `needs_person` | the courier asks a person for a one-time code, a picture check or a login ("<courier> asks for a picture check."): `courier track` asks it in place; else `courier answer <id>` when it is yours to answer; a sign-in on the service's own account is the service's staff's ("<courier> asks the service's staff to sign in; the lookup goes on by itself once they do.") — a one-time code or picture check on it is yours to answer. While a new courier is first built, its build asks you the same way (2026-12-09) |
 | `number_not_found` | the courier does not know the number; it is looked up again by itself a few times |
 | `no_online_tracking` | the courier has no online tracking: ask them and record what they say with `courier update` |
 | `site_not_confirmed` | the courier's website could not be confirmed, so your login was not sent anywhere |
@@ -214,7 +232,11 @@ request it answers the one challenge waiting on that request's behalf that you m
 lookup's, or a question of its courier's first build); with several it lists them and you pick
 one by its id; with none it says so, or that the service's staff answer it. Another
 organization's request is as unknown as one that does not exist (`GET
-/v1/tracking-requests/{id}/challenges`).
+/v1/tracking-requests/{id}/challenges`); a platform admin answers any. In a terminal, after the
+answer is sent (or when the staff answer it), `answer` waits for the request's result and
+prints it, asking whatever comes next, exactly as `courier track` does (2026-12-09).
+`courier track` itself asks every challenge in place, so `answer` is for a request you are
+not waiting on in a terminal.
 
 Each challenge shows the courier, the number, the time left (`answer before 14:05 (in 9 min)`)
 and what the answer looks like (`expects 6 digits`, `expects 4-6 letters or digits`, `expects
@@ -355,12 +377,20 @@ optionally `reference`, `new_courier`, `force` (send a number of another format 
 `token`, `username`, `password`, `client_id`, `client_secret`, `account_code`, `link` and
 `extra_tracking_numbers` (at most 5, each its own request). The answer adds `stage`, `message`,
 `provider_name`, the names (never the values) in `secrets_held`, and `extra_requests`.
-`POST /v1/couriers/find` (`{"provider_name"}`, Phase 9) finds or starts a courier by its name
-alone and answers `code`, `name`, `state` (`ready`, `found`, `looking`, `no_online_tracking`,
+A name no courier has answers `409 unknown_courier` (`details.name`) and starts nothing until
+the body says `new_courier: true` (2026-12-09). A near name answers `409 did_you_mean` with
+`details.candidates` (`code`, `name`, `status`); sending the pick as `provider_code` together
+with the typed `provider_name` remembers that spelling for the caller's organization.
+`POST /v1/couriers/find` (`{"provider_name"}`, Phase 9; `new_courier` and, for a pick,
+`provider_code` as above) finds or starts a courier by its name alone and answers `code`, `name`, `state` (`ready`, `found`, `looking`, `no_online_tracking`,
 `not_available`), `site` and `message`; `GET /v1/couriers/find?code=...` (or `?name=...`) asks
 again without starting anything. A request's view carries `stage` and `message` for everyone
-and, for a platform admin, `detail_stage` and `detail_message`.
-`GET /v1/tracking-requests?scope=organization` is an organization admin's view. An organization's
+(a plain sentence, never a command), `next` when it waits for something the caller can give
+(`courier answer <id>`, `courier login-for <id>`), and, for a platform admin, `detail_stage` and
+`detail_message`. `GET /v1/tracking-requests?scope=organization` is an organization admin's
+view, `?scope=all` a platform admin's (every user's, with `requested_by`); a platform admin
+also reads any request, its events, jobs and `/challenges` (2026-12-09). A challenge's view
+carries `request_id`: the caller's own request it waits on behalf of, if any. An organization's
 admin may also read a member's request, its events and its jobs, and cancel it (Phase 9), but
 cannot refresh it. A request's view carries `courier_says` (the courier's newest wording, its
 time and whether it is classified) and `looked_up_as` when set; an event carries

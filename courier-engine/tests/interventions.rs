@@ -252,18 +252,18 @@ async fn a_challenge_parks_the_job_and_only_platform_admins_see_one_on_the_platf
     }
 
     // The lookup used the platform's login (the organization has none of its own), so its
-    // challenge is the platform admins' alone: organization users, the one who asked
-    // included, do not see it (Review_1 part 2: an organization answers challenges on its own
-    // login only; see phase2_people.rs).
+    // challenge is the platform admins' and, being a one-time code, the requester's too
+    // (2026-12-09); no other user sees it (Review_1 part 2: an organization answers
+    // challenges on its own login only; see phase2_people.rs and phase9_people.rs).
+    let own = get(&app(&pool), "/v1/interventions", &owner).await;
+    assert_eq!(own.body["items"].as_array().unwrap().len(), 1);
     let (_, stranger) = user_of(&pool, "stranger@example.com", "Other organization").await;
-    for org_user in [&owner, &stranger] {
-        let list = get(&app(&pool), "/v1/interventions", org_user).await;
-        assert_eq!(list.status, 200);
-        assert_eq!(list.body["items"], json!([]));
-        let one = get(&app(&pool), &format!("/v1/interventions/{id}"), org_user).await;
-        assert_eq!(one.status, 404);
-        assert_eq!(answer(&pool, org_user, &id, ANSWER).await.status, 404);
-    }
+    let list = get(&app(&pool), "/v1/interventions", &stranger).await;
+    assert_eq!(list.status, 200);
+    assert_eq!(list.body["items"], json!([]));
+    let one = get(&app(&pool), &format!("/v1/interventions/{id}"), &stranger).await;
+    assert_eq!(one.status, 404);
+    assert_eq!(answer(&pool, &stranger, &id, ANSWER).await.status, 404);
     assert_eq!(job_status(&pool).await, "WAITING_FOR_OTP");
     assert_eq!(
         get(&app(&pool), "/v1/interventions", "no-key").await.status,
@@ -1087,17 +1087,31 @@ async fn owner_message(pool: &PgPool, owner: &str) -> (String, String) {
     )
 }
 
-/// Phase 10, B3/B4: the requester is told to run `courier challenges` only for a challenge
-/// they can answer, and what is asked for is said by its kind. A code on the platform's own
-/// login is answered by the service's staff (it never appears in their list).
+/// Phase 10, B3/B4: the requester is told to answer only a challenge they can answer, and
+/// what is asked for is said by its kind. A code on the platform's own login is theirs to type
+/// since 2026-12-09; a CAPTCHA they may no longer answer (after a wrong one) is the staff's,
+/// said plainly, and it never appears in their list.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_requester_is_told_to_answer_only_what_they_can_see(pool: PgPool) {
     let (owner, ..) = waiting_job_with_owner(&pool, json!({})).await;
     let (stage, message) = owner_message(&pool, &owner).await;
     assert_eq!(stage, "needs_person");
-    assert!(message.contains("asks for a one-time code"), "{message}");
+    assert_eq!(
+        message,
+        "Dummy Courier asks for a one-time code sent to you."
+    );
+    let list = get(&app(&pool), "/v1/interventions", &owner).await;
+    assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
+    // Taken from the requester (as after a wrong answer): the staff's.
+    exec(&pool, "UPDATE human_interventions SET requester_id = NULL").await;
+    let (stage, message) = owner_message(&pool, &owner).await;
+    assert_eq!(stage, "needs_person");
     assert!(
-        message.contains("the service's staff answer it"),
+        message.contains("a one-time code that the service's staff must answer now"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("on the service's own account"),
         "{message}"
     );
     assert!(!message.contains("courier challenges"), "{message}");
@@ -1112,7 +1126,101 @@ async fn a_public_captcha_tells_its_requester_to_answer_it(pool: PgPool) {
     let (stage, message) = owner_message(&pool, &owner).await;
     assert_eq!(stage, "needs_person");
     assert!(message.contains("asks for a picture check"), "{message}");
-    assert!(message.ends_with("Run: courier challenges"), "{message}");
+    // The command is never in the sentence (2026-12-09): it is in `next`.
+    assert!(!message.contains("courier "), "{message}");
     let list = get(&app(&pool), "/v1/interventions", &owner).await;
     assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
+}
+
+/// 2026-12-09: an expired challenge waits for nobody: the request no longer says a person is
+/// needed, and none is listed for it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_expired_challenge_no_longer_makes_the_request_wait_for_a_person(pool: PgPool) {
+    let extra = json!({ "kind": "captcha", "image": { "content_type": "image/png", "data": PNG } });
+    let (owner, ..) = waiting_job_with_owner(&pool, extra).await;
+    let (stage, _) = owner_message(&pool, &owner).await;
+    assert_eq!(stage, "needs_person");
+    sqlx::query(
+        "UPDATE human_interventions
+            SET created_at = clock_timestamp() - interval '20 minutes',
+                expires_at = clock_timestamp() - interval '1 minute'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (stage, message) = owner_message(&pool, &owner).await;
+    assert_ne!(stage, "needs_person", "{message}");
+    let list = get(&app(&pool), "/v1/tracking-requests", &owner).await;
+    let id = list.body["items"][0]["id"].as_str().unwrap().to_string();
+    assert!(list.body["items"][0].get("next").is_none());
+    let waiting = get(
+        &app(&pool),
+        &format!("/v1/tracking-requests/{id}/challenges"),
+        &owner,
+    )
+    .await;
+    assert_eq!(waiting.body["items"], json!([]));
+}
+
+/// 2026-12-09: a platform admin answers every challenge, so reads every request too: the
+/// request, its challenges and history, and every user's list (to find an id by its start).
+/// An organization's admin of another organization still gets 404; a plain user cannot list
+/// everyone's.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_platform_admin_reads_any_request_and_its_challenges(pool: PgPool) {
+    let extra = json!({ "kind": "captcha", "image": { "content_type": "image/png", "data": PNG } });
+    let (owner, admin_key, ..) = waiting_job_with_owner(&pool, extra).await;
+    let app = app(&pool);
+    let mine = get(&app, "/v1/tracking-requests", &owner).await;
+    let id = mine.body["items"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        mine.body["items"][0]["next"],
+        format!("courier answer {id}"),
+        "the requester answers a public picture check"
+    );
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &admin_key).await;
+    assert_eq!(shown.status, 200, "{:?}", shown.body);
+    assert_eq!(shown.body["requested_by"], "owner@example.com");
+    assert_eq!(shown.body["stage"], "needs_person");
+    let waiting = get(
+        &app,
+        &format!("/v1/tracking-requests/{id}/challenges"),
+        &admin_key,
+    )
+    .await;
+    assert_eq!(waiting.status, 200, "{:?}", waiting.body);
+    assert_eq!(waiting.body["items"].as_array().unwrap().len(), 1);
+    // The admin has no request of their own on it; the owner's view names theirs.
+    assert_eq!(waiting.body["items"][0]["request_id"], Value::Null);
+    let theirs = get(
+        &app,
+        &format!("/v1/tracking-requests/{id}/challenges"),
+        &owner,
+    )
+    .await;
+    assert_eq!(theirs.body["items"][0]["request_id"], id.as_str());
+    let events = get(
+        &app,
+        &format!("/v1/tracking-requests/{id}/events"),
+        &admin_key,
+    )
+    .await;
+    assert_eq!(events.status, 200, "{:?}", events.body);
+    let all = get(&app, "/v1/tracking-requests?scope=all", &admin_key).await;
+    assert_eq!(all.status, 200, "{:?}", all.body);
+    assert_eq!(all.body["items"][0]["id"], id.as_str());
+    assert_eq!(all.body["items"][0]["requested_by"], "owner@example.com");
+    // Nobody else widens their view.
+    let refused = get(&app, "/v1/tracking-requests?scope=all", &owner).await;
+    assert_eq!(refused.status, 403, "{:?}", refused.body);
+    let (_, other_admin) = common::org_admin_of(&pool, "oa@other.example.com", "Other").await;
+    let hidden = get(&app, &format!("/v1/tracking-requests/{id}"), &other_admin).await;
+    assert_eq!(hidden.status, 404);
+    let hidden = get(
+        &app,
+        &format!("/v1/tracking-requests/{id}/challenges"),
+        &other_admin,
+    )
+    .await;
+    assert_eq!(hidden.status, 404);
 }

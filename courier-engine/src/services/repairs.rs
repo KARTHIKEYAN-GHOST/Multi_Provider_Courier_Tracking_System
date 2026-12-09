@@ -874,13 +874,15 @@ pub enum Finish {
 }
 
 /// The words a build's `stalled` may be (2026-12-09).
-pub const STALLED_KINDS: [&str; 6] = [
+pub const STALLED_KINDS: [&str; 7] = [
     "lint",
     "tests",
     "rules",
     "trial",
     "nothing_written",
     "no_checks",
+    // Nobody answered the questions the trial needed (2026-12-10).
+    "person",
 ];
 
 /// What a task ended by an unreachable courier records (A17). Such tasks are not counted among

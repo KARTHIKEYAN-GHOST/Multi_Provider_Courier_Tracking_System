@@ -42,6 +42,14 @@ pub const MAX_SUBMIT_FAILURES: i32 = 5;
 /// Wrong CAPTCHA answers a requester may give at one courier within an hour on the platform's
 /// login before its challenges go to the platform admins only (review of Phase 9).
 pub const MAX_REQUESTER_WRONG_CAPTCHAS: i64 = 3;
+/// Wrong one-time codes one requester may give at one courier within an hour on the
+/// platform's login before its codes go to the platform admins only (security review,
+/// 2026-12-10): many requests by one user could otherwise get the platform's single account
+/// locked at the courier for everyone.
+pub const MAX_REQUESTER_WRONG_CODES: i64 = 3;
+/// Wrong one-time codes all requesters together may give at one courier within an hour on the
+/// platform's login before its codes go to the platform admins only (the same review).
+pub const MAX_WRONG_CODES_AT_A_COURIER: i64 = 10;
 
 const WIPE: &str = "wrapped_key = NULL, key_nonce = NULL, ciphertext = NULL, nonce = NULL, \
      key_version = NULL, image = NULL, image_content_type = NULL";
@@ -233,13 +241,47 @@ pub(crate) async fn on_intervention_required(
     // the platform's login is answered by platform admins (its codes go to the platform).
     let organization = db::providers::scope_organization(&job.access_scope);
     // A CAPTCHA on the platform's login holds no secret of the platform: the user whose own
-    // lookup raised it may answer it too (Phase 9, A20). OTPs and logins of the platform's
-    // login stay with platform admins: their codes go to the platform.
+    // lookup raised it may answer it too (Phase 9, A20). So may a one-time code (2026-12-09,
+    // the owner): a courier sends it to the phone or email registered for the shipment, which
+    // is the customer's, and the user types it like a picture check; its wrong answers are
+    // bounded by the job's `max_challenges` only. A login, relogin or session on the
+    // platform's own account stays with platform admins: the user must never learn the
+    // service's password.
     let mut requester = job.initiated_by.filter(|_| {
         (organization.is_some() && job.initiator_organization == organization)
-            || (organization.is_none() && p.kind == "captcha")
+            || (organization.is_none() && requester_kind(&p.kind))
     });
+    // A one-time code goes to the customer's phone, which the staff never see: within one job
+    // its requester keeps answering up to the job's `max_challenges` (checked above;
+    // 2026-12-09). Across jobs the wrong codes at the courier are capped per requester and for
+    // everyone (security review, 2026-12-10): past a cap the platform admins answer instead,
+    // and the request says so.
     if organization.is_none()
+        && p.kind == "otp"
+        && let Some(user) = requester
+    {
+        let wrong: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE h.answered_by = $1), count(*)
+               FROM human_interventions h
+               JOIN tracking_jobs j ON j.id = h.job_id
+               JOIN shipments s ON s.id = j.shipment_id
+              WHERE h.kind = 'otp' AND h.status = 'rejected'
+                AND h.organization_id IS NULL
+                AND h.answered_at > clock_timestamp() - interval '1 hour'
+                AND s.provider_id = (SELECT provider_id FROM shipments
+                                      WHERE id = (SELECT shipment_id FROM tracking_jobs
+                                                   WHERE id = $2))",
+        )
+        .bind(user)
+        .bind(p.job_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if wrong.0 >= MAX_REQUESTER_WRONG_CODES || wrong.1 >= MAX_WRONG_CODES_AT_A_COURIER {
+            requester = None;
+        }
+    }
+    if organization.is_none()
+        && p.kind == "captcha"
         && let Some(user) = requester
     {
         // Each wrong answer counts against the platform's account at the courier, which may
@@ -308,6 +350,13 @@ async fn set_disposition(
     Ok(())
 }
 
+/// The kinds of challenge on the platform's own login that the user whose lookup raised it may
+/// answer: a picture check and a one-time code (2026-12-09). Never a login, relogin or session:
+/// those would show the platform's account to the user.
+pub fn requester_kind(kind: &str) -> bool {
+    matches!(kind, "captcha" | "otp")
+}
+
 // ----------------------------------------------------------------------------- the user answers
 
 /// A challenge as a person who may answer it sees it. No job, shipment or session identifiers.
@@ -328,6 +377,11 @@ pub struct InterventionRow {
     pub tracking_number: Option<String>,
     /// `lookup` or `build`.
     pub purpose: String,
+    /// The caller's own active request the challenge waits on behalf of (2026-12-09: after an
+    /// answer, `courier answer` waits for that request's result): one on the lookup's
+    /// shipment, or for a build's question one on the courier being built. None when the
+    /// caller has none (an admin answering for someone else).
+    pub request_id: Option<Uuid>,
 }
 
 /// Who sees and answers a challenge (`i`), for the user `$1`: a platform admin every one; an
@@ -340,8 +394,9 @@ macro_rules! visible_to_caller {
                    AND (u.role = 'admin'
                         OR (i.organization_id IS NOT NULL AND i.organization_id = u.organization_id
                             AND (u.role = 'org_admin' OR i.requester_id = u.id))
-                        -- A public CAPTCHA: the user whose lookup raised it (A20).
-                        OR (i.organization_id IS NULL AND i.kind = 'captcha'
+                        -- A public CAPTCHA or one-time code: the user whose lookup raised it
+                        -- (A20; the code since 2026-12-09).
+                        OR (i.organization_id IS NULL AND i.kind IN ('captcha', 'otp')
                             AND i.requester_id = u.id)
                         -- A first build's question to the requester of no organization.
                         OR (i.organization_id IS NULL AND i.repair_task_id IS NOT NULL
@@ -359,7 +414,20 @@ macro_rules! intervention_select {
                 i.expires_at, i.created_at,
                 COALESCE(p.code, adapter_courier(t.adapter_key)) AS provider_code,
                 s.tracking_number,
-                CASE WHEN i.repair_task_id IS NULL THEN 'lookup' ELSE 'build' END AS purpose
+                CASE WHEN i.repair_task_id IS NULL THEN 'lookup' ELSE 'build' END AS purpose,
+                CASE WHEN i.job_id IS NOT NULL THEN
+                    (SELECT mr.id FROM tracking_requests mr
+                      WHERE mr.shipment_id = j.shipment_id AND mr.user_id = $1
+                        AND mr.status = 'active'
+                      ORDER BY mr.created_at DESC, mr.id DESC LIMIT 1)
+                ELSE
+                    (SELECT mr.id FROM tracking_requests mr
+                       JOIN shipments ms ON ms.id = mr.shipment_id
+                       JOIN providers mp ON mp.id = ms.provider_id
+                      WHERE mp.code = adapter_courier(t.adapter_key) AND mr.user_id = $1
+                        AND mr.status = 'active' AND ms.archived_at IS NULL
+                      ORDER BY mr.created_at DESC, mr.id DESC LIMIT 1)
+                END AS request_id
          FROM human_interventions i
          LEFT JOIN tracking_jobs j ON j.id = i.job_id
          LEFT JOIN shipments s ON s.id = j.shipment_id

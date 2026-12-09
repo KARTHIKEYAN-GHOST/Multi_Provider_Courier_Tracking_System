@@ -182,7 +182,7 @@ def test_a_repair_is_rejected_tested_corrected_and_then_published(
         [
             invented(),
             # breaks a rule: refused before anything is run
-            *write({ADAPTER: good + "\nimport subprocess\n", TEST: right}),
+            *write({ADAPTER: good + "\nimport subprocess\n\nRUN = subprocess.run\n", TEST: right}),
             finish(),
             # keeps the rules, but its own test fails
             *write({ADAPTER: good, TEST: wrong}),
@@ -411,6 +411,7 @@ class NoSandbox:
         answer: object,
         env: dict[str, str] | None = None,
         address_space: int | None = None,
+        paused: object = None,
     ) -> tuple[Run, object]:
         raise AssertionError("nothing may be run for this task")
 
@@ -600,8 +601,9 @@ def test_a_new_provider_gets_its_adapter_and_everything_around_it_in_one_commit(
 
     assert done.pushed
     assert len(model.asked) == 8
-    # Finishing without saying what was built is sent back, before any check runs.
-    assert '"method": "api"' in model.asked[6][-1]["content"]
+    # Finishing without hide_personal on a real courier is sent back (the method is read from
+    # the code since 2026-12-09: not saying it is no reason to refuse the work).
+    assert "Use hide_personal" in model.asked[6][-1]["content"]
     branch = proposed(remote, pull_requests)
     assert branch.startswith("ai-repair/task-2-")
     changed = git(remote, "show", "--name-only", "--format=", branch).splitlines()
@@ -1210,7 +1212,7 @@ def test_the_invented_copy_gives_its_events() -> None:
 '''
 
 
-def test_an_invented_copy_that_reads_unlike_the_kept_page_is_sent_back(
+def test_an_invented_copy_that_reads_unlike_the_kept_page_is_a_note_and_the_work_is_published(
     source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
 ) -> None:
     # The recorded answer is a page with three events, which the adapter reads.
@@ -1223,27 +1225,22 @@ def test_an_invented_copy_that_reads_unlike_the_kept_page_is_sent_back(
            ("02 Mar 2026, 19:00 IST", "Picked up", "Salem, IN", "Taken from sender"),
            ("03 Mar 2026, 07:00 IST", "In transit", "Madurai, IN", "At the hub")]  # fmt: skip
     too_many = moving_page([*day, ("03 Mar 2026, 09:00 IST", "In transit", "Trichy, IN", "Moving on")])
-    other_status = moving_page(
-        [*day[:2], ("03 Mar 2026, 07:00 IST", "Delivered", "Madurai, IN", "Handed over")]
-    )
     model = ScriptedModel(
         [invented(too_many, "moving"),
-         *write({ADAPTER: repaired_adapter(source), TEST: MOVING_TEST}), finish(),
-         invented(other_status, "moving"), finish(),
-         invented(moving_page(day), "moving"), finish()]
+         *write({ADAPTER: repaired_adapter(source), TEST: MOVING_TEST}), act("run_checks"), finish()]
     )  # fmt: skip
-    Repairer(settings, model, sandbox).process(task)
-    count, statuses = model.asked[4][-1]["content"], model.asked[6][-1]["content"]
-    assert "moving.html gives 4 events" in count
-    assert "has 3" in count
-    assert "the statuses read are booked, delivered, picked-up, but booked, in-transit, picked-up" in statuses
-    for told in (count, statuses):
-        assert "Chennai" not in told
-        assert "Bengaluru" not in told
+    assert Repairer(settings, model, sandbox).process(task).pushed
+    # Since 2026-12-09 an invented copy read unlike the kept page is a note, not a refusal: the
+    # adapter reads the real answer, which is what counts.
+    told = model.asked[4][-1]["content"]
+    assert told.startswith("All required checks passed")
+    assert "moving.html gives 4 events" in told
+    assert "has 3" in told
+    assert "Chennai" not in told
+    assert "Bengaluru" not in told
     message = git(remote, "log", "-1", "--format=%B", proposed(remote, pull_requests))
-    assert (
-        "compared with the real answers on the service's machine: 1 invented fixture(s) read like" in message
-    )
+    # Its fields and statuses match the kept page; only the count differs (told above).
+    assert "1 of 1 invented fixture(s) read like the kept pages" in message
 
 
 def test_an_invented_copy_the_adapter_reads_while_the_recorded_answer_still_fails_is_sent_back(
@@ -1264,7 +1261,11 @@ def test_an_invented_copy_the_adapter_reads_while_the_recorded_answer_still_fail
     with pytest.raises(TaskFailed):
         Repairer(few, model, sandbox).process(repair_task())
     told = model.asked[4][-1]["content"]
-    assert "the adapter gives events for it, but error (SchemaDrift) for the kept page" in told
+    assert (
+        f"The adapter cannot read the kept page local:{SAMPLE} itself: it gives error (SchemaDrift)" in told
+    )
+    assert "does not fetch its data yet" in told
+    assert LR not in told
     assert not pull_requests.opened
 
 
@@ -1290,24 +1291,21 @@ def test_a_repair_whose_adapter_fails_alike_on_the_recorded_answer_and_its_copy_
     assert not pull_requests.opened
 
 
-def test_a_repair_without_an_invented_copy_of_its_sample_never_reaches_the_rules_or_a_commit(
-    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:  # fmt: skip
-    def never(*args: object, **named: object) -> None:
-        raise AssertionError("the code rules ran")
-
-    monkeypatch.setattr("ai_repair.guard.check_proposal", never)
-    monkeypatch.setattr(Workspace, "commit", never)
-    # The old way: a test reading the recorded answer as if it were in the repository.
-    right = TEST_FILE.replace("EXPECTED", "ShipmentNotFound").replace(INVENTED, FIXTURE)
-    model = ScriptedModel([*write({ADAPTER: repaired_adapter(source), TEST: right}), finish(), finish()])
-    few = settings.model_copy(update={"ai_repair_agent_max_steps": 4})
-    with pytest.raises(TaskFailed):
-        Repairer(few, model, sandbox).process(repair_task())
-    told = model.asked[3][-1]["content"]
-    assert f"Write an invented copy of local:{SAMPLE} with write_fixture" in told
-    assert not pull_requests.opened
+def test_a_repair_without_an_invented_copy_still_has_to_read_the_recorded_answer(
+    source: Path, remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    """2026-12-09: an invented copy is no longer required, but the recorded answer that broke
+    the adapter is still read by it: one it cannot read is sent back, one it reads is enough."""
+    current, bumped = versions(source)
+    unrepaired = (source / ADAPTER).read_text().replace(f'"{current}"', f'"{bumped}"')
+    model = ScriptedModel(
+        [*write({ADAPTER: unrepaired}), finish(), *write({ADAPTER: repaired_adapter(source)}), finish()]
+    )
+    done = Repairer(settings, model, sandbox).process(repair_task())
+    assert f"The adapter cannot read the kept page local:{SAMPLE} itself" in model.asked[2][-1]["content"]
+    assert done.pushed
+    changed = git(remote, "show", "--name-only", "--format=", proposed(remote, pull_requests)).splitlines()
+    assert changed == [ADAPTER]
 
 
 def test_a_dry_run_passes_through_the_choke_point_too(
@@ -1396,10 +1394,12 @@ def test_otp_answer_is_never_logged_or_stored(
     assert folder.leaks.find(f"fixture = '{sentinel}'") is not None, "nothing committed may hold it"
     logged = capsys.readouterr()
     assert sentinel not in logged.out + logged.err + caplog.text
-    # The allowance is shared with ask_person: at most three per task.
-    for _ in range(2):
+    # The trial's own allowance (2026-12-09: apart from ask_person's three), then no more.
+    from ai_repair.agent.tools import MAX_TRIAL_QUESTIONS
+
+    for _ in range(MAX_TRIAL_QUESTIONS - 1):
         tools.ask_for_trial({"kind": "otp", "prompt": "again"})
-    assert tools.ask_for_trial({"kind": "otp", "prompt": "a fourth"}) is None
+    assert tools.ask_for_trial({"kind": "otp", "prompt": "one too many"}) is None
     assert not list(tmp_path.rglob("*")) or all(
         sentinel not in path.read_text(errors="ignore") for path in tmp_path.rglob("*") if path.is_file()
     )
@@ -1485,6 +1485,7 @@ def proven_report() -> Report:
         requester_outcomes={REQUESTER: "events"},
         first_results={REQUESTER: FIRST},
         counts={REQUESTER: 1},
+        controls_passed=1,
     )
 
 
@@ -1805,3 +1806,29 @@ def test_a_new_courier_gets_an_invented_number_of_its_users_numbers_shape() -> N
     note = service.NOT_FOUND_PROBE_NOTE.format(number=probe)
     assert probe in note
     assert "ShipmentNotFound" in note
+
+
+# ------------------------------------------- 2026-12-09: an adapter that fetches the data is enough
+
+
+def test_a_new_courier_with_only_its_adapter_and_no_tests_is_published_with_notes(
+    remote: Path, settings: Settings, sandbox: Bubblewrap, pull_requests: PullRequests
+) -> None:
+    """The owner: "All I need is the adapter should be able to fetch data, I don't care how it
+    is build or structured." No tests, no fixture, no __init__/__main__, no method named."""
+    base = f"{ADAPTERS}/fastship"
+    model = ScriptedModel(
+        [*write({f"{base}/adapter.py": NEW_ADAPTER}),
+         act("hide_personal", values=[]),
+         act("finish", summary="a new adapter")]
+    )  # fmt: skip
+    done = Repairer(settings, model, sandbox).process(fastship(needs_credential=True))
+    assert done.pushed
+    branch = proposed(remote, pull_requests)
+    changed = git(remote, "show", "--name-only", "--format=", branch).splitlines()
+    assert {f"{base}/__init__.py", f"{base}/__main__.py", f"{base}/adapter.py"} <= set(changed)
+    assert not [path for path in changed if path.startswith(f"{TESTS}/")]
+    assert "from .adapter import FastshipAdapter" in git(remote, "show", f"{branch}:{base}/__init__.py")
+    assert "run(FastshipAdapter())" in git(remote, "show", f"{branch}:{base}/__main__.py")
+    body = git(remote, "log", "-1", "--format=%b", branch)
+    assert "the adapter has no tests" in body

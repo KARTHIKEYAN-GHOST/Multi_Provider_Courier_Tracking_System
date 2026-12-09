@@ -182,6 +182,10 @@ class Workspace:
     def _base_branch(self, branch: str) -> bool:
         return branch == self._branch or not branch or branch.startswith(("-", "refs/"))
 
+    def committed(self, path: str) -> str | None:
+        """The file as the last commit has it, or ``None`` when it is new."""
+        return self._committed(path)
+
     def _committed(self, path: str) -> str | None:
         """The file as the last commit has it, or ``None`` when it is new."""
         try:

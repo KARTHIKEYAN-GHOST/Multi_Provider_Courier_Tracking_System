@@ -388,8 +388,9 @@ def test_hostile_markup_is_read_quickly_and_compressed_bodies_are_not_unpacked()
         seen.append(request)
         return httpx.Response(200, content=iter([bomb]), headers={"Content-Encoding": "gzip"})
 
-    # Never unpacked: the page counts as unreadable.
-    with pytest.raises(DiscoveryFailed, match=r"acmeship\.example: unreachable"):
+    # Never unpacked: the page counts as unreadable, and is said to be compressed (2026-12-09:
+    # it was called unreachable).
+    with pytest.raises(DiscoveryFailed, match=r"acmeship\.example: compressed answer, not read"):
         Finder(
             KEY,
             SEARCH,
@@ -986,10 +987,9 @@ def test_the_agents_verdict_is_reported_with_kind_agent() -> None:
 
 def test_guesses_are_built_from_the_name_with_and_without_generic_words() -> None:
     guesses = discover.guessed_domains("Azeem Transport Co")
-    assert guesses[:6] == [
-        "azeemtransport.com", "azeemtransport.in", "azeemtransport.co.in", "azeemtransport.co",
-        "azeemtransport.net", "azeemtransport.org",
-    ]  # fmt: skip
+    # The whole name first, and every base under .com and .in before a rarer ending (2026-12-09).
+    assert guesses[:4] == ["azeemtransport.com", "azeemtransport.in", "azeem.com", "azeem.in"]
+    assert guesses.index("azeemcargo.in") < guesses.index("azeemtransport.co.in")
     assert "azeem.com" in guesses
     assert "azeem-transport.in" in guesses
     assert len(guesses) == discover.MAX_GUESSES
@@ -1181,6 +1181,7 @@ def test_a_login_form_and_a_bot_wall_are_noted_in_the_evidence() -> None:
         ("Sky King Logistics", "kingdom.co", False),
         ("DTDC", "dtdc.in", True),
         ("Ab", "abcourier.com", False),
+        ("North Superfast Service Limited", "northsuperfastservice.com", True),
     ],
 )
 def test_the_name_rule_matches_the_engines(name: str, domain: str, expected: bool) -> None:
@@ -1200,3 +1201,43 @@ def test_a_bot_wall_needs_a_vendors_own_marker() -> None:
     # An ordinary 403, and a page that only mentions a vendor, are no walls.
     assert botwall.detect(403, {"server": "nginx"}, b"Forbidden") is None
     assert botwall.detect(200, {"server": "nginx"}, b"We use Cloudflare and Akamai. Just a moment...") is None
+
+
+# ----------------------------------------------------------------------------- 2026-12-09
+
+
+def test_the_legal_form_is_not_part_of_the_name() -> None:
+    """ "North Superfast Service Limited" is northsuperfastservice.com, exactly the name, and
+    that domain is the first guess."""
+    name = "North Superfast Service Limited"
+    assert name_in_domain("northsuperfastservice.com", name) == (
+        12.0,
+        ("name_in_domain", "domain_is_the_name"),
+    )
+    assert discover.guessed_domains(name)[:2] == ["northsuperfastservice.com", "northsuperfastservice.in"]
+    assert name_in_domain("acme.example", "Acme Corp") is not None
+    longer = name_in_domain("northsuperfastservicelimitedtracking.com", name)
+    assert longer is not None
+    assert longer[1] == ("name_in_domain",)
+
+
+def test_a_name_written_apart_on_the_page_still_names_the_courier() -> None:
+    page = b"<html><head><title>North Super Fast Service</title></head><body>Track</body></html>"
+    assert discover.name_on_page("North Superfast Service Limited", page)
+    meta = b'<meta property="og:site_name" content="North-Superfast"><img alt="logo">'
+    assert discover.name_on_page("North Superfast Service Limited", meta)
+    assert discover.name_on_page("Acme Ship", b'<img src="x.png" alt="Acme Ship logo">')
+
+
+def test_a_name_only_in_a_script_style_or_attribute_does_not_count() -> None:
+    """Hostile: an unrelated site whose words of the name are only in its scripts (2026-12-09:
+    text inside a script counted as the page naming the courier)."""
+    name = "North Superfast Service Limited"
+    hostile = (
+        b"<html><head><title>Cheap Flights</title><script>var brand='North Superfast';"
+        b"/* northsuperfast */</script><style>.north{}.superfast{}</style></head>"
+        b"<body><noscript>North Superfast</noscript><a href='/north-superfast'>Book now</a>"
+        b'<meta name="keywords" content="north superfast"></body></html>'
+    )
+    assert not discover.name_on_page(name, hostile)
+    assert not discover.name_on_page("Acme Ship", b"<script>document.title='Acme Ship'</script>")

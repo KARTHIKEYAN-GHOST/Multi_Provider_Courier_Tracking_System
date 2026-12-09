@@ -62,6 +62,16 @@ def site(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setenv("DEMO_SITE_PORTAL_EMAIL", EMAIL)
     monkeypatch.setenv("DEMO_SITE_PORTAL_PASSWORD", PASSWORD)
     monkeypatch.setenv("DEMO_SITE_PORTAL_INBOX_KEY", INBOX_KEY)
+    # As a real courier: only its own shipments exist. The demo portal answers every
+    # PORTAL-OK-<n>, so the made-up number of the trial's negative control (run for every new
+    # courier since 2026-12-09) would get data, as from a site that answers anything.
+    tracking = portal._tracking
+    known = {NUMBER, PICTURE_NUMBER}
+    monkeypatch.setattr(
+        portal,
+        "_tracking",
+        lambda number, session: tracking(number if number in known else "unknown", session),
+    )
     server = make_server("127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

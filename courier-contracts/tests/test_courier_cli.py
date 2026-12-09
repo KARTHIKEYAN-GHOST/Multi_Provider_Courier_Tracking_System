@@ -677,12 +677,17 @@ def test_track_on_409_needs_login_keeps_the_request_and_offers_login_for(
 
     monkeypatch.setattr("builtins.input", reply)
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "HIDDEN-KEY-77")
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
     assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0, "the request exists"
     out = capsys.readouterr().out
     assert f"Request {REQUEST_ID} is kept." in out
     if terminal:
-        assert asked[0] == "Give it now? [y/N] "
-        assert fake.requests[-1]["method"] == "PUT"
+        # 2026-12-09: asked at once, no "give it now?" first, and the result is waited for.
+        assert asked == ["Username / email: "]
+        puts = [r for r in fake.requests if r["method"] == "PUT"]
+        assert len(puts) == 1, "the login is asked once; the waiting does not ask it again at once"
+        assert puts[0]["body"] == {"api_key": "HIDDEN-KEY-77", "username": "ops@example.com"}
+        assert "HIDDEN-KEY-77" not in out
     else:
         assert asked == []
         assert f"courier login-for {REQUEST_ID}" in out
@@ -1136,6 +1141,18 @@ def test_a_picture_program_that_fails_hands_on_to_the_next_way(home: Path) -> No
     assert list(home.glob("challenge-*.jpg"))
 
 
+@pytest.fixture
+def india(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """This computer's clock in India (UTC+5:30, no summer time): local times are known."""
+    import time
+
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
 def _soon(minutes: int) -> str:
     moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)  # noqa: UP017
     return moment.isoformat().replace("+00:00", "Z")
@@ -1401,8 +1418,9 @@ def test_show_marks_dates_without_a_time_undated_and_withdrawn_events(engine: An
     assert cli.main(["show", REQUEST_ID], env(fake)) == 0
     printed = capsys.readouterr().out
     assert "2026-11-25 (time not given)  Booked" in printed
-    assert "undated (seen 2026-11-25 10:30)  In transit" in printed
-    assert "Delivered  (withdrawn by the courier)" in printed
+    # Times in this computer's local time, as everywhere else in the tool.
+    assert f"undated (seen {cli.moment_text('2026-11-25T10:30:12Z')})  In transit" in printed
+    assert f"{cli.moment_text('2026-11-25T11:00:00Z')}  Delivered  (withdrawn by the courier)" in printed
     assert "Asked as  000004521" in printed
 
 
@@ -1605,7 +1623,7 @@ def test_track_in_a_terminal_waits_for_the_first_answer_and_prints_the_history(
     assert "\x1b" not in printed
 
 
-def test_track_stops_waiting_after_thirty_minutes_and_never_waits_outside_a_terminal(
+def test_track_stops_waiting_after_forty_five_minutes_and_never_waits_outside_a_terminal(
     engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     looking = view(stage="looking_up", message="Looking up your parcel at Sky King.")
@@ -1614,9 +1632,13 @@ def test_track_stops_waiting_after_thirty_minutes_and_never_waits_outside_a_term
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
-    # Every 5 s for 30 minutes (2026-12-09: a build took 11; the old 10 were too few).
-    assert len(fake.requests) == 1 + int(cli.Cli.TRACK_FOR_S / cli.Cli.TRACK_EVERY_S) == 1 + 360
-    assert f"courier show {REQUEST_ID}" in capsys.readouterr().out
+    # Every 5 s for 45 minutes (2026-12-09: a first build can take 10 to 20).
+    assert len(fake.requests) == 1 + int(cli.Cli.TRACK_FOR_S / cli.Cli.TRACK_EVERY_S) == 1 + 540
+    printed = capsys.readouterr().out
+    assert f"courier show {REQUEST_ID}" in printed
+    # A short line each minute says it is still working, in plain words.
+    assert printed.count("Still working on it") == int(cli.Cli.TRACK_FOR_S // cli.Cli.PROGRESS_EVERY_S)
+    assert "Still working on it (1 min so far; Ctrl+C stops waiting)." in printed
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
     fake = engine(lambda m, p, b: (201, looking, {}))
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
@@ -1667,12 +1689,13 @@ def test_the_picture_file_carries_the_whole_challenge_id(tmp_path: Path) -> None
 
 
 def test_track_stops_waiting_once_nothing_runs_and_says_when_the_next_try_is(
-    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    engine: Any, india: None, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     """2026-12-09: the internet dropped, the search failed, and `courier track` waited 30
     minutes printing nothing. Now it stops at the first answer that is no longer in progress."""
     offline = "Sky King: couldn't reach the internet; trying again at 2026-12-09 10:10 UTC."
-    stages = iter([view(stage="looking_up", message=offline, in_progress=False)])
+    later = _soon(180)
+    stages = iter([view(stage="looking_up", message=offline, in_progress=False, next_try_at=later)])
 
     def route(method: str, path: str, body: Any) -> Reply:
         if method == "POST":
@@ -1691,10 +1714,17 @@ def test_track_stops_waiting_once_nothing_runs_and_says_when_the_next_try_is(
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
     assert slept == [5.0]
     printed = capsys.readouterr().out
-    assert offline in printed
-    assert f"It goes on by itself. See it later with: courier show {REQUEST_ID}" in printed
-    # Already not in progress when the request is made: no waiting at all.
-    fake = engine(lambda m, p, b: (201, view(stage="looking_up", message=offline, in_progress=False), {}))
+    # Its UTC time said in this computer's local time (2026-12-09: one convention).
+    assert "Sky King: couldn't reach the internet; trying again at 2026-12-09 15:40 IST." in printed
+    assert "UTC" not in printed
+    assert "Nothing more happens until " in printed
+    assert "when the system tries again by itself. You get the result then" in printed
+    assert f"courier show {REQUEST_ID}" in printed
+    # Already not in progress when the request is made, its next try beyond the wait: no
+    # waiting at all.
+    fake = engine(
+        lambda m, p, b: (201, view(stage="looking_up", message=offline, in_progress=False, next_try_at=later), {})
+    )
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
     assert len(fake.requests) == 1
 
@@ -1805,7 +1835,7 @@ def test_a_request_whose_challenge_the_staff_answer_says_so(
 ) -> None:
     fake = engine(_request_with_challenges([], others=1))
     assert cli.main(["answer", REQUEST_ID], env(fake)) == 1
-    assert "answered by the service's staff" in capsys.readouterr().err
+    assert "waits for the service's staff to answer the courier" in capsys.readouterr().err
     fake = engine(_request_with_challenges([], others=0))
     assert cli.main(["answer", REQUEST_ID], env(fake)) == 1
     assert f"no challenge waits for request {REQUEST_ID}" in capsys.readouterr().err
@@ -1830,28 +1860,501 @@ def test_another_organizations_request_id_answers_nothing(
     assert not any(r["method"] == "POST" for r in fake.requests)
 
 
-def test_track_stops_waiting_when_the_build_asks_the_requester_and_says_how_to_answer(
+def test_track_waits_through_a_try_within_the_wait_and_through_a_review(
     engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    asked = f"Demo Portal sent a code to your phone or email. Answer with: courier answer {REQUEST_ID}"
-    stages = iter([view(stage="needs_person", message=asked, in_progress=False)])
+    """A next try minutes away, or a review with no time set: the result may still come within
+    the wait, so `courier track` keeps waiting (2026-12-09)."""
+    stages = iter(
+        [
+            view(stage="looking_up", message="Looking up your parcel at Sky King. The last try did not work.",
+                 in_progress=False, next_try_at=_soon(10)),
+            view(stage="looking_up", message="Looking up your parcel at Sky King.", in_progress=False),
+            view(stage="tracked", message="Status: in transit.", last_event_at="2026-12-07T09:05:00Z"),
+        ]
+    )  # fmt: skip
+    events = [{"occurred_at": "2026-12-07T09:05:00Z", "raw_status": "In Transit", "source": "courier"}]
 
     def route(method: str, path: str, body: Any) -> Reply:
         if method == "POST":
-            return 201, view(stage="looking_up", message="Looking up your parcel at Demo Portal.",
-                             in_progress=True), {}  # fmt: skip
+            return 201, view(stage="looking_up", message="Looking up your parcel at Sky King."), {}
+        if "/events" in path:
+            return 200, {"items": events, "next_cursor": None}, {}
         return 200, next(stages), {}
 
     fake = engine(route)
-    slept: list[float] = []
-    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
-    assert cli.main(["track", "Demo Portal", "PORTAL-OK-1"], env(fake)) == 0
-    assert slept == [5.0], "it stops at once: a person is needed"
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
     printed = capsys.readouterr().out
-    assert asked in printed
-    assert "Still being looked up" not in printed
+    assert "In Transit" in printed
+    assert "courier show" not in printed
+
+
+# --------------------------------------------------------------------------- 2026-12-09: one command
+
+PICTURE = base64.b64encode(b"GIF89a-invented-picture").decode()
+
+
+def _challenge_item(challenge_id: str, kind: str = "captcha", **extra: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": challenge_id, "kind": kind, "prompt": "Type the letters in the picture",
+        "status": "pending", "expires_at": _soon(10), "provider_code": "skyking",
+        "tracking_number": "SK123456", "purpose": "lookup", "request_id": REQUEST_ID,
+        "response_format": {"min_length": 4, "max_length": 8, "charset": "alphanumeric"},
+    }  # fmt: skip
+    if kind == "captcha":
+        item["has_image"] = True
+        item["image"] = {"content_type": "image/gif", "data": PICTURE}
+    item.update(extra)
+    return item
+
+
+class Story:
+    """An Engine that walks a request through `stages` (one per GET of the request) and offers
+    the challenges each stage lists; records every answer sent."""
+
+    def __init__(self, stages: list[tuple[dict[str, Any], list[dict[str, Any]], int]]) -> None:
+        self.stages = stages
+        self.at = 0
+        self.sent: list[tuple[str, Any]] = []
+        self.events = [{"occurred_at": "2026-12-07T09:05:00Z", "raw_status": "Out For Delivery",
+                        "source": "courier", "location": {"city": "Ambala"}}]  # fmt: skip
+
+    def route(self, method: str, path: str, body: Any) -> Reply:
+        # The challenges of the stage the request was last seen at.
+        request, challenges, others = self.stages[min(max(self.at - 1, 0), len(self.stages) - 1)]
+        if method == "POST" and path == "/v1/tracking-requests":
+            return 201, view(stage="looking_up", message="Looking up your parcel at Sky King."), {}
+        if method == "POST" and path.endswith("/response"):
+            self.sent.append((path.split("/")[3], body))
+            return 202, {"status": "answered"}, {}
+        if method == "PUT" and path.endswith("/extras"):
+            self.sent.append(("extras", body))
+            return 200, {"id": REQUEST_ID, "stage": "looking_up", "message": "Looking up your parcel."}, {}
+        if path == f"/v1/tracking-requests/{REQUEST_ID}":
+            self.at += 1
+            return 200, self.stages[min(self.at - 1, len(self.stages) - 1)][0], {}
+        if path == f"/v1/tracking-requests/{REQUEST_ID}/challenges":
+            return 200, {"items": challenges, "answered_by_others": others}, {}
+        if "/events" in path:
+            return 200, {"items": self.events, "next_cursor": None}, {}
+        for stage in self.stages:
+            for item in stage[1]:
+                if path == f"/v1/interventions/{item['id']}":
+                    return 200, item, {}
+        return NOT_FOUND_REPLY
+
+
+def _terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+
+
+DONE = view(stage="first_result", message="Status: out for delivery. First result.",
+            last_event_at="2026-12-07T09:05:00Z")  # fmt: skip
+
+
+def test_track_asks_the_picture_check_in_place_asks_again_after_a_wrong_answer_and_prints_the_result(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, home: Path
+) -> None:
+    """The owner (2026-12-09): the picture check is answered like on a website, and the data is
+    shown by itself after it, without another command."""
+    first = _challenge_item("0193a1b2-cccc-7000-8000-00000000000a")
+    second = _challenge_item("0193a1b2-cccc-7000-8000-00000000000b")
+    asking = view(stage="needs_person", message="Sky King asks for a picture check.", in_progress=False,
+                  next="courier answer " + REQUEST_ID)  # fmt: skip
+    story = Story([(asking, [first], 0), (asking, [first], 0), (asking, [second], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    typed = iter(["WRONG1", "R1GHT2"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(typed))
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert story.sent == [
+        (first["id"], {"response": "WRONG1"}),
+        (second["id"], {"response": "R1GHT2"}),
+    ], "each challenge is asked once, the new one after the wrong answer too"
+    assert printed.count("Type the letters in the picture") == 2
+    assert "Picture saved" in printed or "challenge-" not in printed
+    assert "Out For Delivery  at Ambala" in printed
+    assert "courier answer" not in printed and "courier challenges" not in printed
+
+
+def test_track_asks_a_one_time_code_and_a_login_challenge_with_hidden_secrets(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    otp = _challenge_item("0193a1b2-cccc-7000-8000-00000000000c", kind="otp",
+                          prompt="Enter the code sent to your phone",
+                          response_format={"min_length": 6, "max_length": 6, "charset": "digits"})  # fmt: skip
+    login = _challenge_item("0193a1b2-cccc-7000-8000-00000000000d", kind="login", prompt="Sign in to Sky King",
+                            response_format=None,
+                            fields=[{"name": "email", "label": "Email", "secret": False},
+                                    {"name": "password", "label": "Password", "secret": True}])  # fmt: skip
+    asking = view(stage="needs_person", message="Sky King asks for a one-time code sent to you.", in_progress=False)
+    story = Story([(asking, [otp], 0), (asking, [otp, login], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    shown: list[str] = []
+    hidden: list[str] = []
+    typed = iter(["12a", "123456", "ops@example.com"])
+
+    def visible(prompt: str = "") -> str:
+        shown.append(prompt)
+        return next(typed)
+
+    def secret(prompt: str = "") -> str:
+        hidden.append(prompt)
+        return "INVENTED-PASSWORD"
+
+    monkeypatch.setattr("builtins.input", visible)
+    monkeypatch.setattr(cli.getpass, "getpass", secret)
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert story.sent == [
+        (otp["id"], {"response": "123456"}),
+        (login["id"], {"answer": {"email": "ops@example.com", "password": "INVENTED-PASSWORD"}}),
+    ]
+    assert shown == ["Answer: ", "Answer: ", "Email: "]
+    assert hidden == ["Password: "]
+    printed = capsys.readouterr().out
+    assert "INVENTED-PASSWORD" not in printed
+    assert "Not sent: the answer expects 6 digits" in printed
+    assert "Out For Delivery" in printed
+
+
+def test_track_asks_the_login_a_courier_needs_email_first_and_waits_for_the_result(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    needs = view(stage="needs_login", message="Sky King needs your login (email or username, password). "
+                 "The lookup starts by itself once it is given.", in_progress=False,
+                 credential_kinds=["password", "username"], next="courier login-for " + REQUEST_ID)  # fmt: skip
+    looking = view(stage="looking_up", message="Looking up your parcel at Sky King.")
+    story = Story([(needs, [], 0), (looking, [], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    order: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": order.append(prompt) or "ops@example.com")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": order.append(prompt) or "INVENTED-PASSWORD")
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert order == ["Username / email: ", "Password (hidden): "]
+    assert story.sent == [("extras", {"username": "ops@example.com", "password": "INVENTED-PASSWORD"})]
+    printed = capsys.readouterr().out
+    assert "Out For Delivery" in printed
+    assert "INVENTED-PASSWORD" not in printed
+    assert "courier login-for" not in printed
+    # Said once (2026-12-09: give_login said it again, with the courier's name in front).
+    assert printed.count("needs your login") == 1, printed
+    assert "Sky King: Sky King" not in printed
+
+
+def test_track_says_once_that_the_staff_answer_and_keeps_waiting(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    staff = view(stage="needs_person", in_progress=False,
+                 message="Sky King asks the service's staff to solve a picture check; the lookup goes on "
+                 "by itself once they do.")  # fmt: skip
+    story = Story([(staff, [], 1)] * 4 + [(DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nothing is the user's to answer"))
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert printed.count("Waiting for the service's staff") == 1
+    assert "Out For Delivery" in printed
+
+
+def test_an_expired_challenge_is_not_asked_while_waiting(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    gone = _challenge_item("0193a1b2-cccc-7000-8000-00000000000e", expires_at="2020-01-01T00:00:00Z")
+    asking = view(stage="needs_person", message="Sky King asks for a picture check.", in_progress=False)
+    story = Story([(asking, [gone], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("an expired challenge is not asked"))
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert story.sent == []
+    assert "expired" in capsys.readouterr().out
+
+
+def test_the_first_build_of_a_new_courier_asks_its_question_in_place(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    question = _challenge_item("0193a1b2-cccc-7000-8000-00000000000f", kind="otp", purpose="build",
+                               tracking_number=None, prompt="Enter the code Demo Portal sent you",
+                               response_format={"min_length": 4, "max_length": 8, "charset": "digits"})  # fmt: skip
+    asking = view(stage="needs_person", message="Demo Portal asks for a one-time code sent to you.",
+                  in_progress=False)  # fmt: skip
+    building = view(stage="looking_up", message="Looking up your parcel at Demo Portal.")
+    story = Story([(building, [], 0), (asking, [question], 0), (building, [], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "4321")
+    assert cli.main(["track", "Demo Portal", "PORTAL-OK-1"], env(fake)) == 0
+    assert story.sent == [(question["id"], {"response": "4321"})]
+    printed = capsys.readouterr().out
+    assert "which anyone could have changed" in printed, "the AI's question carries its warning"
+    assert "Out For Delivery" in printed
+
+
+def test_answer_and_login_for_wait_for_the_result_in_a_terminal_only(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    item = _challenge_item(CHALLENGE_ID)
+    story = Story([(view(stage="looking_up", message="Looking up your parcel at Sky King."), [], 0), (DONE, [], 0)])
+    route = story.route
+
+    def with_item(method: str, path: str, body: Any) -> Reply:
+        if path == f"/v1/interventions/{CHALLENGE_ID}":
+            return 200, item, {}
+        return route(method, path, body)
+
+    fake = engine(with_item)
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "ABCD12")
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "Answer sent." in printed and "Out For Delivery" in printed
+    # Not a terminal: the answer is sent and nothing more is asked.
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
+    for saved in Path().glob("challenge-*"):
+        saved.unlink()
+    fake = engine(with_item)
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
+    assert [r["method"] for r in fake.requests] == ["GET", "GET", "POST"]
+    # login-for in a terminal waits too.
+    needs = view(stage="needs_login", message="Sky King needs your login.", credential_kinds=["api_key"])
+    story = Story([(needs, [], 0), (DONE, [], 0)])
+    fake = engine(story.route)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "INVENTED-KEY")
+    assert cli.main(["login-for", REQUEST_ID], env(fake)) == 0
+    assert story.sent == [("extras", {"api_key": "INVENTED-KEY"})]
+    printed = capsys.readouterr().out
+    assert "Out For Delivery" in printed
+    assert printed.count("needs your login") == 1, printed
+
+
+def test_a_challenge_is_never_asked_twice_while_the_lookup_keeps_failing(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """2026-12-09 review: after an answer the Engine may still list the same challenge for a
+    moment (answered, not yet taken by the courier), and a failing lookup may stay at
+    needs_person for many polls; its id is asked once only. `courier answer` passes the id it
+    sent on to the waiting, so that one is not asked again either."""
+    item = _challenge_item(CHALLENGE_ID)
+    asking = view(stage="needs_person", message="Sky King asks for a picture check.", in_progress=False)
+    failing = view(stage="looking_up", message="Looking up your parcel at Sky King.", in_progress=True)
+    story = Story([(asking, [item], 0)] * 5 + [(failing, [], 0)] * 2 + [(asking, [item], 0)] * 3 + [(DONE, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "ABCD12")
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert story.sent == [(CHALLENGE_ID, {"response": "ABCD12"})]
+    assert asked == ["Answer: "]
+    assert "Out For Delivery" in capsys.readouterr().out
+    # `courier answer <challenge>` then waits: the same id, still listed, is not asked again.
+    for saved in Path().glob("challenge-*"):
+        saved.unlink()
+    story = Story([(asking, [item], 0)] * 3 + [(DONE, [], 0)])
+    route = story.route
+
+    def with_item(method: str, path: str, body: Any) -> Reply:
+        if path == f"/v1/interventions/{CHALLENGE_ID}":
+            return 200, item, {}
+        return route(method, path, body)
+
+    fake = engine(with_item)
+    asked.clear()
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
+    assert asked == ["Answer: "]
+    assert story.sent == [(CHALLENGE_ID, {"response": "ABCD12"})]
+    for saved in Path().glob("challenge-*"):
+        saved.unlink()
+
+
+def test_a_failed_first_build_says_plainly_when_it_tries_again_in_local_time(
+    engine: Any, india: None, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """2026-12-09 live test: the build failed and `courier track` ended with "The next try is
+    after 2026-12-10 17:45 UTC" and "It goes on by itself". Now: the system could not learn to
+    read the courier yet, when it tries again in this computer's time, and where the result
+    comes."""
+    failed = view(stage="looking_up", in_progress=False, next_try_at="2099-12-10T17:45:00Z",
+                  message="The system could not learn to read Demo Portal's tracking yet. It tries again by "
+                  "itself after 2099-12-10 17:45 UTC, and your result comes then.")  # fmt: skip
+    story = Story([(failed, [], 0)])
+    fake = engine(story.route)
+    _terminal(monkeypatch)
+    assert cli.main(["track", "Demo Portal", "PORTAL-OK-1"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "could not learn to read Demo Portal's tracking yet" in printed
+    assert "after 2099-12-10 23:15 IST" in printed
+    assert "Nothing more happens until 2099-12-10 23:15 IST" in printed
+    assert "webhook" in printed and f"courier show {REQUEST_ID}" in printed
+    assert "UTC" not in printed
+    assert "It goes on by itself" not in printed
+
+
+def test_server_times_are_said_in_local_time(india: None) -> None:
+    assert cli.localise("trying again at 2026-12-09 10:10 UTC.") == "trying again at 2026-12-09 15:40 IST."
+    assert cli.localise("last update 2026-12-09T20:00:00 UTC") == "last update 2026-12-10 01:30 IST"
+    assert cli.localise("no time here") == "no time here"
+    assert cli.moment_text("2026-12-09T10:10:00Z") == "2026-12-09 15:40 IST"
+    assert cli.moment_text(None) == "-"
+
+
+def test_answer_by_request_id_when_the_staff_answer_waits_instead_of_failing(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    story = Story([(view(stage="needs_person", message="x", in_progress=False), [], 1), (DONE, [], 0)])
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path.startswith("/v1/interventions/"):
+            return NOT_FOUND_REPLY
+        return story.route(method, path, body)
+
+    fake = engine(route)
+    _terminal(monkeypatch)
+    assert cli.main(["answer", REQUEST_ID], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "answered by the service's staff" in printed
+    assert "Out For Delivery" in printed
+
+
+def _unknown(method: str, path: str, body: Any) -> Reply:
+    if method == "POST" and path == "/v1/tracking-requests" and not (body or {}).get("new_courier"):
+        return 409, {"error": {"code": "unknown_courier", "details": {"name": "Dumy Couer"},
+                               "message": "No courier named Dumy Couer is known yet. Add it as a new "
+                               "courier? (send new_courier: true)"}}, {}  # fmt: skip
+    if method == "POST":
+        return 201, view(stage="looking_up", message="Looking for Dumy Couer's website.", in_progress=False,
+                         next_try_at=_soon(600)), {}  # fmt: skip
+    return 404, {"error": {"code": "not_found", "message": "not found"}}, {}
+
+
+@pytest.mark.parametrize(("reply", "code"), [("y", 0), ("n", 3), ("", 3)])
+def test_an_unknown_courier_is_added_only_when_the_user_says_so(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, reply: str, code: int
+) -> None:
+    fake = engine(_unknown)
+    _terminal(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or reply)
+    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == code
+    assert asked == ["Add it as a new courier? [y/N] "]
+    posts = [r["body"] for r in fake.requests if r["method"] == "POST"]
+    if code == 0:
+        assert posts[-1] == {"provider_name": "Dumy Couer", "tracking_number": "SK123456", "new_courier": True}
+    else:
+        assert len(posts) == 1, "nothing is started"
+    printed = capsys.readouterr().out
+    assert "No courier named Dumy Couer is known yet." in printed
+    assert "new_courier" not in printed
+
+
+def test_an_unknown_courier_outside_a_terminal_exits_3_and_starts_nothing(engine: Any, capsys: Any) -> None:
+    fake = engine(_unknown)
+    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == 3
+    assert len(fake.requests) == 1
+    assert "check the courier's name" in capsys.readouterr().err
+
+
+def test_none_of_these_is_the_confirmation_and_a_suggestion_says_it_is_being_set_up(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if not (body or {}).get("new_courier") and "provider_code" not in (body or {}):
+            return 409, {"error": {"code": "did_you_mean", "message": "Did you mean ...", "details": {
+                "candidates": [{"code": "dummy", "name": "Dummy Courier", "status": "live"},
+                               {"code": "dummyb", "name": "Dummy Couriers", "status": "building"}]}}}, {}  # fmt: skip
+        return 201, view(stage="tracked", message="Status: in transit."), {}
+
+    fake = engine(route)
+    _terminal(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "n")
+    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == 0
+    assert asked == ["Which one? "], "n) is the confirmation; nothing else is asked"
+    assert fake.requests[1]["body"]["new_courier"] is True
+    printed = capsys.readouterr().out
+    assert "2) Dummy Couriers (dummyb)  (being set up)" in printed
+    assert "1) Dummy Courier (dummy)\n" in printed
+
+
+def test_a_courier_picked_by_its_name_alone_is_sent_with_the_typed_name(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST" and "provider_code" not in (body or {}):
+            return 409, {"error": {"code": "did_you_mean", "message": "Did you mean ...", "details": {
+                "candidates": [{"code": "dummy", "name": "Dummy Courier", "status": "live"}]}}}, {}  # fmt: skip
+        if method == "POST":
+            return 200, {"code": "dummy", "name": "Dummy Courier", "state": "ready",
+                         "message": "Dummy Courier is ready; send a tracking number to track."}, {}  # fmt: skip
+        return 404, {"error": {"code": "not_found", "message": "not found"}}, {}
+
+    fake = engine(route)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "1")
+    assert cli.main(["track", "Dumy"], env(fake)) == 3, "outside a terminal no choice is made"
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    fake = engine(route)
+    monkeypatch.setattr("builtins.input", answers({"Which": "1", "Tracking": ""}))
+    assert cli.main(["track", "Dumy"], env(fake)) == 0
+    assert fake.requests[-1]["body"] == {"provider_name": "Dumy", "provider_code": "dummy"}
+    assert fake.requests[-1]["path"] == "/v1/couriers/find"
+
+
+def test_a_platform_admin_finds_any_request_by_the_start_of_its_id(engine: Any, capsys: Any) -> None:
+    other = "0193a1b2-dddd-7000-8000-000000000009"
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path.startswith("/v1/tracking-requests?") and "scope=organization" in path:
+            return 422, {"error": {"code": "validation_failed", "message": "platform admins have no organization"}}, {}
+        if path.startswith("/v1/tracking-requests?") and "scope=all" in path:
+            return 200, {"items": [view(id=other, requested_by="someone@example.com")], "next_cursor": None}, {}
+        if path.startswith("/v1/tracking-requests?"):
+            return 200, {"items": [], "next_cursor": None}, {}
+        if path == f"/v1/tracking-requests/{other}":
+            return 200, view(id=other, stage="tracked", message="Status: in transit."), {}
+        if path.startswith(f"/v1/tracking-requests/{other}/events"):
+            return 200, {"items": [], "next_cursor": None}, {}
+        return NOT_FOUND_REPLY
+
+    fake = engine(route)
+    assert cli.main(["show", "0193a1b2-dd"], env(fake)) == 0
+    assert f"Request   {other}" in capsys.readouterr().out
+    assert cli.main(["list", "--all"], env(fake)) == 0
+    assert "someone@example.com" in capsys.readouterr().out
+
+
+def test_show_gives_the_command_for_what_a_request_waits_for(engine: Any, capsys: Any) -> None:
+    request = view(stage="needs_person", message="Sky King asks for a picture check.",
+                   next=f"courier answer {REQUEST_ID}")  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if "/events" in path:
+            return 200, {"items": [], "next_cursor": None}, {}
+        return 200, request, {}
+
+    fake = engine(route)
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    assert f"Next      courier answer {REQUEST_ID}" in capsys.readouterr().out
+
+
+def test_json_never_asks_nor_waits(engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    asking = view(stage="needs_person", message="Sky King asks for a picture check.")
+    fake = engine(lambda m, p, b: (201 if m == "POST" else 200, asking, {}))
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nothing is asked with --json"))
+    assert cli.main(["track", "Sky King", "SK123456", "--json"], env(fake)) == 0
+    assert len(fake.requests) == 1
+    assert json.loads(capsys.readouterr().out)["stage"] == "needs_person"
 
 
 def test_show_gives_a_new_couriers_status_as_provisional(engine: Any, capsys: Any) -> None:
@@ -1907,3 +2410,21 @@ def test_login_for_asks_who_signs_in_before_the_password(
     printed = capsys.readouterr().out
     assert message in printed
     assert "S3cret-Portal-pw" not in printed
+
+
+def test_a_moment_without_the_server_is_waited_out(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    replies = iter([(503, None), (503, None), (200, DONE)])
+    story = Story([(DONE, [], 0)])
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path == f"/v1/tracking-requests/{REQUEST_ID}":
+            status, answer = next(replies)
+            return status, answer, {}
+        return story.route(method, path, body)
+
+    fake = engine(route)
+    _terminal(monkeypatch)
+    assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
+    assert "Out For Delivery" in capsys.readouterr().out

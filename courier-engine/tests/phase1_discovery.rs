@@ -1085,7 +1085,7 @@ async fn the_discover_task_carries_no_tracking_number(pool: PgPool) {
         "/v1/tracking-requests",
         Some(&user),
         Some(
-            json!({ "provider_name": "Sky King", "tracking_number": "SK987654321IN",
+            json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK987654321IN",
                      "reference": "ORDER-55512" }),
         ),
     )

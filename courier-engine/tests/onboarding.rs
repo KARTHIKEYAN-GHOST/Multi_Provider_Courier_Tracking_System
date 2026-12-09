@@ -422,7 +422,7 @@ async fn after_three_failed_tries_the_courier_is_failed_until_an_admin_retries(p
         kept.body["message"]
             .as_str()
             .unwrap()
-            .contains("The next try is after "),
+            .contains("It tries again by itself after "),
         "{:?}",
         kept.body
     );

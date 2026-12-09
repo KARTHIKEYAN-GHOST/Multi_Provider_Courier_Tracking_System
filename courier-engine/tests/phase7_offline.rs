@@ -144,7 +144,7 @@ async fn user_tracks_by_name(
     let reply = track(
         app,
         &key,
-        json!({ "provider_name": "Offline Carriers", "tracking_number": "OC-1001" }),
+        json!({ "new_courier": true, "provider_name": "Offline Carriers", "tracking_number": "OC-1001" }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -423,7 +423,7 @@ async fn another_organization_typing_the_same_name_joins_it(pool: PgPool) {
     let reply = track(
         &app,
         &other,
-        json!({ "provider_name": "offline carriers", "tracking_number": "OC-2002" }),
+        json!({ "new_courier": true, "provider_name": "offline carriers", "tracking_number": "OC-2002" }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -451,7 +451,24 @@ async fn a_similar_name_is_not_suggested_to_another_organization(pool: PgPool) {
         json!({ "provider_name": "Offline Carrier", "tracking_number": "OC-3003" }),
     )
     .await;
-    assert_ne!(reply.status, 409, "{:?}", reply.body);
+    // Not suggested: the user is asked whether it is a new courier (2026-12-09).
+    assert_eq!(
+        reply.body["error"]["code"], "unknown_courier",
+        "{:?}",
+        reply.body
+    );
+    assert!(
+        !reply.body.to_string().contains("offlinecarriers"),
+        "{:?}",
+        reply.body
+    );
+    let reply = track(
+        &app,
+        &other,
+        json!({ "provider_name": "Offline Carrier", "tracking_number": "OC-3003",
+                "new_courier": true }),
+    )
+    .await;
     assert!(
         !reply.body.to_string().contains("offlinecarriers"),
         "{:?}",
@@ -820,7 +837,10 @@ async fn a_request_to_a_courier_with_a_scheduled_round_is_kept_and_says_when(poo
     assert_eq!(reply.body["stage"], "looking_up");
     assert_eq!(
         reply.body["message"],
-        format!("Looking up your parcel at Busy Freight. The next try is after {date} UTC.")
+        format!(
+            "The system could not learn to read Busy Freight's tracking yet. It tries again by \
+             itself after {date} UTC, and your result comes then."
+        )
     );
 }
 

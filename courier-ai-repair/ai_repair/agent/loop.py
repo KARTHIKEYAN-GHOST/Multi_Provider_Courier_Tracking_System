@@ -357,6 +357,14 @@ class Agent:
             if done:
                 return tools.summary
             last = f"{name}: {result[:600]}"
+            stalled = getattr(tools, "stalled", None)
+            if stalled:
+                # The same failure several checks in a row (Toolbox._checked): more steps would
+                # only spend tokens on it (2026-12-09).
+                raise AgentGaveUp(
+                    f"stalled after {step} steps: the checks failed the same way several times in "
+                    f"a row ({stalled}); the last report: {result[:1000]}"
+                )
             if step == limit and limit < self._ceiling and self._improving():
                 limit = min(limit + _EXTENSION, self._ceiling)
                 log.info("agent_steps_extended", adapter=label, steps=limit)

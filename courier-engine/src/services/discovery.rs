@@ -128,7 +128,7 @@ fn checked_url(url: &str, https_only: bool) -> Result<(String, String), Discover
 /// Words of a courier's name that say nothing about which courier it is. The repair service
 /// has the same lists (`discover.py`: `_FILLER` and `_GENERIC`); both sides must agree, and the
 /// tests share sample pairs.
-const FILLER_WORDS: [&str; 19] = [
+const FILLER_WORDS: [&str; 23] = [
     "the",
     "and",
     "of",
@@ -148,11 +148,33 @@ const FILLER_WORDS: [&str; 19] = [
     "india",
     "parcel",
     "parcels",
+    "llp",
+    "corp",
+    "corporation",
+    "plc",
+];
+
+/// The legal-form words of a company's name ("North Superfast Service Limited"): taken off
+/// before the name's words are run together, so `northsuperfastservice.com` is exactly the
+/// name (2026-12-09). The repair service has the same set (`discover.py`: `_LEGAL`); the
+/// intake's name matching drops them too (`intake::normalise`).
+pub const LEGAL_WORDS: [&str; 11] = [
+    "limited",
+    "ltd",
+    "pvt",
+    "private",
+    "llp",
+    "inc",
+    "co",
+    "company",
+    "corp",
+    "corporation",
+    "plc",
 ];
 
 /// Words that tell no courier apart: a domain holding only these of a name is not the
 /// courier's ("Azeem Transport" is not besttransport.com). A superset of [`FILLER_WORDS`].
-pub const GENERIC_WORDS: [&str; 45] = [
+pub const GENERIC_WORDS: [&str; 49] = [
     "transport",
     "transports",
     "transporter",
@@ -198,6 +220,10 @@ pub const GENERIC_WORDS: [&str; 45] = [
     "pvt",
     "private",
     "inc",
+    "llp",
+    "corp",
+    "corporation",
+    "plc",
 ];
 
 /// The ASCII words of a name: accents folded away (NFKD, then only ASCII kept), lower case,
@@ -231,7 +257,18 @@ fn name_words(name: &str) -> Vec<String> {
 fn name_parts(name: &str) -> (String, String, Vec<String>) {
     let telling = name_words(name);
     let compact = telling.concat();
-    let full = ascii_words(name).concat();
+    // Every word but the legal form's (unless that leaves nothing): "North Superfast Service
+    // Limited" is `northsuperfastservice`.
+    let words = ascii_words(name);
+    let legal_free: Vec<&String> = words
+        .iter()
+        .filter(|w| !LEGAL_WORDS.contains(&w.as_str()))
+        .collect();
+    let full = if legal_free.is_empty() {
+        words.concat()
+    } else {
+        legal_free.into_iter().map(String::as_str).collect()
+    };
     let distinctive = telling
         .into_iter()
         .filter(|w| !GENERIC_WORDS.contains(&w.as_str()) && w.len() >= 3)
@@ -1574,7 +1611,7 @@ mod tests {
 
     /// The same pairs as the repair service's test_discover.py
     /// (`test_the_name_rule_matches_the_engines`): both sides must agree.
-    const PAIRS: [(&str, &str, bool); 12] = [
+    const PAIRS: [(&str, &str, bool); 13] = [
         ("Acme Ship", "acmeship.example", true),
         ("Acme Ship", "acme-ship.example", true),
         ("Acme Ship", "acmeshiptracking.example", true),
@@ -1587,6 +1624,11 @@ mod tests {
         ("Sky King Logistics", "kingdom.co", false),
         ("DTDC", "dtdc.in", true),
         ("Ab", "abcourier.com", false),
+        (
+            "North Superfast Service Limited",
+            "northsuperfastservice.com",
+            true,
+        ),
     ];
 
     #[test]
@@ -1603,6 +1645,24 @@ mod tests {
         assert!(domain_is_the_name("Sky King", "sky-king.example"));
         assert!(!domain_is_the_name("Sky King", "skykingtracking.example"));
         assert!(!domain_is_the_name("Ab", "ab.com"));
+        // The legal form is not part of the name (2026-12-09): the site of "North Superfast
+        // Service Limited" is northsuperfastservice.com.
+        assert!(domain_is_the_name(
+            "North Superfast Service Limited",
+            "northsuperfastservice.com"
+        ));
+        assert!(domain_is_the_name(
+            "North Superfast Service Pvt Ltd",
+            "north-superfast-service.in"
+        ));
+        assert!(domain_is_the_name("Acme Corp", "acme.example"));
+        assert!(name_in_domain("Acme Corp", "acme.example"));
+        // Still not a longer or a different label.
+        assert!(!domain_is_the_name(
+            "North Superfast Service Limited",
+            "northsuperfastservicelimitedtracking.com"
+        ));
+        assert!(!domain_is_the_name("Limited", "ltd.example"));
     }
 
     #[test]

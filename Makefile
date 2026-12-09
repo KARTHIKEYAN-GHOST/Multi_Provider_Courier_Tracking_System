@@ -196,9 +196,16 @@ update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (d
 	$(MAKE) test-contracts
 
 test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ and Redis: make up-deps; makes the worker accounts; the Redis tests skip without Redis unless REQUIRE_EVERY_TEST=1)
-	cd courier-adapters && uv run ruff format --check .
-	cd courier-adapters && uv run ruff check .
-	cd courier-adapters && uv run mypy
+	@# Strict for the SDK, the demo site and the adapters people wrote (pyproject.toml,
+	@# [tool.courier-checks]); for an AI-written adapter ruff and mypy only warn (2026-12-09).
+	cd courier-adapters && x="$$(uv run python lint_scope.py ruff-exclude)" && \
+		uv run ruff format --check $${x:+--extend-exclude "$$x"} . && \
+		uv run ruff check $${x:+--extend-exclude "$$x"} .
+	cd courier-adapters && x="$$(uv run python lint_scope.py mypy-exclude)" && uv run mypy $${x:+--exclude "$$x"}
+	@cd courier-adapters && ai="$$(uv run python lint_scope.py ai-paths)" && if [ -n "$$ai" ]; then \
+		echo "AI-written adapters: ruff and mypy findings below are warnings, not failures"; \
+		uv run ruff check --output-format concise $$ai || true; \
+		uv run mypy $$ai || true; fi
 	$(MAKE) worker-accounts
 	@# Redis's password (and port) for the session tests, and nothing else of .env: the
 	@# workers' settings in the tests must not come from it.

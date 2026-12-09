@@ -43,6 +43,7 @@ pub(crate) fn view(row: &InterventionRow) -> Value {
         "provider_code": row.provider_code,
         "tracking_number": row.tracking_number,
         "purpose": row.purpose,
+        "request_id": row.request_id,
     })
 }
 
