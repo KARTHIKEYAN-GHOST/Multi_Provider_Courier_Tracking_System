@@ -273,6 +273,85 @@ the courier stays `building`, nothing is built again by itself and the user is n
 a try did not work. To build it again (after turning the dry run off, say):
 `admin retry-provider --code demorapid`.
 
+### 6b. A new courier behind a login and a code (2026-12-09)
+
+The courier's tracking sits behind an e-mail and password sign-in and then a one-time code
+texted to the account's phone. Nobody stored a login: the build asks the requester for it, as
+it asks for a tracking number, and then for the code. The demo site's portal
+(`/portal/login` → `/portal/otp` → `/portal/track`) is that courier; its account is
+`ops@demo-portal.example`, its password (`PORTAL_PW`) and its pretend phone's key
+(`PORTAL_INBOX`) are made for this stack in `run/<name>/secrets`. Test numbers: PORTAL-OK-1
+(delivered), PORTAL-TRANSIT-1 (in transit), PORTAL-NOPE-1 (not found).
+
+```bash
+tdb <<'SQL'
+INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
+  max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
+  permission_recorded_at, site_approved_by, added_by_organization)
+VALUES (gen_random_uuid(), 'demoportal', 'Demo Portal', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+  'building', 'http://127.0.0.1:18090/portal/track', '{127.0.0.1}',
+  'Courier website on this machine (port 18090). Its tracking page GET /portal/track?number=<number> is shown only to a signed-in account.',
+  true, now(), 'admin', (SELECT id FROM organizations WHERE name = 'Manual Traders'));
+SQL
+courier track demoportal PORTAL-OK-1
+```
+
+1. The agent finds the sign-in and stops: `courier track` stops waiting and says
+   `Demo Portal needs your login (email or username, password). Give it with: courier login-for <id>`.
+   (`courier list`: stage `needs_login`.)
+2. Give it (the e-mail is typed visibly, the password hidden; `portal_password` in T4 prints
+   this stack's demo password to paste):
+
+   ```bash
+   courier login-for <id>        # Username / email: ops@demo-portal.example, Password: <PORTAL_PW>
+   ```
+
+   "Stored encrypted." The build starts again by itself (T2: a new task), signs in with the
+   placeholders and meets the code step.
+3. The build asks you for the code: `courier show <id>` (or `courier track demoportal
+   PORTAL-OK-1` again) says `Demo Portal sent a code to your phone or email. Answer with:
+   courier answer <id>`; `courier challenges` lists it (purpose: build, with the warning that
+   the AI wrote it). Read the code on the portal's pretend phone and answer with the request's
+   id (the challenge's id works too):
+
+   ```bash
+   portal_inbox                  # the newest code first
+   courier answer <request id>   # type the 6 digits
+   ```
+
+4. The agent goes on with `{{answer.code}}` (it never sees the code), writes the adapter, and
+   the trial signs in again: a new code is texted, and you are asked once more (T2:
+   `trial_asked_a_person`). Answer it the same way. The first result reaches you:
+   `courier show <id>` turns `first_result` with the five scans, and says the status as
+   provisional until the new adapter's mappings are in (`Status: delivered (provisional: Demo
+   Portal says "delivered"; ...)`). Merge the pull request as in test 6.
+5. Nowhere in plain text: `git show <commit> | grep -c "$(portal_password)"` gives 0; the
+   codes are not in T2's log, the agent's prompts, the commit or the database (`tdb -c
+   "SELECT count(*) FROM human_interventions WHERE prompt LIKE '%<code>%'"` gives 0; the
+   answer column is encrypted and wiped once the build took it).
+
+A picture check during a build, with a courier anyone may track after a CAPTCHA (no login):
+
+```bash
+tdb <<'SQL'
+INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
+  max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
+  permission_recorded_at, site_approved_by, added_by_organization)
+VALUES (gen_random_uuid(), 'demoportalpic', 'Demo Portal Check', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+  'building', 'http://127.0.0.1:18090/portal/track', '{127.0.0.1}',
+  'Courier website on this machine (port 18090). GET /portal/track?number=<number> asks for the digits of a picture first.',
+  true, now(), 'admin', (SELECT id FROM organizations WHERE name = 'Manual Traders'));
+SQL
+courier track demoportalpic PORTAL-CAPTCHA-1
+```
+
+`courier track` stops with `Demo Portal Check shows a picture check to read. Answer with:
+courier answer <id>`; `courier answer <id>` shows the picture (in the terminal, or saved) and
+takes the 5 digits. The trial asks once more with its own picture. Covered automatically by
+`courier-ai-repair/tests/test_first_build_behind_login.py` (the AI service with a scripted
+model against the real portal) and `courier-engine/tests/first_build_asks_the_requester.rs`
+(the Engine's API: the pause, the questions to the requester, another organization refused).
+
 ### 7. A courier that needs a login
 
 The build may use only the platform's login or that of the organization that added the

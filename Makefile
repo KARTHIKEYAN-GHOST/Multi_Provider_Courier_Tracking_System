@@ -33,13 +33,16 @@ ENGINE_DB := . infrastructure/lib/dotenv.sh && dotenv_load .env && DATABASE_URL=
 TEST_COMPOSE := ENABLE_DUMMY_PROVIDER=true $(COMPOSE) --profile test
 TEST_SERVICES := demo-site adapter-dummy adapter-demosite adapter-demosecure adapter-democargo
 
-.PHONY: install deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
+.PHONY: install install-cli deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
 install: ## Set up this machine as a server, or bring it up to date: ./install.sh (docs/install.md; ARGS="--admin-email you@example.com")
 	./install.sh $(ARGS)
+
+install-cli: ## Put the command-line tool on your PATH: a link ~/.local/bin/courier to this checkout's courier (no sudo)
+	@infrastructure/install-cli.sh
 
 env: ## Create .env from the committed .env.example if it does not exist, with random secrets (never printed)
 	@# Every secret, not only Redis's (bug fixes M1); see infrastructure/make-env.sh.

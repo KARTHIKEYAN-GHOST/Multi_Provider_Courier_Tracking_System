@@ -413,8 +413,13 @@ class EngineClient:
         bot_wall: bool = False,
         token_cap: bool = False,
         network_unreachable: bool = False,
+        stalled: str | None = None,
     ) -> None:
         body: dict[str, Any] = {"status": "failed", "reason": reason.replace("\x00", "")[:2000]}
+        if stalled:
+            # 2026-12-09: no trial passed, and the checks last failed this way. Two such builds
+            # in a row for the same site end the courier's round instead of a third at once.
+            body["stalled"] = stalled
         if network_unreachable:
             # 2026-12-09: nothing answered, not even the reference hosts. The Engine uses no
             # try and asks again in a few minutes; nothing else of the report is taken.

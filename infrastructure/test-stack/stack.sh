@@ -45,6 +45,12 @@ if [ -z "${API_KEY:-}" ]; then
     (umask 077; printf 'API_KEY=%s\n' "dk_$(openssl rand -hex 16)" >>"$RUN/secrets")
     . "$RUN/secrets"
 fi
+# The Demo Portal's account password and its pretend phone's key (2026-12-09, test 6b).
+if [ -z "${PORTAL_PW:-}" ]; then
+    (umask 077; printf 'PORTAL_PW=%s\nPORTAL_INBOX=%s\n' "Portal-$(openssl rand -hex 10)" \
+        "$(openssl rand -hex 16)" >>"$RUN/secrets")
+    . "$RUN/secrets"
+fi
 
 # Processes of this stack carrying the mark $1 (exact line in their environment).
 ours() {
@@ -136,7 +142,8 @@ start_site() {
     [ -n "$(ours site)" ] && return 0
     launch "$REPO/courier-adapters" site "$LOGS/demo-site.log" DEMO_SITE_PORT=$SITE_PORT \
         DEMO_SITE_SECURE_EMAIL=ops@demo-secure.example DEMO_SITE_SECURE_PASSWORD="$SECURE_PW" \
-        DEMO_SITE_API_KEY="$API_KEY" "$PY" -m demo_site
+        DEMO_SITE_API_KEY="$API_KEY" DEMO_SITE_PORTAL_EMAIL=ops@demo-portal.example \
+        DEMO_SITE_PORTAL_PASSWORD="$PORTAL_PW" DEMO_SITE_PORTAL_INBOX_KEY="$PORTAL_INBOX" "$PY" -m demo_site
     started "$SITE/healthz" "demo site ($SITE)"
 }
 

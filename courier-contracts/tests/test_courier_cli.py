@@ -1728,3 +1728,182 @@ def test_track_prints_an_early_first_result_the_moment_it_arrives(
     printed = capsys.readouterr().out
     assert "Early result from Sky King's website" in printed
     assert "Out For Delivery  at AMBALA  (early result)" in printed
+
+
+# --------------------------------------------------------------------------- 2026-12-09: the owner's test
+
+NOT_FOUND_REPLY: Reply = (404, {"error": {"code": "not_found", "message": "intervention not found"}}, {})
+
+
+def _request_with_challenges(
+    challenges: list[dict[str, Any]], others: int = 0, request_id: str = REQUEST_ID
+) -> Callable[[str, str, Any], Reply]:
+    """An Engine where ``request_id`` is the caller's request and ``challenges`` wait for it;
+    no challenge has the request's id."""
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST" and path.endswith("/response"):
+            return 202, {"status": "answered"}, {}
+        if path.startswith("/v1/interventions?"):
+            return 200, {"items": challenges, "next_cursor": None}, {}
+        if path == f"/v1/tracking-requests/{request_id}/challenges":
+            return 200, {"items": challenges, "answered_by_others": others}, {}
+        if path.startswith("/v1/tracking-requests?"):
+            return 200, {"items": [view(id=request_id)], "next_cursor": None}, {}
+        for item in challenges:
+            if path == f"/v1/interventions/{item['id']}":
+                return 200, item, {}
+        return NOT_FOUND_REPLY
+
+    return route
+
+
+def test_answer_takes_the_request_id_that_courier_track_showed(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The owner passed the request's id (courier track's) and got "intervention not found"."""
+    fake = engine(_request_with_challenges([_waiting(purpose="build")]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "123456")
+    assert cli.main(["answer", REQUEST_ID], env(fake)) == 0
+    assert fake.requests[-1]["path"] == f"/v1/interventions/{CHALLENGE_ID}/response"
+    assert fake.requests[-1]["body"] == {"response": "123456"}
+    assert "Answer sent." in capsys.readouterr().out
+
+
+def test_answer_takes_the_start_of_a_request_id_too(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # No challenge starts with it: it is the start of the caller's request's id.
+    fake = engine(_request_with_challenges([_waiting(id="01a259c4-63ba-7000-8000-000000000009")]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "123456")
+    assert cli.main(["answer", REQUEST_ID[:8]], env(fake)) == 0
+    assert fake.requests[-1]["path"] == "/v1/interventions/01a259c4-63ba-7000-8000-000000000009/response"
+
+
+def test_a_challenge_id_keeps_working_as_before(engine: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = engine(_request_with_challenges([_waiting()]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "123456")
+    assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
+    assert not any("/challenges" in r["path"] for r in fake.requests), "no request was looked up"
+    assert fake.requests[-1]["path"] == f"/v1/interventions/{CHALLENGE_ID}/response"
+
+
+def test_several_challenges_of_one_request_are_listed_and_none_is_answered(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    second = _waiting(id="0193a1b2-dddd-7000-8000-000000000003", kind="captcha", prompt="Type the digits")
+    fake = engine(_request_with_challenges([_waiting(), second]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nothing is asked"))
+    assert cli.main(["answer", REQUEST_ID], env(fake)) == 1
+    captured = capsys.readouterr()
+    assert CHALLENGE_ID in captured.out
+    assert "0193a1b2-dddd-7000-8000-000000000003" in captured.out
+    assert "courier answer <challenge id>" in captured.err
+    assert not any(r["method"] == "POST" for r in fake.requests)
+
+
+def test_a_request_whose_challenge_the_staff_answer_says_so(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = engine(_request_with_challenges([], others=1))
+    assert cli.main(["answer", REQUEST_ID], env(fake)) == 1
+    assert "answered by the service's staff" in capsys.readouterr().err
+    fake = engine(_request_with_challenges([], others=0))
+    assert cli.main(["answer", REQUEST_ID], env(fake)) == 1
+    assert f"no challenge waits for request {REQUEST_ID}" in capsys.readouterr().err
+    assert not any(r["method"] == "POST" for r in fake.requests)
+
+
+def test_another_organizations_request_id_answers_nothing(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """Hostile: an id the caller may not read is unknown, as a challenge and as a request."""
+    stranger = "0193a1b2-eeee-7000-8000-00000000000f"
+    fake = engine(_request_with_challenges([_waiting()]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nothing is asked"))
+    assert cli.main(["answer", stranger], env(fake)) == 1
+    assert "no waiting challenge or request has that id" in capsys.readouterr().err
+    assert [r["path"] for r in fake.requests] == [
+        f"/v1/interventions/{stranger}",
+        f"/v1/tracking-requests/{stranger}/challenges",
+    ]
+    assert cli.main(["answer", "eeeeee"], env(fake)) == 1
+    assert "no waiting challenge or request starts with that" in capsys.readouterr().err
+    assert not any(r["method"] == "POST" for r in fake.requests)
+
+
+def test_track_stops_waiting_when_the_build_asks_the_requester_and_says_how_to_answer(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    asked = f"Demo Portal sent a code to your phone or email. Answer with: courier answer {REQUEST_ID}"
+    stages = iter([view(stage="needs_person", message=asked, in_progress=False)])
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST":
+            return 201, view(stage="looking_up", message="Looking up your parcel at Demo Portal.",
+                             in_progress=True), {}  # fmt: skip
+        return 200, next(stages), {}
+
+    fake = engine(route)
+    slept: list[float] = []
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(slept.append))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert cli.main(["track", "Demo Portal", "PORTAL-OK-1"], env(fake)) == 0
+    assert slept == [5.0], "it stops at once: a person is needed"
+    printed = capsys.readouterr().out
+    assert asked in printed
+    assert "Still being looked up" not in printed
+
+
+def test_show_gives_a_new_couriers_status_as_provisional(engine: Any, capsys: Any) -> None:
+    says = {"raw_status": "out-for-delivery", "raw_description": None, "occurred_at": "2026-12-09T08:00:00Z",
+            "classified": False, "provisional_status": "OUT_FOR_DELIVERY"}  # fmt: skip
+    request = view(stage="first_result", shipment_status="UNKNOWN", courier_says=says)
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if "/events" in path:
+            return 200, {"items": [], "next_cursor": None}, {}
+        return 200, request, {}
+
+    fake = engine(route)
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    assert 'Status    out for delivery (provisional: Sky King says "out-for-delivery")' in capsys.readouterr().out
+    # Classified (an admin approved the mapping): the status as it is, nothing provisional.
+    request = view(stage="tracked", shipment_status="OUT_FOR_DELIVERY",
+                   courier_says={**says, "classified": True, "provisional_status": None})  # fmt: skip
+    assert cli.main(["show", REQUEST_ID], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "Status    out for delivery\n" in printed
+    assert "provisional" not in printed
+
+
+def test_login_for_asks_who_signs_in_before_the_password(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The Engine lists a first build's kinds alphabetically: the person is still asked for the
+    e-mail first, visibly, and then the password, hidden."""
+    message = (
+        f"Demo Portal needs your login (email or username, password). Give it with: courier login-for "
+        f"{REQUEST_ID} (the lookup then starts by itself)."
+    )
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "GET":
+            return 200, view(stage="needs_login", message=message, credential_kinds=["password", "username"]), {}
+        return 200, {"id": REQUEST_ID, "stage": "looking_up", "message": "Looking up your parcel.",
+                     "secrets_held": sorted(body), "released": True}, {}  # fmt: skip
+
+    fake = engine(route)
+    asked: list[str] = []
+
+    def typed(prompt: str = "") -> str:
+        asked.append(prompt)
+        return "S3cret-Portal-pw" if "Password" in prompt else "ops@demo-portal.example"
+
+    monkeypatch.setattr(cli.getpass, "getpass", typed)
+    monkeypatch.setattr("builtins.input", typed)
+    assert cli.main(["login-for", REQUEST_ID], env(fake)) == 0
+    assert asked == ["Username / email: ", "Password (hidden): "]
+    assert fake.requests[-1]["body"] == {"username": "ops@demo-portal.example", "password": "S3cret-Portal-pw"}
+    printed = capsys.readouterr().out
+    assert message in printed
+    assert "S3cret-Portal-pw" not in printed

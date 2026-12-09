@@ -165,3 +165,21 @@ sys.stdout.write(json.dumps({"login": {"email": "ops@demo-secure.example", "pass
     | _ts_curl -s -o /dev/null -w "store the ${1:-right} login: HTTP %{http_code}\n" -X PUT \
         "$E/providers/demosecure/login" -H 'Content-Type: application/json' --data-binary @-
 }
+
+# Test 6b (2026-12-09): the Demo Portal's account is ops@demo-portal.example. Its password (a
+# throwaway demo value, made for this stack) is shown only when asked for, to type into
+# `courier login-for`; its pretend phone shows the sign-in codes the portal "texted".
+portal_password() {
+    python3 -I -c '
+import sys
+print([l.split("=", 1)[1].strip() for l in open(sys.argv[1]) if l.startswith("PORTAL_PW=")][0])' "$_TS_RUN/secrets"
+}
+portal_inbox() {
+    local key
+    key=$(python3 -I -c '
+import sys
+print([l.split("=", 1)[1].strip() for l in open(sys.argv[1]) if l.startswith("PORTAL_INBOX=")][0])' "$_TS_RUN/secrets") \
+        || return 1
+    curl -s "http://127.0.0.1:$((18090 + ${TEST_STACK_PORT_OFFSET:-0}))/portal/inbox?key=$key" \
+        | grep -o 'sign-in code is <strong class="otp">[0-9]*' | sed 's/.*>//' | head -3
+}

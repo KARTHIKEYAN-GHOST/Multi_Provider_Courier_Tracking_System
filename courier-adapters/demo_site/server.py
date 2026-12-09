@@ -6,11 +6,12 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import api, secure
+from . import api, portal, secure
 from .pages import Page, captcha_image, inbox, render, verify
 
 _NUMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 _CAPTCHA = re.compile(r"^/captcha/([0-9a-f]{32})\.png$")
+_PORTAL_CAPTCHA = re.compile(r"^/portal/captcha/([0-9a-f]{32})\.png$")
 _MAX_FORM_BYTES = 2048
 
 
@@ -26,7 +27,24 @@ class Handler(BaseHTTPRequestHandler):
             if image is None:
                 return self._send(404, "<p>Page not found.</p>")
             return self._send(200, image, "image/png", (("Cache-Control", "no-store"),))
+        if picture := _PORTAL_CAPTCHA.match(url.path):
+            image = portal.captcha_image(picture.group(1))
+            if image is None:
+                return self._send(404, "<p>Page not found.</p>")
+            return self._send(200, image, "image/png", (("Cache-Control", "no-store"),))
         query = parse_qs(url.query)
+        cookies = self.headers.get("Cookie", "")
+        if url.path == "/portal/login":
+            return self._page(portal.login_page(query.get("next", ["/portal/track"])[0]))
+        if url.path == "/portal/otp":
+            return self._page(portal.otp_page(query.get("next", ["/portal/track"])[0], cookies))
+        if url.path == "/portal/inbox":
+            return self._page(portal.inbox(query.get("key", [""])[0]))
+        if url.path == "/portal/track":
+            number = query.get("number", [""])[0]
+            if not _NUMBER.match(number):
+                return self._send(400, "<p>Enter a tracking number.</p>")
+            return self._page(portal.track(number, cookies))
         if url.path == "/":
             return self._page(api.home())
         if url.path == "/api/docs":
@@ -49,7 +67,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
-        if path not in ("/verify", "/secure/login"):
+        if path not in ("/verify", "/secure/login", "/portal/login", "/portal/otp", "/portal/verify"):
             return self._send(404, "<p>Page not found.</p>")
         try:
             length = int(self.headers.get("Content-Length", ""))
@@ -60,6 +78,13 @@ class Handler(BaseHTTPRequestHandler):
         form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         if path == "/secure/login":
             return self._page(secure.sign_in(form))
+        cookies = self.headers.get("Cookie", "")
+        if path == "/portal/login":
+            return self._page(portal.sign_in(form))
+        if path == "/portal/otp":
+            return self._page(portal.check_code(form, cookies))
+        if path == "/portal/verify":
+            return self._page(portal.verify(form, cookies))
         self._page(verify(form.get("token", [""])[0], form.get("answer", [""])[0]))
 
     def _page(self, page: Page) -> None:
