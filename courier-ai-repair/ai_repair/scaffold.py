@@ -112,6 +112,10 @@ class ProviderSpec:
     #: The site was approved automatically: the trial also tries a made-up number, which the
     #: site must answer with "not found" (the negative control).
     verify_site: bool = False
+    #: The site was set by the operator or a platform admin, never found by a search
+    #: (2026-12-09): the trial's result for a waiting user's number is sent at once, without
+    #: the made-up number's proof. Never together with ``verify_site``.
+    site_trusted: bool = False
     #: Phase 6: none, optional or required, as the trial proved ("": decided from
     #: ``needs_credential`` and ``login_optional`` as before), and the kinds of login it asks.
     credential_mode: str = ""
@@ -178,6 +182,7 @@ class ProviderSpec:
             login_optional=bool(request.get("login")) and not bool(request.get("needs_credential")),
             domain=domain,
             verify_site=request.get("verify_site") is True,
+            site_trusted=request.get("site_trusted") is True and request.get("verify_site") is not True,
             credential_mode=mode,
             doc_hosts=doc_hosts,
             review_notes=_plain(str(request.get("review_notes") or ""))[:4000],

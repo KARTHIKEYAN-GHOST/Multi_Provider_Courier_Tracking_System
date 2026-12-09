@@ -40,6 +40,7 @@ async fn new_couriers(pool: &PgPool, count: usize) {
             login: false,
             domain: None,
             verify_site: false,
+            site_trusted: false,
             credential_mode: None,
             doc_hosts: Vec::new(),
             has_link: false,

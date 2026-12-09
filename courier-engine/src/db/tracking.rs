@@ -479,7 +479,7 @@ macro_rules! request_select {
                 s.lookup_number, p.number_examples,
                 ce.raw_status AS latest_raw_status, ce.raw_description AS latest_raw_description,
                 ce.occurred_at AS latest_occurred_at, ce.normalized_status AS latest_normalized,
-                CASE WHEN p.status = 'building' AND lt.status = 'failed'
+                CASE WHEN p.status = 'building' AND lt.status = 'failed' AND NOT lt.dry_run
                           AND lt.retry_at > clock_timestamp() THEN lt.retry_at END AS retry_at,
                 (lt.status = 'failed' AND lt.failure_reason = '",
             crate::network_unreachable_failure!(),
@@ -551,7 +551,7 @@ macro_rules! request_select {
          ) eb ON true
          -- The courier's newest search or build try, and when the next may start.
          LEFT JOIN LATERAL (
-             SELECT lt.status, lt.failure_reason, ",
+             SELECT lt.status, lt.failure_reason, lt.dry_run, ",
             crate::next_try_at!("lt", 10),
             " AS retry_at
                FROM repair_tasks lt

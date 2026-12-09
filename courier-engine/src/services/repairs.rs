@@ -753,10 +753,15 @@ async fn trial_numbers(
         .await
     } else {
         // A site the system chose is proved with these (Phase 9): `requester`, the numbers
-        // users wait for, never one the site already said it does not know.
+        // users wait for, never one the site already said it does not know. A site the
+        // operator or a platform admin set marks them `requester` too (2026-12-09): the
+        // trial's result for them is sent to the user at once. Only an organization's own
+        // address (`adder`) keeps `any`.
         sqlx::query_as(
             "SELECT s.tracking_number,
-                    CASE WHEN p.site_approved_by = 'auto' THEN 'requester' ELSE 'any' END AS expect,
+                    CASE WHEN p.site_approved_by IS NULL
+                              OR p.site_approved_by IN ('auto', 'admin')
+                         THEN 'requester' ELSE 'any' END AS expect,
                     0::bigint AS events
                FROM shipments s JOIN providers p ON p.id = s.provider_id
               WHERE p.code = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
@@ -2084,6 +2089,12 @@ pub struct NewProvider {
     /// and the site goes back to a person if it answers it with data.
     #[serde(default)]
     pub verify_site: bool,
+    /// The site was set by the operator (a row in the database) or a platform admin, never
+    /// found by a search (2026-12-09): the trial's own result for a waiting user's number is
+    /// sent to that user at once, as a proven site's is. An organization's own address
+    /// (`adder`) is not trusted for this.
+    #[serde(default)]
+    pub site_trusted: bool,
     /// none, optional or required (Phase 6): required means the build has no login it may
     /// use and none was asked for yet; the service then stops at once.
     #[serde(default)]
@@ -2611,6 +2622,9 @@ pub async fn first_result(
             -- Phase 9: another organization's account must not fill a shared shipment).
             AND s.access_scope = CASE WHEN $3 IN ('public', 'none') THEN 'public' ELSE $3 END
             AND NOT EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = p.id)
+            -- Never from an address an organization typed in itself (2026-12-09): only a
+            -- site the operator, a platform admin or the system's proof stands behind.
+            AND p.site_approved_by IS DISTINCT FROM 'adder'
             AND EXISTS (SELECT 1 FROM tracking_requests r
                          WHERE r.shipment_id = s.id AND r.status = 'active')
           ORDER BY s.id FOR UPDATE OF s",

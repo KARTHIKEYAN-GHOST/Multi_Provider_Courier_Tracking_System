@@ -570,6 +570,7 @@ struct Building {
     sample: Option<String>,
     domain: Option<String>,
     verify_site: bool,
+    site_trusted: bool,
     failed: i64,
     last_failure: Option<String>,
     waiting: bool,
@@ -635,9 +636,14 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
         "SELECT p.id, p.code, p.name, p.tracking_method::text AS method, p.tracking_url, p.hosts,
                 p.notes, p.requires_credential, p.build_sample AS sample, p.domain,
                 p.site_approved_by IS NOT DISTINCT FROM 'auto' AS verify_site,
+                -- Set by the operator (a row in the database) or a platform admin, never by a
+                -- search or an organization (2026-12-09).
+                (p.site_approved_by IS NULL OR p.site_approved_by = 'admin') AS site_trusted,
                 (SELECT count(*) FROM repair_tasks t
                   WHERE t.adapter_key = p.code AND t.kind = 'new_provider' AND t.status = 'failed'
                     AND NOT t.no_online_tracking
+                    -- A dry run (nothing pushed on purpose) is no failed try (2026-12-09).
+                    AND NOT t.dry_run
                     -- A build stopped by the day's AI token cap, or by the repair service
                     -- not reaching the internet, is not the courier's failure.
                     AND t.failure_reason IS DISTINCT FROM $2
@@ -650,7 +656,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                   ORDER BY t.finished_at DESC NULLS LAST LIMIT 1) AS last_failure,
                 EXISTS (SELECT 1 FROM repair_tasks t
                          WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
-                           AND t.status = 'failed'
+                           AND t.status = 'failed' AND NOT t.dry_run
                            AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
                            AND ",
         crate::next_try_at!("t", "$1"),
@@ -696,7 +702,9 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t
                              WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
                                AND (t.status IN ('pending', 'running')
-                                    OR (t.status = 'published'
+                                    -- A dry run's build is done for this round too: it is
+                                    -- not built again and again (2026-12-09).
+                                    OR ((t.status = 'published' OR (t.status = 'failed' AND t.dry_run))
                                         AND t.created_at >= COALESCE(p.build_started_at, p.created_at))))"
     ))
     .bind(RETRY_AFTER_MINUTES)
@@ -756,6 +764,7 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                 .domain
                 .filter(|d| super::psl::registrable(&hosts[0]).as_deref() == Some(d.as_str())),
             verify_site: courier.verify_site,
+            site_trusted: courier.site_trusted && !courier.verify_site,
             hosts,
             tracking_url: courier.tracking_url,
             login: courier.login,
@@ -1284,21 +1293,29 @@ pub const MERGED_NOT_DEPLOYED: &str = "its adapter was merged and waits to be de
 
 /// Puts a failed courier back to 'building' for a new round of tries, or looks at a courier
 /// with no online tracking again at once, and lets its waiting requests wait again. Automatic
-/// rounds count from 1 again.
+/// rounds count from 1 again. A courier whose build of this round was a dry run (it is not
+/// built again by itself, 2026-12-09) gets a new round too.
 pub async fn retry_provider(pool: &PgPool, code: &str) -> Result<Retried, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let found: Option<(Uuid, String, bool)> = sqlx::query_as(concat!(
+    let found: Option<(Uuid, String, bool, bool)> = sqlx::query_as(concat!(
         "SELECT p.id, p.status, ",
         merged_not_deployed!(),
-        " FROM providers p WHERE p.code = $1 FOR UPDATE"
+        ", EXISTS (SELECT 1 FROM repair_tasks t
+                    WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+                      AND t.status = 'failed' AND t.dry_run
+                      AND t.created_at >= COALESCE(p.build_started_at, p.created_at))
+           AND NOT EXISTS (SELECT 1 FROM repair_tasks t
+                            WHERE t.adapter_key = p.code AND t.status IN ('pending', 'running'))
+           FROM providers p WHERE p.code = $1 FOR UPDATE"
     ))
     .bind(code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, status, merged)) = found else {
+    let Some((id, status, merged, dry_run_done)) = found else {
         return Ok(Retried::NotFailed);
     };
-    if !matches!(status.as_str(), "failed" | "no_online_tracking") {
+    let built_dry = status == "building" && dry_run_done;
+    if !matches!(status.as_str(), "failed" | "no_online_tracking") && !built_dry {
         return Ok(Retried::NotFailed);
     }
     if merged {

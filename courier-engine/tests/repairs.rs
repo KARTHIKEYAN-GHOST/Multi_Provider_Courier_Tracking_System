@@ -124,6 +124,7 @@ fn spec() -> NewProvider {
         login: false,
         domain: None,
         verify_site: false,
+        site_trusted: false,
         credential_mode: None,
         doc_hosts: Vec::new(),
         has_link: false,

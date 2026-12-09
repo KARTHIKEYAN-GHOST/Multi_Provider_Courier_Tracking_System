@@ -2729,3 +2729,14 @@ test stack's user).
   challenge's picture file carries its whole id; `courier track` waits in a terminal and prints
   the result and each event's place. `stack.sh ai` runs in dry run with
   `TEST_STACK_AI_DRY_RUN=true`. Tests: test_courier_cli.py.
+- **A first result from a site the operator or a platform admin set (2026-12-09).** Such a
+  site needs no proof, so a passing trial's result for a waiting user's number is shown at
+  once, before the merge, as a proven site's is. Both the task's numbers (`requester`) and the
+  build's spec (`site_trusted`) must say so; a site a search found is still proved first, and
+  an address an organization typed in itself (`adder`) gets no result before the merge: the
+  Engine refuses one for it too. Only the Engine's numbers are sent, never the agent's own.
+  Tests: phase9_first_result.rs, test_service.py.
+- **A dry run is no failed try (2026-12-09).** A build in dry run is not counted as a failure,
+  not built again by itself (it spent tokens again every 10 minutes or so and told the user a try did not
+  work) and never gives the courier up; `admin retry-provider` starts a new round. Tests:
+  phase9_first_result.rs (a_dry_run_build_is_no_failed_try_and_the_courier_is_not_built_again).

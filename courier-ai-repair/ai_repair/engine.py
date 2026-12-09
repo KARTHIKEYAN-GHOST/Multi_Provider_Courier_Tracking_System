@@ -43,7 +43,8 @@ class TrialNumber:
     tracking_number: str
     #: "found": the adapter read it before; "failed": a repair's sample failed on it (Phase
     #: 8.5); "any": a user waits for it; "requester": the same, for a site the system chose
-    #: (Phase 9): its events prove the site and are shown to the user at once.
+    #: (Phase 9: its events prove the site) or one the operator or a platform admin set
+    #: (2026-12-09); its events are shown to the user at once.
     expect: str
     events: int
 
