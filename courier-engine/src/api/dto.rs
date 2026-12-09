@@ -236,6 +236,12 @@ pub struct CourierSays {
     pub occurred_at: Timestamp,
     /// False while the wording is not mapped to a status yet.
     pub classified: bool,
+    /// While it is not classified: the status it most likely means, shown as provisional and
+    /// never applied (2026-12-09): the status the courier's new adapter maps this wording to
+    /// once it is installed (`adapters/india.py`'s codes), or what the AI proposed and no
+    /// admin decided yet. Left out when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisional_status: Option<ShipmentStatus>,
 }
 
 /// A place, as the courier names it (Review_1 part 3c: typed, not any JSON).
@@ -328,6 +334,7 @@ impl TrackingRequestView {
         let (detail, detail_message) = detail_stage(&r, latest_job.as_ref());
         let (stage, message) = user_stage(detail, &r, latest_job.as_ref());
         let in_progress = in_progress(detail, &r, latest_job.as_ref());
+        let provisional_status = provisional(&r);
         let next_try_at = r
             .retry_at
             .or(r.next_round_at.filter(|_| detail == "retry_scheduled"));
@@ -374,6 +381,7 @@ impl TrackingRequestView {
                     classified: r
                         .latest_normalized
                         .is_some_and(|s| s != ShipmentStatus::Unknown),
+                    provisional_status,
                 }),
                 _ => None,
             },
@@ -396,7 +404,10 @@ pub fn in_progress(detail: &str, r: &RequestRow, latest_job: Option<&JobView>) -
         "searching_site" | "building" => r.task_open || soon(r.retry_at),
         "deploying" => true,
         "under_repair" => r.task_open,
-        "looking_up" => latest_job.is_some_and(|j| !j.status.is_terminal()),
+        // A lookup waiting in the queue (for a worker that is starting, say) or due within
+        // minutes is work under way too (2026-12-09: a courier just deployed said "It goes on
+        // by itself" while its lookup ended seconds later).
+        "looking_up" => latest_job.is_some_and(|j| !j.status.is_terminal()) || r.lookup_soon,
         _ => false,
     }
 }
@@ -589,12 +600,68 @@ fn status_sentence(r: &RequestRow) -> (&'static str, String) {
         && let Some(raw) = &r.latest_raw_status
     {
         let shown: String = crate::text::shown(raw).chars().take(80).collect();
-        message.push_str(&format!(
-            " {} says \"{shown}\" (not yet classified).",
-            r.provider_name
-        ));
+        let name = &r.provider_name;
+        match provisional(r) {
+            // A courier's words no mapping classifies yet (2026-12-09; most often a new courier's,
+            // waiting for an admin-approved mapping, but any courier's): what they most likely
+            // mean is shown, said to be provisional, and never applied.
+            Some(guess) if r.shipment_status == ShipmentStatus::Unknown => {
+                let guess = status_words(guess);
+                message = match r.last_event_at {
+                    Some(at) => format!(
+                        "Status: {guess} (provisional: {name} says \"{shown}\"; last update {} UTC).",
+                        at.minute()
+                    ),
+                    None => format!("Status: {guess} (provisional: {name} says \"{shown}\")."),
+                };
+            }
+            Some(guess) => message.push_str(&format!(
+                " {name} says \"{shown}\" (not yet classified; provisionally {}).",
+                status_words(guess)
+            )),
+            None => message.push_str(&format!(" {name} says \"{shown}\" (not yet classified).")),
+        }
     }
     ("tracked", message)
+}
+
+/// A status in words: "out for delivery".
+fn status_words(status: ShipmentStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase().replace('_', " ")))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The status the courier's newest wording most likely means while no mapping classifies it
+/// (2026-12-09), shown as provisional only: the AI's proposal no admin decided yet, or, for
+/// one of the codes of `adapters/india.py` that new adapters report, the status the new
+/// adapter's migration maps it to (`ai_repair/scaffold.py`, `_MAPPINGS`). None otherwise.
+/// It holds for any courier, not only new ones: a hand-written adapter's unmapped raw word
+/// that happens to be one of those codes ("delivered") is shown as provisional too. That is
+/// only display, never applied, so it is left so on purpose.
+pub fn provisional(r: &RequestRow) -> Option<ShipmentStatus> {
+    if r.latest_normalized != Some(ShipmentStatus::Unknown) {
+        return None;
+    }
+    r.latest_proposed
+        .filter(|s| *s != ShipmentStatus::Unknown)
+        .or_else(|| r.latest_raw_status.as_deref().and_then(standard_code))
+}
+
+/// The status of one of the codes `adapters/india.py`'s `status_code` gives, as every new
+/// adapter's migration maps it (`ai_repair/scaffold.py`, `_MAPPINGS`).
+fn standard_code(raw: &str) -> Option<ShipmentStatus> {
+    Some(match raw {
+        "booked" => ShipmentStatus::Created,
+        "picked-up" => ShipmentStatus::PickedUp,
+        "in-transit" => ShipmentStatus::InTransit,
+        "out-for-delivery" => ShipmentStatus::OutForDelivery,
+        "delivered" => ShipmentStatus::Delivered,
+        "undelivered" => ShipmentStatus::Exception,
+        "returned" => ShipmentStatus::Returned,
+        _ => return None,
+    })
 }
 
 /// " This number looks like a UPS number." for a number the courier does not know that has the
@@ -685,7 +752,14 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
             ),
         ),
         "building" if r.needs_login_since.is_some() => ("needs_login", needs_login_message(r)),
-        "building" if published && r.task_merged_at.is_none() => (
+        // The build asks this request's user for a code, a picture check or a sign-in
+        // (2026-12-09): said plainly, with the command that answers it.
+        "building" if r.build_question_kind.is_some() => {
+            ("needs_person", build_question_message(r))
+        }
+        // The adapter is there already (the automatic update can deploy a merge before the
+        // Engine hears of it): it is being installed, not waiting for a review (2026-12-09).
+        "building" if published && r.task_merged_at.is_none() && !r.adapter_ready => (
             "waiting_review",
             format!("The new {name} reader is waiting for the owner's review."),
         ),
@@ -760,6 +834,8 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
         _ if latest_job.is_some_and(|j| !j.status.is_terminal()) => {
             ("looking_up", "Looking the parcel up.".to_string())
         }
+        // No lookup yet, but one starts within minutes (2026-12-09).
+        _ if r.lookup_soon => ("looking_up", "Looking the parcel up.".to_string()),
         // The courier answered that it does not know the number, and never showed it: say so
         // plainly, and when it is asked again by itself (a new consignment can appear hours
         // after booking).
@@ -806,14 +882,24 @@ fn needs_person_message(r: &RequestRow) -> String {
 /// What a request waiting for a login says: the kinds the courier asks for in plain words,
 /// and the command that gives them. Never a value; kinds are the canonical names only.
 fn needs_login_message(r: &RequestRow) -> String {
-    let words: Vec<&str> = r
-        .credential_kinds
+    // Who signs in first, then the secret: "(email or username, password)".
+    const ORDER: [&str; 7] = [
+        "api_key",
+        "token",
+        "username",
+        "password",
+        "client_id",
+        "client_secret",
+        "account_code",
+    ];
+    let words: Vec<&str> = ORDER
         .iter()
+        .filter(|kind| r.credential_kinds.iter().any(|k| k == *kind))
         .filter_map(|kind| {
-            Some(match kind.as_str() {
+            Some(match *kind {
                 "api_key" => "API key",
                 "token" => "token",
-                "username" => "username",
+                "username" => "email or username",
                 "password" => "password",
                 "client_id" => "client ID",
                 "client_secret" => "client secret",
@@ -828,9 +914,24 @@ fn needs_login_message(r: &RequestRow) -> String {
         format!(" ({})", words.join(", "))
     };
     format!(
-        "{} needs a login{what}. Give it with courier login-for {}, and the lookup starts by itself.",
+        "{} needs your login{what}. Give it with: courier login-for {} (the lookup then starts \
+         by itself).",
         r.provider_name, r.id
     )
+}
+
+/// What a request whose courier's build asks its user something says (2026-12-09): what the
+/// courier asks for, by the question's kind, and the command that answers it. Never the
+/// question's own text, which the AI wrote after reading the courier's site.
+fn build_question_message(r: &RequestRow) -> String {
+    let name = r.provider_name.as_str();
+    let what = match r.build_question_kind.as_deref() {
+        Some("otp") => format!("{name} sent a code to your phone or email."),
+        Some("captcha") => format!("{name} shows a picture check to read."),
+        Some("login") => format!("{name} needs your login to sign in."),
+        _ => format!("{name} asks you something."),
+    };
+    format!("{what} Answer with: courier answer {}", r.id)
 }
 
 #[derive(Debug, Serialize)]
@@ -955,6 +1056,10 @@ mod stage_tests {
             retry_offline: false,
             task_open: false,
             early_result: false,
+            build_question_kind: None,
+            adapter_ready: false,
+            lookup_soon: false,
+            latest_proposed: None,
         }
     }
 
@@ -1191,7 +1296,7 @@ mod stage_tests {
         };
         let (stage_word, message) = detail_stage(&failed, None);
         assert_eq!(stage_word, "needs_login");
-        assert!(message.contains("needs a login. Give it"), "{message}");
+        assert!(message.contains("needs your login. Give it"), "{message}");
 
         let live = RequestRow {
             provider_status: "live".into(),

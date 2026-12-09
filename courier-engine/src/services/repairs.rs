@@ -864,8 +864,24 @@ pub enum Finish {
         /// report is taken.
         #[serde(default)]
         network_unreachable: bool,
+        /// The build ended without any passing trial, and its last checks failed this way
+        /// (2026-12-09): `lint`, `tests`, `rules`, `trial`, `nothing_written` or `no_checks`.
+        /// Two such builds in a row for the same site ending the same way end the round
+        /// (`onboarding::open_build_tasks`). Anything else is not taken.
+        #[serde(default)]
+        stalled: Option<String>,
     },
 }
+
+/// The words a build's `stalled` may be (2026-12-09).
+pub const STALLED_KINDS: [&str; 6] = [
+    "lint",
+    "tests",
+    "rules",
+    "trial",
+    "nothing_written",
+    "no_checks",
+];
 
 /// What a task ended by an unreachable courier records (A17). Such tasks are not counted among
 /// the day's repairs.
@@ -1052,11 +1068,18 @@ pub async fn finish(
         Finish::Failed { reason, .. } => ("failed", None, None, Some(clip(reason, 2000))),
     };
     let dry_run = matches!(outcome, Finish::Failed { dry_run: true, .. });
+    let stalled = match outcome {
+        Finish::Failed {
+            stalled: Some(kind),
+            ..
+        } if STALLED_KINDS.contains(&kind.as_str()) => Some(kind.as_str()),
+        _ => None,
+    };
     let mut tx = pool.begin().await?;
     let task: Option<(String, String)> = sqlx::query_as(
         "UPDATE repair_tasks SET status = $2, commit_sha = $3, summary = $4, failure_reason = $5,
                                  finished_at = now(), updated_at = now(), claim_token = NULL,
-                                 dry_run = $7
+                                 dry_run = $7, stalled = $8
           WHERE id = $1 AND status = 'running' AND claim_token = $6
             -- A discovery task ends with the site it found (`discovery::found`), never with a
             -- commit: it has no pull request (Phase 1).
@@ -1070,6 +1093,7 @@ pub async fn finish(
     .bind(&reason)
     .bind(claim_token)
     .bind(dry_run)
+    .bind(stalled)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((adapter_key, kind)) = task else {

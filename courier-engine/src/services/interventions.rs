@@ -332,7 +332,8 @@ pub struct InterventionRow {
 
 /// Who sees and answers a challenge (`i`), for the user `$1`: a platform admin every one; an
 /// organization's admin those on the organization's own login; a user those their own lookup
-/// hit on the organization's login (Review_1 part 2). Inactive users none.
+/// hit on the organization's login (Review_1 part 2), and the questions a first build of a
+/// courier asks them (2026-12-09, `ask`). Inactive users none.
 macro_rules! visible_to_caller {
     () => {
         "EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.status = 'active'
@@ -341,6 +342,9 @@ macro_rules! visible_to_caller {
                             AND (u.role = 'org_admin' OR i.requester_id = u.id))
                         -- A public CAPTCHA: the user whose lookup raised it (A20).
                         OR (i.organization_id IS NULL AND i.kind = 'captcha'
+                            AND i.requester_id = u.id)
+                        -- A first build's question to the requester of no organization.
+                        OR (i.organization_id IS NULL AND i.repair_task_id IS NOT NULL
                             AND i.requester_id = u.id)))"
     };
 }
@@ -388,6 +392,55 @@ pub async fn list_pending(
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+/// The challenges that wait for an answer on one tracking request's behalf (2026-12-09: the
+/// owner gave `courier answer` the request's id, as `courier track` shows it, not the
+/// challenge's): those of the lookups of its shipment `shipment_id`, and the questions of a
+/// build or repair of its courier. Returns the ones the caller `user_id` may answer, oldest
+/// first, and how many others wait on the platform's own login, that only the service's staff
+/// may answer. Another organization's challenges are never counted: a public shipment is
+/// shared between organizations, and neither their number nor their existence is the caller's
+/// to know. The caller must be allowed to read the request; that is checked before.
+pub async fn waiting_for_request(
+    pool: &PgPool,
+    user_id: Uuid,
+    shipment_id: Uuid,
+) -> Result<(Vec<InterventionRow>, i64), sqlx::Error> {
+    let rows = sqlx::query_as::<_, InterventionRow>(concat!(
+        intervention_select!(),
+        " AND i.status = 'pending' AND i.expires_at > clock_timestamp()
+          AND (j.shipment_id = $2
+               OR (i.repair_task_id IS NOT NULL
+                   AND adapter_courier(t.adapter_key) = (SELECT rp.code FROM shipments rs
+                                                           JOIN providers rp ON rp.id = rs.provider_id
+                                                          WHERE rs.id = $2)))
+          ORDER BY i.created_at, i.id LIMIT 50"
+    ))
+    .bind(user_id)
+    .bind(shipment_id)
+    .fetch_all(pool)
+    .await?;
+    // Those on the platform's own login (no organization) that the caller may not answer.
+    let others: i64 = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM human_interventions i
+           LEFT JOIN tracking_jobs j ON j.id = i.job_id
+           LEFT JOIN repair_tasks t ON t.id = i.repair_task_id
+          WHERE i.status = 'pending' AND i.expires_at > clock_timestamp()
+            AND i.organization_id IS NULL
+            AND (j.shipment_id = $2
+                 OR (i.repair_task_id IS NOT NULL
+                     AND adapter_courier(t.adapter_key) = (SELECT rp.code FROM shipments rs
+                                                             JOIN providers rp ON rp.id = rs.provider_id
+                                                            WHERE rs.id = $2)))
+            AND NOT ",
+        visible_to_caller!()
+    ))
+    .bind(user_id)
+    .bind(shipment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, others))
 }
 
 /// One challenge the caller may answer, in any state, with its picture if it has one.
@@ -1223,6 +1276,46 @@ async fn asking_task(
     Ok(task.filter(|t| t.running && t.claim_token == Some(claim_token) && t.kind != "discover"))
 }
 
+/// Who a build's question goes to: (the organization, the requester). A repair's, or a build's
+/// on the platform's own login: the organization whose login the task uses (none: the
+/// platform's staff), as before. A new courier's first build that uses an organization's login
+/// or none at all (2026-12-09, the owner: the agent asks for a code, a CAPTCHA or a login "just
+/// like a tracking id given now"): also the user who waits on the courier longest (in that
+/// organization, when it uses one), who then sees it in `courier challenges` and answers it,
+/// with the admins of their organization. A build that uses no login and that nobody waits on
+/// asks the platform's staff.
+async fn build_question_owner(
+    conn: &mut PgConnection,
+    task_id: Uuid,
+    task: &AskingTask,
+) -> Result<(Option<Uuid>, Option<Uuid>), sqlx::Error> {
+    let scope = task.login_scope.as_deref();
+    let organization = scope.and_then(db::providers::scope_organization);
+    if task.kind != "new_provider" || scope == Some("public") {
+        return Ok((organization, None));
+    }
+    let waiting: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT u.id, u.organization_id
+           FROM repair_tasks t
+           JOIN providers p ON p.code = t.adapter_key
+           JOIN shipments s ON s.provider_id = p.id
+           JOIN tracking_requests r ON r.shipment_id = s.id
+           JOIN users u ON u.id = r.user_id
+          WHERE t.id = $1 AND r.status = 'active' AND u.status = 'active'
+            AND s.archived_at IS NULL
+            AND ($2::uuid IS NULL OR u.organization_id = $2)
+          ORDER BY r.created_at, r.id LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(organization)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match waiting {
+        Some((user, user_organization)) => (organization.or(user_organization), Some(user)),
+        None => (organization, None),
+    })
+}
+
 /// The AI build asks a person (Review_1 part 2). The question belongs to the organization whose
 /// login the task uses (none: the platform's), waits 15 minutes, and replaces the task's open
 /// one. Raises the alert and the webhook like a lookup's challenge (database triggers).
@@ -1255,16 +1348,14 @@ pub async fn ask(
         .bind(task_id)
         .execute(&mut *tx)
         .await?;
-    let organization = task
-        .login_scope
-        .as_deref()
-        .and_then(db::providers::scope_organization);
+    let (organization, requester) = build_question_owner(&mut tx, task_id, &task).await?;
     let id = Uuid::now_v7();
     let expires_at: Timestamp = sqlx::query_scalar(
         "INSERT INTO human_interventions
              (id, repair_task_id, kind, prompt, image_content_type, image, response_format,
-              answer_fields, organization_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp() + $10 * interval '1 second')
+              answer_fields, organization_id, expires_at, requester_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp() + $10 * interval '1 second',
+                 $11)
          RETURNING expires_at",
     )
     .bind(id)
@@ -1282,6 +1373,7 @@ pub async fn ask(
     .bind(&question.fields)
     .bind(organization)
     .bind(BUILD_QUESTION_WAIT_S)
+    .bind(requester)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

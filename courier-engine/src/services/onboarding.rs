@@ -38,6 +38,9 @@ pub const PASTE_LINK: &str = "link: links to paste or file-sharing sites are not
 
 /// Tries per round before a courier is marked failed.
 pub const MAX_BUILD_TRIES: i64 = 3;
+/// Why a round ended after two builds that made no progress the same way (2026-12-09).
+pub const STALLED_FAILURE: &str = "two builds in a row ended the same way without a passing \
+     trial; the next round starts by itself later";
 /// A courier whose adapter's pull request was merged but which no worker has registered this
 /// long after is marked failed: the automatic update is most likely not running (bug fixes 2,
 /// item 4). It still goes live by itself if the adapter arrives later. There is no limit while
@@ -579,6 +582,7 @@ struct Building {
     doc_hosts: Vec<String>,
     has_link: bool,
     review_notes: Option<String>,
+    stalled_twice: bool,
 }
 
 /// Opens a new-adapter task for every courier that is being built and has none open, marks
@@ -676,7 +680,16 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
                                AND c.held_at IS NULL AND c.origin = 'requester'
                                AND (c.organization_id IS NULL
                                     OR c.organization_id = p.added_by_organization))) AS has_link,
-                p.review_notes
+                p.review_notes,
+                -- The last two failed builds of this round both ended without a passing trial,
+                -- the same way, for the same site (2026-12-09).
+                (SELECT count(*) = 2 AND count(DISTINCT x.stalled) = 1 AND count(DISTINCT x.hosts) = 1
+                   FROM (SELECT t.stalled, t.request->'hosts' AS hosts FROM repair_tasks t
+                          WHERE t.adapter_key = p.code AND t.kind = 'new_provider'
+                            AND t.status = 'failed' AND NOT t.dry_run
+                            AND t.created_at >= COALESCE(p.build_started_at, p.created_at)
+                          ORDER BY t.finished_at DESC NULLS LAST, t.id DESC LIMIT 2) x
+                  WHERE x.stalled IS NOT NULL) AS stalled_twice
            FROM providers p
           WHERE p.status = 'building' AND p.enabled
             -- A host the AI asked for waits for a platform admin (Phase 6). A user's link
@@ -716,6 +729,17 @@ pub async fn open_build_tasks(pool: &PgPool) -> Result<usize, sqlx::Error> {
     for courier in due {
         if courier.failed >= MAX_BUILD_TRIES {
             give_up(pool, courier.id, courier.last_failure.as_deref(), true).await?;
+            continue;
+        }
+        if courier.stalled_twice && courier.failed >= 2 {
+            // Two builds in a row got nowhere the same way (2026-12-09: Delhivery's three
+            // builds used 4.2M tokens): a third now would most likely too. The round ends and
+            // the next starts by itself days later (`ROUND_WAIT_DAYS`).
+            let reason = format!(
+                "{STALLED_FAILURE} ({})",
+                courier.last_failure.as_deref().unwrap_or("no reason given")
+            );
+            give_up(pool, courier.id, Some(&reason), true).await?;
             continue;
         }
         if courier.waiting {

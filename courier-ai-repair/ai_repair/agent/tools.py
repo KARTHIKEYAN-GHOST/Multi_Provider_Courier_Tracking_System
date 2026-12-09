@@ -171,6 +171,9 @@ _WORD_START = r"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{2}))"
 
 log = structlog.get_logger()
 
+#: How the checks' report begins when ruff or mypy failed (``Repairer._checks``).
+LINT_FAILURES = ("ruff check failed", "ruff format failed", "mypy failed")
+
 #: Asking a person (``ask_person``): at most this many questions per task, each waited for at
 #: most this long, the answer looked for this often; a CAPTCHA picture at most this large.
 MAX_QUESTIONS = 3
@@ -725,6 +728,9 @@ class Toolbox:
         self.login_refused: str | None = None
         #: Whether a request was sent with the stored login filled in.
         self._login_sent = False
+        #: What the checks said the last time they ran (run_checks, or a finish they refused);
+        #: None before they ran. ``"passed"`` when they passed (2026-12-09).
+        self.last_check: str | None = None
 
     def close(self) -> None:
         self._http.close()
@@ -2187,8 +2193,17 @@ class Toolbox:
                 )
         return None
 
+    @property
+    def only_lint_left(self) -> bool:
+        """Whether the checks last failed only on ruff or mypy (2026-12-09: Delhivery's build
+        ended at its step limit with mypy errors alone): the tests and the trial never ran or
+        are not what failed. The checks run in order (rules, ruff, mypy, pytest, trial), so a
+        ruff or mypy failure is the last thing between the work and its tests."""
+        return self.last_check is not None and self.last_check.startswith(LINT_FAILURES)
+
     def _do_run_checks(self, action: Action) -> str:
         problem = self._verify(sorted(self.fixtures))
+        self.last_check = "passed" if problem is None else problem
         result = "All checks passed. Use finish to hand the work in." if problem is None else problem
         if self._probe is not None and not self._probed:
             result += (
@@ -2355,6 +2370,7 @@ class Toolbox:
             problem = self._verify(sorted(self.fixtures))
         finally:
             self.claimed_credential = None
+        self.last_check = "passed" if problem is None else problem
         if problem is not None:
             return "Not finished, the checks do not pass yet:\n" + problem
         self.summary = summary.strip()[:300] or "no summary given"

@@ -110,9 +110,13 @@ class TrialProgress:
     def __init__(self) -> None:
         self.reads: list[int] = []
         self._asked_at = 0
+        #: Whether any trial run of this task passed (2026-12-09: a build that ends without one,
+        #: the same way as the one before, ends its round; ``stalled_kind``).
+        self.passed = False
 
-    def record(self, read: int) -> None:
+    def record(self, read: int, *, passed: bool = False) -> None:
         self.reads.append(read)
+        self.passed = self.passed or passed
 
     def improving(self) -> bool:
         """Whether a trial since the last time this said yes read more lookups right than the
@@ -242,6 +246,9 @@ class TaskFailed(Exception):
         self.needs_host = needs_host
         #: Phase 7.1: the agent found no tracking on a new courier's site ("agent").
         self.no_online_tracking = no_online_tracking
+        #: 2026-12-09: the agent's steps ran out without any passing trial, and its checks last
+        #: failed this way (``stalled_kind``); None otherwise.
+        self.stalled: str | None = None
 
     @property
     def plain(self) -> bool:
@@ -252,6 +259,33 @@ class TaskFailed(Exception):
             or self.login_missing or self.proof or self.site_not_trusted or self.needs_login
             or self.needs_host or self.no_online_tracking or self.network_unreachable
         )  # fmt: skip
+
+
+def stalled_kind(last_check: str | None) -> str | None:
+    """How a build whose steps ran out without a passing trial last failed its checks, as a
+    word the Engine knows (2026-12-09): ``no_checks`` (never run), ``nothing_written``, ``lint``
+    (ruff, mypy), ``rules`` (the code rules, the leak check, a missing invented copy),
+    ``tests`` (pytest) or ``trial``. None when the checks passed last, or for a report not
+    recognised (no back-off is taken on a guess)."""
+    if last_check is None:
+        return "no_checks"
+    if last_check == "passed":
+        return None
+    text = last_check.removeprefix("Not finished, the checks do not pass yet:\n")
+    for start, kind in (
+        ("Nothing was written yet", "nothing_written"),
+        ("ruff check failed", "lint"),
+        ("ruff format failed", "lint"),
+        ("mypy failed", "lint"),
+        ("pytest failed", "tests"),
+        ("rejected by the code rules", "rules"),
+        ("Refused:", "rules"),
+        ("Write an invented copy", "rules"),
+        ("The checks pass, but", "trial"),
+    ):
+        if text.startswith(start):
+            return kind
+    return None
 
 
 @dataclass(frozen=True)
@@ -710,7 +744,7 @@ class Repairer:
                 ws.repo, key, tried, tools.login_fields, new=not before, login_needed=self._login_needed
             )
             self._trial_problems = list(report.problems)
-            progress.record(report.read)
+            progress.record(report.read, passed=report.ok)
             # The first result's strings are real data too: never committed (as the report's).
             ws.leaks.add_result_strings(report.strings)
             if report.behind_bot_wall:
@@ -757,6 +791,7 @@ class Repairer:
         agent = Agent(
             model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps,
             ceiling=settings.ai_repair_agent_step_ceiling, improving=progress.improving,
+            only_lint_left=lambda: tools.only_lint_left,
         )  # fmt: skip
         task_text = prompts.agent_task(first_message, hosts, browser=browser is not None, domain=domain)
         if tools.login_fields:
@@ -776,7 +811,12 @@ class Repairer:
                 tools.hide(task_text), tools, label=key, brief=tools.hide(prompts.brief(task_text))
             )
         except AgentGaveUp as error:
-            raise self._gave_up(error, verify_site=verify_site, ask_method=ask_method) from None
+            failed = self._gave_up(error, verify_site=verify_site, ask_method=ask_method)
+            if not progress.passed and failed.plain and str(error).startswith("not finished after"):
+                # No trial passed in this build: how its checks last failed, so that the Engine
+                # does not start a third build that ends the same way (2026-12-09).
+                failed.stalled = stalled_kind(tools.last_check)
+            raise failed from None
         finally:
             self._used = agent.used
             self._built_method = tools.method

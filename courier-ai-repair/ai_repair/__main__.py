@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -151,6 +152,11 @@ def run_once(
             log.warning("network_unreachable", task=task.id, adapter=task.adapter_key)
             engine.failed(task, f"could not reach the internet: {error}", network_unreachable=True)
             return True
+        flags: dict[str, Any] = {}
+        if error.network_unreachable:
+            flags["network_unreachable"] = True
+        if error.stalled:
+            flags["stalled"] = error.stalled
         engine.failed(
             task,
             str(error),
@@ -166,7 +172,7 @@ def run_once(
             bot_wall=error.bot_wall,
             token_cap=error.token_cap,
             # Only when set: an Engine client from before 2026-12-09 knows no such flag.
-            **({"network_unreachable": True} if error.network_unreachable else {}),
+            **flags,
         )
     except Exception as error:
         # Reported by kind only: the text of an unexpected error is not known to be harmless.

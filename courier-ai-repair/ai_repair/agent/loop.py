@@ -56,6 +56,19 @@ _MAX_REPLY = 60_000
 _SILENT_STEPS = 3  # this many steps in a row without an answer: the model cannot be used now
 #: Steps added when the work is still improving at the limit (the trial read more numbers).
 _EXTENSION = 20
+#: Steps added once when the limit comes while the checks failed only on ruff or mypy
+#: (2026-12-09: Delhivery's third build ended at step 80 with three mypy errors left).
+_LINT_EXTENSION = 10
+#: Repeated near-identical finds (the same text in the same place, nothing changed since) are
+#: answered from the earlier result without counting a step, this many times per task
+#: (2026-12-09: Delhivery's builds made some 40 finds, many the same).
+_FREE_REPEATS = 5
+#: After this many finds in a row the agent is told to act; after ``_FIND_LIMIT`` in a row a
+#: further find is refused until it does something else.
+_FIND_NUDGE = 5
+_FIND_LIMIT = 8
+#: Actions after which a find may give another result: the page or the last answer changed.
+_CHANGES_SOURCES = frozenset({"open_page", "click", "type", "select", "look", "http", "http_part"})
 _UNTRUSTED_OPEN, _UNTRUSTED_CLOSE = "<<<UNTRUSTED DATA:", "<<<END OF UNTRUSTED DATA>>>"
 
 
@@ -77,6 +90,17 @@ def _logged_target(action: Any) -> str:
         except ValueError:
             return "(an address that is not valid)"
     return re.sub(r"\d{4,}", "#", re.sub(r"[^\w./{}:-]", "?", shown))[:200]
+
+
+def _find_key(action: Any) -> tuple[str, str, int] | None:
+    """What makes two finds the same: where, the text (case, spaces and quotes aside) and how
+    much is shown around it. None for anything that is not a find."""
+    if action.name != "find":
+        return None
+    where = str(action.args.get("in", "")).strip().lower()
+    text = " ".join(str(action.args.get("text", "")).lower().split()).strip("\"'` ")
+    around = action.args.get("around", 120)
+    return where, text, around if isinstance(around, int) else 120
 
 
 class AgentGaveUp(Exception):
@@ -224,10 +248,14 @@ class Agent:
         max_steps: int = 80,
         ceiling: int | None = None,
         improving: Callable[[], bool] | None = None,
+        only_lint_left: Callable[[], bool] | None = None,
     ) -> None:
         self._model, self._system, self._max_steps = model, system, max_steps
         self._ceiling = max(max_steps, ceiling if ceiling is not None else max_steps)
         self._improving = improving or (lambda: False)
+        #: Asked once at the limit (2026-12-09): whether the checks last failed only on ruff or
+        #: mypy; then ``_LINT_EXTENSION`` steps are added, once, beyond any ceiling.
+        self._only_lint_left = only_lint_left or (lambda: False)
         self.used = model.name
         self.steps = 0
         #: Characters sent at each step (the measure of what a task costs).
@@ -241,6 +269,11 @@ class Agent:
         silent = 0
         limit = self._max_steps
         step = 0
+        lint_extended = False
+        #: Finds since the sources last changed: their key -> (the step, the result).
+        found: dict[tuple[str, str, int], tuple[int, str]] = {}
+        finds_in_a_row = 0
+        free_repeats = 0
         while step < limit:
             step += 1
             self.steps = step
@@ -269,8 +302,46 @@ class Agent:
             try:
                 action = parse_action(reply)
                 target = _logged_target(action)
-                result, done = tools.run(action)
                 name = action.name
+                key = _find_key(action)
+                repeated = found.get(key) if key is not None else None
+                if key is not None and finds_in_a_row >= _FIND_LIMIT:
+                    result, done = (
+                        f"Refused: {finds_in_a_row} finds in a row. You know enough to act: make the "
+                        "data request with http, or write the adapter and its test and run_checks. "
+                        "find works again after any other action.",
+                        False,
+                    )
+                elif repeated is not None:
+                    # The same search, nothing changed since: the earlier result again, with a
+                    # hint, and (a few times per task) without counting a step.
+                    earlier, before = repeated
+                    # Hidden again: a value captured or answered since is hidden in it too.
+                    hide = getattr(tools, "hide", None)
+                    before = hide(before) if callable(hide) else before
+                    result, done = (
+                        f"(The same find as at step {earlier}, and nothing changed since: the same "
+                        f"result. Do not search again; act on it.)\n{before}",
+                        False,
+                    )
+                    if free_repeats < _FREE_REPEATS:
+                        free_repeats += 1
+                        limit += 1
+                else:
+                    result, done = tools.run(action)
+                    if key is not None:
+                        found[key] = (step, result)
+                if key is not None:
+                    finds_in_a_row += 1
+                    if _FIND_NUDGE <= finds_in_a_row < _FIND_LIMIT:
+                        result += (
+                            f"\n\n({finds_in_a_row} finds in a row. Stop searching and act on what you "
+                            "found: try the data request with http, or write the adapter.)"
+                        )
+                else:
+                    finds_in_a_row = 0
+                    if name in _CHANGES_SOURCES:
+                        found.clear()
             except BadAction as error:
                 name, done = "(unusable)", False
                 result = (
@@ -292,6 +363,15 @@ class Agent:
                 result += (
                     f"\n\n(The trial reads more numbers than before: you get {limit - step} more "
                     "steps. Get the checks to pass and use finish.)"
+                )
+            if step == limit and not lint_extended and self._only_lint_left():
+                # Only ruff or mypy stood between the work and its tests: a few steps fix that.
+                lint_extended = True
+                limit += _LINT_EXTENSION
+                log.info("agent_steps_extended", adapter=label, steps=limit, reason="only_lint_left")
+                result += (
+                    f"\n\n(Only ruff or mypy failed last time: you get {_LINT_EXTENSION} more steps. "
+                    "Fix exactly those lines with edit_file, run_checks, then finish.)"
                 )
             left = limit - step
             if left in (10, 5, 2):

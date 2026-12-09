@@ -23,7 +23,14 @@ import pytest
 from .conftest import ROOT
 
 INFRA = ROOT / "infrastructure"
-SCRIPTS = ("make-env.sh", "images.sh", "worker-accounts.sh", "worker-tokens.sh", "deployed-ok.sh")
+SCRIPTS = (
+    "make-env.sh",
+    "images.sh",
+    "worker-accounts.sh",
+    "worker-tokens.sh",
+    "deployed-ok.sh",
+    "install-cli.sh",
+)
 #: A stand-in for the committed .env.example (the real one is not read by tests): example
 #: values that must all be replaced, and a key of the owner's that must not spread.
 TEMPLATE = """\
@@ -128,6 +135,7 @@ class Server:
         for folder_path in (self.repo / "infrastructure" / "lib", self.state, self.bin, self.home):
             folder_path.mkdir(parents=True)
         shutil.copy(ROOT / "install.sh", self.repo)
+        shutil.copy(ROOT / "courier", self.repo)
         for script in SCRIPTS:
             shutil.copy(INFRA / script, self.repo / "infrastructure")
         shutil.copy(INFRA / "lib" / "dotenv.sh", self.repo / "infrastructure" / "lib")
@@ -152,10 +160,10 @@ class Server:
             (self.bin / shim).chmod(0o755)
         (self.state / "compose-version").write_text("2.29.1\n")
 
-    def install(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def install(self, *arguments: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
-            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "PATH": path or f"{self.bin}:{os.environ['PATH']}",
             "STATE": str(self.state),
             "HOME": str(self.home),
             "USER": "owner",
@@ -460,3 +468,77 @@ def test_a_path_with_a_newline_or_a_unit_specifier_is_refused(tmp_path: Path, fo
     assert "cannot carry" in done.stdout
     assert not server.unit.exists()
     assert "enable" not in (server.state / "systemctl").read_text()
+
+
+# ----------------------------------------------------------------------------- the command-line tool
+
+
+def test_install_links_the_command_line_tool_into_local_bin_without_sudo(server: Server) -> None:
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    link = server.home / ".local" / "bin" / "courier"
+    assert link.is_symlink()
+    assert os.readlink(link) == str(server.repo / "courier"), "it follows the checkout"
+    assert not (server.state / "sudo").exists(), "no sudo"
+    assert "sudo install" not in done.stdout
+    # The test's PATH lacks the throwaway HOME's ~/.local/bin: the user is told how to add it.
+    assert f"{server.home}/.local/bin is not on your PATH yet" in done.stdout
+    assert 'export PATH="$HOME/.local/bin:$PATH"' in done.stdout
+    # The hints name the tool as it is now called: courier, not ./courier.
+    assert "courier login" in done.stdout
+    assert "./courier login" not in done.stdout
+    again = server.install("--admin-email", "owner@example.com")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "already points to this checkout's courier" in again.stdout
+    assert os.readlink(link) == str(server.repo / "courier")
+
+
+def test_with_local_bin_on_the_path_the_tool_runs_by_its_name(server: Server) -> None:
+    local_bin = server.home / ".local" / "bin"
+    path = f"{server.bin}:{local_bin}:{os.environ['PATH']}"
+    done = server.install("--admin-email", "owner@example.com", path=path)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "is not on your PATH" not in done.stdout
+    assert "try it: courier help" in done.stdout
+    helped = subprocess.run(["courier", "help"], env={**os.environ, "PATH": path, "HOME": str(server.home)},
+                            capture_output=True, text=True, timeout=30)  # fmt: skip
+    assert helped.returncode == 0, helped.stderr
+    assert "courier track" in helped.stdout
+
+
+def test_a_courier_in_local_bin_that_is_not_the_link_is_kept(server: Server) -> None:
+    local_bin = server.home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    mine = local_bin / "courier"
+    mine.write_text("#!/bin/sh\necho somebody else's tool\n")
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not mine.is_symlink()
+    assert mine.read_text() == "#!/bin/sh\necho somebody else's tool\n"
+    assert "is not this checkout's courier: kept as it is" in done.stdout
+    assert "./courier login" in done.stdout, "the hints name the tool as it can be called"
+
+
+def test_local_bin_that_is_a_file_is_said_plainly_and_the_hints_use_the_checkouts_tool(
+    server: Server,
+) -> None:
+    local = server.home / ".local"
+    local.mkdir(parents=True)
+    (local / "bin").write_text("not a folder\n")
+    done = server.install("--admin-email", "owner@example.com")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"{local / 'bin'} exists and is not a folder; nothing was linked" in done.stdout
+    assert "the command-line tool was not linked" in done.stdout
+    assert "./courier login" in done.stdout
+    assert (local / "bin").read_text() == "not a folder\n"
+
+
+def test_make_install_cli_links_the_tool_by_itself(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(["make", "--no-print-directory", "-C", str(ROOT), "install-cli"], env=env,
+                          capture_output=True, text=True, timeout=60)  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert os.readlink(home / ".local" / "bin" / "courier") == str(ROOT / "courier")
+    assert "is not on your PATH yet" in done.stdout

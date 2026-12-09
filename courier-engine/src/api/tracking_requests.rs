@@ -1029,6 +1029,26 @@ async fn readable_shipment(state: &AppState, caller: &Caller, id: &str) -> Resul
     }
 }
 
+/// GET /v1/tracking-requests/{id}/challenges — the challenges waiting on this request's behalf
+/// that the caller may answer (its lookups', and its courier's build's questions), oldest
+/// first, and `answered_by_others`: how many more wait that only somebody else may answer (the
+/// service's staff). `courier answer <request id>` uses it (2026-12-09). A request the caller
+/// may not read is as unknown as one that does not exist.
+pub async fn challenges(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    super::ApiPath(id): super::ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let shipment = readable_shipment(&state, &caller, &id).await?;
+    let (rows, others) =
+        crate::services::interventions::waiting_for_request(&state.pool, caller.user_id, shipment)
+            .await?;
+    Ok(Json(json!({
+        "items": rows.iter().map(super::interventions::view).collect::<Vec<_>>(),
+        "answered_by_others": others,
+    })))
+}
+
 /// GET /v1/tracking-requests/{id}/events — tracking history, oldest first: the courier's
 /// events and the updates the request's organization recorded by hand.
 pub async fn events(

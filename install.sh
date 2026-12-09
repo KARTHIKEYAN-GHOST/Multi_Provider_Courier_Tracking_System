@@ -15,8 +15,8 @@
 # RabbitMQ and Redis; the database migrations; each worker's own accounts and token (existing
 # ones are kept as they are); the Engine and every courier's worker; the AI repair service when
 # .env sets it up; the automatic update as a systemd user service (courier-auto-update); and
-# the first platform admin, only if there is none, whose API key is printed once and stored
-# nowhere.
+# the command-line tool linked into ~/.local/bin (infrastructure/install-cli.sh); and the first
+# platform admin, only if there is none, whose API key is printed once and stored nowhere.
 #
 # Run it again at any time: it changes nothing that is in place. It never overwrites .env,
 # never changes a password, key or token that exists, and never removes data or volumes.
@@ -218,6 +218,10 @@ UNITFILE
 }
 setup_auto_update
 
+# --------------------------------------------------------------------------- the command-line tool
+# A link in ~/.local/bin, never sudo (2026-12-09: "courier" was not found after an install).
+infrastructure/install-cli.sh || say "the command-line tool was not linked (above); use ./courier from this checkout"
+
 # --------------------------------------------------------------------------- first admin
 users=$($COMPOSE exec -T engine courier-engine admin list-users) || fail "the Engine could not list its users"
 if printf '%s\n' "$users" | awk '$2 == "admin" { found = 1 } END { exit !found }'; then
@@ -239,6 +243,9 @@ fi
 port=$(setting ENGINE_HOST_PORT)
 say "done: this server runs $(git rev-parse --short=12 HEAD). The API: http://127.0.0.1:${port:-8080} (this machine only;"
 say "put an https reverse proxy in front for the internet). Updates: docs/install.md"
-say "the command-line tool: ./courier login   (paste an API key), then for example:"
-say "    ./courier track \"Sky King\" AB123456789      ./courier list      ./courier help"
-say "to use it from anywhere: sudo install -m 755 courier /usr/local/bin/courier"
+# The hints name the tool as it can be called: by its name once linked to this checkout (in a
+# new terminal, if ~/.local/bin was just put on PATH), otherwise as ./courier from here.
+cli=./courier
+[ "$(readlink "${HOME:-}/.local/bin/courier" 2>/dev/null)" = "$PWD/courier" ] && cli=courier
+say "the command-line tool: $cli login   (paste an API key), then for example:"
+say "    $cli track \"Sky King\" AB123456789      $cli list      $cli help"

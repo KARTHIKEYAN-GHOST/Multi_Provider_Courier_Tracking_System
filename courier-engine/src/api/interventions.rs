@@ -29,7 +29,7 @@ use crate::{
 
 const NOT_FOUND: ApiError = ApiError::NotFound("intervention");
 
-fn view(row: &InterventionRow) -> Value {
+pub(crate) fn view(row: &InterventionRow) -> Value {
     json!({
         "id": row.id,
         "kind": row.kind,

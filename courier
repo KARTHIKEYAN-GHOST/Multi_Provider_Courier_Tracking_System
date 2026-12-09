@@ -71,7 +71,8 @@ courier: track parcels with the courier tracking system.
       answer looks like.
   courier answer <id>
       Answer one:         courier answer 0193a1b2   (the start of its id that courier
-                          challenges or courier list shows is enough)
+                          challenges or courier list shows is enough; a request's id, as
+                          courier track shows it, answers the challenge waiting for it)
       A picture is shown in the terminal when it can be (kitty, iTerm2, WezTerm, colours,
       chafa/viu/img2sixel), else saved and opened. COURIER_GRAPHICS=kitty|iterm forces a protocol.
   courier approve <courier> [--url URL] [--yes]     (platform admins, an override)
@@ -1018,7 +1019,9 @@ class Cli:
         request_id = self.resolve_request(args[0])
         request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
         out(f"{clean(request.get('provider_name', ''))}: {clean(request.get('message', ''))}")
-        kinds = [str(k) for k in request.get("credential_kinds") or [] if str(k) in KIND_LABELS]
+        # Who signs in first, then the secret (the Engine lists the kinds alphabetically).
+        given = {str(k) for k in request.get("credential_kinds") or []}
+        kinds = [kind for kind in KIND_LABELS if kind in given]
         if kinds:
             extras: dict[str, Any] = {}
             for kind in kinds:
@@ -1165,6 +1168,9 @@ class Cli:
             out(f"Reference {clean(request['reference'])}")
         if request.get("requested_by"):
             out(f"By        {clean(request['requested_by'])}")
+        status_line = shown_status(request)
+        if status_line:
+            out(f"Status    {status_line}")
         out(f"Stage     {clean(request.get('stage', ''))}")
         out(f"          {clean(request.get('message', ''))}")
         if detail and request.get("detail_stage"):
@@ -1283,19 +1289,55 @@ class Cli:
             out("Answer one with: courier answer <id>   (enough of its start to tell it apart)")
 
     def resolve_challenge(self, given: str) -> str:
+        """The challenge an id stands for: a challenge's id (or the start of one), or a tracking
+        request's (2026-12-09: `courier track` shows the request's id, and the owner gave that):
+        the one challenge waiting on that request's behalf that the caller may answer."""
         given = given.strip().lower()
-        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", given):
-            return given
         if not re.fullmatch(r"[0-9a-f-]{6,36}", given):
             usage("courier answer <id> (as courier challenges shows it, or at least its first 6 characters)")
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", given):
+            status, _ = self.api.call("GET", f"/v1/interventions/{given}")
+            if status != 404:
+                return given
+            return self.challenge_of_request(given, exact=True)
         found = {str(i["id"]) for i in self.interventions() if str(i.get("id", "")).startswith(given)}
-        if len(found) != 1:
+        if len(found) > 1:
+            raise Failure("more than one challenge starts with that; give more of it")
+        if found:
+            return found.pop()
+        return self.challenge_of_request(given, exact=False)
+
+    def challenge_of_request(self, given: str, exact: bool) -> str:
+        """The challenge waiting on the behalf of the request ``given`` (its id, or the start
+        of one) that the caller may answer. Several: listed, and the caller picks one."""
+        if exact:
+            request_id = given
+        else:
+            try:
+                request_id = self.resolve_request(given)
+            except Failure as failure:
+                if str(failure) == "no request starts with that":
+                    raise Failure("no waiting challenge or request starts with that") from None
+                raise
+        status, answer = self.api.call("GET", f"/v1/tracking-requests/{request_id}/challenges")
+        if status == 404:
+            raise Failure("no waiting challenge or request has that id")
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        items = [i for i in (answer or {}).get("items") or [] if isinstance(i, dict)]
+        if len(items) == 1:
+            return str(items[0]["id"])
+        if items:
+            out(f"More than one challenge waits for request {clean(request_id)}:")
+            for item in items:
+                out(f"  {clean(item.get('id', ''))}  {clean(item.get('kind', ''))}  {clean(item.get('prompt', ''))}")
+            raise Failure("answer one of them with: courier answer <challenge id>")
+        if int((answer or {}).get("answered_by_others") or 0) > 0:
             raise Failure(
-                "no waiting challenge starts with that"
-                if not found
-                else "more than one challenge starts with that; give more of it"
+                f"request {clean(request_id)} waits for a challenge on the service's own account: "
+                "it is answered by the service's staff, and the lookup goes on by itself"
             )
-        return found.pop()
+        raise Failure(f"no challenge waits for request {clean(request_id)}")
 
     def answer(self, args: list[str]) -> None:
         if len(args) != 1:
@@ -1733,6 +1775,26 @@ def place(event: Mapping[str, Any]) -> str:
         return clean(location["raw"])
     parts = [clean(location[k]) for k in ("city", "state", "country") if location.get(k)]
     return ", ".join(p for p in parts if p)
+
+
+def shown_status(request: Mapping[str, Any]) -> str:
+    """Where the parcel is, in words: the shipment's status, or while the courier's newest
+    wording waits for an admin-approved mapping, what it most likely means, said to be
+    provisional (2026-12-09): "out for delivery (provisional: Sky King says "out-for-delivery")".
+    Empty before anything is known."""
+    says = request.get("courier_says") if isinstance(request.get("courier_says"), dict) else None
+    status = str(request.get("shipment_status") or "")
+    words = status.lower().replace("_", " ")
+    guess = str((says or {}).get("provisional_status") or "")
+    if says and guess and not says.get("classified"):
+        courier = clean(request.get("provider_name") or request.get("provider_code") or "the courier")
+        raw = clean(says.get("raw_status", ""))[:80]
+        if status in ("", "UNKNOWN"):
+            return f'{clean(guess.lower().replace("_", " "))} (provisional: {courier} says "{raw}")'
+        return f'{clean(words)} ({courier} now says "{raw}", provisionally {clean(guess.lower().replace("_", " "))})'
+    if status in ("", "UNKNOWN"):
+        return ""
+    return clean(words)
 
 
 def print_history(events: list[dict[str, Any]]) -> None:

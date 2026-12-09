@@ -2,8 +2,9 @@
 
 There is no web application. The server has an HTTP API, and `courier` is the tool people use
 with it. It is a single file at the top of the checkout (`./courier`). It needs Python 3.10 or
-newer and the standard library only, so there is nothing to install. To use it from anywhere:
-`sudo install -m 755 courier /usr/local/bin/courier`.
+newer and the standard library only, so there is nothing to install. `./install.sh` and
+`make install-cli` link it as `~/.local/bin/courier` (no sudo; an existing file there that is
+not this link is kept) and say when `~/.local/bin` is not on your PATH yet.
 
 ## Signing in
 
@@ -143,9 +144,9 @@ and reviewing the reader, repairs) is not yours to follow. It is one of:
 | `looking_up` | your parcel is being looked up (the system may still be learning the courier; a held login is said to go only to the courier's own website) |
 | `first_result` | the system read your parcel while learning the courier: the status shown; it is checked again by itself |
 | `tracked` | the parcel's status and last update |
-| `needs_login` | the courier needs a login: give it with `courier login-for <id>` (the kinds asked for are shown) |
+| `needs_login` | the courier needs your login: give it with `courier login-for <id>` (the kinds asked for are shown). Also while a new courier is first built: the build waits for it (2026-12-09) |
 | `login_refused` | the courier refused the stored login |
-| `needs_person` | the courier asks a person for a one-time code, a picture check or a login: run `courier challenges` when it is yours to answer; one on the service's own account is answered by its staff, and the message says so |
+| `needs_person` | the courier asks a person for a one-time code, a picture check or a login: run `courier challenges` when it is yours to answer; one on the service's own account is answered by its staff, and the message says so. While a new courier is first built, its build asks you the same way: `<courier> sent a code to your phone or email. Answer with: courier answer <id>` (2026-12-09) |
 | `number_not_found` | the courier does not know the number; it is looked up again by itself a few times |
 | `no_online_tracking` | the courier has no online tracking: ask them and record what they say with `courier update` |
 | `site_not_confirmed` | the courier's website could not be confirmed, so your login was not sent anywhere |
@@ -164,7 +165,11 @@ courier the system cannot read yet says when it tries again, not that the parcel
 (`2026-11-25 (time not given)`), a status it gave with no date at all (`undated (seen ...)`) and an
 event the courier stopped showing (`(withdrawn by the courier)`: kept, no longer the status). A
 `tracked` message names the courier's newest wording when it is not classified yet
-(`Sky King says "Held at customs" (not yet classified).`), and `Asked as` shows the spelling the
+(`Sky King says "Held at customs" (not yet classified).`). When the wording most likely means
+a status (a new courier's own words, which wait for an admin-approved mapping, or what the AI
+proposed and no admin decided yet), that status is shown as provisional and never applied:
+`Status: out for delivery (provisional: Sky King says "out-for-delivery")`; `courier show`
+prints it on its `Status` line too (2026-12-09), and `Asked as` shows the spelling the
 courier knows a number by when it is not as typed (left zeros added once, Phase 9 A12). A number
 of a known format whose check digit is wrong (UPU postal, UPS, sea container, air waybill) is
 accepted with a `warning:` on stderr; a number the courier does not know that looks like another
@@ -201,7 +206,15 @@ at most 500. API: `POST /v1/tracking-requests/{id}/updates` with `description`, 
 ```
 courier challenges             # codes, picture checks or logins a courier asks a person for
 courier answer <id>            # answer one (the start of its id is enough when no other shares it)
+courier answer <request id>    # or give the request's id, as courier track shows it (2026-12-09)
 ```
+
+`courier answer` takes a challenge's id or a tracking request's (or the start of either): for a
+request it answers the one challenge waiting on that request's behalf that you may answer (its
+lookup's, or a question of its courier's first build); with several it lists them and you pick
+one by its id; with none it says so, or that the service's staff answer it. Another
+organization's request is as unknown as one that does not exist (`GET
+/v1/tracking-requests/{id}/challenges`).
 
 Each challenge shows the courier, the number, the time left (`answer before 14:05 (in 9 min)`)
 and what the answer looks like (`expects 6 digits`, `expects 4-6 letters or digits`, `expects

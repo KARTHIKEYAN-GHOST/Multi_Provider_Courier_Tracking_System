@@ -83,6 +83,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/tracking-requests/{id}/jobs", get(tracking_requests::jobs))
         .route(
+            "/tracking-requests/{id}/challenges",
+            get(tracking_requests::challenges),
+        )
+        .route(
             "/tracking-requests/{id}/extras",
             put(tracking_requests::put_extras),
         )

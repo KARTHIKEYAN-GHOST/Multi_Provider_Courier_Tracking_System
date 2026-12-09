@@ -376,6 +376,20 @@ pub struct RequestRow {
     pub task_open: bool,
     /// An early first result is shown to this request (2026-12-09).
     pub early_result: bool,
+    /// The kind of the newest question the build of this request's courier asks that this
+    /// request's user may answer (`otp`, `captcha`, `login`; 2026-12-09: the requester answers
+    /// a first build's code, CAPTCHA or sign-in). None when none waits for them.
+    pub build_question_kind: Option<String>,
+    /// The courier has an adapter (its worker registered, or its migration ran): a merged
+    /// build is being installed even before the Engine learns of the merge (2026-12-09).
+    pub adapter_ready: bool,
+    /// The courier is live, the request has no result yet and its lookup starts within a few
+    /// minutes (its shipment is due, or the courier went live minutes ago and its worker is
+    /// starting): `courier track` keeps waiting (2026-12-09).
+    pub lookup_soon: bool,
+    /// What the AI proposed the courier's newest wording means, while no admin decided
+    /// (2026-12-09): shown as provisional, never applied.
+    pub latest_proposed: Option<ShipmentStatus>,
 }
 
 // Whether the manual event `$e` may be seen through a request of user `$u` (a `users` row):
@@ -491,6 +505,36 @@ macro_rules! request_select {
                                                        WHERE a2.provider_id = p.id)))
                     AS task_open,
                 eb.occurred_at IS NOT NULL AS early_result,
+                (SELECT bi.kind FROM human_interventions bi
+                   JOIN repair_tasks bt ON bt.id = bi.repair_task_id
+                  WHERE bt.kind = 'new_provider' AND bt.adapter_key = p.code
+                    AND bi.status = 'pending' AND bi.expires_at > clock_timestamp()
+                    AND u.status = 'active'
+                    -- Who may answer, as `interventions::visible_to_caller` says.
+                    AND (u.role = 'admin'
+                         OR (bi.organization_id IS NOT NULL
+                             AND bi.organization_id = u.organization_id
+                             AND (u.role = 'org_admin' OR bi.requester_id = u.id))
+                         OR (bi.organization_id IS NULL AND bi.requester_id = u.id))
+                  ORDER BY bi.created_at DESC, bi.id DESC LIMIT 1) AS build_question_kind,
+                EXISTS (SELECT 1 FROM adapters ad WHERE ad.provider_id = p.id) AS adapter_ready,
+                (p.status = 'live' AND p.enabled AND s.archived_at IS NULL
+                 AND s.last_event_at IS NULL
+                 AND s.current_status NOT IN ('DELIVERED', 'RETURNED')
+                 -- No lookup of the shipment ended since the request was made.
+                 AND NOT EXISTS (SELECT 1 FROM tracking_jobs dj
+                                  WHERE dj.shipment_id = s.id
+                                    AND dj.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                                    AND dj.completed_at >= r.created_at)
+                 AND (s.next_poll_at <= clock_timestamp() + interval '3 minutes'
+                      OR EXISTS (SELECT 1 FROM adapters na
+                                  WHERE na.provider_id = p.id
+                                    AND na.created_at > clock_timestamp() - interval '10 minutes')))
+                    AS lookup_soon,
+                (SELECT mp.normalized_status FROM status_mapping_proposals mp
+                  WHERE mp.provider_id = p.id AND mp.raw_status = ce.raw_status
+                    AND mp.status = 'proposed'
+                  ORDER BY mp.created_at DESC LIMIT 1) AS latest_proposed,
                 ",
             $by,
             " AS requested_by
