@@ -68,6 +68,7 @@ class Sandbox(Protocol):
         answer: Answer,
         env: dict[str, str] | None = None,
         address_space: int | None = None,
+        paused: Callable[[], float] | None = None,
     ) -> tuple[Run, Any]: ...
 
 
@@ -274,6 +275,7 @@ class Bubblewrap:
         answer: Answer,
         env: dict[str, str] | None = None,
         address_space: int | None = None,
+        paused: Callable[[], float] | None = None,
     ) -> tuple[Run, Any]:
         """Runs ``command`` in the sandbox (clone read-only) and talks with it line by line.
 
@@ -283,6 +285,8 @@ class Bubblewrap:
         wrote to stderr) and the result, or ``None`` if it gave none. ``env``: variables set
         inside (never a secret: the environment stays empty otherwise). ``address_space``: the
         limit instead of MEMORY_BYTES (a browser's trial, BROWSER_ADDRESS_SPACE_BYTES).
+        ``paused``: seconds the caller spent waiting on its own account (a person asked for a
+        code while the program waits): added to the time limit.
         """
         settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
         with _filter() as filter_fd:
@@ -315,7 +319,7 @@ class Bubblewrap:
 
         try:
             while selector.get_map():
-                left = deadline - time.monotonic()
+                left = deadline + (paused() if paused is not None else 0.0) - time.monotonic()
                 if left <= 0:
                     return stop(f"the run did not finish within {int(timeout_s)} seconds")
                 if outbox and process.stdin.fileno() not in {k.fd for k in selector.get_map().values()}:

@@ -182,13 +182,14 @@ async fn a_first_build_behind_a_login_and_a_code_asks_the_requester_and_reaches_
     assert!(paused.status.is_success(), "{:?}", paused.body);
     let shown = request_view(&app, &requester, &id).await;
     assert_eq!(shown["stage"], "needs_login", "{shown:?}");
+    // 2026-12-09: a plain sentence; the command is apart, for whoever is not waiting in
+    // `courier track` (which asks for the login itself).
     assert_eq!(
         shown["message"],
-        format!(
-            "Demo Portal needs your login (email or username, password). Give it with: courier \
-             login-for {id} (the lookup then starts by itself)."
-        )
+        "Demo Portal needs your login (email or username, password). The lookup starts by \
+         itself once it is given."
     );
+    assert_eq!(shown["next"], format!("courier login-for {id}"));
     assert_eq!(shown["in_progress"], false, "courier track stops waiting");
     assert_eq!(shown["credential_kinds"], json!(["password", "username"]));
 
@@ -226,8 +227,9 @@ async fn a_first_build_behind_a_login_and_a_code_asks_the_requester_and_reaches_
     assert_eq!(shown["stage"], "needs_person", "{shown:?}");
     assert_eq!(
         shown["message"],
-        format!("Demo Portal sent a code to your phone or email. Answer with: courier answer {id}")
+        "Demo Portal asks for a one-time code sent to you."
     );
+    assert_eq!(shown["next"], format!("courier answer {id}"));
     assert_eq!(shown["in_progress"], false);
     let listed = get(&app, "/v1/interventions", &requester).await;
     assert_eq!(listed.body["items"][0]["id"], question.as_str());
@@ -309,10 +311,8 @@ async fn a_first_build_behind_a_login_and_a_code_asks_the_requester_and_reaches_
     assert_eq!(asked.status, 201, "{:?}", asked.body);
     let picture = asked.id();
     let shown = request_view(&app, &requester, &id).await;
-    assert_eq!(
-        shown["message"],
-        format!("Demo Portal shows a picture check to read. Answer with: courier answer {id}")
-    );
+    assert_eq!(shown["message"], "Demo Portal asks for a picture check.");
+    assert_eq!(shown["next"], format!("courier answer {id}"));
     let one = get(&app, &format!("/v1/interventions/{picture}"), &requester).await;
     assert_eq!(one.body["image"]["data"], PNG_1X1);
     let answered = call(

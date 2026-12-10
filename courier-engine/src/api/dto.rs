@@ -170,8 +170,14 @@ pub struct TrackingRequestView {
     /// `tracked`, ...; see [`user_stage`]). Plain for every user (Phase 9, 0b): it never names
     /// a backend step (building, reviewing, approving), which is the system's business.
     pub stage: &'static str,
-    /// The same, as a plain sentence for a person. Never the build's failure text or the AI's.
+    /// The same, as a plain sentence for a person. Never the build's failure text or the AI's,
+    /// and never a command to run (2026-12-09: `courier track` asks for what is needed itself).
     pub message: String,
+    /// The command that gives what the request waits for, for someone not waiting in
+    /// `courier track` (`courier answer <id>`, `courier login-for <id>`). Left out when the
+    /// request waits for nothing the caller can give.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
     /// Platform admins only: the backend stage behind it (`searching_site`, `building`,
     /// `waiting_review`, ...; see [`detail_stage`]) and its sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,7 +344,9 @@ impl TrackingRequestView {
         let next_try_at = r
             .retry_at
             .or(r.next_round_at.filter(|_| detail == "retry_scheduled"));
+        let next = next_command(stage, &r);
         TrackingRequestView {
+            next,
             in_progress,
             next_try_at,
             id: r.id,
@@ -459,8 +467,8 @@ pub fn user_stage(
                         "tracked",
                         format!(
                             "{status} {name}'s tracking cannot be read yet; the system tries \
-                             again by itself on {}.",
-                            r.next_round_at.map(|at| at.date()).unwrap_or_default()
+                             again by itself after {} UTC.",
+                            r.next_round_at.map(|at| at.minute()).unwrap_or_default()
                         ),
                     );
                 }
@@ -541,9 +549,15 @@ pub fn user_stage(
             {
                 return (
                     "looking_up",
-                    // With its time and zone: a date alone is UTC's, and read in India the
-                    // evening before it is "today" (2026-12-09).
-                    format!("{looking} The next try is after {} UTC.", at.minute()),
+                    // Said honestly (2026-12-09): the build failed, and nothing happens before
+                    // the next try. With its time and zone: a date alone is UTC's, and read in
+                    // India the evening before it is "today"; `next_try_at` carries it for a
+                    // program (the `courier` tool shows it in local time).
+                    format!(
+                        "The system could not learn to read {name}'s tracking yet. It tries \
+                         again by itself after {} UTC, and your result comes then.",
+                        at.minute()
+                    ),
                 );
             }
             ("looking_up", looking)
@@ -785,8 +799,9 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
         "failed" if r.next_round_at.is_some() => (
             "retry_scheduled",
             format!(
-                "The system could not learn to read {name} yet. It tries again by itself on {}.",
-                r.next_round_at.map(|at| at.date()).unwrap_or_default()
+                "The system could not learn to read {name} yet. It tries again by itself after \
+                 {} UTC.",
+                r.next_round_at.map(|at| at.minute()).unwrap_or_default()
             ),
         ),
         "failed"
@@ -857,25 +872,60 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
     }
 }
 
-/// What a request whose lookup waits for a person says (Phase 10, B3/B4): what the courier
-/// asks for, by the challenge's kind, and either how to answer it or, when the requester may
-/// not (a challenge on the platform's own login), that the service's staff answer it.
-fn needs_person_message(r: &RequestRow) -> String {
-    let name = r.provider_name.as_str();
-    let what = match r.needs_person_kind.as_deref() {
-        Some("otp") => "a one-time code",
+/// The command that gives what a request at `stage` waits for (2026-12-09), kept out of the
+/// message: `courier track` asks for it in place, and only someone not waiting there needs it.
+pub fn next_command(stage: &str, r: &RequestRow) -> Option<String> {
+    match stage {
+        "needs_person" if r.requester_answers || r.build_question_kind.is_some() => {
+            Some(format!("courier answer {}", r.id))
+        }
+        "needs_login" => Some(format!("courier login-for {}", r.id)),
+        _ => None,
+    }
+}
+
+/// What the courier asks a person for, by the challenge's kind: one wording for a lookup's
+/// challenge and a build's question (2026-12-09).
+fn asks_for(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("otp") => "a one-time code sent to you",
         Some("captcha") => "a picture check",
-        Some("login" | "relogin") => "a login",
+        Some("login" | "relogin") => "your login",
         Some("session") => "a signed-in session",
         _ => "a code or a picture check",
-    };
+    }
+}
+
+/// What a request whose lookup waits for a person says (Phase 10, B3/B4): what the courier
+/// asks for, by the challenge's kind, and, when the requester may not answer (a challenge on
+/// the platform's own login), that the service's staff answer it. Never a command
+/// ([`next_command`]).
+fn needs_person_message(r: &RequestRow) -> String {
+    let name = r.provider_name.as_str();
+    let what = asks_for(r.needs_person_kind.as_deref());
     if r.requester_answers {
-        format!("{name} asks for {what}. Run: courier challenges")
-    } else {
-        format!(
-            "{name} asks for {what} on the service's own account; the service's staff answer \
-             it, and the lookup goes on by itself."
-        )
+        return format!("{name} asks for {what}.");
+    }
+    // Only the service's staff may answer (2026-12-09: said plainly, as what the staff do).
+    match r.needs_person_kind.as_deref() {
+        // Held from the user after too many wrong codes (2026-12-10), or a lookup nobody
+        // started: said so, since the code itself goes to the customer's phone.
+        Some("otp") => format!(
+            "{name} asks for a one-time code that the service's staff must answer now (for \
+             example after too many wrong codes); the lookup goes on by itself once they do."
+        ),
+        Some("captcha") => format!(
+            "{name} asks the service's staff to solve a picture check; the lookup goes on by \
+             itself once they do."
+        ),
+        Some("login" | "relogin" | "session") => format!(
+            "{name} asks the service's staff to sign in; the lookup goes on by itself once \
+             they do."
+        ),
+        _ => format!(
+            "{name} is waiting for the service's staff; the lookup goes on by itself once they \
+             answer."
+        ),
     }
 }
 
@@ -914,24 +964,23 @@ fn needs_login_message(r: &RequestRow) -> String {
         format!(" ({})", words.join(", "))
     };
     format!(
-        "{} needs your login{what}. Give it with: courier login-for {} (the lookup then starts \
-         by itself).",
-        r.provider_name, r.id
+        "{} needs your login{what}. The lookup starts by itself once it is given.",
+        r.provider_name
     )
 }
 
 /// What a request whose courier's build asks its user something says (2026-12-09): what the
-/// courier asks for, by the question's kind, and the command that answers it. Never the
-/// question's own text, which the AI wrote after reading the courier's site.
+/// courier asks for, by the question's kind, worded as for a lookup's challenge. Never the
+/// question's own text, which the AI wrote after reading the courier's site, nor a command
+/// ([`next_command`]).
 fn build_question_message(r: &RequestRow) -> String {
     let name = r.provider_name.as_str();
-    let what = match r.build_question_kind.as_deref() {
-        Some("otp") => format!("{name} sent a code to your phone or email."),
-        Some("captcha") => format!("{name} shows a picture check to read."),
-        Some("login") => format!("{name} needs your login to sign in."),
+    match r.build_question_kind.as_deref() {
+        Some(kind @ ("otp" | "captcha" | "login" | "relogin" | "session")) => {
+            format!("{name} asks for {}.", asks_for(Some(kind)))
+        }
         _ => format!("{name} asks you something."),
-    };
-    format!("{what} Answer with: courier answer {}", r.id)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1264,10 +1313,7 @@ mod stage_tests {
             assert_eq!(stage, expected, "{message}");
             assert!(!message.contains("SENTINEL"), "{stage}: {message}");
             assert!(!message.trim().is_empty());
-            assert!(
-                message.ends_with('.') || message.ends_with("challenges"),
-                "{message}"
-            );
+            assert!(message.ends_with('.'), "{message}");
         }
     }
 
@@ -1281,9 +1327,11 @@ mod stage_tests {
         let (stage_word, message) = detail_stage(&paused, None);
         assert_eq!(stage_word, "needs_login");
         assert!(message.contains("(API key, client ID)"), "{message}");
-        assert!(
-            message.contains(&format!("courier login-for {}", paused.id)),
-            "{message}"
+        // The command is in `next`, not in the sentence (2026-12-09).
+        assert!(!message.contains("courier "), "{message}");
+        assert_eq!(
+            next_command(stage_word, &paused),
+            Some(format!("courier login-for {}", paused.id))
         );
         assert!(!message.contains("SENTINEL"), "{message}");
         assert!(message.ends_with('.'));
@@ -1296,7 +1344,10 @@ mod stage_tests {
         };
         let (stage_word, message) = detail_stage(&failed, None);
         assert_eq!(stage_word, "needs_login");
-        assert!(message.contains("needs your login. Give it"), "{message}");
+        assert!(
+            message.contains("needs your login. The lookup starts"),
+            "{message}"
+        );
 
         let live = RequestRow {
             provider_status: "live".into(),
@@ -1357,7 +1408,8 @@ mod stage_tests {
         assert_eq!(stage_word, "retry_scheduled");
         assert_eq!(
             message,
-            "The system could not learn to read Sky King yet. It tries again by itself on 2026-12-09."
+            "The system could not learn to read Sky King yet. It tries again by itself after \
+             2026-12-09 08:00 UTC."
         );
         // Waiting for a login wins: storing one starts the build, not the calendar.
         let login = RequestRow {
@@ -1379,8 +1431,7 @@ mod stage_tests {
         assert!(message.starts_with("Status: "), "{message}");
         assert!(!message.contains("checked again"), "{message}");
         assert!(
-            message
-                .ends_with("cannot be read yet; the system tries again by itself on 2026-12-09."),
+            message.ends_with("the system tries again by itself after 2026-12-09 08:00 UTC."),
             "{message}"
         );
     }
@@ -1791,7 +1842,7 @@ mod stage_tests {
     }
 
     /// Phase 10, B3/B4: a challenge is described by its kind, and only one the requester may
-    /// answer sends them to `courier challenges`.
+    /// answer has a `next` command (2026-12-09: never in the sentence).
     #[test]
     fn a_challenge_is_described_by_its_kind_and_who_answers_it() {
         let row = || RequestRow {
@@ -1800,10 +1851,10 @@ mod stage_tests {
             ..row()
         };
         for (kind, words) in [
-            ("otp", "a one-time code"),
+            ("otp", "a one-time code sent to you"),
             ("captcha", "a picture check"),
-            ("login", "a login"),
-            ("relogin", "a login"),
+            ("login", "your login"),
+            ("relogin", "your login"),
             ("session", "a signed-in session"),
         ] {
             let mine = RequestRow {
@@ -1814,14 +1865,28 @@ mod stage_tests {
             let (stage, message) = detail_stage(&mine, None);
             assert_eq!(stage, "needs_person");
             assert!(message.contains(words), "{kind}: {message}");
-            assert!(message.ends_with("Run: courier challenges"), "{message}");
+            // No command in the sentence (2026-12-09): it is in `next`.
+            assert!(!message.contains("courier "), "{message}");
+            assert_eq!(
+                next_command(stage, &mine),
+                Some(format!("courier answer {}", mine.id))
+            );
             let staff = RequestRow {
                 requester_answers: false,
                 ..mine
             };
             let (_, message) = detail_stage(&staff, None);
-            assert!(message.contains(words), "{kind}: {message}");
+            assert!(message.contains("the service's staff"), "{kind}: {message}");
+            assert!(
+                message.contains("the lookup goes on by itself"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("on the service's own account"),
+                "{message}"
+            );
             assert!(!message.contains("courier challenges"), "{message}");
+            assert_eq!(next_command("needs_person", &staff), None);
             assert!(message.ends_with('.'), "{message}");
         }
     }

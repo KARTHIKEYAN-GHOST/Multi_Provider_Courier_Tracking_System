@@ -169,7 +169,7 @@ async fn sky_king_in_any_spelling_finds_one_courier(pool: PgPool) {
         let reply = track(
             &app,
             &key,
-            json!({ "provider_name": name, "tracking_number": format!("SK{i}0001") }),
+            json!({ "new_courier": true, "provider_name": name, "tracking_number": format!("SK{i}0001") }),
         )
         .await;
         assert_eq!(reply.status, 201, "{name}: {:?}", reply.body);
@@ -195,7 +195,7 @@ async fn a_typo_answers_did_you_mean_and_starts_nothing(pool: PgPool) {
     assert_eq!(reply.body["error"]["code"], "did_you_mean");
     assert_eq!(
         reply.body["error"]["details"]["candidates"],
-        json!([{ "code": "skyking", "name": "Sky King" }])
+        json!([{ "code": "skyking", "name": "Sky King", "status": "live" }])
     );
     assert_eq!(providers(&pool).await, before);
     assert_eq!(count(&pool, "repair_tasks").await, tasks);
@@ -232,7 +232,22 @@ async fn did_you_mean_never_names_another_organizations_courier_being_built(pool
         json!({ "provider_name": "Zephyrcarg", "tracking_number": "ZC123456" }),
     )
     .await;
-    // No suggestion: B starts its own courier, and nothing names A's.
+    // No suggestion: B is asked whether it is a new courier, and nothing names A's.
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "unknown_courier");
+    assert!(
+        !reply
+            .body
+            .to_string()
+            .to_lowercase()
+            .contains("zephyrcargo")
+    );
+    let reply = track(
+        &app,
+        &b_user,
+        json!({ "provider_name": "Zephyrcarg", "tracking_number": "ZC123456", "new_courier": true }),
+    )
+    .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
     let text = reply.body.to_string().to_lowercase();
     assert!(!text.contains("zephyrcargo"), "{text}");
@@ -262,7 +277,7 @@ async fn a_new_couriers_code_has_no_numbered_suffix_that_counts_hidden_couriers(
     let reply = track(
         &app,
         &b_user,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456" }),
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456" }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -287,7 +302,7 @@ async fn a_cyrillic_look_alike_is_never_matched_to_a_latin_courier(pool: PgPool)
     let reply = track(
         &app,
         &key,
-        json!({ "provider_name": "\u{0405}kyking", "tracking_number": "SK123456" }),
+        json!({ "new_courier": true, "provider_name": "\u{0405}kyking", "tracking_number": "SK123456" }),
     )
     .await;
     assert_eq!(reply.status, 422, "{:?}", reply.body);
@@ -306,7 +321,7 @@ async fn a_plain_user_starts_an_unknown_courier_by_name(pool: PgPool) {
     let reply = track(
         &app,
         &key,
-        json!({ "provider_name": "Swift Parcel", "tracking_number": "SP123456789" }),
+        json!({ "new_courier": true, "provider_name": "Swift Parcel", "tracking_number": "SP123456789" }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -366,7 +381,7 @@ async fn there_is_no_daily_limit_on_new_couriers(pool: PgPool) {
         let reply = track(
             &app,
             &user,
-            json!({ "provider_name": name, "tracking_number": "NL123456" }),
+            json!({ "new_courier": true, "provider_name": name, "tracking_number": "NL123456" }),
         )
         .await;
         assert_eq!(reply.status, 201, "{name}: {:?}", reply.body);
@@ -419,7 +434,7 @@ async fn a_key_in_the_number_reference_or_name_is_refused_and_stored_nowhere(poo
             ),
             (
                 "provider_name",
-                json!({ "provider_name": value, "tracking_number": "DUMMY-OK-1" }),
+                json!({ "new_courier": true, "provider_name": value, "tracking_number": "DUMMY-OK-1" }),
             ),
             (
                 "extras.extra_tracking_numbers",
@@ -472,7 +487,7 @@ async fn secrets_are_stored_encrypted_held_and_never_echoed(pool: PgPool) {
     let reply = track(
         &app,
         &key,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456", "extras": extras }),
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456", "extras": extras }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -575,7 +590,7 @@ async fn a_held_secret_is_never_used(pool: PgPool) {
     let reply = track(
         &app,
         &a_user,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456",
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456",
                 "extras": { "api_key": "HELD-KEY-1" } }),
     )
     .await;
@@ -616,7 +631,7 @@ async fn a_held_secret_is_never_used(pool: PgPool) {
     let reply = track(
         &app,
         &b_user,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456" }),
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456" }),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
@@ -742,7 +757,7 @@ async fn approval_releases_held_secrets_only_where_the_organization_has_no_login
         let reply = track(
             &app,
             key,
-            json!({ "provider_name": "Nimbus Freight", "tracking_number": number,
+            json!({ "new_courier": true, "provider_name": "Nimbus Freight", "tracking_number": number,
                     "extras": { "api_key": secret } }),
         )
         .await;
@@ -860,7 +875,7 @@ async fn confirming_an_adders_site_releases_held_secrets(pool: PgPool) {
     let reply = track(
         &app,
         &b_user,
-        json!({ "provider_name": "Owl Post", "tracking_number": "OP123456",
+        json!({ "new_courier": true, "provider_name": "Owl Post", "tracking_number": "OP123456",
                 "extras": { "token": "B-TOKEN" } }),
     )
     .await;
@@ -913,7 +928,7 @@ async fn a_key_for_an_auto_approved_courier_that_needs_a_login_waits_for_confirm
     let reply = track(
         &app,
         &b_user,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456",
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456",
                 "extras": { "api_key": "B-KEY-0001" } }),
     )
     .await;
@@ -939,7 +954,7 @@ async fn a_key_for_an_auto_approved_courier_that_needs_a_login_waits_for_confirm
     let reply = track(
         &app,
         &c_user,
-        json!({ "provider_name": "Sky King", "tracking_number": "SK123456" }),
+        json!({ "new_courier": true, "provider_name": "Sky King", "tracking_number": "SK123456" }),
     )
     .await;
     assert!(
@@ -1005,7 +1020,7 @@ async fn a_link_keeps_only_scheme_and_host_in_plain(pool: PgPool) {
         let reply = track(
             &app,
             &key,
-            json!({ "provider_name": name, "tracking_number": "LK123456",
+            json!({ "new_courier": true, "provider_name": name, "tracking_number": "LK123456",
                     "extras": { "link": link } }),
         )
         .await;
@@ -1040,7 +1055,7 @@ async fn a_requesters_link_is_kept_as_a_hint_and_the_site_is_searched_for(pool: 
     let reply = track(
         &app,
         &key,
-        json!({ "provider_name": "Umber Express", "tracking_number": "UE123456",
+        json!({ "new_courier": true, "provider_name": "Umber Express", "tracking_number": "UE123456",
                 "extras": { "link": "https://track.umber.example/parcels" } }),
     )
     .await;
@@ -1316,4 +1331,172 @@ async fn numbers_with_symbols_pass_and_keys_are_still_refused(pool: PgPool) {
         assert!(!reply.body.to_string().contains(value));
         assert_eq!(rows_holding(&pool, value).await, Vec::<String>::new());
     }
+}
+
+// ----------------------------------------------------------------------------- 2026-12-09
+
+/// A name nobody knows starts nothing until the user says it is a new courier: "Dumy Couer"
+/// once started a courier of its own beside Dummy Courier.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_unknown_name_is_asked_about_before_a_courier_is_started(pool: PgPool) {
+    let (_, key) = common::user(&pool, "u@example.com").await;
+    let app = app(&pool);
+    let (before, tasks) = (providers(&pool).await, count(&pool, "repair_tasks").await);
+    for (path, body) in [
+        (
+            "/v1/tracking-requests",
+            json!({ "provider_name": "Quillon Freight", "tracking_number": "QF123456" }),
+        ),
+        (
+            "/v1/couriers/find",
+            json!({ "provider_name": "Quillon Freight" }),
+        ),
+    ] {
+        let reply = call(&app, Method::POST, path, Some(&key), Some(body)).await;
+        assert_eq!(reply.status, 409, "{path}: {:?}", reply.body);
+        assert_eq!(reply.body["error"]["code"], "unknown_courier");
+        assert_eq!(reply.body["error"]["details"]["name"], "Quillon Freight");
+        assert!(
+            reply.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(
+                    "No courier named Quillon Freight is known yet. Add it as a new courier?"
+                )
+        );
+    }
+    assert_eq!(providers(&pool).await, before);
+    assert_eq!(count(&pool, "repair_tasks").await, tasks);
+    assert_eq!(count(&pool, "tracking_requests").await, 0);
+    let reply = track(
+        &app,
+        &key,
+        json!({ "provider_name": "Quillon Freight", "tracking_number": "QF123456",
+                "new_courier": true }),
+    )
+    .await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    assert_eq!(providers(&pool).await, before + 1);
+    // Known now: no question any more.
+    let again = track(
+        &app,
+        &key,
+        json!({ "provider_name": "quillon freight", "tracking_number": "QF654321" }),
+    )
+    .await;
+    assert_eq!(again.status, 201, "{:?}", again.body);
+    assert_eq!(again.body["provider_code"], "quillonfreight");
+}
+
+/// "Dumy Couer" suggests the live "Bright"-style courier by its words; the pick is remembered
+/// for the picker's organization only, and the legal form is no part of a name.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_misspelt_name_suggests_by_words_and_the_pick_is_remembered_for_the_organization(
+    pool: PgPool,
+) {
+    live_courier(&pool, "brightcourier", "Bright Courier").await;
+    live_courier(&pool, "northsuperfast", "North Superfast Service Limited").await;
+    let (_, mine) = common::user_of(&pool, "u@a.example.com", "Org A").await;
+    let (_, colleague) = common::user_of(&pool, "c@a.example.com", "Org A").await;
+    let (_, stranger) = common::user_of(&pool, "s@b.example.com", "Org B").await;
+    let app = app(&pool);
+    let typo = json!({ "provider_name": "Brigt Couer", "tracking_number": "BC123456" });
+    let reply = track(&app, &mine, typo.clone()).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "did_you_mean");
+    assert_eq!(
+        reply.body["error"]["details"]["candidates"],
+        json!([{ "code": "brightcourier", "name": "Bright Courier", "status": "live" }])
+    );
+    // Picked: sent with the code and the typed name.
+    let picked = track(
+        &app,
+        &mine,
+        json!({ "provider_code": "brightcourier", "provider_name": "Brigt Couer",
+                "tracking_number": "BC123456" }),
+    )
+    .await;
+    assert_eq!(picked.status, 201, "{:?}", picked.body);
+    // The colleague's same spelling finds it at once; another organization is still asked.
+    let reply = track(&app, &colleague, typo.clone()).await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    assert_eq!(reply.body["provider_code"], "brightcourier");
+    let reply = track(&app, &stranger, typo).await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "did_you_mean");
+    // A pick the name never offered is not remembered (no tying any name to any courier).
+    let forced = track(
+        &app,
+        &mine,
+        json!({ "provider_code": "brightcourier", "provider_name": "North Superfast",
+                "tracking_number": "BC777777" }),
+    )
+    .await;
+    assert_eq!(forced.status, 201, "{:?}", forced.body);
+    let choices: Vec<String> =
+        sqlx::query_scalar("SELECT normalized FROM provider_name_choices ORDER BY normalized")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(choices, ["brigtcouer"]);
+    // The legal form is no part of the name.
+    let reply = track(
+        &app,
+        &stranger,
+        json!({ "provider_name": "North Superfast Service", "tracking_number": "NS123456" }),
+    )
+    .await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    assert_eq!(reply.body["provider_code"], "northsuperfast");
+}
+
+/// Couriers that failed, have no online tracking, or that somebody else started and are not
+/// live are never offered on a near match (2026-12-09: a platform admin's typo courier was
+/// offered to every organization, first in the list).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn junk_couriers_and_another_partys_unfinished_ones_are_never_suggested(pool: PgPool) {
+    live_courier(&pool, "brightcourier", "Bright Courier").await;
+    for (code, name, status) in [
+        ("brigtcouer", "Brigt Couer", "no_online_tracking"),
+        ("brightcourierx", "Bright Couriers", "failed"),
+        ("brightcouriers", "Brite Courier", "building"),
+    ] {
+        // Started by a platform admin: no organization.
+        sqlx::query(
+            "INSERT INTO providers (id, code, name, status, added_by_organization,
+                                    no_tracking_reason, no_tracking_since)
+             VALUES ($1, $2, $3, $4, NULL,
+                     CASE WHEN $4 = 'no_online_tracking' THEN 'test' END,
+                     CASE WHEN $4 = 'no_online_tracking' THEN now() END)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(code)
+        .bind(name)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (_, key) = common::user_of(&pool, "u@a.example.com", "Org A").await;
+    let app = app(&pool);
+    let reply = track(
+        &app,
+        &key,
+        json!({ "provider_name": "Brigt Courer", "tracking_number": "BC123456" }),
+    )
+    .await;
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert_eq!(
+        reply.body["error"]["details"]["candidates"],
+        json!([{ "code": "brightcourier", "name": "Bright Courier", "status": "live" }])
+    );
+    // The exact name still finds the one without online tracking (its users are told so).
+    let reply = track(
+        &app,
+        &key,
+        json!({ "provider_name": "Brigt Couer", "tracking_number": "BC123456" }),
+    )
+    .await;
+    assert_eq!(reply.status, 201, "{:?}", reply.body);
+    assert_eq!(reply.body["provider_code"], "brigtcouer");
 }

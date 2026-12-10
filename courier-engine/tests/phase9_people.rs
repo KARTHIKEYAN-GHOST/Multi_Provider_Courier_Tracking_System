@@ -113,6 +113,11 @@ async fn hit_challenge(pool: &PgPool, key: &str, number: &str, kind: &str) -> Uu
     payload["session_ref"] = json!(Uuid::now_v7());
     if kind == "captcha" {
         payload["image"] = json!({ "content_type": "image/png", "data": PNG });
+    } else if kind == "login" {
+        payload["fields"] = json!([
+            {"name": "username", "label": "User name", "secret": false},
+            {"name": "password", "label": "Password"},
+        ]);
     } else {
         payload["response_format"] =
             json!({ "min_length": 6, "max_length": 6, "charset": "digits" });
@@ -295,16 +300,22 @@ async fn the_user_whose_lookup_raised_a_public_captcha_sees_and_answers_it(pool:
     assert_eq!(refused.status, 404);
 }
 
-/// The worker raises another CAPTCHA in the same job (the courier refused the answer): its id.
-async fn challenge_again(pool: &PgPool, job_id: Uuid) -> Uuid {
+/// The worker raises another challenge of `kind` (captcha or otp) in the same job (the courier
+/// refused the answer): its id.
+async fn challenge_again(pool: &PgPool, job_id: Uuid, kind: &str) -> Uuid {
     let execution = Uuid::now_v7();
     handle(pool, &envelope("job.started", identity(job_id, execution))).await;
     let mut payload = identity(job_id, execution);
     payload["finished_at"] = json!("2026-11-24T10:00:01.300Z");
-    payload["kind"] = json!("captcha");
+    payload["kind"] = json!(kind);
     payload["prompt"] = json!("Type what you see.");
     payload["session_ref"] = json!(Uuid::now_v7());
-    payload["image"] = json!({ "content_type": "image/png", "data": PNG });
+    if kind == "captcha" {
+        payload["image"] = json!({ "content_type": "image/png", "data": PNG });
+    } else {
+        payload["response_format"] =
+            json!({ "min_length": 6, "max_length": 6, "charset": "digits" });
+    }
     assert_eq!(
         handle(pool, &envelope("job.intervention_required", payload)).await,
         Handled::Processed
@@ -338,17 +349,205 @@ async fn after_a_requesters_wrong_captcha_answer_the_next_goes_to_platform_admin
     .await;
     assert!(answered.status.is_success(), "{:?}", answered.body);
     let job = latest_job(&pool).await;
-    let second = challenge_again(&pool, job).await;
+    let second = challenge_again(&pool, job, "captcha").await;
     assert_ne!(first, second);
     assert!(!visible(&pool, &requester, second).await);
     assert!(visible(&pool, &platform, second).await);
 }
 
+/// 2026-12-09, the owner: a one-time code on the platform's login is typed by the user whose
+/// lookup raised it, like a picture check (the courier sends it to the shipment's phone or
+/// email, the customer's); the platform admins still may answer it, nobody else.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn a_public_otp_stays_with_platform_admins(pool: PgPool) {
-    let (_, requester) = user(&pool, "requester@example.com").await;
+async fn a_public_otp_is_answered_by_its_requester_like_a_captcha(pool: PgPool) {
+    let (requester_id, requester) = user(&pool, "requester@example.com").await;
+    let (_, colleague) = user(&pool, "colleague@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
     let id = hit_challenge(&pool, &requester, "DUMMY-OTP", "otp").await;
+    let stored: Option<Uuid> =
+        sqlx::query_scalar("SELECT requester_id FROM human_interventions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(requester_id));
+    assert!(visible(&pool, &requester, id).await);
+    assert!(visible(&pool, &platform, id).await);
+    assert!(!visible(&pool, &colleague, id).await);
+    // The request tells its requester to answer it, with the command.
+    let list = get(&app(&pool), "/v1/tracking-requests", &requester).await;
+    let item = &list.body["items"][0];
+    assert_eq!(item["stage"], "needs_person");
+    assert_eq!(
+        item["message"],
+        "Dummy Courier asks for a one-time code sent to you."
+    );
+    assert!(
+        item["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("courier answer ")
+    );
+    let answered = call(
+        &app(&pool),
+        Method::POST,
+        &format!("/v1/interventions/{id}/response"),
+        Some(&requester),
+        Some(json!({ "response": "482913" })),
+    )
+    .await;
+    assert!(answered.status.is_success(), "{:?}", answered.body);
+}
+
+/// A one-time code goes to the customer's phone, which the staff never see: after a wrong code
+/// the requester keeps answering (2026-12-09, the coordinator), and only the job's own
+/// `max_challenges` (3 by default) ends it; the CAPTCHA's one-wrong-per-job rule is not used.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn after_a_requesters_wrong_code_they_keep_answering_up_to_the_jobs_limit(pool: PgPool) {
+    let (_, requester) = user(&pool, "requester@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    let mut current = hit_challenge(&pool, &requester, "DUMMY-WRONG", "otp").await;
+    let job = latest_job(&pool).await;
+    for round in 0..2 {
+        let answered = call(
+            &app(&pool),
+            Method::POST,
+            &format!("/v1/interventions/{current}/response"),
+            Some(&requester),
+            Some(json!({ "response": "000000" })),
+        )
+        .await;
+        assert!(answered.status.is_success(), "{round}: {:?}", answered.body);
+        let next = challenge_again(&pool, job, "otp").await;
+        assert_ne!(current, next);
+        assert!(visible(&pool, &requester, next).await, "round {round}");
+        assert!(visible(&pool, &platform, next).await);
+        current = next;
+    }
+    let list = get(&app(&pool), "/v1/tracking-requests", &requester).await;
+    assert_eq!(
+        list.body["items"][0]["message"],
+        "Dummy Courier asks for a one-time code sent to you."
+    );
+    // The third wrong code: the courier asks a fourth time, past the job's limit, and the job
+    // ends instead of asking anyone.
+    let answered = call(
+        &app(&pool),
+        Method::POST,
+        &format!("/v1/interventions/{current}/response"),
+        Some(&requester),
+        Some(json!({ "response": "000000" })),
+    )
+    .await;
+    assert!(answered.status.is_success(), "{:?}", answered.body);
+    assert_eq!(challenge_again(&pool, job, "otp").await, current);
+    let status: String = sqlx::query_scalar("SELECT status::text FROM tracking_jobs WHERE id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "FAILED");
+}
+
+/// `key` answers challenge `id` with a wrong code.
+async fn wrong_code(pool: &PgPool, key: &str, id: Uuid) {
+    let answered = call(
+        &app(pool),
+        Method::POST,
+        &format!("/v1/interventions/{id}/response"),
+        Some(key),
+        Some(json!({ "response": "000000" })),
+    )
+    .await;
+    assert!(answered.status.is_success(), "{:?}", answered.body);
+}
+
+/// Security review (2026-12-10): one user opening many requests could send many wrong codes
+/// at a courier and get the platform's single account there locked for everyone. After three
+/// wrong codes by one user at one courier within an hour, their next code (in any job) goes to
+/// the platform admins only, and their request says so; another user is not affected.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_requesters_third_wrong_code_at_a_courier_hands_their_next_codes_to_the_admins(
+    pool: PgPool,
+) {
+    let (_, requester) = user(&pool, "requester@example.com").await;
+    let (_, other) = user(&pool, "other@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    let mut current = hit_challenge(&pool, &requester, "DUMMY-CAP-1", "otp").await;
+    let job = latest_job(&pool).await;
+    for _ in 0..2 {
+        wrong_code(&pool, &requester, current).await;
+        current = challenge_again(&pool, job, "otp").await;
+        assert!(visible(&pool, &requester, current).await);
+    }
+    // The third wrong code ends this job (its own limit) and reaches the per-user cap.
+    wrong_code(&pool, &requester, current).await;
+    challenge_again(&pool, job, "otp").await;
+    let next = hit_challenge(&pool, &requester, "DUMMY-CAP-2", "otp").await;
+    assert!(!visible(&pool, &requester, next).await);
+    assert!(visible(&pool, &platform, next).await);
+    let stored: Option<Uuid> =
+        sqlx::query_scalar("SELECT requester_id FROM human_interventions WHERE id = $1")
+            .bind(next)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let list = get(&app(&pool), "/v1/tracking-requests", &requester).await;
+    let item = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tracking_number"] == "DUMMY-CAP-2")
+        .unwrap()
+        .clone();
+    assert_eq!(item["stage"], "needs_person");
+    assert!(
+        item["message"]
+            .as_str()
+            .unwrap()
+            .contains("the service's staff must answer now"),
+        "{item:?}"
+    );
+    assert!(item.get("next").is_none() || item["next"].is_null());
+    // Another user at the same courier still answers their own code.
+    let theirs = hit_challenge(&pool, &other, "DUMMY-CAP-3", "otp").await;
+    assert!(visible(&pool, &other, theirs).await);
+}
+
+/// The same review: all users together may give ten wrong codes at one courier within an
+/// hour; past that every new code there goes to the platform admins only.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn ten_wrong_codes_at_a_courier_hand_its_next_codes_to_the_admins(pool: PgPool) {
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    for n in 1..=5 {
+        // Two wrong codes each: under the per-user cap.
+        let (_, key) = user(&pool, &format!("user{n}@example.com")).await;
+        let mut current = hit_challenge(&pool, &key, &format!("DUMMY-MANY-{n}"), "otp").await;
+        let job = latest_job(&pool).await;
+        for _ in 0..2 {
+            wrong_code(&pool, &key, current).await;
+            current = challenge_again(&pool, job, "otp").await;
+        }
+        // Totals 2, 4, 6, 8 still let the user answer; the tenth wrong code does not.
+        assert_eq!(visible(&pool, &key, current).await, n < 5, "user {n}");
+        assert!(visible(&pool, &platform, current).await);
+    }
+    let (_, fresh) = user(&pool, "fresh@example.com").await;
+    let id = hit_challenge(&pool, &fresh, "DUMMY-MANY-6", "otp").await;
+    assert!(!visible(&pool, &fresh, id).await);
+    assert!(visible(&pool, &platform, id).await);
+}
+
+/// A login on the platform's own account stays with the platform admins: the user must never
+/// learn the service's password (2026-12-09).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_public_login_stays_with_platform_admins(pool: PgPool) {
+    let (_, requester) = user(&pool, "requester@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    let id = hit_challenge(&pool, &requester, "DUMMY-LOGIN", "login").await;
     assert!(!visible(&pool, &requester, id).await);
+    assert!(visible(&pool, &platform, id).await);
     // Not even stored as the requester's: the read rule is not the only guard.
     let requester_id: Option<Uuid> =
         sqlx::query_scalar("SELECT requester_id FROM human_interventions WHERE id = $1")
@@ -357,6 +556,14 @@ async fn a_public_otp_stays_with_platform_admins(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(requester_id, None);
+    let list = get(&app(&pool), "/v1/tracking-requests", &requester).await;
+    let item = &list.body["items"][0];
+    assert_eq!(
+        item["message"],
+        "Dummy Courier asks the service's staff to sign in; the lookup goes on by itself once \
+         they do."
+    );
+    assert!(item.get("next").is_none() || item["next"].is_null());
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

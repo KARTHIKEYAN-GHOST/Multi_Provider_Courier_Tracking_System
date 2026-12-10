@@ -43,6 +43,7 @@ slowly is said to be slow, never unreachable.
 
 from __future__ import annotations
 
+import html.parser
 import re
 import time
 import unicodedata
@@ -129,13 +130,19 @@ NOT_A_COURIER = frozenset(
 )  # fmt: skip
 
 _WORD = re.compile(r"[a-z0-9]+")
-#: Bounded so a hostile page cannot make them scan quadratically.
-_TAG = re.compile(rb"<[^<>]{0,2000}>")
 #: Words of a courier's name that say nothing about which courier it is.
 _FILLER = frozenset(
     {"the", "and", "of", "courier", "couriers", "express", "logistics", "ltd", "limited", "pvt",
-     "private", "inc", "co", "company", "services", "service", "india", "parcel", "parcels"}
+     "private", "inc", "co", "company", "services", "service", "india", "parcel", "parcels",
+     "llp", "corp", "corporation", "plc"}
 )  # fmt: skip
+
+#: The legal-form words of a company's name: taken off before its words are run together, so
+#: the site of "North Superfast Service Limited" is exactly the name northsuperfastservice.com
+#: (2026-12-09). The Engine has the same set (discovery.rs: ``LEGAL_WORDS``).
+_LEGAL = frozenset(
+    {"limited", "ltd", "pvt", "private", "llp", "inc", "co", "company", "corp", "corporation", "plc"}
+)
 
 
 #: Words that tell no courier apart: a domain that holds only these of a name is not the
@@ -146,7 +153,7 @@ _GENERIC = frozenset(
      "roadlines", "roadline", "movers", "packers", "shipping", "travels", "lines", "parcel",
      "parcels", "delivery", "services", "service", "company", "agency", "agencies", "enterprises",
      "trading", "global", "international", "india", "group", "the", "and", "of", "co", "ltd",
-     "limited", "pvt", "private", "inc"}
+     "limited", "pvt", "private", "inc", "llp", "corp", "corporation", "plc"}
 )  # fmt: skip
 
 #: Words a page that offers tracking carries somewhere (its text, a form's attributes, a
@@ -312,9 +319,11 @@ _PASSWORD_FIELD = re.compile(rb"<input[^<>]{0,500}type\s{0,3}=\s{0,3}[\"']?passw
 
 
 def guessed_domains(name: str) -> list[str]:
-    """Domains a courier's own site is likely at, made from its name alone: its words run
-    together (with and without generic words, and with dashes), then with a courier word added,
-    under the usual endings. ASCII only: a name without Latin letters gives none. At most
+    """Domains a courier's own site is likely at, made from its name alone: all its words but the
+    legal form run together first ("North Superfast Service Limited": northsuperfastservice),
+    then its telling words (with and without generic words, and with dashes), then with a
+    courier word added. Every base under .com and .in before any rarer ending (2026-12-09: the
+    cap left out the likely ones). ASCII only: a name without Latin letters gives none. At most
     ``MAX_GUESSES``, each a valid name; ``site_problem`` still checks each before it is fetched."""
     words = name_words(name)
     if not any(c.isalpha() for word in words for c in word):
@@ -322,21 +331,31 @@ def guessed_domains(name: str) -> list[str]:
         return []
     distinct = [w for w in words if w not in _GENERIC]
     bases: list[str] = []
-    for base in ("".join(words), "".join(distinct) if len("".join(distinct)) >= 3 else "", "-".join(words)):
+    for base in (
+        _compacts(name)[1],
+        "".join(words),
+        "".join(distinct) if len("".join(distinct)) >= 3 else "",
+        "-".join(words),
+    ):
         if base and base not in bases:
             bases.append(base)
     core = "".join(distinct) or "".join(words)
     for word in GUESS_WORDS:
         if core and word not in words and core + word not in bases:
             bases.append(core + word)
+    bases = [
+        base
+        for base in bases
+        if 3 <= len(base) <= 63 and _LABEL.fullmatch(base) and any(c.isalpha() for c in base)
+    ]
+    common, rare = GUESS_SUFFIXES[:2], GUESS_SUFFIXES[2:]
     guesses: list[str] = []
-    for base in bases:
-        if not (3 <= len(base) <= 63 and _LABEL.fullmatch(base)) or not any(c.isalpha() for c in base):
-            continue
-        for suffix in GUESS_SUFFIXES:
-            domain = base + suffix
-            if domain not in guesses:
-                guesses.append(domain)
+    for suffixes in (common, rare):
+        for base in bases:
+            for suffix in suffixes:
+                domain = base + suffix
+                if domain not in guesses:
+                    guesses.append(domain)
     return guesses[:MAX_GUESSES]
 
 
@@ -345,11 +364,84 @@ def login_form(body: bytes) -> bool:
     return _PASSWORD_FIELD.search(body[:MAX_ANALYSED_BYTES]) is not None
 
 
+#: The meta tags whose content is part of a page's own words (its name, title, description).
+_META_NAMES = frozenset({"og:site_name", "application-name", "og:title", "description"})
+
+
+class _PageText(html.parser.HTMLParser):
+    """What a page says to a person: its title, the text outside scripts, styles and noscript,
+    the content of its naming meta tags (``_META_NAMES``) and the alt text of its images. Not
+    the scripts (2026-12-09: a word inside a script counted as the page naming the courier)."""
+
+    _HIDDEN = frozenset({"script", "style", "noscript", "template"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._HIDDEN:
+            self._hidden += 1
+            return
+        values = {key.lower(): value or "" for key, value in attrs}
+        if tag == "meta":
+            label = (values.get("property") or values.get("name") or "").strip().lower()
+            if label in _META_NAMES:
+                self.parts.append(values.get("content", ""))
+        elif tag == "img" and values.get("alt"):
+            self.parts.append(values["alt"])
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in self._HIDDEN:
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden:
+            self.parts.append(data)
+
+
+def page_text(body: bytes) -> str:
+    """The words a page shows (``_PageText``), from its first ``MAX_ANALYSED_BYTES``."""
+    reader = _PageText()
+    try:
+        reader.feed(body[:MAX_ANALYSED_BYTES].decode("utf-8", "replace"))
+        reader.close()
+    except (AssertionError, ValueError):  # a page html.parser gives up on: what was read so far
+        pass
+    return " ".join(reader.parts)
+
+
 def name_on_page(name: str, body: bytes) -> bool:
-    """Whether every telling word of the name is a word of the page's text (tags left out)."""
+    """Whether the page names the courier: every telling word of the name is a word of what
+    the page shows (``page_text``), or those words run together are written as a few
+    consecutive words of it ("North Super Fast Service" names "North Superfast"): the run
+    starts at a word's start and spans at most one word more than the name has. The second
+    only for a run of 8 letters or more (review of 2026-12-10: "dhl" was found in the letters
+    of "and help", "skyking" in "risky kingdom")."""
     words = name_words(name)
-    page = _ascii_words(_TAG.sub(b" ", body[:MAX_ANALYSED_BYTES]).decode("utf-8", "replace"))
-    return bool(words) and set(words) <= set(page)
+    if not words:
+        return False
+    text = page_text(body)
+    if set(words) <= set(_ascii_words(text)):
+        return True
+    page = [w for w in ("".join(c for c in word if c.isalpha()) for word in _ascii_words(text)) if w]
+    joined = "".join(c for c in "".join(words) if c.isalpha())
+    if len(joined) < 8:
+        return False
+    for start in range(len(page)):
+        run = ""
+        for word in page[start : start + len(words) + 1]:
+            run += word
+            if run.startswith(joined):
+                return True
+            if not joined.startswith(run):
+                break
+    return False
 
 
 class Finder:
@@ -656,7 +748,9 @@ class Finder:
                         url = str(httpx.URL(url).join(location))
                         continue
                     if _compressed(response):
-                        # Never unpacked (it could grow far past the read limit); not readable.
+                        # Never unpacked (it could grow far past the read limit); not readable,
+                        # but it answered: said so, never "unreachable" (2026-12-09).
+                        self._fetch_problem = "compressed"
                         return None
                     body = _read_capped(response, MAX_PAGE_BYTES, deadline)
                     headers = {k.lower(): v[:300] for k, v in list(response.headers.items())[:50]}
@@ -942,6 +1036,8 @@ class Finder:
                         outcome = f"HTTP {page.status}"
                     elif problems.get(site.domain) == "slow":
                         outcome = "too slow: no whole answer in time"
+                    elif problems.get(site.domain) == "compressed":
+                        outcome = "compressed answer, not read"
                     else:
                         outcome = "unreachable"
                     tried.append({"host": site.host, "outcome": outcome})
@@ -1051,8 +1147,11 @@ def _tried(tried: list[dict[str, Any]]) -> str:
 
 
 def _compacts(name: str) -> tuple[str, str]:
-    """The name's telling words run together, and all its words run together."""
-    return "".join(name_words(name)), "".join(_ascii_words(name))
+    """The name's telling words run together, and all its words but the legal form's run
+    together (all of them when that leaves none; discovery.rs ``name_parts`` alike)."""
+    words = _ascii_words(name)
+    legal_free = [w for w in words if w not in _LEGAL]
+    return "".join(name_words(name)), "".join(legal_free or words)
 
 
 def site_problem(host: str, name: str, rejected: set[str]) -> str | None:

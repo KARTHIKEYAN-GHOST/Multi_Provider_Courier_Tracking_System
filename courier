@@ -47,8 +47,9 @@ courier: track parcels with the courier tracking system.
       Store your API key (asked for, hidden) in ~/.config/courier/key.
   courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
       Look a parcel up:   courier track "Sky King" AB123456789
-      In a terminal it waits for the answer and prints it (30 minutes at most; Ctrl+C stops
-      only the waiting).
+      In a terminal it waits for the result and prints it (45 minutes at most; Ctrl+C stops
+      only the waiting). Whatever the courier asks for on the way (a picture check, a code
+      sent to you, your login) is asked right there, and the result follows by itself.
       The name alone finds the courier (or starts finding it) and asks for a number:
       courier track "Sky King"     (a number without any digit goes with --number)
       A number with spaces or symbols goes in quotes: courier track "Azeem Transport" "IND-67101 (LR)"
@@ -57,7 +58,8 @@ courier: track parcels with the courier tracking system.
       --extra asks for anything else the courier gave you (an API key, a password, an
       account code, a link); secret values are typed hidden and stored encrypted.
   courier list [--all]
-      Your requests:      courier list      (--all: your organization's, for its admin)
+      Your requests:      courier list      (--all: your organization's, for its admin;
+                                             every user's, for a platform admin)
   courier show <id> [--detail]
       One request and its history:   courier show 0193a1b2
       (--detail: the system's own step behind it, for platform admins)
@@ -72,8 +74,9 @@ courier: track parcels with the courier tracking system.
   courier answer <id>
       Answer one:         courier answer 0193a1b2   (the start of its id that courier
                           challenges or courier list shows is enough; a request's id, as
-                          courier track shows it, answers the challenge waiting for it)
-      A picture is shown in the terminal when it can be (kitty, iTerm2, WezTerm, colours,
+                          courier track shows it, answers the challenge waiting for it).
+      In a terminal the result is then waited for and printed (courier track does all of
+      this by itself). A picture is shown in the terminal when it can be (kitty, iTerm2, WezTerm, colours,
       chafa/viu/img2sixel), else saved and opened. COURIER_GRAPHICS=kitty|iterm forces a protocol.
   courier approve <courier> [--url URL] [--yes]     (platform admins, an override)
       The system finds and proves a courier's site by itself. Approve the site it chose as
@@ -86,7 +89,8 @@ courier: track parcels with the courier tracking system.
       their proof:                               courier candidates skyking
   courier login-for <id>
       Give what a courier asks for (an API key, a password ...) for a request waiting for a
-      login: courier login-for 0193a1b2. Secret values are typed hidden, stored encrypted.
+      login: courier login-for 0193a1b2. Secret values are typed hidden, stored encrypted;
+      in a terminal the result is then waited for and printed.
   courier approve-host <courier> <host> [--as doc|api] [--yes]   (platform admins)
       Let a courier reach a host outside its site: doc (default) is read once as plain text
       and never sent a secret; api becomes one of its hosts, which may get its login.
@@ -112,7 +116,8 @@ courier: track parcels with the courier tracking system.
 
 Settings: COURIER_URL (default http://127.0.0.1:8080), COURIER_API_KEY. Plain http to another
 machine is refused (the key would travel readable) unless COURIER_ALLOW_HTTP=1.
-Exit codes: 0 done, 1 error, 2 wrong usage, 3 a choice is needed (did you mean ...?, send anyway?).
+Exit codes: 0 done, 1 error, 2 wrong usage, 3 a choice is needed (did you mean ...?, a new
+courier?, send anyway?).
 """
 
 # Text the server sends can hold what a courier's page said; a page can carry terminal escape
@@ -132,6 +137,41 @@ def clean(text: Any) -> str:
     """Server text, safe to print: no control characters but line breaks, no escape sequences
     and no text-direction marks, at most 2,000 characters."""
     return _UNSAFE.sub("", str(text))[:MAX_TEXT]
+
+
+_UTC_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})? UTC")
+
+
+def local_time(moment: datetime.datetime) -> str:
+    """A moment in this computer's local time, with its zone: "2026-12-10 23:15 IST"."""
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M %Z").strip()
+
+
+def moment_text(value: Any) -> str:
+    """A server timestamp in local time, "-" when there is none (as given when unreadable)."""
+    moment = _instant(value)
+    if moment is None:
+        return clean(value or "-")
+    return local_time(moment)
+
+
+def localise(text: str) -> str:
+    """Server text with its UTC times ("2026-12-10 17:45 UTC") said in local time instead
+    (2026-12-09: the questions showed local times and the stages UTC ones)."""
+
+    def one(match: re.Match[str]) -> str:
+        try:
+            moment = datetime.datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}:00+00:00")
+        except ValueError:
+            return match.group(0)
+        return local_time(moment)
+
+    return _UTC_TIME.sub(one, text)
+
+
+def say(text: Any) -> str:
+    """A server message, safe to print and in local time."""
+    return localise(clean(text or ""))
 
 
 def normalise(name: str) -> str:
@@ -840,11 +880,21 @@ class Cli:
             if extras:
                 body["extras"] = extras
         status, answer = self.api.call("POST", "/v1/tracking-requests", body)
-        if status == 409 and _code(answer) == "did_you_mean":
-            body = self.choose(body, answer)
-            status, answer = self.api.call("POST", "/v1/tracking-requests", body)
-        if status == 409 and _code(answer) == "number_format":
-            body = self.confirm_format(body, answer)
+        # Each question is asked at most once: which courier, a new one, a number of another
+        # shape. Each answer changes the body, which is sent again.
+        asked: set[str] = set()
+        while status == 409 and _code(answer) in ("did_you_mean", "unknown_courier", "number_format"):
+            code = str(_code(answer))
+            if code in asked:
+                break
+            asked.add(code)
+            if code == "did_you_mean":
+                body = self.choose(body, answer)
+                asked.add("unknown_courier")  # "none of these" said it is a new courier
+            elif code == "unknown_courier":
+                body = self.confirm_new(body, answer)
+            else:
+                body = self.confirm_format(body, answer)
             status, answer = self.api.call("POST", "/v1/tracking-requests", body)
         if status == 409 and _code(answer) == "needs_login":
             self.kept_for_login(answer)
@@ -862,7 +912,7 @@ class Cli:
             f"Request {clean(answer['id'])}  {clean(answer['provider_name'])}  "
             f"{clean(answer['tracking_number'])}{_type_of(answer)}"
         )
-        out(clean(answer.get("message", "")))
+        out(say(answer.get("message", "")))
         if answer.get("secrets_held"):
             out("Stored encrypted (held): " + ", ".join(clean(n) for n in answer["secrets_held"]))
         for item in answer.get("extra_requests") or []:
@@ -870,50 +920,164 @@ class Cli:
                 f"Request {clean(item['id'])}  {clean(answer['provider_name'])}  "
                 f"{clean(item['tracking_number'])}"
             )
-        if sys.stdin.isatty() and sys.stdout.isatty():
+        if self.interactive():
             self.wait_for_answer(str(answer["id"]), answer)
 
-    #: How often and how long ``courier track`` waits in a terminal for the first answer: a
-    #: courier the system is still learning to read can take several minutes (2026-12-09: a
-    #: build took 11, longer than the 10 waited then, so the user saw nothing).
-    TRACK_EVERY_S = 5.0
-    TRACK_FOR_S = 1800.0
+    def interactive(self) -> bool:
+        """In a terminal, and not asked for JSON: questions are asked and the result waited for."""
+        return not self.as_json and sys.stdin.isatty() and sys.stdout.isatty()
 
-    def wait_for_answer(self, request_id: str, answer: Mapping[str, Any]) -> None:
-        """In a terminal, the result is shown straight away (Phase 10, B6): the request is asked
-        about again (5 s apart, 30 minutes at most) while its parcel is being looked up, each new
-        message is said once, and the history is printed when it comes (an early first result
-        too, the moment it arrives). Waiting stops as soon as nothing runs for it right now (the
-        Engine's ``in_progress``, 2026-12-09: a try minutes away, no internet, a person or a
-        review to wait for): its message says what happens next. Ctrl+C stops waiting only; the
-        lookup goes on."""
+    #: How often and how long ``courier track`` waits in a terminal for the result: a courier
+    #: the system is still learning to read can take 10 to 20 minutes (2026-12-09: a build
+    #: took 11, longer than the 10 waited then, so the user saw nothing). The time spent
+    #: typing an answer is not counted.
+    TRACK_EVERY_S = 5.0
+    TRACK_FOR_S = 2700.0
+    #: How often a line says that it is still working, while nothing else is said.
+    PROGRESS_EVERY_S = 60.0
+    #: Polls in a row the server may fail to answer before waiting gives up.
+    GIVE_UP_AFTER = 6
+    #: The stages in which the result is still to come.
+    WAITING_STAGES = ("looking_up", "needs_person", "needs_login")
+
+    def wait_for_answer(
+        self,
+        request_id: str,
+        answer: Mapping[str, Any] | None = None,
+        logins_asked: int = 0,
+        answered: set[str] | None = None,
+    ) -> None:
+        """In a terminal, the result is shown straight away (Phase 10, B6; 2026-12-09: in one
+        command). The request is asked about again (5 s apart, 45 minutes of waiting at most);
+        each new message is said once, and a short line now and then says it is still working.
+        Whatever the courier asks of the user is asked right here: a picture check (shown),
+        a one-time code, a login (the password hidden), and the build's questions about a new
+        courier; a wrong answer brings a new question, which is asked too. Only when the
+        service's staff answer it is that said, once, and the waiting goes on. The history is
+        printed when it comes (an early first result too, the moment it arrives). Waiting stops
+        when nothing will change for a long time (a next try beyond the wait). Ctrl+C stops
+        waiting only; the lookup goes on."""
         if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
             return
+        if answer is None:
+            answer = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+            out(say(answer.get("message", "")))
         said = answer.get("message")
+        # Each challenge is asked once, ever: the one `courier answer` just sent too. A wrong
+        # answer makes the courier ask again under a new id, which is a new question.
+        handled: set[str] = set(answered or ())
+        staff_said = False
+        failures = 0
         waited = 0.0
+        quiet = 0.0
         try:
-            while (
-                answer.get("stage") == "looking_up"
-                and answer.get("in_progress", True) is not False
-                and waited < self.TRACK_FOR_S
-            ):
+            while True:
+                stage = answer.get("stage")
+                if stage == "needs_person":
+                    if self.answer_waiting(request_id, handled) == "staff" and not staff_said:
+                        out("Waiting for the service's staff to answer it; the lookup goes on by itself.")
+                        staff_said = True
+                elif stage == "needs_login":
+                    # Asked once; once given, it is waited for until the courier takes it.
+                    if not logins_asked:
+                        logins_asked = 1
+                        if not self.give_login(request_id, answer):
+                            break
+                elif not self.still_coming(answer, self.TRACK_FOR_S - waited):
+                    break
+                if waited >= self.TRACK_FOR_S:
+                    break
                 self.sleep(self.TRACK_EVERY_S)
                 waited += self.TRACK_EVERY_S
-                answer = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+                quiet += self.TRACK_EVERY_S
+                try:
+                    answer = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+                    failures = 0
+                except Failure:
+                    # A moment without the server (a restart, the network) is waited out.
+                    failures += 1
+                    if failures >= self.GIVE_UP_AFTER:
+                        raise
+                    continue
                 if answer.get("message") != said:
                     said = answer.get("message")
-                    out(clean(said or ""))
+                    out(say(said))
+                    quiet = 0.0
+                elif quiet >= self.PROGRESS_EVERY_S and answer.get("stage") in self.WAITING_STAGES:
+                    out(f"Still working on it ({int(waited // 60)} min so far; Ctrl+C stops waiting).")
+                    quiet = 0.0
         except KeyboardInterrupt:
             out()
-        if answer.get("stage") == "looking_up":
-            if answer.get("in_progress", True) is False:
-                out(f"It goes on by itself. See it later with: courier show {clean(request_id)}")
-            else:
-                out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
-            return
         if answer.get("last_event_at"):
             events = self.api.ok("GET", f"/v1/tracking-requests/{request_id}/events?limit=200")
             print_history(list(events.get("items") or []))
+            return
+        later = _instant(answer.get("next_try_at"))
+        now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 (Python 3.10)
+        if (
+            answer.get("stage") == "looking_up"
+            and answer.get("in_progress") is False
+            and later is not None
+            and later > now
+        ):
+            # Nothing happens before the next try (2026-12-09: a failed first build): said
+            # plainly, in local time, with where the result comes.
+            out(
+                f"Nothing more happens until {local_time(later)}, when the system tries again by "
+                f"itself. You get the result then: see it with courier show {clean(request_id)} "
+                "(it also goes to your organization's webhook, if one is set up)."
+            )
+            return
+        if answer.get("stage") in self.WAITING_STAGES:
+            if answer.get("in_progress", True) is False or answer.get("stage") != "looking_up":
+                out(f"It goes on by itself. See it later with: courier show {clean(request_id)}")
+            else:
+                out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
+
+    def still_coming(self, answer: Mapping[str, Any], left_s: float) -> bool:
+        """Whether something may still change for a request while waiting ``left_s`` more
+        seconds: a lookup under way, or waiting for a person or a review (no time set), or a
+        next try or check within that time. Any other stage is where the request rests."""
+        if answer.get("stage") != "looking_up":
+            return False
+        if answer.get("in_progress", True) is not False:
+            return True
+        next_at = _instant(answer.get("next_try_at"))
+        if next_at is None and answer.get("provider_status") == "live":
+            next_at = _instant(answer.get("next_check_at"))
+            if next_at is None:
+                return False
+        if next_at is None:
+            return True
+        now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 (Python 3.10)
+        return (next_at - now).total_seconds() <= left_s
+
+    def answer_waiting(self, request_id: str, handled: set[str]) -> str:
+        """Asks each challenge waiting for the request that the caller may answer and was not
+        asked yet (``handled``), as `courier answer` does. Returns ``staff`` when none is the
+        caller's and the service's staff answer one, else ``asked``."""
+        status, listing = self.api.call("GET", f"/v1/tracking-requests/{request_id}/challenges")
+        if status >= 400 or not isinstance(listing, dict):
+            return "asked"
+        items = [i for i in listing.get("items") or [] if isinstance(i, dict) and i.get("id")]
+        fresh = [i for i in items if str(i["id"]) not in handled]
+        for item in fresh:
+            challenge_id = str(item["id"])
+            handled.add(challenge_id)
+            if not re.fullmatch(r"[0-9a-f-]{36}", challenge_id):
+                continue
+            try:
+                full = self.api.ok("GET", f"/v1/interventions/{challenge_id}")
+                if deadline(full)[1]:
+                    out("A question of the courier expired before it was answered.")
+                    continue
+                self.answer_item(challenge_id, full)
+                out("Answer sent. Waiting for the result ...")
+            except Failure as failure:
+                out(f"Not answered: {failure}")
+        if not items and int(listing.get("answered_by_others") or 0) > 0:
+            return "staff"
+        return "asked"
 
     def name_only(self, words: list[str]) -> bool:
         """Whether unquoted words with no digit in the last are a courier's name alone, or a
@@ -957,21 +1121,19 @@ class Cli:
         body: dict[str, Any] = {"provider_name": name}
         status, answer = self.api.call("POST", "/v1/couriers/find", body)
         if status == 409 and _code(answer) == "did_you_mean":
+            # The pick is sent with the typed name: that spelling finds the courier next time.
             body = self.choose(body, answer)
-            if "provider_code" in body:
-                answer = self.api.ok(
-                    "GET", "/v1/couriers/find?" + urllib.parse.urlencode({"code": body["provider_code"]})
-                )
-                status = 200
-            else:
-                status, answer = self.api.call("POST", "/v1/couriers/find", body)
+            status, answer = self.api.call("POST", "/v1/couriers/find", body)
+        elif status == 409 and _code(answer) == "unknown_courier":
+            body = self.confirm_new(body, answer)
+            status, answer = self.api.call("POST", "/v1/couriers/find", body)
         if status >= 400:
             raise Failure(error_message(status, answer))
         if self.as_json:
             self.dump(answer)
             return
-        out(clean(answer.get("message", "")))
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        out(say(answer.get("message", "")))
+        if not self.interactive():
             return
         said = answer.get("message")
         code = str(answer.get("code", ""))
@@ -996,7 +1158,7 @@ class Cli:
 
     def kept_for_login(self, answer: Any) -> None:
         """The courier needs a login the organization has not given (Phase 6): the request is
-        kept. In a terminal, offer to give it now."""
+        kept. In a terminal the login is asked for right here, and the result waited for."""
         error = answer["error"]
         request_id = str(error.get("request_id", ""))
         if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
@@ -1004,21 +1166,39 @@ class Cli:
         if self.as_json:
             self.dump(answer)
             return
-        out(f"Request {clean(request_id)} is kept. {clean(error.get('message', ''))}")
-        interactive = sys.stdin.isatty() and sys.stdout.isatty()
-        if interactive and input("Give it now? [y/N] ").strip().lower() in ("y", "yes"):
-            self.login_for([request_id])
+        out(f"Request {clean(request_id)} is kept. {say(error.get('message', ''))}")
+        if not self.interactive():
+            out(f"Give it later with: courier login-for {clean(request_id)}")
             return
-        out(f"Give it later with: courier login-for {clean(request_id)}")
+        request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
+        if self.give_login(request_id, request):
+            self.wait_for_answer(request_id, logins_asked=1)
+        else:
+            out(f"Give it later with: courier login-for {clean(request_id)}")
 
     def login_for(self, args: list[str]) -> None:
         """Asks only for the kinds the courier needs (secrets hidden) and stores them for the
-        request; nothing is ever taken from the command line."""
+        request; nothing is ever taken from the command line. In a terminal the result is
+        then waited for, as `courier track` does."""
         if len(args) != 1:
             usage("courier login-for <id> (the values are asked for, never given as arguments)")
         request_id = self.resolve_request(args[0])
         request = self.api.ok("GET", f"/v1/tracking-requests/{request_id}")
-        out(f"{clean(request.get('provider_name', ''))}: {clean(request.get('message', ''))}")
+        if not self.give_login(request_id, request, strict=True, announce=True):
+            raise Failure("nothing given")
+        if self.interactive():
+            self.wait_for_answer(request_id, logins_asked=1)
+
+    def give_login(
+        self, request_id: str, request: Mapping[str, Any], strict: bool = False, announce: bool = False
+    ) -> bool:
+        """Asks for the login the request's courier needs, the email or username first and
+        secrets hidden, and stores it encrypted for the request (PUT extras). Returns whether
+        it was stored. ``strict``: a refusal is the command's error (else it is said and the
+        waiting goes on). ``announce``: say first what the courier needs (when nothing said it
+        yet; 2026-12-09: it was said twice)."""
+        if announce:
+            out(say(request.get("message", "")))
         # Who signs in first, then the secret (the Engine lists the kinds alphabetically).
         given = {str(k) for k in request.get("credential_kinds") or []}
         kinds = [kind for kind in KIND_LABELS if kind in given]
@@ -1032,12 +1212,31 @@ class Cli:
         else:
             extras = ask_extras(numbers=False)
         if not extras:
-            raise Failure("nothing given")
-        answer = self.api.ok("PUT", f"/v1/tracking-requests/{request_id}/extras", extras)
+            out("Nothing given.")
+            return False
+        status, answer = self.api.call("PUT", f"/v1/tracking-requests/{request_id}/extras", extras)
+        if status >= 400:
+            if strict:
+                raise Failure(error_message(status, answer))
+            out(f"Not stored: {error_message(status, answer)}")
+            return False
         if self.as_json:
             self.dump(answer)
-            return
-        out(f"Stored encrypted. {clean(answer.get('message', ''))}")
+            return True
+        out(f"Stored encrypted. {say(answer.get('message', ''))}")
+        return True
+
+    def confirm_new(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
+        """No courier of the name is known (2026-12-09): nothing is started before the user
+        says it is a new courier. In a terminal, ask; otherwise stop with exit 3."""
+        details = answer["error"].get("details") or {}
+        name = clean(details.get("name") or body.get("provider_name") or "")
+        out(f"No courier named {name} is known yet.")
+        if not self.interactive():
+            raise Failure("check the courier's name, or run the command in a terminal to add it", 3)
+        if input("Add it as a new courier? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise Failure("nothing added; check the courier's name", 3)
+        return {**body, "new_courier": True}
 
     def confirm_format(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
         """The number does not look like the courier's (its examples' shape): a soft check.
@@ -1055,7 +1254,8 @@ class Cli:
         # person is asked in plain words (Phase 10, B7).
         out("Did you mean one of these couriers?")
         for i, candidate in enumerate(candidates, 1):
-            out(f"  {i}) {clean(candidate['name'])} ({clean(candidate['code'])})")
+            being = "  (being set up)" if candidate.get("status") == "building" else ""
+            out(f"  {i}) {clean(candidate['name'])} ({clean(candidate['code'])}){being}")
         out("  n) none of these: a new courier")
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise Failure("a choice is needed; run the command in a terminal", 3)
@@ -1068,13 +1268,16 @@ class Cli:
 
     # ------------------------------------------------------------------------ list / show
 
-    def requests(self, organization: bool) -> list[dict[str, Any]]:
+    def requests(self, organization: bool | str) -> list[dict[str, Any]]:
+        """The caller's requests; ``organization``: the organization's (True or
+        "organization") or, for a platform admin, every user's ("all")."""
+        scope = "organization" if organization is True else (organization or None)
         items: list[dict[str, Any]] = []
         cursor = None
         while len(items) < MAX_LIST:
             query = {"limit": "200"}
-            if organization:
-                query["scope"] = "organization"
+            if scope:
+                query["scope"] = str(scope)
             if cursor:
                 query["cursor"] = cursor
             page = self.api.ok("GET", "/v1/tracking-requests?" + urllib.parse.urlencode(query))
@@ -1091,7 +1294,11 @@ class Cli:
                 organization = True
             else:
                 usage(f"unknown argument {arg}")
-        items = self.requests(organization)
+        scope: bool | str = organization
+        if organization:
+            # A platform admin has no organization: --all is every user's requests.
+            scope = self.wider_scope() or "organization"
+        items = self.requests(scope)
         if self.as_json:
             self.dump(items)
             return
@@ -1108,7 +1315,7 @@ class Cli:
                 clean(item.get("provider_name", item.get("provider_code", ""))),
                 clean(item.get("tracking_number", "")),
                 clean(item.get("stage", "")),
-                clean(item.get("last_event_at") or "-"),
+                moment_text(item.get("last_event_at")),
             ]
             if organization:
                 row.append(clean(item.get("requested_by") or ""))
@@ -1127,9 +1334,10 @@ class Cli:
             usage("give a request id, or at least its first 6 characters")
         found = {i["id"] for i in self.requests(False) if str(i["id"]).startswith(given)}
         if not found:
-            status, _ = self.api.call("GET", "/v1/tracking-requests?scope=organization&limit=1")
-            if status == 200:
-                found = {i["id"] for i in self.requests(True) if str(i["id"]).startswith(given)}
+            # An organization's admin: its users' too; a platform admin: everyone's.
+            wider = self.wider_scope()
+            if wider:
+                found = {i["id"] for i in self.requests(wider) if str(i["id"]).startswith(given)}
         if len(found) != 1:
             raise Failure(
                 "no request starts with that"
@@ -1137,6 +1345,15 @@ class Cli:
                 else "more than one request starts with that; give more of it"
             )
         return str(found.pop())
+
+    def wider_scope(self) -> str | None:
+        """The widest list of requests the caller may read beyond its own: "organization" for
+        an organization's admin, "all" for a platform admin, else None."""
+        for scope in ("organization", "all"):
+            status, _ = self.api.call("GET", f"/v1/tracking-requests?scope={scope}&limit=1")
+            if status == 200:
+                return scope
+        return None
 
     def show(self, args: list[str]) -> None:
         detail = "--detail" in args
@@ -1172,16 +1389,18 @@ class Cli:
         if status_line:
             out(f"Status    {status_line}")
         out(f"Stage     {clean(request.get('stage', ''))}")
-        out(f"          {clean(request.get('message', ''))}")
+        out(f"          {say(request.get('message', ''))}")
         if detail and request.get("detail_stage"):
             # Only a platform admin's view carries the system's own step (Phase 9).
             out(f"Detail    {clean(request['detail_stage'])}")
-            out(f"          {clean(request.get('detail_message', ''))}")
+            out(f"          {say(request.get('detail_message', ''))}")
         if request.get("credential_kinds"):
             names = ", ".join(
                 clean(KIND_LABELS.get(str(k), (str(k), True))[0]) for k in request["credential_kinds"]
             )
-            out(f"Needs     {names} (courier login-for {clean(request['id'])})")
+            out(f"Needs     {names}")
+        if request.get("next"):
+            out(f"Next      {clean(request['next'])}")
         if detail and request.get("pending_host"):
             out(f"Waiting   for an administrator to allow {clean(request['pending_host'])}")
         print_history(events)
@@ -1319,6 +1538,7 @@ class Cli:
                 if str(failure) == "no request starts with that":
                     raise Failure("no waiting challenge or request starts with that") from None
                 raise
+        self._answered_for = request_id
         status, answer = self.api.call("GET", f"/v1/tracking-requests/{request_id}/challenges")
         if status == 404:
             raise Failure("no waiting challenge or request has that id")
@@ -1333,20 +1553,45 @@ class Cli:
                 out(f"  {clean(item.get('id', ''))}  {clean(item.get('kind', ''))}  {clean(item.get('prompt', ''))}")
             raise Failure("answer one of them with: courier answer <challenge id>")
         if int((answer or {}).get("answered_by_others") or 0) > 0:
+            if self.interactive():
+                # Nothing to type: said once, and the result is waited for (2026-12-09).
+                out("The courier's question is answered by the service's staff; the lookup goes on by itself.")
+                return ""
             raise Failure(
-                f"request {clean(request_id)} waits for a challenge on the service's own account: "
-                "it is answered by the service's staff, and the lookup goes on by itself"
+                f"request {clean(request_id)} waits for the service's staff to answer the courier; "
+                "the lookup goes on by itself once they do"
             )
         raise Failure(f"no challenge waits for request {clean(request_id)}")
 
     def answer(self, args: list[str]) -> None:
+        """Answers one challenge; in a terminal, then waits for its request's result and
+        prints it, as `courier track` does (2026-12-09)."""
         if len(args) != 1:
             usage("courier answer <id> (as courier challenges shows it, or at least its first 6 characters)")
+        self._answered_for = None
         challenge_id = self.resolve_challenge(args[0])
+        if not challenge_id and self._answered_for:
+            self.wait_for_answer(self._answered_for)
+            return
         item = self.api.ok("GET", f"/v1/interventions/{challenge_id}")
         _, expired = deadline(item)
         if expired:
             raise Failure("This challenge has expired.")
+        self.answer_item(challenge_id, item)
+        out("Answer sent.")
+        request_id = str(item.get("request_id") or self._answered_for or "")
+        if self.interactive() and re.fullmatch(r"[0-9a-f-]{36}", request_id):
+            out("Waiting for the result ...")
+            self.wait_for_answer(request_id, answered={challenge_id})
+
+    #: The request a request id given to `courier answer` named (set by challenge_of_request).
+    _answered_for: str | None = None
+
+    def answer_item(self, challenge_id: str, item: Mapping[str, Any]) -> None:
+        """Shows one challenge (its prompt, the time left, the picture) and asks for its
+        answer: each field of a login (secret ones hidden), else one typed answer checked
+        against the format first (3 tries). Sends it; a refusal is raised as a Failure. Shared
+        by `courier answer` and the waiting of `courier track`."""
         out(clean(item.get("prompt", "")))
         for line in self.explain(item):
             out(line)
@@ -1388,7 +1633,6 @@ class Cli:
                           else error_message(status, answer))  # fmt: skip
         if status >= 400:
             raise Failure(error_message(status, answer))
-        out("Answer sent.")
 
     # ------------------------------------------------------------------------ approve / reject
 
@@ -1738,8 +1982,9 @@ def event_time(event: Mapping[str, Any]) -> str:
         day = (instant + datetime.timedelta(hours=12)).date().isoformat() if instant else at[:10]
         return f"{day} (time not given)"
     if precision == "none":
-        return f"undated (seen {at[:16].replace('T', ' ')})"
-    return at
+        return f"undated (seen {moment_text(event.get('occurred_at'))})"
+    # In this computer's local time, as every other time the tool shows (2026-12-09).
+    return moment_text(event.get("occurred_at"))
 
 
 def short_ids(ids: list[str], least: int = 8) -> dict[str, str]:

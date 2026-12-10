@@ -15,7 +15,11 @@ Rules, in short:
     the worker's fence (courier_adapter_sdk/fence.py) applies to those, so an address the
     code puts together at run time is still held to the approved hosts;
   * every web address written in the code must belong to the provider's approved hosts;
-  * of the environment only the adapter's own address may be read: ``<KEY>_BASE_URL``.
+  * of the environment only the adapter's own address may be read: ``<KEY>_BASE_URL``;
+  * a test may not skip itself, mark itself to fail, end the run or use pytest's own objects.
+
+How the work is structured (tests, fixtures, version, keep_evidence, number_examples) is not
+a rule since 2026-12-09: ``structure_notes`` says it for the review, nothing is refused for it.
 
 This is defence in depth, not a proof: see docs/phase-9.md for what it does not catch.
 """
@@ -33,10 +37,12 @@ import math
 import re
 import sys
 import tokenize
+import tomllib
 import types
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import psl
 
@@ -338,6 +344,26 @@ PROTECTED = frozenset({"dummy"})
 #: adapters/india/, which Python takes before adapters/india.py: every adapter importing
 #: ..india got the AI's code (seventh review of 5a). The Engine refuses these keys too.
 RESERVED_KEYS = frozenset({"india", "tables"})
+
+
+#: Where the list of adapters people wrote is kept (``strict_adapters``).
+ADAPTERS_PYPROJECT = "courier-adapters/pyproject.toml"
+
+
+def strict_adapters(repo: Path) -> frozenset[str]:
+    """The adapters people wrote and keep: ``[tool.courier-checks] strict-adapters`` of
+    courier-adapters/pyproject.toml (a file the AI may never change, see deploy_gate). Their
+    ruff, mypy --strict and tests stay required everywhere; every other adapter is written by
+    the AI repair service, and for it those are notes (2026-12-09). An unreadable list counts
+    as none (every adapter then judged as the AI's: their tests still run in CI)."""
+    try:
+        data = tomllib.loads((repo / ADAPTERS_PYPROJECT).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return frozenset()
+    listed = data.get("tool", {}).get("courier-checks", {}).get("strict-adapters", [])
+    if not isinstance(listed, list):
+        return frozenset()
+    return frozenset(name for name in listed if isinstance(name, str) and _KEY.match(name))
 
 
 def valid_key(key: str) -> bool:
@@ -1247,9 +1273,10 @@ _PYTEST_ITEMS = frozenset({
 
 
 def _check_tests_check(path: str, source: str) -> None:
-    """Every test checks something: an ``assert`` on something other than constants, or a
-    ``pytest.raises``. Counting tests alone let a test whose body is ``pass`` count (5a). No
-    test may be skipped or expected to fail."""
+    """What a test file may never do, wherever its tests run (the deploy gate and CI still run
+    the tests that exist): skip a test or mark it to fail, make or change pytest's items, define
+    a hook, or take pytest's own objects as fixtures. Whether each test checks something is a
+    note (``test_notes``), no longer a rule (2026-12-09: tests are welcome, not required)."""
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _SKIPPING:
@@ -1268,13 +1295,22 @@ def _check_tests_check(path: str, source: str) -> None:
             raise Rejected(f"{path}:{node.lineno}: tests may not take the fixture {node.arg}")
         if isinstance(node, ast.ImportFrom) and any(alias.name in _SKIPPING for alias in node.names):
             raise Rejected(f"{path}:{node.lineno}: tests may not be skipped or marked to fail (import)")
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test"):
-            continue
-        if not any(_checks(part) for part in _own_body(node)):
-            raise Rejected(
-                f"{path}:{node.lineno}: {node.name} checks nothing: it needs an assert on what the "
-                f"adapter returned, or pytest.raises"
-            )
+
+
+def test_notes(path: str, source: str) -> list[str]:
+    """Tests of ``source`` that check nothing (no assert on something computed, no
+    pytest.raises): a note, never a rejection."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return [f"{path} is not valid Python"]
+    return [
+        f"{path}:{node.lineno}: {node.name} checks nothing (no assert on what the adapter returned)"
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test")
+        and not any(_checks(part) for part in _own_body(node))
+    ]
 
 
 def _own_body(function: ast.AST) -> list[ast.AST]:
@@ -1450,22 +1486,36 @@ def _used_by_new_test(after_tests: dict[str, str], before_names: set[str], name:
     return False
 
 
+def adapter_class_name(source: str, key: str) -> str | None:
+    """The name of the class of ``source`` whose ``key`` is ``key`` (the one the worker and the
+    trial run), or None."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and _class_constant(ast.unparse(node), "key") == key:
+            return node.name
+    return None
+
+
 def check_proposal(
     files: list[ProposedFile],
     key: str,
     allowed_hosts: set[str],
     *,
     before: dict[str, str],
-    fixtures: list[str],
     origins: set[tuple[str, int | None]] | None = None,
-    new_test_fixtures: Sequence[str] = (),
     domain: str | None = None,
 ) -> None:
-    """Checks a whole proposal. ``before`` holds the current content of the adapter's files
-    (empty for a new adapter); ``fixtures`` are file names the test file must use; ``origins``
-    the (host, port) pairs approved besides those (a new courier's own address).
-    ``new_test_fixtures``: invented copies of a task's samples, each of which a new test must
-    read (a repair is proven by a test of its own, not by an old test pointed elsewhere)."""
+    """The rules a proposal must keep (2026-12-09: security only; how the work is structured
+    is the agent's choice, see ``structure_notes``). ``before`` holds the current content of
+    the adapter's files (empty for a new adapter); ``origins`` the (host, port) pairs approved
+    besides those (a new courier's own address).
+
+    Every file keeps the code rules (``check_python``); the test files written keep the rules
+    of ``_check_tests_check`` (the deploy gate still runs them); and adapter.py has the class
+    with ``key = "<key>"`` that the worker and the trial run."""
     if not valid_key(key):
         raise Rejected("the adapter key is not valid")
     if not files:
@@ -1496,66 +1546,83 @@ def check_proposal(
             allowed_origins=named | (origins or set()),
             domain=domain,
         )
-
-    after = {**before, **{file.path: file.content for file in files}}
-    adapter_path = f"{ADAPTERS}/{key}/adapter.py"
-    for needed in (adapter_path, f"{ADAPTERS}/{key}/__init__.py", f"{ADAPTERS}/{key}/__main__.py"):
-        if needed not in after:
-            raise Rejected(f"{needed} is missing")
-    if not any(path in after for path in test_paths(key)):
-        raise Rejected(f"{test_paths(key)[0]} is missing")
-    adapter = after[adapter_path]
-    if adapter_path in before:
-        # The database keeps the examples a courier's build recorded (its migration), and a
-        # repair may not carry a migration: changed here, they would differ from what the
-        # Engine checks numbers against, with nothing to say so (review of Phase 7.3).
-        from .scaffold import adapter_number_examples  # scaffold imports this module
-
-        if adapter_number_examples(adapter) != adapter_number_examples(before[adapter_path]):
-            raise Rejected(
-                f"{adapter_path}: a repair may not change number_examples (the Engine keeps the "
-                "examples the courier was built with); keep them as they are"
-            )
-    if _class_constant(adapter, "key") != key:
-        raise Rejected(f'{adapter_path}: the adapter class must have key = "{key}"')
-    version = adapter_version(adapter)
-    if version is None or not re.match(r"^\d+\.\d+\.\d+$", version):
-        raise Rejected(f"{adapter_path}: the adapter class must have a version like 0.1.0")
-    if adapter_path in before and adapter_version(before[adapter_path]) == version:
-        raise Rejected(f"{adapter_path}: the version must be raised (it is still {version})")
-    if "keep_evidence(" not in adapter:
-        raise Rejected(f"{adapter_path}: call ctx.keep_evidence(response) before reading the answer")
-
-    # The adapter's tests, in one or both of its test files, counted together.
-    count = sum(len(test_names(after.get(path, ""))) for path in test_paths(key))
-    count_before = sum(len(test_names(before.get(path, ""))) for path in test_paths(key))
-    if count < max(3, count_before):
-        raise Rejected(
-            f"the adapter has {count} tests; it had {count_before} and needs at least "
-            f"{max(3, count_before)} (fewer tests than before, or fewer than three)"
-        )
-    # An existing test file may be corrected (a test that expected the old failure has to
-    # change, and may get a truer name) but never thinned out.
-    for path in test_paths(key):
-        had, has = len(test_names(before.get(path, ""))), len(test_names(after.get(path, "")))
-        if has < had:
-            raise Rejected(f"{path} had {had} tests and would have {has}: existing tests were removed")
     # The test files this proposal writes (the others were written or reviewed by people).
     for proposed in files:
         if proposed.path in test_paths(key):
             _check_tests_check(proposed.path, proposed.content)
-    # The fixture's name must be in a string the tests use, not in a comment, a docstring or a
-    # string standing alone (bug fixes 4b, 5a).
-    strings = [
-        str(node.value) for path in test_paths(key) for node in _used_strings(ast.parse(after.get(path, "")))
-    ]
+    after = {**before, **{file.path: file.content for file in files}}
+    adapter_path = f"{ADAPTERS}/{key}/adapter.py"
+    if adapter_path not in after:
+        raise Rejected(f"{adapter_path} is missing: it holds the adapter class")
+    if adapter_class_name(after[adapter_path], key) is None:
+        raise Rejected(f'{adapter_path}: no adapter class has key = "{key}" (the worker looks for it)')
+
+
+def structure_notes(
+    files: list[ProposedFile],
+    key: str,
+    *,
+    before: dict[str, str],
+    fixtures: Sequence[str] = (),
+    new_test_fixtures: Sequence[str] = (),
+) -> list[str]:
+    """What a reviewer may want to know about how the work is structured: no tests, tests
+    that check nothing, a version that is not x.y.z or not raised, no keep_evidence, a fixture
+    no test reads, number_examples changed by a repair. Never a reason to refuse the work
+    (2026-12-09: the owner wants an adapter that fetches the data, however it is built). Only
+    fixed words, paths and names: the notes go into the commit message."""
+    notes: list[str] = []
+    after = {**before, **{file.path: file.content for file in files}}
+    adapter_path = f"{ADAPTERS}/{key}/adapter.py"
+    adapter = after.get(adapter_path, "")
+    try:
+        ast.parse(adapter)
+    except SyntaxError:
+        return [f"{adapter_path} is not valid Python"]
+    if adapter_path in before:
+        from .scaffold import adapter_number_examples  # scaffold imports this module
+
+        if adapter_number_examples(adapter) != adapter_number_examples(before[adapter_path]):
+            notes.append(
+                "number_examples changed in a repair: the Engine keeps the examples the courier was "
+                "built with"
+            )
+    version = adapter_version(adapter)
+    if version is None or not re.match(r"^\d+\.\d+\.\d+$", version):
+        notes.append("the adapter's version is not of the form x.y.z")
+    elif adapter_path in before and adapter_version(before[adapter_path]) == version:
+        notes.append(f"the adapter's version was not raised (still {version})")
+    if "keep_evidence(" not in "\n".join(t for p, t in after.items() if p.startswith(f"{ADAPTERS}/{key}/")):
+        notes.append("the adapter keeps no evidence (ctx.keep_evidence) of the answers it reads")
+    tests = {path: after[path] for path in test_paths(key) if path in after}
+    count = sum(len(_test_names_or_none(text)) for text in tests.values())
+    if not count:
+        notes.append("the adapter has no tests")
+    count_before = sum(len(_test_names_or_none(before.get(path, ""))) for path in test_paths(key))
+    if count < count_before:
+        notes.append(f"the adapter had {count_before} tests and now has {count}")
+    for proposed in files:
+        if proposed.path in test_paths(key):
+            notes += test_notes(proposed.path, proposed.content)
+    strings = []
+    for text in tests.values():
+        with contextlib.suppress(SyntaxError):
+            strings += [str(node.value) for node in _used_strings(ast.parse(text))]
     for name in fixtures:
-        # By its name without the ending too: test files often have a helper that adds it.
         if not any(name.rsplit(".", 1)[0] in text for text in strings):
-            raise Rejected(f"the tests must test the adapter against the fixture file {name}")
-    if new_test_fixtures:
-        tests_after = {path: after[path] for path in test_paths(key) if path in after}
-        names_before = set().union(*(test_names(before.get(path, "")) for path in test_paths(key)))
-        for name in new_test_fixtures:
-            if not _used_by_new_test(tests_after, names_before, name):
-                raise Rejected(f"a new test must read the invented fixture {name} (by its whole file name)")
+            notes.append(f"no test reads the fixture {name}")
+    if new_test_fixtures and tests:
+        names_before = set().union(*(_test_names_or_none(before.get(path, "")) for path in test_paths(key)))
+        with contextlib.suppress(SyntaxError):
+            for name in new_test_fixtures:
+                unread = f"no test reads the fixture {name}" in notes
+                if not unread and not _used_by_new_test(tests, names_before, name):
+                    notes.append(f"no new test reads the invented fixture {name}")
+    return notes
+
+
+def _test_names_or_none(source: str) -> set[str]:
+    try:
+        return test_names(source)
+    except SyntaxError:
+        return set()

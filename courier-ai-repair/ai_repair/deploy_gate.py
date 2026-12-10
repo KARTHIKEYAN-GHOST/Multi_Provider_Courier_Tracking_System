@@ -73,6 +73,7 @@ from .guard import (
     hosts_in,
     kind_of,
     local_origins_in,
+    strict_adapters,
     uses_browser,
     valid_key,
 )
@@ -707,6 +708,28 @@ def _files_of(adapters: Path, key: str, topology: bool) -> list[str]:
     return chosen
 
 
+def ai_scope(adapters: Path, strict: frozenset[str]) -> list[str]:
+    """The AI-written adapters' packages and their test files that exist, relative to
+    courier-adapters/: every adapter package not in ``strict`` (courier-adapters/lint_scope.py
+    says the same for make test-adapters)."""
+    found: list[str] = []
+    folder = adapters / "adapters"
+    for package in sorted(folder.iterdir()) if folder.is_dir() else []:
+        key = package.name
+        if not package.is_dir() or package.is_symlink() or not valid_key(key) or key in strict:
+            continue
+        found.append(f"adapters/{key}")
+        for kind in ("adapter", "repairs"):
+            test = f"tests/test_{key}_{kind}.py"
+            if (adapters / test).is_file():
+                found.append(test)
+    return found
+
+
+def _within(target: str, paths: list[str]) -> bool:
+    return any(target == path or target.startswith(path + "/") for path in paths)
+
+
 def check(
     repo: Path,
     venv: Path | None = None,
@@ -753,22 +776,46 @@ def check(
         if narrow is not None:
             key, topology = narrow
             files = [f for f in _files_of(adapters, key, topology) if f not in HOST_TESTS]
-            if files and (adapters / "adapters" / key).is_dir():
+            if (adapters / "adapters" / key).is_dir():
+                # An AI-written adapter may have no tests at all (2026-12-09): its own checks.
                 targets = [f"adapters/{key}", *files]
                 print(f"only the {key} adapter changed since {since[:12] if since else ''}: its checks only")
             else:
                 files = None
-        steps = [
-            ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache", *targets]),
-            ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", *targets]),
-            ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy", *(targets if files else [])]),
-        ]  # fmt: skip
+        # ruff and mypy hold the SDK and the adapters people wrote; for an AI-written adapter
+        # they only warn (2026-12-09). The list is the commit's own pyproject.toml, which no AI
+        # commit may change (check_commit).
+        warned = ai_scope(adapters, strict_adapters(export))
+        strict = [t for t in targets if t == "." or not _within(t, warned)]
+        relaxed = [t for t in (warned if targets == ["."] else targets) if _within(t, warned)]
+        exclude = ",".join(warned)
+        excluded = "|".join(f"^{re.escape(path)}(/|$)" for path in warned)
+        steps: list[tuple[str, list[str]]] = []
+        if strict:
+            steps = [
+                ("ruff format", ["-m", "ruff", "format", "--check", "--no-cache",
+                                 *(["--extend-exclude", exclude] if exclude else []), *strict]),
+                ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise",
+                                *(["--extend-exclude", exclude] if exclude else []), *strict]),
+                ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy",
+                          *(["--exclude", excluded] if excluded else []),
+                          *(strict if files is not None else [])]),
+            ]  # fmt: skip
         for name, arguments in steps:
             if (left := limit()) <= 0:
                 return f"the checks took longer than {total_s:.0f} s"
             done = sandbox.run([python, *arguments], repo=export, cwd=adapters, timeout_s=left)
             if not done.ok:
                 return f"{name} failed:\n{done.output[-8000:]}"
+        for name, arguments in (
+            ("ruff check", ["-m", "ruff", "check", "--no-cache", "--output-format", "concise", *relaxed]),
+            ("mypy", ["-m", "mypy", "--cache-dir", "/tmp/mypy", *relaxed]),
+        ):
+            if not relaxed or (left := limit()) <= 0:
+                break
+            done = sandbox.run([python, *arguments], repo=export, cwd=adapters, timeout_s=left)
+            if not done.ok:
+                print(f"warning (an AI-written adapter, not a failure): {name}:\n{done.output[-3000:]}")
         # Each test file in a pytest of its own (fifth and sixth reviews of 5a): tests share
         # their process with pytest, which writes their results, and a test file that reached
         # pytest's objects marked the failures of other files passed. Now a file can at most

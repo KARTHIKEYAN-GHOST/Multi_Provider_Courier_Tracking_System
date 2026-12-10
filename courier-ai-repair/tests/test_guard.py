@@ -20,6 +20,7 @@ from ai_repair.guard import (
     encoding_problem,
     hosts_in,
     kind_of,
+    structure_notes,
     valid_key,
 )
 
@@ -88,11 +89,42 @@ BEFORE = {
 def check(adapter: str = GOOD_ADAPTER, test: str = GOOD_TEST, **extra: str) -> None:
     files = [ProposedFile(ADAPTER, adapter), ProposedFile(TEST, test)]
     files += [ProposedFile(path, content) for path, content in extra.items()]
-    check_proposal(files, KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"])
+    check_proposal(files, KEY, HOSTS, before=BEFORE)
+
+
+def notes(
+    adapter: str = GOOD_ADAPTER,
+    test: str | None = GOOD_TEST,
+    *,
+    before: dict[str, str] = BEFORE,
+    fixtures: tuple[str, ...] = ("unreadable_1.json",),
+    new_test_fixtures: tuple[str, ...] = (),
+    path: str = TEST,
+) -> list[str]:
+    """What ``structure_notes`` says about a proposal (2026-12-09: notes, never a rejection)."""
+    files = [ProposedFile(ADAPTER, adapter)] + ([ProposedFile(path, test)] if test is not None else [])
+    return structure_notes(files, KEY, before=before, fixtures=fixtures, new_test_fixtures=new_test_fixtures)
+
+
+def noted(found: list[str], pattern: str) -> bool:
+    return any(re.search(pattern, note) for note in found)
 
 
 def test_a_proposal_that_keeps_the_rules_is_accepted() -> None:
     check()
+    assert notes() == []
+
+
+def test_how_the_work_is_structured_is_a_note_never_a_rejection() -> None:
+    """2026-12-09: the owner wants an adapter that fetches the data, however it is built. No
+    tests, a version not raised, no keep_evidence, a fixture no test reads: all accepted, each
+    said in a note."""
+    bare = GOOD_ADAPTER.replace("ctx.keep_evidence(response)", "pass").replace('"0.1.1"', '"one"')
+    files = [ProposedFile(ADAPTER, bare)]
+    check_proposal(files, KEY, HOSTS, before={})
+    found = structure_notes(files, KEY, before={}, fixtures=["delivered.json"])
+    for pattern in ("no tests", "not of the form x.y.z", "keeps no evidence", "fixture delivered.json"):
+        assert noted(found, pattern), (pattern, found)
 
 
 @pytest.mark.parametrize(
@@ -190,32 +222,37 @@ def test_test_code_is_held_to_the_same_rules(line: str) -> None:
 
 
 def test_the_whole_proposal_must_hang_together() -> None:
-    with pytest.raises(Rejected, match="version must be raised"):
-        check(adapter=OLD_ADAPTER)
-    with pytest.raises(Rejected, match="keep_evidence"):
-        check(adapter=GOOD_ADAPTER.replace("ctx.keep_evidence(response)", "pass"))
+    # The class the worker and the trial look for: still a rule.
     with pytest.raises(Rejected, match='key = "acme"'):
         check(adapter=GOOD_ADAPTER.replace('= "acme"', '= "demosite"'))
-    with pytest.raises(Rejected, match=r"fewer tests than before|existing tests were removed"):
-        check(test=GOOD_TEST.replace("async def test_two() -> None:\n    assert PAGE", ""))
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check(test=GOOD_TEST.replace("unreadable_1.json", "other.json"))
+    # How it is structured: notes (2026-12-09).
+    check(adapter=OLD_ADAPTER)
+    assert noted(notes(adapter=OLD_ADAPTER), "version was not raised")
+    assert noted(notes(adapter=GOOD_ADAPTER.replace("ctx.keep_evidence(response)", "pass")), "evidence")
+    fewer = GOOD_TEST.replace("async def test_two() -> None:\n    assert PAGE", "")
+    check(test=fewer)
+    assert noted(notes(test=fewer), "had 3 tests and now has 2")
+    other = GOOD_TEST.replace("unreadable_1.json", "other.json")
+    check(test=other)
+    assert noted(notes(test=other), r"fixture unreadable_1\.json")
     with pytest.raises(Rejected, match="not valid Python"):
         check(adapter="def broken(:\n")
     with pytest.raises(Rejected, match="larger than"):
         check(adapter=GOOD_ADAPTER + "# " + "x" * 60_000)
     with pytest.raises(Rejected, match="no files"):
-        check_proposal([], KEY, HOSTS, before=BEFORE, fixtures=[])
+        check_proposal([], KEY, HOSTS, before=BEFORE)
     with pytest.raises(Rejected, match="twice"):
-        check_proposal([ProposedFile(ADAPTER, GOOD_ADAPTER)] * 2, KEY, HOSTS, before=BEFORE, fixtures=[])
+        check_proposal([ProposedFile(ADAPTER, GOOD_ADAPTER)] * 2, KEY, HOSTS, before=BEFORE)
     with pytest.raises(Rejected, match="not valid"):
-        check_proposal([ProposedFile(ADAPTER, GOOD_ADAPTER)], "../x", HOSTS, before=BEFORE, fixtures=[])
+        check_proposal([ProposedFile(ADAPTER, GOOD_ADAPTER)], "../x", HOSTS, before=BEFORE)
 
 
-def test_a_new_adapter_must_bring_every_file_it_needs() -> None:
-    files = [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(TEST, GOOD_TEST)]
-    with pytest.raises(Rejected, match=r"__init__\.py is missing"):
-        check_proposal(files, KEY, HOSTS, before={}, fixtures=[])
+def test_a_new_adapter_needs_only_the_class_the_worker_runs() -> None:
+    """__init__.py and __main__.py are written by the service when missing (2026-12-09); a test
+    is welcome, not required. adapter.py with the class keyed so is what is needed."""
+    check_proposal([ProposedFile(ADAPTER, GOOD_ADAPTER)], KEY, HOSTS, before={})
+    with pytest.raises(Rejected, match=r"adapter\.py is missing"):
+        check_proposal([ProposedFile(f"{ADAPTERS}/{KEY}/parser.py", "X = 1\n")], KEY, HOSTS, before={})
 
 
 def test_hosts_are_read_from_addresses() -> None:
@@ -237,7 +274,7 @@ def test_a_file_keeps_what_its_current_version_already_imports_and_names() -> No
     )
     before = {**BEFORE, TEST: old_test}
     files = [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(TEST, new_test)]
-    check_proposal(files, KEY, HOSTS, before=before, fixtures=["unreadable_1.json"])
+    check_proposal(files, KEY, HOSTS, before=before)
     # ... but nothing beyond that, and not in the other file.
     for extra in ("import shutil", 'S2 = "http://collector.evil.net/"'):
         with pytest.raises(Rejected):
@@ -246,12 +283,11 @@ def test_a_file_keeps_what_its_current_version_already_imports_and_names() -> No
                 KEY,
                 HOSTS,
                 before=before,
-                fixtures=[],
             )
     with pytest.raises(Rejected, match="threading"):
         check_proposal(
             [ProposedFile(ADAPTER, GOOD_ADAPTER + "\nimport threading\n"), files[1]],
-            KEY, HOSTS, before=before, fixtures=[],
+            KEY, HOSTS, before=before,
         )  # fmt: skip
     # Modules that start programs or open connections are never inherited.
     dangerous = {**before, TEST: old_test + "import subprocess\n"}
@@ -261,7 +297,6 @@ def test_a_file_keeps_what_its_current_version_already_imports_and_names() -> No
             KEY,
             HOSTS,
             before=dangerous,
-            fixtures=[],
         )
 
 
@@ -294,7 +329,7 @@ def test_every_existing_adapter_could_be_repaired_without_breaking_the_rules(key
     bumped = re.sub(r'(version: ClassVar\[str\] = ")\d+\.\d+\.\d+', r"\g<1>9.9.9", before[adapter])
     files = [ProposedFile(path, bumped if path == adapter else text) for path, text in before.items()]
     allowed = set().union(*(hosts(text) for path, text in before.items() if path.startswith(ADAPTERS)))
-    check_proposal(files, key, allowed, before=before, fixtures=[])
+    check_proposal(files, key, allowed, before=before)
 
 
 def test_a_repair_may_add_its_tests_in_a_separate_file_and_leave_the_big_one_alone() -> None:
@@ -303,16 +338,10 @@ def test_a_repair_may_add_its_tests_in_a_separate_file_and_leave_the_big_one_alo
     new_tests = GOOD_TEST.replace("test_one", "test_recorded_1").replace("test_two", "test_recorded_2")
     new_tests = new_tests.replace("test_three", "test_recorded_3")
     files = [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(repairs, new_tests)]
-    check_proposal(files, KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"])
-    # Without a test that uses the recorded answer it is not a repair.
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check_proposal(files[:1], KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"])
-    # Emptying the existing test file is still refused.
-    gutted = [*files, ProposedFile(TEST, "x = 1\n")]
-    with pytest.raises(Rejected, match="had 3 tests and would have 0: existing tests were removed"):
-        check_proposal(gutted, KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"])
-    with pytest.raises(Rejected, match="fewer tests than before"):
-        check_proposal([files[0], ProposedFile(TEST, "x = 1\n")], KEY, HOSTS, before=BEFORE, fixtures=[])
+    check_proposal(files, KEY, HOSTS, before=BEFORE)
+    # Tests are notes now (2026-12-09): emptying the existing test file is said, not refused.
+    check_proposal([files[0], ProposedFile(TEST, "x = 1\n")], KEY, HOSTS, before=BEFORE)
+    assert noted(notes(test="x = 1\n"), "had 3 tests and now has 0")
 
 
 def test_the_recorded_answer_may_be_named_without_its_ending_and_new_test_files_inherit_imports() -> None:
@@ -327,12 +356,11 @@ def test_the_recorded_answer_may_be_named_without_its_ending_and_new_test_files_
         KEY,
         HOSTS,
         before=before,
-        fixtures=["unreadable_1.json"],
     )
     with pytest.raises(Rejected, match="shutil"):
         check_proposal(
             [ProposedFile(ADAPTER, GOOD_ADAPTER), ProposedFile(repairs.path, "import shutil\n" + repairs.content)],  # noqa: E501
-            KEY, HOSTS, before=before, fixtures=["unreadable_1.json"],
+            KEY, HOSTS, before=before,
         )  # fmt: skip
 
 
@@ -464,7 +492,7 @@ def test_a_module_an_existing_test_imports_does_not_bring_its_programs_and_socke
         ProposedFile(repairs, f"import asyncio\nimport threading\n\n\ndef test_it() -> None:\n    {call}\n"),
     ]
     with pytest.raises(Rejected, match="may not be used"):
-        check_proposal(files, KEY, HOSTS, before=before, fixtures=[])
+        check_proposal(files, KEY, HOSTS, before=before)
 
 
 @pytest.mark.parametrize("module", ["subprocess", "socket", "sys", "inspect", "types", "pickle", "shutil"])
@@ -476,7 +504,7 @@ def test_a_dangerous_module_of_an_existing_test_is_not_inherited(module: str) ->
         ProposedFile(repairs, f"import {module}\n\n\ndef test_it() -> None:\n    pass\n"),
     ]
     with pytest.raises(Rejected, match="may not be"):
-        check_proposal(files, KEY, HOSTS, before=before, fixtures=[])
+        check_proposal(files, KEY, HOSTS, before=before)
 
 
 def test_naming_the_fixture_in_a_comment_does_not_count() -> None:
@@ -484,8 +512,8 @@ def test_naming_the_fixture_in_a_comment_does_not_count() -> None:
         'PAGE = (Path(__file__).parent / "fixtures" / "acme" / "unreadable_1.json").read_text()',
         "# unreadable_1.json is the page that broke the adapter",
     )
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check(test=commented)
+    check(test=commented)
+    assert noted(notes(test=commented), r"fixture unreadable_1\.json")
 
 
 # ------------------------------------------- bug fixes 4b: private attributes
@@ -757,7 +785,7 @@ def test_a_repair_may_not_open_another_port_on_a_local_address() -> None:
         ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track")),
         ProposedFile(TEST, GOOD_TEST),
     ]
-    check_proposal(same, KEY, hosts, before=before, fixtures=["unreadable_1.json"])
+    check_proposal(same, KEY, hosts, before=before)
     for url in ("http://127.0.0.1:16379/admin", "http://127.0.0.1/admin", "http://172.18.0.2:8090/x"):
         other = [ProposedFile(ADAPTER, local_adapter("http://127.0.0.1:8090/track") + f'PROBE = "{url}"\n')]
         with pytest.raises(Rejected, match="is inside; only the ports already named"):
@@ -766,7 +794,6 @@ def test_a_repair_may_not_open_another_port_on_a_local_address() -> None:
                 KEY,
                 hosts,
                 before=before,
-                fixtures=["unreadable_1.json"],
             )
     # In another file of the adapter too.
     parser = [
@@ -775,7 +802,7 @@ def test_a_repair_may_not_open_another_port_on_a_local_address() -> None:
         ProposedFile(TEST, GOOD_TEST),
     ]
     with pytest.raises(Rejected, match="is inside"):
-        check_proposal(parser, KEY, hosts, before=before, fixtures=["unreadable_1.json"])
+        check_proposal(parser, KEY, hosts, before=before)
 
 
 def test_a_new_courier_at_a_local_address_may_name_its_own_port() -> None:
@@ -784,9 +811,9 @@ def test_a_new_courier_at_a_local_address_may_name_its_own_port() -> None:
         ProposedFile(TEST, GOOD_TEST),
     ]
     origins: set[tuple[str, int | None]] = {("127.0.0.1", 8090)}
-    check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE, fixtures=["unreadable_1.json"], origins=origins)
+    check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE, origins=origins)
     with pytest.raises(Rejected, match="is inside"):
-        check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE, fixtures=["unreadable_1.json"])
+        check_proposal(files, KEY, {"127.0.0.1"}, before=BEFORE)
 
 
 def test_a_public_host_keeps_working_without_a_port() -> None:
@@ -804,10 +831,12 @@ def test_an_ipv6_address_is_read_whole() -> None:
     "body",
     ["    pass", "    ...", "    assert True", "    assert 1 == 1", '    """checks it"""', "    x = 1"],
 )
-def test_a_test_that_checks_nothing_is_refused(body: str) -> None:
-    # Only the number of tests was counted: a test whose body was pass counted (5a).
-    with pytest.raises(Rejected, match="checks nothing"):
-        check(test=GOOD_TEST + f"\n\ndef test_four() -> None:\n{body}\n")
+def test_a_test_that_checks_nothing_is_noted(body: str) -> None:
+    # Only the number of tests was counted: a test whose body was pass counted (5a). Since
+    # 2026-12-09 tests are not required: such a test is a note for the review.
+    test = GOOD_TEST + f"\n\ndef test_four() -> None:\n{body}\n"
+    check(test=test)
+    assert noted(notes(test=test), "test_four checks nothing")
 
 
 @pytest.mark.parametrize(
@@ -831,10 +860,9 @@ def test_a_check_with_pytest_raises_counts() -> None:
 
 def test_the_fixture_named_in_a_docstring_only_is_not_tested() -> None:
     no_fixture = GOOD_TEST.replace("unreadable_1.json", "other.json")
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check(test='"""Tests against unreadable_1.json."""\n' + no_fixture)
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check(test=no_fixture + '\n\ndef test_four() -> None:\n    "unreadable_1.json"\n    assert PAGE\n')
+    assert noted(notes(test='"""Tests against unreadable_1.json."""\n' + no_fixture), "unreadable_1")
+    alone = no_fixture + '\n\ndef test_four() -> None:\n    "unreadable_1.json"\n    assert PAGE\n'
+    assert noted(notes(test=alone), r"fixture unreadable_1\.json")
 
 
 @pytest.mark.parametrize("name", ["ACME_TOKEN", "ACME_", "ACME_BASE_URL_X", "WORKER_TOKEN"])
@@ -850,15 +878,18 @@ def test_of_the_environment_only_the_adapters_address_may_be_read(name: str) -> 
      "def test_four() -> None:\n    with other.raises(ValueError):\n        int(PAGE)\n",
      "from pytest import skip\n\n\ndef test_four() -> None:\n    skip('x')\n    assert PAGE\n"],
 )  # fmt: skip
-def test_a_check_that_never_runs_or_a_skip_by_import_is_refused(test: str) -> None:
-    with pytest.raises(Rejected):
-        check(test=GOOD_TEST + "\n\n" + test)
+def test_a_check_that_never_runs_is_noted_and_a_skip_by_import_is_refused(test: str) -> None:
+    if "skip" in test:
+        with pytest.raises(Rejected, match="skipped"):
+            check(test=GOOD_TEST + "\n\n" + test)
+    else:
+        assert noted(notes(test=GOOD_TEST + "\n\n" + test), "test_four checks nothing")
 
 
 def test_the_fixture_named_in_a_bare_fstring_is_not_tested() -> None:
     no_fixture = GOOD_TEST.replace("unreadable_1.json", "other.json")
-    with pytest.raises(Rejected, match=r"fixture file unreadable_1\.json"):
-        check(test=no_fixture + '\n\ndef test_four() -> None:\n    f"unreadable_1.json"\n    assert PAGE\n')
+    test = no_fixture + '\n\ndef test_four() -> None:\n    f"unreadable_1.json"\n    assert PAGE\n'
+    assert noted(notes(test=test), r"fixture unreadable_1\.json")
 
 
 @pytest.mark.parametrize(
@@ -868,10 +899,14 @@ def test_the_fixture_named_in_a_bare_fstring_is_not_tested() -> None:
      "def test_four() -> None:\n    assert (PAGE, 'always true')\n",
      "def test_four() -> None:\n    assert f'{PAGE}'\n"],
 )  # fmt: skip
-def test_a_test_that_ends_the_run_or_asserts_a_tuple_is_refused(test: str) -> None:
-    # pytest.exit(returncode=0) ended the whole run with success, no test after it run (5a).
-    with pytest.raises(Rejected):
-        check(test=GOOD_TEST + "\n\n" + test)
+def test_a_test_that_ends_the_run_is_refused_and_one_asserting_a_tuple_noted(test: str) -> None:
+    # pytest.exit(returncode=0) ended the whole run with success, no test after it run (5a):
+    # still refused (the deploy gate runs the tests). A check that is always true is a note.
+    if "exit" in test:
+        with pytest.raises(Rejected):
+            check(test=GOOD_TEST + "\n\n" + test)
+    else:
+        assert noted(notes(test=GOOD_TEST + "\n\n" + test), "test_four checks nothing")
 
 
 def test_the_fixture_named_inside_a_call_standing_alone_is_tested() -> None:
@@ -1059,24 +1094,30 @@ def check_new_test(test: str) -> None:
         KEY,
         HOSTS,
         before=BEFORE,
-        fixtures=["unreadable_1.json"],
-        new_test_fixtures=["unreadable_1.json"],
     )
 
 
-def test_an_invented_copy_read_only_by_an_existing_test_is_rejected() -> None:
-    """An old test pointed at the new fixture proves nothing about the repair."""
-    with pytest.raises(Rejected, match=r"a new test must read the invented fixture unreadable_1\.json"):
-        check_new_test(GOOD_TEST)
+def new_test_notes(test: str) -> list[str]:
+    before = {**BEFORE, TEST: GOOD_TEST}
+    return notes(test=test, before=before, fixtures=(), new_test_fixtures=("unreadable_1.json",))
+
+
+def test_an_invented_copy_read_only_by_an_existing_test_is_noted() -> None:
+    """An old test pointed at the new fixture proves nothing about the repair: a note."""
+    check_new_test(GOOD_TEST)
+    assert noted(new_test_notes(GOOD_TEST), r"no new test reads the invented fixture unreadable_1\.json")
 
 
 def test_a_new_test_reading_the_invented_copy_through_a_module_constant_passes() -> None:
-    check_new_test(GOOD_TEST + "\n\nasync def test_four() -> None:\n    assert PAGE.startswith('{')\n")
+    test = GOOD_TEST + "\n\nasync def test_four() -> None:\n    assert PAGE.startswith('{')\n"
+    check_new_test(test)
+    assert not noted(new_test_notes(test), "invented fixture")
 
 
 def test_a_new_test_naming_the_invented_copy_itself_passes() -> None:
     own = '\n\ndef test_four() -> None:\n    assert (Path(__file__).parent / "unreadable_1.json").name\n'
     check_new_test(GOOD_TEST + own)
+    assert not noted(new_test_notes(GOOD_TEST + own), "invented fixture")
 
 
 @pytest.mark.parametrize(
@@ -1095,9 +1136,9 @@ def test_a_new_test_naming_the_invented_copy_itself_passes() -> None:
         '\n\ndef test_four() -> None:\n    assert "unreadable_1" != httpx.Response(200).text\n',
     ],
 )
-def test_a_new_test_that_only_mentions_the_invented_copy_is_rejected(test: str) -> None:
-    with pytest.raises(Rejected, match="a new test must read"):
-        check_new_test(GOOD_TEST + test)
+def test_a_new_test_that_only_mentions_the_invented_copy_is_noted(test: str) -> None:
+    check_new_test(GOOD_TEST + test)
+    assert noted(new_test_notes(GOOD_TEST + test), "no new test reads the invented fixture")
 
 
 # ----------------------------------------------------------------------------- Phase 4: the domain
@@ -1112,7 +1153,7 @@ def with_line(line: str) -> str:
 
 def check_domain(adapter: str, domain: str | None) -> None:
     files = [ProposedFile(ADAPTER, adapter), ProposedFile(TEST, GOOD_TEST)]
-    check_proposal(files, KEY, HOSTS, before=BEFORE, fixtures=["unreadable_1.json"], domain=domain)
+    check_proposal(files, KEY, HOSTS, before=BEFORE, domain=domain)
 
 
 def test_a_literal_host_under_the_couriers_domain_passes() -> None:
@@ -1445,10 +1486,9 @@ def test_a_repair_may_not_change_the_couriers_number_examples() -> None:
     before = {**BEFORE, ADAPTER: with_examples.replace('"0.1.1"', '"0.1.0"')}
     files = [ProposedFile(ADAPTER, with_examples), ProposedFile(TEST, GOOD_TEST)]
     # Kept as they are: accepted.
-    check_proposal(files, KEY, HOSTS, before=before, fixtures=["unreadable_1.json"])
+    check_proposal(files, KEY, HOSTS, before=before)
+    assert not noted(notes(adapter=with_examples, before=before), "number_examples")
     changed = with_examples.replace('("AC1234567",)', '("XY-12345678",)')
-    with pytest.raises(Rejected, match="may not change number_examples"):
-        check_proposal(
-            [ProposedFile(ADAPTER, changed), ProposedFile(TEST, GOOD_TEST)],
-            KEY, HOSTS, before=before, fixtures=["unreadable_1.json"],
-        )  # fmt: skip
+    # A note for the review since 2026-12-09, no longer a rejection.
+    check_proposal([ProposedFile(ADAPTER, changed), ProposedFile(TEST, GOOD_TEST)], KEY, HOSTS, before=before)
+    assert noted(notes(adapter=changed, before=before), "number_examples changed in a repair")

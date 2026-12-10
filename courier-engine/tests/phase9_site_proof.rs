@@ -549,7 +549,7 @@ async fn no_candidate_left_fails_the_courier_with_a_retry_round(pool: PgPool) {
         shown.body["message"]
             .as_str()
             .unwrap()
-            .contains("The next try is after"),
+            .contains("It tries again by itself after"),
         "{:?}",
         shown.body
     );
@@ -1280,7 +1280,7 @@ async fn a_requesters_link_is_only_a_hint_and_never_chosen_on_its_own(pool: PgPo
         "/v1/tracking-requests",
         Some(&key),
         Some(
-            json!({ "provider_name": "Shree Maruti Courier", "tracking_number": "SM123456",
+            json!({ "new_courier": true, "provider_name": "Shree Maruti Courier", "tracking_number": "SM123456",
                      "extras": { "link": "https://shreemaruticourier-track.example/t" } }),
         ),
     )
@@ -1318,7 +1318,7 @@ async fn a_hint_confirmed_by_wikidata_is_put_first_with_its_address(pool: PgPool
         "/v1/tracking-requests",
         Some(&key),
         Some(
-            json!({ "provider_name": "Umber Express", "tracking_number": "UE123456",
+            json!({ "new_courier": true, "provider_name": "Umber Express", "tracking_number": "UE123456",
                      "extras": { "link": "https://track.umberexpress.example/parcels" } }),
         ),
     )
@@ -1359,7 +1359,7 @@ async fn a_plain_http_link_is_dropped(pool: PgPool) {
         "/v1/tracking-requests",
         Some(&key),
         Some(
-            json!({ "provider_name": "Acme Cargo", "tracking_number": "AC123456",
+            json!({ "new_courier": true, "provider_name": "Acme Cargo", "tracking_number": "AC123456",
                      "extras": { "link": "http://acmecargo.example/track" } }),
         ),
     )
@@ -1422,7 +1422,7 @@ async fn a_hint_found_only_by_a_search_engine_is_not_put_first(pool: PgPool) {
         "/v1/tracking-requests",
         Some(&key),
         Some(
-            json!({ "provider_name": "Shree Maruti Courier", "tracking_number": "SM123456",
+            json!({ "new_courier": true, "provider_name": "Shree Maruti Courier", "tracking_number": "SM123456",
                      "extras": { "link": "https://shreemaruticourier-track.example/t" } }),
         ),
     )

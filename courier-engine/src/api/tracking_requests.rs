@@ -326,6 +326,13 @@ pub async fn create(
     if let Some(link) = &intake.link {
         onboarding::note_user_link(&state.pool, &code, link).await?;
     }
+    // The courier was picked from a "did you mean" for the typed name: that spelling finds
+    // it next time, for the caller's organization (2026-12-09).
+    if body.provider_code.is_some()
+        && let Some(name) = name
+    {
+        remember_choice(&state, &caller, name, &code).await;
+    }
     let Some(subscribed) = subscribed else {
         let (request_id, kinds) = needs_login.expect("set when no request was subscribed");
         return Err(ApiError::NeedsLogin {
@@ -573,6 +580,24 @@ async fn by_name(
              (courier track --extra)",
         ));
     }
+    if !new_courier {
+        // A courier of exactly this name that a request joins (another organization's being
+        // built, or one without online tracking) is joined without asking, as before.
+        if let Some(joined) = joinable_by_name(state, caller, name, &typed).await? {
+            return Ok((joined, true));
+        }
+        // Nothing is started on a name nobody knows until the caller says it is a new
+        // courier (2026-12-09: "Dumy Couer" started a courier of its own, unasked).
+        let shown: String = crate::text::shown(name).chars().take(200).collect();
+        return Err(ApiError::ConflictWith {
+            code: "unknown_courier",
+            message: format!(
+                "No courier named {shown} is known yet. Add it as a new courier? \
+                 (send new_courier: true)"
+            ),
+            details: json!({ "name": shown }),
+        });
+    }
     // A name in another script makes no code of its own (`Ѕkyking` would become `kyking`):
     // the code comes from the link's host instead.
     let base = if typed.non_latin {
@@ -684,6 +709,66 @@ async fn by_name(
     })
 }
 
+/// Remembers that the caller picked courier `code` for the typed `name` from a "did you mean"
+/// (`intake::remember_choice`). A failure is logged, never the caller's problem.
+async fn remember_choice(state: &AppState, caller: &Caller, name: &str, code: &str) {
+    let typed = intake::normalise(name);
+    let stored = async {
+        let mut conn = state.pool.acquire().await?;
+        intake::remember_choice(&mut conn, &typed, caller, code).await
+    }
+    .await;
+    match stored {
+        Ok(true) => tracing::info!(provider = %code, "a spelling picked from a list is remembered"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "a picked spelling could not be remembered"),
+    }
+}
+
+/// The courier a name joins without starting one: one of exactly this name (its plain code)
+/// that another organization is building, or that has no online tracking (by its name or one
+/// of its aliases). The same rules as the code loop of [`by_name`].
+async fn joinable_by_name(
+    state: &AppState,
+    caller: &Caller,
+    name: &str,
+    typed: &intake::Normalised,
+) -> Result<Option<String>, ApiError> {
+    let Some(code) = (if typed.non_latin {
+        None
+    } else {
+        onboarding::code_from_name(name)
+    }) else {
+        return Ok(None);
+    };
+    let taken: Option<(String, String, bool, Option<uuid::Uuid>, bool)> = sqlx::query_as(
+        "SELECT p.name, p.status, p.enabled, p.added_by_organization,
+                EXISTS (SELECT 1 FROM provider_aliases a
+                         WHERE a.provider_id = p.id AND a.normalized = $2) AS alias
+           FROM providers p
+          WHERE p.code = $1",
+    )
+    .bind(&code)
+    .bind(&typed.key)
+    .fetch_optional(&state.pool)
+    .await?;
+    let joins = match taken {
+        Some((existing, status, enabled, by, alias)) => {
+            enabled
+                && !typed.key.is_empty()
+                && ((status == "building"
+                    && !caller.is_admin()
+                    && by.is_some()
+                    && by != caller.organization_id
+                    && intake::normalise(&existing).key == typed.key)
+                    || (status == "no_online_tracking"
+                        && (alias || intake::normalise(&existing).key == typed.key)))
+        }
+        None => false,
+    };
+    Ok(joins.then_some(code))
+}
+
 /// POST /v1/couriers/find `{"provider_name": "..."}` (Phase 9, 2.2): a user gives a courier's
 /// name and no number. The courier is matched as a tracking request would match it (or a
 /// "did you mean" answered, 300), or started: its site is searched for, and nothing is built
@@ -703,14 +788,28 @@ pub async fn find_courier(
             intake::KEY_IN_PLAIN_FIELD,
         ));
     }
-    let (code, _) = by_name(
-        &state,
-        &caller,
-        name,
-        body.new_courier,
-        &intake::Intake::default(),
-    )
-    .await?;
+    let code = match body.provider_code.as_deref().map(str::trim) {
+        // Picked from a "did you mean" (2026-12-09): remembered for the typed name, and its
+        // state answered as `GET /v1/couriers/find?code=` would.
+        Some(code) => {
+            if !is_valid_provider_code(code) || !visible_code(&state, &caller, code).await? {
+                return Err(ApiError::NotFound("provider"));
+            }
+            remember_choice(&state, &caller, name, code).await;
+            code.to_string()
+        }
+        None => {
+            by_name(
+                &state,
+                &caller,
+                name,
+                body.new_courier,
+                &intake::Intake::default(),
+            )
+            .await?
+            .0
+        }
+    };
     courier_state(&state, &caller, &code)
         .await?
         .map(Json)
@@ -724,6 +823,9 @@ pub struct FindCourierBody {
     /// The caller saw `did_you_mean` and says the courier is another one.
     #[serde(default)]
     new_courier: bool,
+    /// The caller saw `did_you_mean` and picked this courier (2026-12-09).
+    #[serde(default)]
+    provider_code: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -746,20 +848,10 @@ pub async fn find_courier_state(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let code = match (query.code.as_deref(), query.name.as_deref().map(str::trim)) {
         (Some(code), None) if is_valid_provider_code(code) => {
-            let visible: Option<bool> = sqlx::query_scalar(
-                "SELECT $3 OR (p.enabled AND (p.status = 'live' OR p.added_by_organization IS NULL
-                                              OR p.added_by_organization = $2))
-                   FROM providers p WHERE p.code = $1",
-            )
-            .bind(code)
-            .bind(caller.organization_id)
-            .bind(caller.is_admin())
-            .fetch_optional(&state.pool)
-            .await?;
-            visible
-                .filter(|v| *v)
-                .map(|_| code.to_string())
-                .ok_or(ApiError::NotFound("provider"))?
+            if !visible_code(&state, &caller, code).await? {
+                return Err(ApiError::NotFound("provider"));
+            }
+            code.to_string()
         }
         (None, Some(name)) if !name.is_empty() && name.chars().count() <= 200 => {
             let typed = intake::normalise(name);
@@ -797,6 +889,23 @@ pub async fn find_courier_state(
         .await?
         .map(Json)
         .ok_or(ApiError::NotFound("provider"))
+}
+
+/// Whether the caller sees the courier `code` (as `GET /v1/couriers/find?code=` does): a
+/// platform admin every one; anyone else one switched on that is live, the platform's, or
+/// their organization's.
+async fn visible_code(state: &AppState, caller: &Caller, code: &str) -> Result<bool, ApiError> {
+    let visible: Option<bool> = sqlx::query_scalar(
+        "SELECT $3 OR (p.enabled AND (p.status = 'live' OR p.added_by_organization IS NULL
+                                      OR p.added_by_organization = $2))
+           FROM providers p WHERE p.code = $1",
+    )
+    .bind(code)
+    .bind(caller.organization_id)
+    .bind(caller.is_admin())
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(visible == Some(true))
 }
 
 /// Where a courier stands for someone who gave its name: `ready` (send a number), `found` (its
@@ -970,8 +1079,22 @@ pub async fn list(
             tracking::list_requests_of_organization(&state.pool, organization, before, limit + 1)
                 .await?
         }
+        // Every user's requests, with who asked: a platform admin's (2026-12-09), so a
+        // request's id can be found from its start (`courier answer 0193a1b2`).
+        Some("all") => {
+            if !caller.is_admin() {
+                return Err(ApiError::Forbidden {
+                    code: "platform_admins_only",
+                    message: "only a platform admin sees every request",
+                });
+            }
+            tracking::list_all_requests(&state.pool, before, limit + 1).await?
+        }
         Some(_) => {
-            return Err(ApiError::validation("scope", "mine or organization"));
+            return Err(ApiError::validation(
+                "scope",
+                "mine, organization or (platform admins) all",
+            ));
         }
     };
     let has_more = rows.len() as i64 > limit;
@@ -991,7 +1114,7 @@ pub async fn list(
 }
 
 /// GET /v1/tracking-requests/{id} — the caller's own; an organization's admin also reads its
-/// users' (read-only).
+/// users', and a platform admin every one (read-only).
 pub async fn get_one(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -1004,20 +1127,30 @@ pub async fn get_one(
     {
         row = tracking::find_request_in_organization(&state.pool, organization, id).await?;
     }
+    if row.is_none() && caller.is_admin() {
+        // A platform admin answers every request's challenges (2026-12-09), so reads every
+        // request too.
+        row = tracking::find_request_any(&state.pool, id).await?;
+    }
     Ok(Json(TrackingRequestView::for_caller(
         row.ok_or(NOT_FOUND)?,
         caller.is_admin(),
     )))
 }
 
-/// The shipment behind a request the caller may read: its own, or (an organization's admin)
-/// one of its users'.
+/// The shipment behind a request the caller may read: its own, (an organization's admin) one
+/// of its users', or (a platform admin) any.
 async fn readable_shipment(state: &AppState, caller: &Caller, id: &str) -> Result<Uuid, ApiError> {
     let id = parse_id(id)?;
     if let Some(shipment) =
         tracking::shipment_id_for_request(&state.pool, caller.user_id, id).await?
     {
         return Ok(shipment);
+    }
+    if caller.is_admin() {
+        return tracking::shipment_id_for_any_request(&state.pool, id)
+            .await?
+            .ok_or(NOT_FOUND);
     }
     match admin_organization(caller) {
         Some(organization) => {

@@ -141,7 +141,6 @@ LINK_PLACEHOLDER = "{{link.full}}"
 #: What a courier gives its customers, as the intake names it (Phase 6). The Engine's
 #: ``repairs::CANONICAL_KINDS`` is the same list.
 CANONICAL_KINDS = ("api_key", "token", "username", "password", "client_id", "client_secret", "account_code")
-_METHODS = ("api", "scrape", "browser")
 _CREDENTIAL_MODES = ("none", "optional", "required")
 #: read_doc: how much of a page is shown.
 _MAX_DOC_CHARS = 15_000
@@ -174,9 +173,84 @@ log = structlog.get_logger()
 #: How the checks' report begins when ruff or mypy failed (``Repairer._checks``).
 LINT_FAILURES = ("ruff check failed", "ruff format failed", "mypy failed")
 
+#: The same failure this many checks in a row (run_checks, or a finish the checks refused)
+#: ends the build (2026-12-09: a build ran its trial 18 times into "the adapter could not be
+#: run", 1.1M tokens, with nothing changing).
+SAME_FAILURE_LIMIT = 3
+#: "Nothing was written yet" is a misunderstanding answered plainly, not a failing approach:
+#: it stalls the build only after this many in a row (2026-12-09: a build stopped at step 3).
+NOTHING_WRITTEN_LIMIT = 6
+#: Said in a trial problem when a challenge reached no person (``trial.Trial``): the repeat
+#: detector does not count such a failure.
+NOBODY_ASKED = "no answer came from a person"
+#: A trial whose challenge reached no person is not the adapter's failure, but it is no
+#: progress either: the build stops ("person") after this many in a row (2026-12-10: 35 trials
+#: asked nobody, 80 steps, 1.4M tokens). A version that passed before is then handed in.
+UNASKED_LIMIT = 4
+
+
+def nothing_written(key: str) -> str:
+    """The answer to checks (or a finish) before the adapter exists."""
+    return (
+        f"Nothing was written yet: write courier-adapters/adapters/{key}/adapter.py first (the "
+        f'adapter class with key = "{key}"), then run_checks. finish hands in work that exists. '
+        "If the adapter cannot be built, say why with needs_login, login_refused, needs_host or "
+        "no_online_tracking instead."
+    )
+
+
+def stalled_kind(last_check: str | None) -> str | None:
+    """How a build whose steps ran out (or that stalled) without a passing trial last failed
+    its checks, as a word the Engine knows (2026-12-09): ``no_checks`` (never run),
+    ``nothing_written``, ``rules`` (the code rules, the leak check), ``tests`` (the tests of
+    an adapter people wrote) or ``trial`` (the trial run, also when it could not be run).
+    None when the checks passed last, or for a report not recognised (no back-off is taken on
+    a guess)."""
+    if last_check is None:
+        return "no_checks"
+    if last_check == "passed":
+        return None
+    text = last_check.removeprefix("Not finished, the checks do not pass yet:\n")
+    for start, kind in (
+        ("Nothing was written yet", "nothing_written"),
+        ("ruff check failed", "lint"),
+        ("ruff format failed", "lint"),
+        ("mypy failed", "lint"),
+        ("pytest failed", "tests"),
+        ("rejected by the code rules", "rules"),
+        ("Refused:", "rules"),
+        ("Write an invented copy", "rules"),
+        ("The checks pass, but", "trial"),
+    ):
+        if text.startswith(start):
+            return kind
+    return None
+
+
+def failure_signature(text: str) -> str:
+    """What makes two failed checks "the same failure": the report's first line and the start
+    of each listed problem (up to the error's class), with every number as "#". The rest (a
+    trace, the courier's answer, the log of a run) may differ while the failure stays."""
+    text = text.removeprefix("Not finished, the checks do not pass yet:\n")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+
+    def head(line: str) -> str:
+        parts = re.sub(r"\d+", "#", line).split(": ")
+        return ": ".join(part[:80] for part in parts[:3])
+
+    problems = sorted({head(line[2:]) for line in lines[1:] if line.startswith("- ")})
+    return "|".join([head(lines[0]), *problems])
+
+
 #: Asking a person (``ask_person``): at most this many questions per task, each waited for at
 #: most this long, the answer looked for this often; a CAPTCHA picture at most this large.
 MAX_QUESTIONS = 3
+#: The trial's own questions (a CAPTCHA or a code the adapter raised for a user's number), per
+#: task: apart from the agent's, which used up a shared three before the trial could ask
+#: (2026-12-09, a portal behind a picture check: stalled in a minute).
+MAX_TRIAL_QUESTIONS = 6
 QUESTION_WAIT_S = 15 * 60
 QUESTION_POLL_S = 5.0
 MAX_PICTURE_BYTES = 100_000
@@ -212,24 +286,26 @@ save_page    {"name": "result_page", "source": "page|http", "tracking_number": "
 read_local   {"name": "result_page", "offset": 0} read a kept page again (a long one in parts)
 write_fixture {"name": "delivered", "ext": "html|json|txt|xml", "content": "...", "imitates": "<kept page>",
               "tracking_number": "<invented, default TRACKING0001>"}
-                                                  write a test fixture: the same structure as the kept page,
-                                                  every value invented; the only fixtures that are committed
+                                                  optional, for a test of your own: a fixture with every value
+                                                  invented ("imitates" optional); the only fixtures committed
 list_files   {}                                   the adapter's files, invented fixtures, kept pages
 read_file    {"path": "..."}                      a file under courier-adapters/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 edit_file    {"path": "...", "old": "...", "new": "..."}
                                                   change one of the adapter's files: "old" (a part that occurs
                                                   exactly once) becomes "new"; cheaper than writing it whole
-run_checks   {}                                   code rules, ruff, mypy and the adapter's tests
+run_checks   {}                                   the security rules, then the trial run against the courier
 ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": "...", "label": "...",
               "secret": true}], "selector": "..."}
                                                   ask a person for what only a person can give (see the
                                                   note below); waits up to 15 minutes for the answer
 finish       {"summary": "<one sentence>", "method": "api|scrape|browser",
-              "credential": "none|optional|required", "credential_kinds": ["api_key"]}
-                                                  hand the work in; it is accepted only if the checks pass.
-                                                  New couriers: how your adapter tracks it, and whether the
-                                                  courier answers without a login (the trial checks it)
+              "credential": "none|optional|required", "credential_kinds": ["api_key"],
+              "keep_passed": true}
+                                                  hand the work in; it is accepted when run_checks passes.
+                                                  method and credential are optional (the code and the
+                                                  trial show them); keep_passed: hand in the version
+                                                  whose trial passed earlier, as it was
 needs_login  {"kinds": ["api_key"], "why": "<one sentence>"}
                                                   stop: the courier answers only with a login, and none is
                                                   stored; kinds: api_key, token, username, password,
@@ -273,8 +349,7 @@ adapter's code, read the login with `secret = await ctx.credentials()` (secret["
 tests and fixtures use made-up values. """
     + SAVED_LOGIN_NOTE.replace("{", "{{").replace("}", "}}")
     + """ Also sign in once with a made-up wrong password, to see
-what a refused login looks like: the adapter raises AuthInvalid for it (never SchemaDrift), and a
-test checks that.
+what a refused login looks like: the adapter raises AuthInvalid for it (never SchemaDrift).
 If the courier refuses the stored login itself (its sign-in says the email or password is wrong,
 or the account is locked or disabled), the adapter cannot be built or checked with it: use
 login_refused with the courier's words, and stop. The user is then asked for a new login, and
@@ -303,7 +378,8 @@ only that element is shown to the person, never the whole page), or a sign-in th
 cannot give ("login",
 with "fields": 1 to 8 of {"name": "username", "label": "User name", "secret": false}; secret is
 true by default). Never use it to get around a block, for anything you could find out yourself,
-or to have the person type the stored login. At most 3 questions per task. You never see the
+or to have the person type the stored login. At most 3 questions per task (the trial run asks
+the person by itself, from its own allowance). You never see the
 answer: write {{answer.code}} (otp, captcha) or {{answer.<name>}} (login) where it belongs, as
 with the login placeholders. If nobody answers in time, go on without it or finish/fail."""
 
@@ -620,8 +696,25 @@ class Toolbox:
         proven: Callable[[], bool] | None = None,
         probe: str | None = None,
         on_data: Callable[[str, str, str], None] | None = None,
+        advice: Callable[[], list[str]] | None = None,
+        public: Sequence[str] = (),
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: The task's own public text (the key, the adapter's paths, the courier's name, hosts,
+        #: domain and tracking address), lowercase: a piece of a secret found in it is not
+        #: hidden piece by piece (2026-12-10: the password "Portal-..." turned the key
+        #: "demoportal" into "demo{{login.password}}" everywhere, and the agent rightly refused
+        #: to write a file under a path holding the password). Whole values are always hidden.
+        self._public = "\n".join(
+            [key, f"courier-adapters/adapters/{key}", f"test_{key}_adapter.py", *public]
+        ).lower()
+        #: What the checks that are not required found when the work last passed (2026-12-09),
+        #: shown with "passed"; never a reason to refuse.
+        self._advice = advice or (lambda: [])
+        #: The last failed check's signature and how often in a row it came (``_checked``), and
+        #: the word the build stalled with (``stalled_kind``), once it came too often.
+        self._same_failure: tuple[str, int] = ("", 0)
+        self.stalled: str | None = None
         #: 2026-12-09: told (number, answer, content type) when an answer of the courier's own
         #: hosts names a requester's number, so its scans can reach the user at once (an early
         #: first result). Never what the model reads; failures there never reach the agent.
@@ -683,6 +776,17 @@ class Toolbox:
         #: Asking a person: the Engine, when to give up for the task, and the waiting.
         self._asker, self._deadline, self._sleep, self._clock = asker, deadline, sleep, clock
         self._asked = 0
+        #: The trial's questions so far (``MAX_TRIAL_QUESTIONS``), and why the last challenge
+        #: of the trial reached nobody (``why_not_asked``).
+        self._trial_asked = 0
+        self._not_asked = "nobody can be asked here"
+        #: Failed checks in a row whose trial challenge reached no person (``UNASKED_LIMIT``).
+        self._unasked_times = 0
+        #: Set by the service after a trial passed: shown with the passing checks (2026-12-10).
+        self.after_pass: str | None = None
+        #: finish {"keep_passed": true}: hand in the version whose trial passed (the service
+        #: restores it before its checks).
+        self.keep_passed = False
         #: Values the courier gave that the agent captured (``capture``): name -> (value, the
         #: host whose answer held it). Filled into ``{{captured.<name>}}``, hidden like a login,
         #: never part of anything committed (M2).
@@ -854,7 +958,9 @@ class Toolbox:
                 # the courier's own domain would hide the courier's name (2026-12-07).
                 continue
             for start in range(len(value) - _PIECE + 1):
-                self._pieces.setdefault(value[start : start + _PIECE].lower(), shown)
+                piece = value[start : start + _PIECE].lower()
+                if piece not in self._public:
+                    self._pieces.setdefault(piece, shown)
 
     def _variants(self) -> list[tuple[str, str]]:
         """Each login value as it may appear in an answer, longest first, with its placeholder.
@@ -1819,11 +1925,6 @@ class Toolbox:
         if imitates and imitates not in self.local:
             known = ", ".join(sorted(self.local)) or "none"
             return f"Not written: there is no kept page {imitates!r} to imitate (kept: {known})"
-        if not imitates and self.local:
-            return (
-                'Not written: say which kept page it imitates ("imitates": one of '
-                f"{', '.join(sorted(self.local))})"
-            )
         invented = action.args.get("tracking_number")
         invented = (
             invented.strip()[:60] if isinstance(invented, str) and invented.strip() else INVENTED_NUMBER
@@ -2076,21 +2177,36 @@ class Toolbox:
             self._rebuild()
         return sorted(values)
 
+    def why_not_asked(self) -> str:
+        """Why the trial's last challenge reached no person (``ask_for_trial``)."""
+        return self._not_asked
+
     def ask_for_trial(self, question: dict[str, Any]) -> str | dict[str, str] | None:
         """A challenge the adapter raised in the trial, put to a person through the same
         question flow as ``ask_person``, from the same allowance (Phase 6). The answer, or None
         (nobody to ask, the allowance spent, or no answer in time). It is hidden from then on,
         never stored, logged or committed."""
-        if self._asker is None or self._asked >= MAX_QUESTIONS:
+        if self._asker is None:
+            self._not_asked = "nobody can be asked here"
+            return None
+        if self._trial_asked >= MAX_TRIAL_QUESTIONS:
+            self._not_asked = (
+                f"the trial's {MAX_TRIAL_QUESTIONS} questions for this task are used up: make each "
+                "run need fewer (keep the sign-in with ctx.saved_login), or finish with what passed"
+            )
             return None
         try:
             asked = self._asker.ask(question)
-        except (QuestionRefused, EngineUnavailable):
+        except (QuestionRefused, EngineUnavailable) as error:
+            self._not_asked = f"the question could not be put: {type(error).__name__}"
             return None
-        self._asked += 1
-        log.info("trial_asked_a_person", kind=question.get("kind"), question=asked.id)
+        self._trial_asked += 1
+        log.info(
+            "trial_asked_a_person", kind=question.get("kind"), question=asked.id, asked=self._trial_asked
+        )
         found = self._wait_for(asked)
         if found is None:
+            self._not_asked = "the person did not answer in time"
             return None
         if question.get("kind") == "login":
             answer = found.get("answer")
@@ -2201,10 +2317,66 @@ class Toolbox:
         ruff or mypy failure is the last thing between the work and its tests."""
         return self.last_check is not None and self.last_check.startswith(LINT_FAILURES)
 
-    def _do_run_checks(self, action: Action) -> str:
-        problem = self._verify(sorted(self.fixtures))
+    def _checked(self, problem: str | None) -> str | None:
+        """Records what the checks said (``last_check``) and counts the same failure in a row:
+        the second time the agent is warned, the ``SAME_FAILURE_LIMIT``-th time the build
+        stalls (``stalled``; the loop ends it). Returns the report, the warning added."""
         self.last_check = "passed" if problem is None else problem
-        result = "All checks passed. Use finish to hand the work in." if problem is None else problem
+        if problem is None:
+            self._same_failure = ("", 0)
+            self._unasked_times = 0
+            return None
+        if NOBODY_ASKED in problem:
+            # A challenge that reached no person is not the adapter's failure (2026-12-09), so
+            # not the same failure again; but it is counted on its own (2026-12-10).
+            self._unasked_times += 1
+            if self._unasked_times >= UNASKED_LIMIT:
+                self.stalled = "person"
+                log.warning("nobody_answers", adapter=self._key, times=self._unasked_times)
+            return problem
+        self._unasked_times = 0
+        signature = failure_signature(problem)
+        times = self._same_failure[1] + 1 if signature == self._same_failure[0] else 1
+        self._same_failure = (signature, times)
+        limit = NOTHING_WRITTEN_LIMIT if stalled_kind(problem) == "nothing_written" else SAME_FAILURE_LIMIT
+        if times >= limit:
+            self.stalled = stalled_kind(problem) or "trial"
+            log.warning("same_failure_again", adapter=self._key, times=times, kind=self.stalled)
+        elif times == limit - 1:
+            problem += (
+                "\n\n(This is the same failure as at the last check. If the next check fails the "
+                "same way, the build stops: change the approach, not a detail.)"
+            )
+        return problem
+
+    def method_from_code(self, said: str = "") -> str:
+        """How the adapter tracks the courier: "browser" when its code uses one, otherwise what
+        was said ("api" or "scrape"), "scrape" by default."""
+        if guard.uses_browser(self._files.read(f"courier-adapters/adapters/{self._key}/adapter.py") or ""):
+            return "browser"
+        return said if said in ("api", "scrape") else "scrape"
+
+    def verify_now(self) -> str | None:
+        """The checks, as finish runs them, outside a step (the service, handing in a version
+        whose trial passed)."""
+        return self._verify(sorted(self.fixtures))
+
+    def _passed_text(self, text: str) -> str:
+        if self.after_pass:
+            text = f"{text}\n\n{self.after_pass}"
+        notes = self._advice()
+        if not notes:
+            return text
+        shown = "\n- ".join(note[:1500] for note in notes[:8])
+        return f"{text}\n\nNotes (none of these is required; fix them only if it is quick):\n- {shown}"
+
+    def _do_run_checks(self, action: Action) -> str:
+        problem = self._checked(self._verify(sorted(self.fixtures)))
+        result = (
+            self._passed_text("All required checks passed. Use finish to hand the work in.")
+            if problem is None
+            else problem
+        )
         if self._probe is not None and not self._probed:
             result += (
                 f"\n\nNote: the invented number {self._probe} was not looked up yet. Ask the "
@@ -2332,52 +2504,49 @@ class Toolbox:
         return self._untrusted("a page approved for reading", f"HTTP {response.status_code}\n\n{text}")
 
     def _do_finish(self, action: Action) -> str:
+        """Hands the work in. How the adapter tracks the courier is read from its code (a
+        browser adapter is "browser"), what it said otherwise taken as given; whether the
+        courier answers without a login is what the trial proves, not the claim (2026-12-09:
+        neither is a reason to refuse the work any more)."""
         summary = action.text("summary", default="no summary given", limit=1000)
+        # The version whose trial passed, as it was (2026-12-10): restored by the checks.
+        self.keep_passed = action.args.get("keep_passed") is True
         method = action.text("method", default="", limit=20).strip().lower()
         credential = action.text("credential", default="", limit=20).strip().lower()
         raw_kinds = action.args.get("credential_kinds", [])
+        kinds = [str(k) for k in raw_kinds if k in CANONICAL_KINDS] if isinstance(raw_kinds, list) else []
         if self._ask_method:
-            problems = []
-            if method not in _METHODS:
-                problems.append(
-                    '"method": "api" (an interface the courier offers for programs), "scrape" (its '
-                    'website, read without a browser) or "browser" (its website, in a browser)'
-                )
-            if credential not in _CREDENTIAL_MODES:
-                problems.append(
-                    '"credential": "none" (it answers without a login), "optional" (with or without '
-                    'one) or "required" (only with a login)'
-                )
-            if not isinstance(raw_kinds, list) or any(k not in CANONICAL_KINDS for k in raw_kinds):
-                problems.append('"credential_kinds": a list of ' + ", ".join(CANONICAL_KINDS))
-            elif credential == "required" and not raw_kinds:
-                problems.append('"credential_kinds": which of them the courier asks for, when it is required')
-            if problems:
-                return "Not finished: also say\n- " + "\n- ".join(problems)
-            in_browser = guard.uses_browser(
-                self._files.read(f"courier-adapters/adapters/{self._key}/adapter.py") or ""
-            )
-            if (method == "browser") != in_browser:
-                return f'Not finished: method says "{method}" but the adapter ' + (
-                    'uses a browser: say "browser"'
-                    if in_browser
-                    else 'uses no browser: say "api" or "scrape"'
-                )
+            method = self.method_from_code(method)
         if (personal := self._personal_problem()) is not None:
             return personal
-        self.claimed_credential = credential if self._ask_method else None
+        self.claimed_credential = credential if self._ask_method and credential in _CREDENTIAL_MODES else None
         try:
-            problem = self._verify(sorted(self.fixtures))
+            problem = self._checked(self._verify(sorted(self.fixtures)))
         finally:
             self.claimed_credential = None
-        self.last_check = "passed" if problem is None else problem
+            self.keep_passed = False
         if problem is not None:
+            # What the model meant by finishing, in the log (2026-12-09: a build finished three
+            # times at steps 1-3 without writing anything, and nothing said why): cut, with
+            # every login, answer, personal detail and known number hidden.
+            said = self.hide(self._invent(summary))
+            for number in sorted(set(self._known()), key=len, reverse=True):
+                said = re.sub(re.escape(number), "[number]", said, flags=re.IGNORECASE)
+            said = " ".join(said.split())[:300]
+            if self._files.leaks.find(said) is not None:
+                # Real data of the courier's (the same check as for what is committed): not
+                # logged (review of 2026-12-10).
+                said = "[withheld]"
+            log.info(
+                "finish_refused", adapter=self._key, summary=said,
+                problem=problem.splitlines()[0][:120] if problem else "",
+            )  # fmt: skip
             return "Not finished, the checks do not pass yet:\n" + problem
         self.summary = summary.strip()[:300] or "no summary given"
         self.method = method if self._ask_method else None
         if self._ask_method:
-            self.credential = credential
-            self.credential_kinds = sorted({str(k) for k in raw_kinds})
+            self.credential = credential if credential in _CREDENTIAL_MODES else None
+            self.credential_kinds = sorted(set(kinds))
         return ""
 
 

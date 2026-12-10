@@ -44,11 +44,12 @@ pub enum ApiError {
         message: &'static str,
     },
     /// A courier name matched more than one courier, or only nearly matched one: the caller
-    /// picks (Phase 3). The candidates are (code, name) of couriers the caller may see.
+    /// picks (Phase 3). The candidates are couriers the caller may see, with their status
+    /// (`live` first, then `building`).
     #[error(
         "Did you mean one of these couriers? Send provider_code, or new_courier: true if it is another one."
     )]
-    Suggest(Vec<(String, String)>),
+    Suggest(Vec<crate::services::intake::Suggestion>),
     /// The courier needs a login the caller's organization has not given (Phase 6). The
     /// request is kept: its id and the kinds asked for are in the answer, never a value.
     #[error(
@@ -133,7 +134,7 @@ impl IntoResponse for ApiError {
                 "did_you_mean",
                 self.to_string(),
                 json!({ "candidates": candidates.iter()
-                    .map(|(code, name)| json!({ "code": code, "name": name }))
+                    .map(|s| json!({ "code": s.code, "name": s.name, "status": s.status }))
                     .collect::<Vec<_>>() }),
             ),
             ApiError::NeedsLogin { .. } => (

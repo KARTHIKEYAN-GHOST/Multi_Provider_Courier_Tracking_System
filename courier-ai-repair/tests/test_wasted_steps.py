@@ -22,9 +22,9 @@ import pytest
 
 from ai_repair import prompts
 from ai_repair.agent import Action, Agent, AgentGaveUp
-from ai_repair.agent.tools import LINT_FAILURES
+from ai_repair.agent.tools import LINT_FAILURES, stalled_kind
 from ai_repair.engine import EngineClient, Task
-from ai_repair.service import TaskFailed, TrialProgress, stalled_kind
+from ai_repair.service import TaskFailed, TrialProgress
 
 from .conftest import ROOT
 

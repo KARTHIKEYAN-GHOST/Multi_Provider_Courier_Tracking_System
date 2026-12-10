@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import importlib
 import inspect
 import json
@@ -169,6 +170,9 @@ def main() -> int:
                 request=request,
             )
 
+    class TrialBrowserUnavailable(Exception):
+        """The browser could not be started here (not installed, no memory)."""
+
     class TrialBrowser:
         """A browser for an adapter that uses one (Review_1 part 3d). The sandbox has no
         network: every request a page makes is handed to the service like ``Forward``'s (marked
@@ -181,14 +185,18 @@ def main() -> int:
 
         async def new_page(self, timeout_s: float) -> tuple[Any, Any]:
             if self._browser is None:
-                from playwright.async_api import async_playwright
+                try:
+                    from playwright.async_api import async_playwright
 
-                self._playwright = await async_playwright().start()
-                self._browser = await self._playwright.chromium.launch(
-                    headless=True,
-                    env={},
-                    args=["--disable-dev-shm-usage", "--disable-gpu", "--disable-quic"],
-                )
+                    self._playwright = await async_playwright().start()
+                    self._browser = await self._playwright.chromium.launch(
+                        headless=True,
+                        env={},
+                        args=["--disable-dev-shm-usage", "--disable-gpu", "--disable-quic"],
+                    )
+                except Exception as error:
+                    # The machine's trouble, not the adapter's: said so (2026-12-09).
+                    raise TrialBrowserUnavailable(f"{type(error).__name__}: {str(error)[:300]}") from None
             context = await self._browser.new_context(accept_downloads=False, service_workers="block")
             context.set_default_timeout(timeout_s * 1000)
             await context.route("**/*", self._forward)
@@ -302,6 +310,17 @@ def main() -> int:
         try:
             result = await asyncio.wait_for(call, LOOKUP_TIMEOUT_S)
             found = {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}
+            if result.events:
+                # What identifies these events, as a digest (2026-12-09): a made-up number given
+                # the very same events as a real one shows a site that answers anything; other
+                # events are another shipment. Only the digest leaves this process.
+                marks = sorted(
+                    json.dumps(
+                        [str(e.occurred_at), str(e.raw_status), str(getattr(e.location, "raw", "") or "")]
+                    )
+                    for e in result.events
+                )
+                found["print"] = hashlib.sha256("\n".join(marks).encode()).hexdigest()[:32]
             if keep:
                 kept = {
                     "events": [
@@ -376,6 +395,9 @@ def main() -> int:
             for i, number in enumerate(config.get("numbers", []), 1):
                 current[0] = i
                 outcomes.append(await look_up(adapter, str(number)))
+                # Each lookup's outcome as soon as it ended: a run stopped later (its time up)
+                # still says which number it was at (2026-12-09).
+                ask({"progress": outcomes[-1]})
             return outcomes
         finally:
             await adapter.shutdown()

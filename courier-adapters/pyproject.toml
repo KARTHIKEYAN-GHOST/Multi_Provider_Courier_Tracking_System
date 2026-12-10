@@ -57,5 +57,15 @@ select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF", "SIM", "C4", "PT"]
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["courier_adapter_sdk", "adapters", "demo_site", "tests"]
+files = ["courier_adapter_sdk", "adapters", "demo_site", "tests", "lint_scope.py"]
 plugins = ["pydantic.mypy"]
+
+# The adapters people wrote and keep: they, the SDK, the demo site and every other file here
+# must pass ruff format, ruff check and mypy --strict (make test-adapters, CI, the deploy gate).
+# Any adapter not listed was written by the AI repair service: for it and its two test files
+# ruff and mypy only warn (2026-12-09: the owner wants an adapter that fetches the data, however
+# it is built). Its tests, when it has any, must still pass everywhere. The AI can never change
+# this file (the deploy gate refuses it), so a new AI adapter is covered without a change here.
+# lint_scope.py prints what follows from this list for the Makefile.
+[tool.courier-checks]
+strict-adapters = ["dummy", "demosite", "democargo", "demosecure"]

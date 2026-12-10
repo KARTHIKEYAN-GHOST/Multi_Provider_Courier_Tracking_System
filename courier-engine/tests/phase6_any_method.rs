@@ -230,10 +230,8 @@ async fn required_courier_without_the_organizations_login_answers_409_needs_logi
     assert_eq!(shown.body["stage"], "needs_login", "{:?}", shown.body);
     let message = shown.body["message"].as_str().unwrap();
     assert!(message.contains("(API key)"), "{message}");
-    assert!(
-        message.contains(&format!("courier login-for {id}")),
-        "{message}"
-    );
+    assert!(!message.contains("courier "), "{message}");
+    assert_eq!(shown.body["next"], format!("courier login-for {id}"));
     // Asking again keeps the one request.
     kept(&track(&app, &key, "skyline", "SL123456").await);
     assert_eq!(common::count(&pool, "tracking_requests").await, 1);
@@ -1006,7 +1004,7 @@ async fn user_link_on_a_paste_site_is_refused_at_intake(pool: PgPool) {
             "https://pastebin.com/raw/abcd",
         ),
         (
-            json!({ "provider_name": "Brand New Courier" }),
+            json!({ "new_courier": true, "provider_name": "Brand New Courier" }),
             "https://www.dropbox.com/s/x/page",
         ),
         (

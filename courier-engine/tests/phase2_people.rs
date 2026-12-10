@@ -291,11 +291,14 @@ async fn a_challenge_on_an_organizations_login_is_answered_by_its_admins_and_its
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_challenge_on_the_platforms_login_stays_with_the_platform_admins(pool: PgPool) {
-    // No login of the organization's: the lookup uses the platform's (public scope).
+    // No login of the organization's: the lookup uses the platform's (public scope). A sign-in
+    // on it stays the platform admins' (a one-time code is its requester's too since
+    // 2026-12-09: phase9_people.rs).
     let (_, requester) = user(&pool, "requester@example.com").await;
     let (_, own_admin) = org_admin(&pool, "own-admin@example.com").await;
     let (_, platform) = admin(&pool, "platform@example.com").await;
-    let (_, id) = hit_challenge(&pool, &requester, "DUMMY-OK-1", json!({})).await;
+    let relogin = json!({ "kind": "relogin", "response_format": null, "fields": login_fields() });
+    let (_, id) = hit_challenge(&pool, &requester, "DUMMY-OK-1", relogin).await;
     let stored: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
         "SELECT organization_id, requester_id FROM human_interventions WHERE id = $1",
     )

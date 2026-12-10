@@ -400,7 +400,7 @@ def test_finish_is_accepted_only_when_the_checks_pass(tmp_path: Path) -> None:
     passing = toolbox(tmp_path)
     assert passing.run(parse_action(act("finish", summary="reads the new page"))) == ("", True)
     assert passing.summary == "reads the new page"
-    assert run(passing, act("run_checks")).startswith("All checks passed")
+    assert run(passing, act("run_checks")).startswith("All required checks passed")
 
 
 def real_toolbox(tmp_path: Path, answer: Mapping[str, object]) -> Toolbox:
@@ -709,7 +709,7 @@ def test_an_agent_looks_at_the_site_with_the_browser_and_tests_against_what_it_s
     assert "TRACKING0001" in git(remote, "show", f"{branch}:{invented[0]}")
     assert f'"{bumped}"' in git(remote, "show", f"{branch}:{adapter}")
     message = git(remote, "log", "-1", "--format=%B", branch)
-    assert "Invented fixtures compared with the real answers" in message
+    assert "invented fixture(s) read like the kept pages" in message
 
 
 # ----------------------------------------------------------------------------- the courier's login
@@ -1255,13 +1255,14 @@ def test_an_invented_fixture_keeps_to_its_place_names_kinds_and_sizes(tmp_path: 
     assert "not valid JSON" in written(tools, ext="json", content="{nope")
     assert "NUL" in written(tools, content="<p>\x00</p>")
     assert "no kept page 'other'" in written(tools, imitates="other", content="<p>x</p>")
-    assert "say which kept page" in run(tools, act("write_fixture", name="c", ext="html", content="<p>x</p>"))
+    # Which kept page it imitates is optional since 2026-12-09.
+    assert run(tools, act("write_fixture", name="c", ext="html", content="<p>x</p>")).startswith("written")
     # A fixture someone wrote is never replaced.
     people = tmp_path / "repo" / TESTS / "fixtures" / "acme" / "ok.html"
     people.write_text("<p>by a person</p>")
     assert "exists already" in written(tools, name="ok", content="<p>x</p>")
     assert people.read_text() == "<p>by a person</p>"
-    for number in range(4):
+    for number in range(3):
         assert written(tools, name=f"copy{number}", content="<p>x</p>").startswith("written")
     assert "at most 5" in written(tools, name="sixth", content="<p>x</p>")
     assert written(tools, name="copy0", content="<p>y</p>").startswith("written"), "its own may be rewritten"
@@ -1786,46 +1787,36 @@ def new_courier_tools(
     )  # fmt: skip
 
 
-def test_finish_requires_method_and_credential_for_a_new_courier(tmp_path: Path) -> None:
+def test_finish_takes_what_it_can_use_and_refuses_nothing_for_a_new_courier(tmp_path: Path) -> None:
+    """2026-12-09: the method and the login claim are no reason to refuse working work: the
+    method is read from the code, an unknown claim is dropped (the trial proves the login)."""
     tools = new_courier_tools(tmp_path)
-    for missing in (
-        {},
-        {"method": "api"},
-        {"method": "api", "credential": "sometimes"},
-        {"method": "ftp", "credential": "none"},
-        {"method": "api", "credential": "required"},
-        {"method": "api", "credential": "required", "credential_kinds": ["api_key", "pin"]},
-        {"method": "api", "credential": "none", "credential_kinds": "api_key"},
-    ):
-        text, done = tools.run(parse_action(act("finish", summary="done", **missing)))
-        assert not done, missing
-        assert text.startswith("Not finished"), (missing, text)
-    text, done = tools.run(
-        parse_action(
-            act("finish", summary="done", method="api", credential="required", credential_kinds=["api_key"])
-        )
-    )
-    assert (text, done) == ("", True)
-    assert (tools.method, tools.credential, tools.credential_kinds) == ("api", "required", ["api_key"])
+    for given, method, credential, kinds in (
+        ({}, "scrape", None, []),
+        ({"method": "ftp", "credential": "sometimes"}, "scrape", None, []),
+        ({"method": "api", "credential": "required", "credential_kinds": ["api_key", "pin"]},
+         "api", "required", ["api_key"]),
+        ({"method": "api", "credential": "none", "credential_kinds": "api_key"}, "api", "none", []),
+    ):  # fmt: skip
+        text, done = tools.run(parse_action(act("finish", summary="done", **given)))
+        assert (text, done) == ("", True), given
+        assert (tools.method, tools.credential, tools.credential_kinds) == (method, credential, kinds)
 
 
-def test_finish_browser_requires_uses_browser_and_the_reverse(tmp_path: Path) -> None:
+def test_finish_reads_the_browser_from_the_code_not_the_claim(tmp_path: Path) -> None:
     tools = new_courier_tools(tmp_path)
     (tmp_path / ADAPTERS / "acme").mkdir(parents=True)
     adapter = tmp_path / ADAPTERS / "acme" / "adapter.py"
     adapter.write_text("x = 1\n")
-    text, done = tools.run(parse_action(act("finish", summary="d", method="browser", credential="none")))
-    assert not done
-    assert 'method says "browser" but the adapter uses no browser' in text
-    adapter.write_text(BROWSER_SOURCE)
-    for method in ("api", "scrape"):
-        text, done = tools.run(parse_action(act("finish", summary="d", method=method, credential="none")))
-        assert not done
-        assert "uses a browser" in text
     assert tools.run(parse_action(act("finish", summary="d", method="browser", credential="none"))) == (
         "",
         True,
     )
+    assert tools.method == "scrape", "no browser in the code: not a browser adapter"
+    adapter.write_text(BROWSER_SOURCE)
+    for method in ("api", "scrape", ""):
+        assert tools.run(parse_action(act("finish", summary="d", method=method))) == ("", True)
+        assert tools.method == "browser"
 
 
 def test_needs_login_while_a_login_is_stored_is_refused(tmp_path: Path) -> None:
@@ -2190,7 +2181,7 @@ def test_run_checks_reminds_of_the_invented_number_until_it_was_looked_up(tmp_pa
     run(tools, act("http", url="https://api.acme.example/track?cnote=990012399"))
     assert "not looked up yet" in run(tools, act("run_checks")), "another number is not it"
     run(tools, act("http", url="https://api.acme.example/track?cnote=990012345"))
-    assert run(tools, act("run_checks")) == "All checks passed. Use finish to hand the work in."
+    assert run(tools, act("run_checks")) == "All required checks passed. Use finish to hand the work in."
 
 
 def test_the_invented_number_counts_when_sent_in_a_form_or_an_xml_body(tmp_path: Path) -> None:
@@ -2208,3 +2199,56 @@ def test_the_invented_number_counts_when_sent_in_a_form_or_an_xml_body(tmp_path:
     assert "not looked up yet" not in run(in_xml, act("run_checks"))
     without = Toolbox(Folder(tmp_path / "c"), "acme", net, lambda s: None, transport=answered)
     assert "invented number" not in run(without, act("run_checks")), "a repair has none"
+
+
+# ------------------------------------------- 2026-12-09: the same failure again stops the build
+
+
+TRIAL_FAILED = (
+    "The checks pass, but the trial run against the courier failed:\n"
+    "- trial number 1: the adapter crashed (KeyError: 'events' at line {line})\n\n"
+    "the courier answered: {answer}"
+)
+
+
+def test_the_same_failure_is_the_same_whatever_its_numbers_and_trace() -> None:
+    from ai_repair.agent.tools import failure_signature
+
+    one = failure_signature(TRIAL_FAILED.format(line=12, answer="<p>a</p>"))
+    assert one == failure_signature(TRIAL_FAILED.format(line=40, answer="<html>other</html>"))
+    other = TRIAL_FAILED.replace("KeyError: 'events'", "ShipmentNotFound").format(line=1, answer="")
+    assert one != failure_signature(other)
+    assert failure_signature("") == ""
+
+
+def test_the_build_stops_at_the_third_same_failure_and_is_warned_at_the_second(tmp_path: Path) -> None:
+    reports = iter(TRIAL_FAILED.format(line=n, answer=n) for n in range(10))
+    tools = Toolbox(Folder(tmp_path), "acme", Net(set()), lambda saved: next(reports))
+    first, second = run(tools, act("run_checks")), run(tools, act("run_checks"))
+    assert "same failure" not in first
+    assert "the build stops" in second
+    assert tools.stalled is None
+    model = ScriptedModel([act("run_checks")] * 5)
+    with pytest.raises(AgentGaveUp, match=r"stalled after 1 steps.*\(trial\)"):
+        Agent(model, "system", max_steps=5).run("task", tools)
+    assert tools.stalled == "trial"
+
+
+def test_a_different_failure_or_a_pass_starts_the_count_again(tmp_path: Path) -> None:
+    other = TRIAL_FAILED.replace("crashed", "said not found").format(line=1, answer="")
+    sequence = iter([TRIAL_FAILED.format(line=1, answer=""), TRIAL_FAILED.format(line=2, answer=""),
+                     other, None, TRIAL_FAILED.format(line=3, answer=""),
+                     TRIAL_FAILED.format(line=4, answer="")])  # fmt: skip
+    tools = Toolbox(Folder(tmp_path), "acme", Net(set()), lambda saved: next(sequence))
+    for _ in range(6):
+        run(tools, act("run_checks"))
+    assert tools.stalled is None
+
+
+def test_passing_checks_carry_the_notes_as_advice_only(tmp_path: Path) -> None:
+    tools = Toolbox(Folder(tmp_path), "acme", Net(set()), lambda saved: None,
+                    advice=lambda: ["mypy (not required): adapter.py:3: error"])  # fmt: skip
+    text = run(tools, act("run_checks"))
+    assert text.startswith("All required checks passed")
+    assert "none of these is required" in text
+    assert "adapter.py:3" in text

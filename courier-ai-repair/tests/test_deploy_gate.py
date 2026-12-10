@@ -1058,3 +1058,21 @@ def test_a_migration_whose_examples_differ_from_the_adapters_is_refused(repo: Pa
     ai_commit(repo, "AI: new adapter for Gate Test")
     [reason] = run_gate(repo, start)
     assert "migration" in reason or "_provider_gatetest.sql" in reason
+
+
+def test_only_the_adapters_people_wrote_are_held_strictly(tmp_path: Path) -> None:
+    """2026-12-09: an AI-written adapter deploys without lint or types; its tests still run.
+    The list of strict adapters is the one in courier-adapters/pyproject.toml."""
+    from ai_repair.deploy_gate import ai_scope
+    from ai_repair.guard import strict_adapters
+
+    for key in ("demosite", "fastship", "Bad-Key"):
+        (tmp_path / "adapters" / key).mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_fastship_adapter.py").write_text("x = 1\n")
+    (tmp_path / "adapters" / "linked").symlink_to(tmp_path / "adapters" / "demosite")
+    assert ai_scope(tmp_path, frozenset({"demosite"})) == [
+        "adapters/fastship",
+        "tests/test_fastship_adapter.py",
+    ]
+    assert {"dummy", "demosite", "democargo", "demosecure"} <= strict_adapters(ROOT)
