@@ -69,12 +69,12 @@ stop_part() {
 # demo site's address for every adapter sent SkyKing's trial to the demo site).
 on_demo_site() {  # key
     grep -Eqs '^DEFAULT_BASE_URL = "http://(127\.0\.0\.1|localhost|demo-site)[:/"]' \
-        "$REPO/courier-adapters/adapters/$1/adapter.py"
+        "$REPO/workers/adapters/$1/adapter.py"
 }
 # NAME_BASE_URL=<demo site> for each adapter that uses it.
 demo_site_env() {
     local dir key
-    for dir in "$REPO"/courier-adapters/adapters/*/; do
+    for dir in "$REPO"/workers/adapters/*/; do
         key=$(basename "$dir")
         on_demo_site "$key" && echo "$(echo "$key" | tr a-z A-Z)_BASE_URL=$SITE"
     done
@@ -85,13 +85,13 @@ case ${1:-} in
     # These two run without the Engine's settings: the AI service reads its own (model,
     # GitHub) from .env and gets only the Engine's address and its repair token.
     ai)
-        cd "$REPO/courier-ai-repair"
+        cd "$REPO/agent"
         mapfile -t site_env < <(demo_site_env)
         env TEST_STACK="$NAME-ai" "${site_env[@]}" \
             AI_REPAIR_ENGINE_URL="http://127.0.0.1:$INTERNAL_PORT" ENGINE_REPAIR_TOKEN="$REPAIR" \
             AI_REPAIR_DRY_RUN="${TEST_STACK_AI_DRY_RUN:-false}" AI_REPAIR_POLL_S=10 \
             AI_REPAIR_WORK_DIR="$RUN/ai-work" \
-            AI_REPAIR_ADAPTERS_VENV="$REPO/courier-adapters/.venv" \
+            AI_REPAIR_ADAPTERS_VENV="$REPO/workers/.venv" \
             uv run python -m ai_repair 2>&1 | tee -a "$LOGS/ai-repair.log"
         exit ;;
     # This stack runs processes built from the checkout, never images: the update must not wait
@@ -112,11 +112,11 @@ export DATABASE_URL="$BASE/courier_$NAME"
 export ENGINE_HTTP_ADDR=127.0.0.1:$ENGINE_PORT ENGINE_INTERNAL_ADDR=127.0.0.1:$INTERNAL_PORT
 export ENGINE_TOPOLOGY_PREFIX=$NAME. CREDENTIAL_MASTER_KEY=$MASTER ENGINE_REPAIR_TOKEN=$REPAIR
 export ENABLE_DUMMY_PROVIDER=true LOG_FORMAT=json
-ENGINE=$REPO/courier-engine/target/debug/courier-engine
-PY=$REPO/courier-adapters/.venv/bin/python
+ENGINE=$REPO/engine/target/debug/courier-engine
+PY=$REPO/workers/.venv/bin/python
 REDIS_URL="redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@127.0.0.1:${REDIS_HOST_PORT:-56379}/0"
 
-admin() { (cd "$REPO/courier-engine" && "$ENGINE" admin "$@"); }
+admin() { (cd "$REPO/engine" && "$ENGINE" admin "$@"); }
 # psql with the password of a database URL in PGPASSWORD, never on its command line, where
 # every user of this machine could read it in the process list (bug fixes L50).
 pg() {  # url, psql arguments...
@@ -140,7 +140,7 @@ started() {  # url, what
 
 start_site() {
     [ -n "$(ours site)" ] && return 0
-    launch "$REPO/courier-adapters" site "$LOGS/demo-site.log" DEMO_SITE_PORT=$SITE_PORT \
+    launch "$REPO/workers" site "$LOGS/demo-site.log" DEMO_SITE_PORT=$SITE_PORT \
         DEMO_SITE_SECURE_EMAIL=ops@demo-secure.example DEMO_SITE_SECURE_PASSWORD="$SECURE_PW" \
         DEMO_SITE_API_KEY="$API_KEY" DEMO_SITE_PORTAL_EMAIL=ops@demo-portal.example \
         DEMO_SITE_PORTAL_PASSWORD="$PORTAL_PW" DEMO_SITE_PORTAL_INBOX_KEY="$PORTAL_INBOX" "$PY" -m demo_site
@@ -148,17 +148,17 @@ start_site() {
 }
 
 start_engine() {
-    (cd "$REPO/courier-engine" && cargo build --quiet && "$ENGINE" migrate >"$LOGS/migrate.log" 2>&1) </dev/null \
+    (cd "$REPO/engine" && cargo build --quiet && "$ENGINE" migrate >"$LOGS/migrate.log" 2>&1) </dev/null \
         || { tail -5 "$LOGS/migrate.log"; exit 1; }
     # The Engine is the one part that gets the settings of .env (database, broker).
-    (cd "$REPO/courier-engine" && TEST_STACK="$NAME-engine" exec setsid "$ENGINE" serve) \
+    (cd "$REPO/engine" && TEST_STACK="$NAME-engine" exec setsid "$ENGINE" serve) \
         </dev/null >>"$LOGS/engine.log" 2>&1 &
     started "http://127.0.0.1:$ENGINE_PORT/readyz" "Engine (http://127.0.0.1:$ENGINE_PORT)"
 }
 
 # Every adapter of the checkout that has a row in the database gets a worker and a token.
 start_workers() {
-    for dir in "$REPO"/courier-adapters/adapters/*/; do
+    for dir in "$REPO"/workers/adapters/*/; do
         key=$(basename "$dir")
         [ -f "$dir/__main__.py" ] || continue
         [ "$(pg "$DATABASE_URL" -qtA -v key="$key" <<<"SELECT count(*) FROM adapters WHERE key = :'key'")" = 1 ] || continue
@@ -169,7 +169,7 @@ start_workers() {
         upper=$(echo "$key" | tr a-z A-Z)
         site=()
         on_demo_site "$key" && site=("${upper}_BASE_URL=$SITE")
-        launch "$REPO/courier-adapters" worker "$LOGS/worker-$key.log" \
+        launch "$REPO/workers" worker "$LOGS/worker-$key.log" \
             WORKER_AMQP_URL="$ENGINE_AMQP_URL" WORKER_TOPOLOGY_PREFIX="$NAME." WORKER_ID="$NAME-$key" \
             WORKER_CONCURRENCY=2 WORKER_ENGINE_INTERNAL_URL="http://127.0.0.1:$INTERNAL_PORT" \
             WORKER_TOKEN="$(cat "$RUN/$key.token")" WORKER_SESSION_STORE_URL="$REDIS_URL" \

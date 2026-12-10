@@ -2,7 +2,7 @@
 
 The Engine (Rust) and the adapter workers (Python) only talk through RabbitMQ messages. This
 page explains those messages. The authoritative definitions are the files in
-`courier-contracts/`:
+`contracts/`:
 
 | File | Content |
 |---|---|
@@ -135,9 +135,9 @@ Assigned only by the Engine, never accepted from a worker:
 
 ## Changing a contract
 
-1. Change the schema and the fixtures in `courier-contracts/`.
-2. Change the Rust types (`courier-engine/src/messaging/contracts.rs`) and the Python models
-   (`courier-adapters/courier_adapter_sdk/contracts/`).
+1. Change the schema and the fixtures in `contracts/`.
+2. Change the Rust types (`engine/src/messaging/contracts.rs`) and the Python models
+   (`workers/courier_adapter_sdk/contracts/`).
 3. If a message the Engine sends changed, run `make update-contract-fixtures` and review the diff.
 4. `make test` — both languages run the same fixtures.
 

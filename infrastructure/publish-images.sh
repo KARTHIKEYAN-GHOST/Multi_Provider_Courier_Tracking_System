@@ -29,17 +29,17 @@ SOURCE=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-unknown}
 
 NAMES=(engine adapters browser-adapters ai-repair)
 declare -A DOCKERFILE=(
-    [engine]=courier-engine/Dockerfile
-    [adapters]=courier-adapters/Dockerfile
-    [browser-adapters]=courier-adapters/Dockerfile.browser
-    [ai-repair]=courier-ai-repair/Dockerfile
+    [engine]=engine/Dockerfile
+    [adapters]=workers/Dockerfile
+    [browser-adapters]=workers/Dockerfile.browser
+    [ai-repair]=agent/Dockerfile
 )
 # What goes into each image (see its Dockerfile); the build context is the repository root.
 declare -A INPUTS=(
-    [engine]="courier-engine courier-contracts/topology.yaml .dockerignore"
-    [adapters]="courier-adapters courier-contracts/topology.yaml .dockerignore"
-    [browser-adapters]="courier-adapters courier-contracts/topology.yaml .dockerignore"
-    [ai-repair]="courier-ai-repair courier-adapters/pyproject.toml courier-adapters/uv.lock courier-adapters/.python-version .dockerignore"
+    [engine]="engine contracts/topology.yaml .dockerignore"
+    [adapters]="workers contracts/topology.yaml .dockerignore"
+    [browser-adapters]="workers contracts/topology.yaml .dockerignore"
+    [ai-repair]="agent workers/pyproject.toml workers/uv.lock workers/.python-version .dockerignore"
 )
 
 REBUILD=${COURIER_REBUILD:-false}

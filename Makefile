@@ -55,13 +55,13 @@ cleanup-test-leftovers: ## Remove leftover test queues and exchanges, and those 
 	DOCKER="$(DOCKER)" infrastructure/cleanup-test-leftovers.sh $(ARGS)
 
 setup: env ## Install project-local Python environments (uv-managed Python 3.13; system Python untouched)
-	cd courier-contracts && uv sync
-	cd courier-adapters && uv sync
+	cd contracts && uv sync
+	cd workers && uv sync
 	cd tests-e2e && uv sync
-	cd courier-ai-repair && uv sync
+	cd agent && uv sync
 
 setup-browser: setup ## Additionally install the headless browser: the AI repair agent's, and the one the browser adapters' test uses (make check-update runs it on this machine)
-	cd courier-ai-repair && uv run playwright install chromium-headless-shell
+	cd agent && uv run playwright install chromium-headless-shell
 
 compose-config: env ## Validate the Compose file (does not need a running Docker daemon)
 	$(COMPOSE) config --quiet && echo "compose file OK"
@@ -108,9 +108,9 @@ check-ai: ## Check the running AI repair container without any model: sandbox an
 	@# The demo site by its IP address: the agent reaches a private-network address only when
 	@# it is written as one (a name like demo-site could be registered by any user). Its
 	@# address on the network "ai", which the AI container shares with it (M3).
-	tar --exclude=.venv --exclude=__pycache__ --exclude='.*_cache' -cf - courier-adapters courier-contracts \
+	tar --exclude=.venv --exclude=__pycache__ --exclude='.*_cache' -cf - workers contracts \
 		| $(DOCKER) exec -i courier-ai-repair-1 sh -c 'rm -rf /tmp/selfcheck && mkdir /tmp/selfcheck && tar -C /tmp/selfcheck -xf -'
-	$(DOCKER) exec courier-ai-repair-1 /app/courier-ai-repair/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck \
+	$(DOCKER) exec courier-ai-repair-1 /app/agent/.venv/bin/python -m ai_repair.selfcheck /tmp/selfcheck \
 		"http://$$($(DOCKER) inspect -f '{{(index .NetworkSettings.Networks "courier_ai").IPAddress}}' courier-demo-site-1):8090/track?number=DEMO-OK-1" $(SELFCHECK_FLAGS)
 
 check-ai-push: ## Like check-ai, and also pushes a test branch and opens (then closes) a pull request, as a finished repair does
@@ -124,34 +124,34 @@ apparmor: ## Load the AI container's AppArmor profile into the kernel (needs sud
 	@echo "AppArmor profile courier-ai-repair loaded"
 
 master-key: ## Print a new random master key for CREDENTIAL_MASTER_KEY (shown once; nothing is stored)
-	@cd courier-engine && cargo run --quiet -- admin generate-master-key
+	@cd engine && cargo run --quiet -- admin generate-master-key
 
 repair-token: ## Print a new random token for ENGINE_REPAIR_TOKEN (Engine and AI repair service share it)
 	@openssl rand -hex 32
 
 run-ai-repair: env ## Run the AI repair service (needs a running Engine and the settings in docs/phase-9.md)
-	cd courier-ai-repair && AI_REPAIR_ADAPTERS_VENV=$(CURDIR)/courier-adapters/.venv uv run python -m ai_repair
+	cd agent && AI_REPAIR_ADAPTERS_VENV=$(CURDIR)/workers/.venv uv run python -m ai_repair
 
 repairs: env ## List the most recent AI repair tasks and their outcome
-	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin list-repairs
+	@$(ENGINE_DB) && cd engine && cargo run --quiet -- admin list-repairs
 
-test-ai-repair: ## AI repair service: ruff, mypy, pytest (the sandbox tests need bubblewrap and courier-adapters/.venv)
-	cd courier-ai-repair && uv run ruff format --check .
-	cd courier-ai-repair && uv run ruff check .
-	cd courier-ai-repair && uv run mypy
-	cd courier-ai-repair && uv run pytest
+test-ai-repair: ## AI repair service: ruff, mypy, pytest (the sandbox tests need bubblewrap and workers/.venv)
+	cd agent && uv run ruff format --check .
+	cd agent && uv run ruff check .
+	cd agent && uv run mypy
+	cd agent && uv run pytest
 
 seed-test-data: env ## Put the test organizations, users and shipments of infrastructure/test-data.sql into the database and print the API keys of users that have none yet
 	@COMPOSE="$(COMPOSE)" infrastructure/seed-test-data.sh
 
 maintenance: env ## Run archiving and retention once, now (the Engine also does this periodically)
-	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin run-maintenance
+	@$(ENGINE_DB) && cd engine && cargo run --quiet -- admin run-maintenance
 
 unmapped: env ## List provider statuses that have no mapping yet
-	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- admin list-unmapped-statuses
+	@$(ENGINE_DB) && cd engine && cargo run --quiet -- admin list-unmapped-statuses
 
 run-demo-site: ## Run the demo courier website on http://127.0.0.1:8090 (target of the demo-site adapter)
-	cd courier-adapters && uv run python -m demo_site
+	cd workers && uv run python -m demo_site
 
 smoke: env ## Start the test stack (make up-test) and check it with one dummy and one demo-site tracking request
 	$(MAKE) up-test
@@ -171,13 +171,13 @@ logs: ## Follow container logs
 	$(COMPOSE) logs -f --tail=100
 
 test-contracts: ## Validate schemas, fixtures and topology
-	cd courier-contracts && uv run pytest
+	cd contracts && uv run pytest
 
 migrate: env ## Apply database migrations as the Engine's own database account (needs PostgreSQL: make up-deps)
-	@$(ENGINE_DB) && cd courier-engine && cargo run --quiet -- migrate
+	@$(ENGINE_DB) && cd engine && cargo run --quiet -- migrate
 
 run-engine: env ## Run the Engine (API, outbox relay, consumers, scheduler, reaper) on ENGINE_HTTP_ADDR, as its own database account
-	@$(ENGINE_DB) && cd courier-engine && cargo run -- serve
+	@$(ENGINE_DB) && cd engine && cargo run -- serve
 
 audit: ## shellcheck on every script, cargo audit and pip-audit on the locked dependencies (accepted advisories: infrastructure/audit-ignore.txt)
 	infrastructure/audit.sh
@@ -186,24 +186,24 @@ check-migrations: ## Refuse changed, removed or reused migration numbers (compar
 	infrastructure/check-migrations.sh $${BASE:-origin/main}
 
 test-engine: env ## Engine: format check, lints as errors, unit + integration tests (needs PostgreSQL and RabbitMQ: make up-deps)
-	cd courier-engine && cargo fmt --check
-	cd courier-engine && cargo clippy --all-targets -- -D warnings
+	cd engine && cargo fmt --check
+	cd engine && cargo clippy --all-targets -- -D warnings
 	@# The tests keep the superuser's DATABASE_URL: sqlx::test creates temporary databases.
-	. infrastructure/lib/dotenv.sh && dotenv_load .env && cd courier-engine && cargo test
+	. infrastructure/lib/dotenv.sh && dotenv_load .env && cd engine && cargo test
 
 update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (developer action; review and commit the diff)
 	@test -z "$$CI" || (echo "refusing to regenerate contract fixtures in CI" && exit 1)
-	cd courier-engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test contracts the_engines_job_track_message
+	cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test contracts the_engines_job_track_message
 	$(MAKE) test-contracts
 
 test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ and Redis: make up-deps; makes the worker accounts; the Redis tests skip without Redis unless REQUIRE_EVERY_TEST=1)
 	@# Strict for the SDK, the demo site and the adapters people wrote (pyproject.toml,
 	@# [tool.courier-checks]); for an AI-written adapter ruff and mypy only warn (2026-12-09).
-	cd courier-adapters && x="$$(uv run python lint_scope.py ruff-exclude)" && \
+	cd workers && x="$$(uv run python lint_scope.py ruff-exclude)" && \
 		uv run ruff format --check $${x:+--extend-exclude "$$x"} . && \
 		uv run ruff check $${x:+--extend-exclude "$$x"} .
-	cd courier-adapters && x="$$(uv run python lint_scope.py mypy-exclude)" && uv run mypy $${x:+--exclude "$$x"}
-	@cd courier-adapters && ai="$$(uv run python lint_scope.py ai-paths)" && if [ -n "$$ai" ]; then \
+	cd workers && x="$$(uv run python lint_scope.py mypy-exclude)" && uv run mypy $${x:+--exclude "$$x"}
+	@cd workers && ai="$$(uv run python lint_scope.py ai-paths)" && if [ -n "$$ai" ]; then \
 		echo "AI-written adapters: ruff and mypy findings below are warnings, not failures"; \
 		uv run ruff check --output-format concise $$ai || true; \
 		uv run mypy $$ai || true; fi
@@ -211,14 +211,14 @@ test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs Ra
 	@# Redis's password (and port) for the session tests, and nothing else of .env: the
 	@# workers' settings in the tests must not come from it.
 	. infrastructure/lib/dotenv.sh && export REDIS_PASSWORD="$$(dotenv_get .env REDIS_PASSWORD)" \
-		REDIS_HOST_PORT="$$(dotenv_get .env REDIS_HOST_PORT || true)" && cd courier-adapters && uv run pytest
+		REDIS_HOST_PORT="$$(dotenv_get .env REDIS_HOST_PORT || true)" && cd workers && uv run pytest
 
 run-worker: env ## Run the dummy adapter worker with its own accounts (needs make worker-accounts and a running Engine; ADAPTER=<key> for another)
 	infrastructure/run-worker.sh $(or $(ADAPTER),dummy)
 
 test-e2e: env ## End-to-end: real Engine + worker processes on a private database and queues (needs make up-deps)
-	cd courier-engine && cargo build --quiet
-	cd courier-adapters && uv sync --quiet
+	cd engine && cargo build --quiet
+	cd workers && uv sync --quiet
 	cd tests-e2e && uv run ruff format --check . && uv run ruff check . && uv run pytest
 
 test: test-contracts test-engine test-adapters test-ai-repair test-e2e ## Run every test suite
@@ -253,16 +253,16 @@ deploy-services: env
 
 check-update: env ## What the automatic update checks before deploying: contracts, the SDK's host tests (broker, Redis, the contained browser: make setup-browser), and the adapters' ruff, mypy and pytest inside the sandbox (no network, no .env)
 	$(MAKE) test-contracts
-	cd courier-adapters && uv sync --frozen --quiet
+	cd workers && uv sync --frozen --quiet
 	@# The sandbox first: it needs no service. Then the services only as they already run
 	@# (nothing is recreated from a Compose file whose checks have not passed), and the
 	@# workers' accounts made to match their files, keeping every one that exists: removing
 	@# is left to make deploy, after the checks (5a).
-	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate check ..
+	cd agent && uv run --quiet --frozen python -m ai_repair.deploy_gate check ..
 	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh --keep --files
 	$(COMPOSE) up -d --wait --no-recreate postgres rabbitmq redis
 	COMPOSE="$(COMPOSE)" infrastructure/worker-accounts.sh --keep
-	cd courier-ai-repair && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
+	cd agent && uv run --quiet --frozen python -m ai_repair.deploy_gate host-tests ..
 
 auto-update: ## Follow GitHub: pull new commits (e.g. adapters pushed by the AI), check them and redeploy; runs until Ctrl+C
 	infrastructure/auto-update.sh

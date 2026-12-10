@@ -38,12 +38,12 @@ def task_of(stack: Stack, code: str) -> dict[str, Any] | None:
 def scaffold_migration(tmp_path: Path, code: str, name: str, hosts: list[str]) -> str:
     """The migration the AI repair service's scaffold writes for this courier."""
     repo = tmp_path / "repo"
-    (repo / "courier-engine").mkdir(parents=True)
-    (repo / "courier-contracts").mkdir()
+    (repo / "engine").mkdir(parents=True)
+    (repo / "contracts").mkdir()
     (repo / "infrastructure").mkdir()
-    (repo / "courier-adapters" / "adapters").mkdir(parents=True)
-    subprocess.run(["cp", "-r", str(REPO / "courier-engine" / "migrations"), str(repo / "courier-engine")], check=True)
-    for part in ("courier-contracts/topology.yaml", "infrastructure/docker-compose.yml"):
+    (repo / "workers" / "adapters").mkdir(parents=True)
+    subprocess.run(["cp", "-r", str(REPO / "engine" / "migrations"), str(repo / "engine")], check=True)
+    for part in ("contracts/topology.yaml", "infrastructure/docker-compose.yml"):
         (repo / part).write_text((REPO / part).read_text())
     script = (
         "import json, sys; from pathlib import Path; from ai_repair.scaffold import ProviderSpec, scaffold; "
@@ -52,7 +52,7 @@ def scaffold_migration(tmp_path: Path, code: str, name: str, hosts: list[str]) -
     spec = json.dumps({"code": code, "name": name, "method": "scrape", "hosts": hosts, "login": True, "notes": "x"})
     done = subprocess.run(
         ["uv", "run", "--offline", "--quiet", "python", "-c", script, str(repo), spec],
-        cwd=REPO / "courier-ai-repair", capture_output=True, text=True, check=True,
+        cwd=REPO / "agent", capture_output=True, text=True, check=True,
     )  # fmt: skip
     return (repo / done.stdout.strip()).read_text()
 

@@ -53,7 +53,7 @@ x-ai-repair-image: &ai-repair-image ${COURIER_IMAGES:-ghcr.io/karthikeyan-ghost/
 # a worker block can use it whichever service comes first or is left out by a profile.
 x-worker-build: &worker-build
   context: ..
-  dockerfile: courier-adapters/Dockerfile
+  dockerfile: workers/Dockerfile
 # A worker whose adapter reads its courier in a real browser (Review_1 part 3d; the adapter
 # says uses_browser = True and the AI repair service's scaffold picks these). Its Chromium runs
 # inside bubblewrap, as the AI repair service's does, so it needs the same profiles (see the
@@ -61,7 +61,7 @@ x-worker-build: &worker-build
 # connection of the browser goes through the worker's fence. Chromium needs more memory.
 x-browser-worker-build: &browser-worker-build
   context: ..
-  dockerfile: courier-adapters/Dockerfile.browser
+  dockerfile: workers/Dockerfile.browser
 x-browser-worker-hardening: &browser-worker-hardening
   security_opt:
     - no-new-privileges:true   # bubblewrap needs no setuid: it uses user namespaces
@@ -159,9 +159,9 @@ services:
   engine-migrate:
     build: &engine-build
       context: ..
-      dockerfile: courier-engine/Dockerfile
+      dockerfile: engine/Dockerfile
       args:
-        # Parallel compile jobs (memory: about a gigabyte each; see courier-engine/Dockerfile).
+        # Parallel compile jobs (memory: about a gigabyte each; see engine/Dockerfile).
         ENGINE_BUILD_JOBS: ${ENGINE_BUILD_JOBS:-1}
     image: *engine-image
     command: ["migrate"]
@@ -282,7 +282,7 @@ services:
       # Published so a person can open the pretend phone inbox (/inbox?number=...) in a browser.
       - "127.0.0.1:${DEMO_SITE_HOST_PORT:-8090}:8090"
     healthcheck:
-      test: ["CMD", "/app/courier-adapters/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      test: ["CMD", "/app/workers/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -328,7 +328,7 @@ services:
     profiles: ["ai"]
     build:
       context: ..
-      dockerfile: courier-ai-repair/Dockerfile
+      dockerfile: agent/Dockerfile
     image: *ai-repair-image
     restart: unless-stopped
     environment:

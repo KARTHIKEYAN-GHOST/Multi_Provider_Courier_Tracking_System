@@ -17,8 +17,8 @@ def test_requests_without_a_valid_key_are_refused(stack: Stack, user: User) -> N
 
 
 def test_a_user_cannot_see_or_touch_another_users_request(stack: Stack, user: User) -> None:
-    # Another organization's user, a colleague in the same organization, and an admin.
-    others = [stack.new_user(organization="E2E other organization"), stack.new_user(), stack.answerer()]
+    # Another organization's user and a colleague in the same organization see nothing of it.
+    others = [stack.new_user(organization="E2E other organization"), stack.new_user()]
     request_id = user.submit(number("OK"))
     for other in others:
         for path in ("", "/events", "/jobs"):
@@ -26,6 +26,13 @@ def test_a_user_cannot_see_or_touch_another_users_request(stack: Stack, user: Us
         assert other.http.post(f"/tracking-requests/{request_id}/refresh").status_code == 404
         assert other.http.delete(f"/tracking-requests/{request_id}").status_code == 404
         assert request_id not in [r["id"] for r in other.http.get("/tracking-requests").json()["items"]]
+    # A platform admin answers every request's challenges, so reads every request (2026-12-09),
+    # but read-only: it can neither refresh nor cancel another user's request.
+    admin = stack.answerer()
+    for path in ("", "/events", "/jobs"):
+        assert admin.http.get(f"/tracking-requests/{request_id}{path}").status_code == 200
+    assert admin.http.post(f"/tracking-requests/{request_id}/refresh").status_code == 404
+    assert admin.http.delete(f"/tracking-requests/{request_id}").status_code == 404
     assert user.request(request_id)["id"] == request_id
 
 

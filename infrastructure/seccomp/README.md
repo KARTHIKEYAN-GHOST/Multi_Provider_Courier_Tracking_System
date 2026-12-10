@@ -10,8 +10,8 @@
   refused (keyrings, BPF, io_uring, userfaultfd, kernel modules, ptrace, `setns`, ...).
 - `make_ai_profile.py` writes `ai-repair.json` from `docker-default.json`. To take a newer
   default: replace `docker-default.json` and run `python3 infrastructure/seccomp/make_ai_profile.py`.
-  `courier-ai-repair/tests/test_seccomp.py` checks that the two differ only by that rule.
+  `agent/tests/test_seccomp.py` checks that the two differ only by that rule.
 
 Inside the sandbox and the browser the service applies a stricter filter of its own
-(`courier-ai-repair/ai_repair/seccomp.py`), which refuses the namespace calls again.
+(`agent/ai_repair/seccomp.py`), which refuses the namespace calls again.
 See `docs/safety.md` (S2b).

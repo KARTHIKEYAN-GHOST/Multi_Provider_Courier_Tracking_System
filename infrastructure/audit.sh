@@ -2,7 +2,7 @@
 # Dependency and shell-script audit (make audit; the CI job "Audit"; bug fixes L61):
 #
 #   * shellcheck on every shell script of the repository (warnings and errors);
-#   * cargo audit on courier-engine/Cargo.lock (RustSec advisories);
+#   * cargo audit on engine/Cargo.lock (RustSec advisories);
 #   * pip-audit on the locked dependencies of every Python project (uv.lock).
 #
 # Fails on any finding. An advisory that was looked at and accepted goes into
@@ -44,12 +44,12 @@ else
     failed=1
 fi
 
-echo "== cargo audit (courier-engine)"
+echo "== cargo audit (engine)"
 cargo_args=()
 for id in "${ignored[@]}"; do
     case "$id" in RUSTSEC-*) cargo_args+=(--ignore "$id") ;; esac
 done
-if ! (cd courier-engine && cargo audit --deny warnings "${cargo_args[@]}"); then
+if ! (cd engine && cargo audit --deny warnings "${cargo_args[@]}"); then
     failed=1
 fi
 
