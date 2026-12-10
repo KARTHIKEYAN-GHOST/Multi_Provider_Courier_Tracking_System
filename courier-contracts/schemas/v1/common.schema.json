@@ -98,7 +98,11 @@
         },
         "origin": { "anyOf": [{ "$ref": "#/$defs/location" }, { "type": "null" }] },
         "destination": { "anyOf": [{ "$ref": "#/$defs/location" }, { "type": "null" }] },
-        "weight": { "$ref": "#/$defs/weight" }
+        "weight": { "$ref": "#/$defs/weight" },
+        "more_details": {
+          "description": "The courier shows more (the full history) after the customer's own details: the mobile number or e-mail given at booking, then a code it sends there, or their sign-in at the courier (2026-12-10). Left out: as known; null: nothing more.",
+          "anyOf": [{ "enum": ["mobile", "email", "login"] }, { "type": "null" }]
+        }
       }
     },
     "trackingEvent": {

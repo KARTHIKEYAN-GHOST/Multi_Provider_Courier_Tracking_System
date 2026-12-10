@@ -62,6 +62,10 @@ courier: track parcels with the courier tracking system.
                                              every user's, for a platform admin)
   courier show <id> [--detail]
       One request and its history:   courier show 0193a1b2
+  courier details <id>
+      The more some couriers show after your own details (the mobile number or e-mail given
+      at booking, then the code they send there, or your sign-in at the courier): asked one
+      step at a time, each may be skipped. `courier track` offers it after the result.
       (--detail: the system's own step behind it, for platform admins)
   courier update <id> "<what the courier said>" [--status S] [--place P] [--at TIME]
       Record what a courier told you by phone or at its counter (seen only in your organization):
@@ -571,9 +575,21 @@ def show_picture(
         except PngError:
             pass
         else:
+            # As wide as the picture itself when the terminal has room: shrunk, its digits
+            # blur (2026-12-10, the owner read a 7 as a 4 in a 200-pixel picture drawn in 120
+            # columns). Saved too, to open when it is still hard to read.
             width = columns or shutil.get_terminal_size().columns
-            for line in half_blocks(image, max(1, min(width - 1, 120))):
+            for line in half_blocks(image, max(1, width - 1)):
                 out(line)
+            # In the temporary folder, readable by you only (review: not beside you, where
+            # every picture asked left a file).
+            with contextlib.suppress(OSError):
+                fd, name = tempfile.mkstemp(prefix="courier-challenge-", suffix=f".{ext}")
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
+                out(f"Hard to read? Open the picture: {name}")
             return "half_blocks"
     if is_tty and small:
         for tool in PICTURE_TOOLS:
@@ -946,6 +962,8 @@ class Cli:
         answer: Mapping[str, Any] | None = None,
         logins_asked: int = 0,
         answered: set[str] | None = None,
+        offer_more: bool = True,
+        details: bool = False,
     ) -> None:
         """In a terminal, the result is shown straight away (Phase 10, B6; 2026-12-09: in one
         command). The request is asked about again (5 s apart, 45 minutes of waiting at most);
@@ -1008,9 +1026,15 @@ class Cli:
                     quiet = 0.0
         except KeyboardInterrupt:
             out()
+        if details and answer.get("stage") not in self.WAITING_STAGES:
+            # The more behind the customer's own details: on their request alone.
+            print_details(answer.get("details"))
+            return
         if answer.get("last_event_at"):
             events = self.api.ok("GET", f"/v1/tracking-requests/{request_id}/events?limit=200")
             print_history(list(events.get("items") or []))
+            if offer_more and answer.get("stage") not in self.WAITING_STAGES:
+                self.offer_more(request_id, answer)
             return
         later = _instant(answer.get("next_try_at"))
         now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 (Python 3.10)
@@ -1033,6 +1057,50 @@ class Cli:
                 out(f"It goes on by itself. See it later with: courier show {clean(request_id)}")
             else:
                 out(f"Still being looked up. See it later with: courier show {clean(request_id)}")
+
+    def offer_more(self, request_id: str, answer: Mapping[str, Any]) -> None:
+        """Some couriers show more (the full history) after the customer's own details
+        (2026-12-10, the owner: Delhivery after the mobile number given at booking and a code
+        it texts there). The basic result is shown first; then the more is offered, and
+        fetched only on a yes. Nothing is said for a courier that shows everything."""
+        behind = MORE_DETAILS.get(str(answer.get("more_details")))
+        if behind is None or not self.interactive():
+            return
+        name = clean(answer.get("provider_name") or "The courier")
+        out(f"{name} shows more details (the full history) after {behind}.")
+        later = f"Later, if you like: courier details {clean(request_id)}"
+        try:
+            wanted = input("Get them now? [y/N] ").strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            out()
+            wanted = False
+        if not wanted:
+            out(later)
+            return
+        try:
+            self.fetch_more(request_id)
+        except Failure as refused:
+            # The tracking itself worked: said, not failed (review, 2026-12-10).
+            out(f"No more details now: {refused}")
+            out(later)
+
+    def details(self, args: list[str]) -> None:
+        if len(args) != 1:
+            usage("courier details <id>")
+        request_id = self.resolve_request(args[0])
+        if not self.interactive():
+            raise Failure("courier details asks you questions: run it in a terminal")
+        self.fetch_more(request_id)
+
+    def fetch_more(self, request_id: str) -> None:
+        """A lookup of its own for the more: the courier's questions (the mobile number or
+        e-mail, then the code it sends there; or a sign-in) are asked here, one at a time, and
+        the full history is shown."""
+        status, answer = self.api.call("POST", f"/v1/tracking-requests/{request_id}/refresh?details=true")
+        if status >= 400:
+            raise Failure(error_message(status, answer))
+        out("Asking the courier; it asks you for your details one step at a time (Enter skips).")
+        self.wait_for_answer(request_id, offer_more=False, details=True)
 
     def still_coming(self, answer: Mapping[str, Any], left_s: float) -> bool:
         """Whether something may still change for a request while waiting ``left_s`` more
@@ -1227,15 +1295,12 @@ class Cli:
         return True
 
     def confirm_new(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
-        """No courier of the name is known (2026-12-09): nothing is started before the user
-        says it is a new courier. In a terminal, ask; otherwise stop with exit 3."""
+        """No courier of the name is known: it is added as a new courier at once (2026-12-10,
+        the owner: no y/N question; a name nearly like a known courier's is still offered as
+        "did you mean" first)."""
         details = answer["error"].get("details") or {}
         name = clean(details.get("name") or body.get("provider_name") or "")
-        out(f"No courier named {name} is known yet.")
-        if not self.interactive():
-            raise Failure("check the courier's name, or run the command in a terminal to add it", 3)
-        if input("Add it as a new courier? [y/N] ").strip().lower() not in ("y", "yes"):
-            raise Failure("nothing added; check the courier's name", 3)
+        out(f"{name} is a new courier: the system finds its website and sets its tracking up.")
         return {**body, "new_courier": True}
 
     def confirm_format(self, body: dict[str, Any], answer: Any) -> dict[str, Any]:
@@ -1612,7 +1677,9 @@ class Cli:
                 name = str(field.get("name", ""))
                 label = clean(field.get("label") or name).replace("\n", " ")
                 secret = field.get("secret", True) is not False
-                value = getpass.getpass(f"{label}: ") if secret else input(f"{label}: ")
+                if field.get("optional"):
+                    label += " (optional: press Enter to skip)"
+                value = getpass.getpass(f"{label}: ") if secret else input(f"{label}: ").strip()
                 if value or not field.get("optional"):
                     values[name] = value
             body: dict[str, Any] = {"answer": values}
@@ -2064,6 +2131,20 @@ def print_history(events: list[dict[str, Any]]) -> None:
         out(line)
 
 
+def print_details(details: Any) -> None:
+    """The more a courier showed after the customer's own details (2026-12-10): the requester's
+    alone, as the courier worded it."""
+    events = details.get("events") if isinstance(details, dict) else None
+    if not isinstance(events, list) or not events:
+        out("No more details came (skipped, or the courier did not show them).")
+        return
+    fetched = _instant(details.get("fetched_at")) if isinstance(details, dict) else None
+    out(f"Full history, fetched {local_time(fetched)}:" if fetched else "Full history:")
+    shown = [e for e in events if isinstance(e, dict)]
+    shown.sort(key=lambda e: str(e.get("occurred_at")), reverse=True)
+    print_history(shown[:MAX_LIST])
+
+
 def when_day(given: str) -> str:
     """A login's expiry: a day (2027-01-31, its start in UTC) or an RFC 3339 time."""
     text = given.strip()
@@ -2154,6 +2235,14 @@ def ask_extras(numbers: bool = True) -> dict[str, Any]:
     return extras
 
 
+#: What a courier wants before it shows more (2026-12-10), as said to the user.
+MORE_DETAILS = {
+    "mobile": "the mobile number given at booking and a code it sends to it",
+    "email": "the e-mail given at booking and a code it sends to it",
+    "login": "you sign in to your account with it",
+}
+
+
 def usage(problem: str) -> NoReturn:
     raise Failure(f"{problem}\n(courier help shows every command)", 2)
 
@@ -2163,6 +2252,7 @@ COMMANDS = {
     "track": "track",
     "list": "list_requests",
     "show": "show",
+    "details": "details",
     "challenges": "challenges",
     "answer": "answer",
     "approve": "approve",

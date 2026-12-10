@@ -70,6 +70,20 @@ impl From<DispatchError> for ApiError {
                 kinds,
                 extra_requests: Vec::new(),
             },
+            DispatchError::NoMoreDetails => ApiError::Conflict {
+                code: "no_more_details",
+                message: "the courier shows nothing more for this number",
+            },
+            DispatchError::DetailsLimit => ApiError::Conflict {
+                code: "details_limit",
+                message: "more details were asked for this number five times within the hour; \
+                          ask again later",
+            },
+            DispatchError::LookupRunning => ApiError::Conflict {
+                code: "lookup_running",
+                message: "a lookup of this number is running; ask for the details again when \
+                          it has ended",
+            },
             DispatchError::UnderRepair => ApiError::Conflict {
                 code: "provider_under_repair",
                 message: "the adapter for this provider is being repaired; the lookup starts by \
@@ -1339,6 +1353,12 @@ pub async fn jobs(
     Ok(Json(page(rows, limit, |r| json!(r.id), JobView::from)).into_response())
 }
 
+#[derive(serde::Deserialize)]
+pub struct RefreshQuery {
+    #[serde(default)]
+    details: bool,
+}
+
 /// POST /v1/tracking-requests/{id}/refresh — an explicit, user-initiated lookup.
 ///
 /// - 202 `result: "job_created"`        a new lookup job was created
@@ -1347,14 +1367,27 @@ pub async fn jobs(
 ///
 /// `shipment_terminal` tells the client the shipment was DELIVERED or RETURNED when it asked.
 /// Refreshing does not change the shipment status; only a processed provider result does.
+///
+/// `?details=true` (2026-12-10): the lookup also fetches the more the courier shows after the
+/// customer's own details (`more_details` of the request), asking the caller for them, one
+/// step at a time. 409 `no_more_details` where the courier shows nothing more, 409
+/// `lookup_running` while another lookup of the number runs, 409 `details_limit` after five
+/// within an hour.
 pub async fn refresh(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Extension(CorrelationId(correlation_id)): Extension<CorrelationId>,
     super::ApiPath(id): super::ApiPath<String>,
+    super::ApiQuery(query): super::ApiQuery<RefreshQuery>,
 ) -> Result<Response, ApiError> {
-    let refreshed =
-        dispatch::refresh(&state.pool, caller.user_id, parse_id(&id)?, correlation_id).await?;
+    let refreshed = dispatch::refresh(
+        &state.pool,
+        caller.user_id,
+        parse_id(&id)?,
+        correlation_id,
+        query.details,
+    )
+    .await?;
     let job: Option<JobView> = tracking::latest_job(&state.pool, refreshed.shipment_id)
         .await?
         .map(Into::into);

@@ -97,10 +97,13 @@ pub fn check_answer(
     if serde_json::to_vec(answer).map_or(true, |bytes| bytes.len() > MAX_ANSWER_BYTES) {
         return Err("the answer is too large");
     }
-    // At least one value: an answer of nothing is no answer (and the worker refuses one).
-    if !answer
-        .values()
-        .any(|v| v.as_str().is_some_and(|text| !text.is_empty()))
+    // At least one value: an answer of nothing is no answer. Except where every value is
+    // optional (a question for the customer's own details, 2026-12-10): leaving all of them
+    // out says "skip", and the adapter keeps the result it has.
+    if !fields.iter().all(|f| f.optional)
+        && !answer
+            .values()
+            .any(|v| v.as_str().is_some_and(|text| !text.is_empty()))
     {
         return Err("the answer has no value");
     }
@@ -179,6 +182,23 @@ mod tests {
         ] {
             assert!(check_fields(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_answer_of_nothing_is_a_skip_only_where_every_value_is_optional() {
+        let optional = check_fields(&json!([
+            {"name": "mobile", "label": "Mobile number", "secret": false, "optional": true},
+        ]))
+        .unwrap();
+        check_answer(&answer(json!({})), &optional).unwrap();
+        check_answer(&answer(json!({"mobile": ""})), &optional).unwrap();
+        let needed = check_fields(&json!([
+            {"name": "username", "label": "User", "secret": false},
+            {"name": "otp", "label": "Code", "optional": true},
+        ]))
+        .unwrap();
+        assert!(check_answer(&answer(json!({})), &needed).is_err());
+        assert!(check_answer(&answer(json!({"otp": ""})), &needed).is_err());
     }
 
     #[test]

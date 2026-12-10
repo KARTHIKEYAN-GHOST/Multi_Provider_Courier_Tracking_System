@@ -368,8 +368,21 @@ async fn an_answer_requeues_the_job_and_only_its_worker_can_fetch_it(pool: PgPoo
     assert_eq!(message["payload"]["intervention_id"], id.as_str());
     assert_eq!(message["payload"]["attempt"], 1);
     assert!(message["payload"]["session_ref"].is_string());
-    // No label was given: the params are as empty as the lookup's.
-    assert_eq!(message["payload"]["params"], json!({}));
+    // No label was given: the params are the lookup's, which a person asked for (2026-12-10:
+    // an adapter may ask them for more, such as the details behind a mobile number).
+    assert_eq!(
+        message["payload"]["params"],
+        json!({ "person_waiting": true })
+    );
+    let track: Value =
+        sqlx::query_scalar("SELECT payload FROM outbox_messages WHERE message_type = 'job.track'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        track["payload"]["params"],
+        json!({ "person_waiting": true })
+    );
     assert!(!message.to_string().contains(ANSWER));
     courier_engine::messaging::contracts::parse_job_track(message.to_string().as_bytes()).unwrap();
 
@@ -1074,7 +1087,10 @@ async fn a_resume_carries_the_label_the_lookup_was_started_with(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(message["payload"]["params"], json!({ "number_type": "LR" }));
+    assert_eq!(
+        message["payload"]["params"],
+        json!({ "number_type": "LR", "person_waiting": true })
+    );
 }
 
 /// The message of the requester's own request, as they see it.

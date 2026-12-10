@@ -250,6 +250,20 @@ async def test_a_refused_answer_is_permanent_and_an_outage_is_retryable(
     assert TOKEN not in str(raised.value)
 
 
+async def test_an_empty_set_of_values_is_a_persons_skip() -> None:
+    # 2026-12-10: a question for the customer's own details whose every value is optional
+    # (``details_required``) may be skipped; the adapter gets an empty dict.
+    resolver = engine(lambda request: httpx.Response(200, json={"answer": {}}))
+    assert await resolver.intervention_response("i", "s", "j", 1) == {}
+
+
+@pytest.mark.parametrize("body", [{"answer": {"mobile": 7}}, {"answer": []}, {"answer": {}, "response": "x"}])
+async def test_named_values_that_are_not_all_text_are_unreadable(body: dict[str, Any]) -> None:
+    resolver = engine(lambda request: httpx.Response(200, json=body))
+    with pytest.raises(CredentialServiceUnavailable):
+        await resolver.intervention_response("i", "s", "j", 1)
+
+
 @pytest.mark.parametrize("body", [{}, {"response": ""}, {"response": 7}, {"response": None}])
 async def test_an_unreadable_answer_is_an_outage_not_an_answer(body: dict[str, Any]) -> None:
     resolver = engine(lambda request: httpx.Response(200, json=body))

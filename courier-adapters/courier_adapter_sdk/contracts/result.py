@@ -104,6 +104,10 @@ class ShipmentDetails(Contract):
     origin: Location | None = None
     destination: Location | None = None
     weight: Weight | None = None
+    #: The courier shows more (the full history) after the customer's own details: the mobile
+    #: number or e-mail given at booking (then a code it sends there), or their sign-in at the
+    #: courier (2026-12-10). The person is offered it after the basic result.
+    more_details: Literal["mobile", "email", "login"] | None = None
 
 
 class RawResponse(Contract):
@@ -162,4 +166,9 @@ class JobResultEnvelope(Envelope[JobResult]):
         # Nulls inside a body are kept by the dump as they are.
         if self.payload.raw_response is not None:
             data["payload"]["raw_response"].setdefault("body", None)
+        # "Nothing more behind the customer's details" is said, not left out: left out keeps
+        # what the Engine knew, so a courier that stopped asking stayed "more" (review,
+        # 2026-12-10).
+        if self.payload.shipment is not None:
+            data["payload"]["shipment"].setdefault("more_details", None)
         return json.dumps(data, separators=(",", ":")).encode()

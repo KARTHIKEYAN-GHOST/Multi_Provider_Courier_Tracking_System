@@ -17,6 +17,7 @@ import re
 import stat
 import struct
 import sys
+import tempfile
 import threading
 import urllib.parse
 import zlib
@@ -482,7 +483,7 @@ def test_answer_hides_secret_fields(engine: Any, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli.getpass, "getpass", secret)
     monkeypatch.setattr("builtins.input", answers({"User name": "me"}))
     assert cli.main(["answer", CHALLENGE_ID], env(fake)) == 0
-    assert hidden == ["Password: ", "One-time code: "]
+    assert hidden == ["Password: ", "One-time code (optional: press Enter to skip): "]
     assert fake.requests[-1]["body"] == {"answer": {"username": "me", "password": "PW-SECRET"}}
     out = capsys.readouterr().out
     assert "PW-SECRET" not in out
@@ -1038,6 +1039,20 @@ def test_half_blocks_draw_a_10x4_picture_at_5_columns_as_one_line_of_5() -> None
 GOOD_PNG = make_png(4, 2, 2, [bytes(12), bytes(12)])
 
 
+def test_a_picture_that_fits_the_terminal_is_drawn_at_its_own_width(
+    capsys: Any, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2026-12-10, the owner's live test: a 200-pixel CAPTCHA drawn in 120 columns read 12824
+    # for 12827. A picture narrower than the terminal is no longer shrunk.
+    wide = make_png(200, 2, 2, [bytes(600), bytes(600)])
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda: os.terminal_size((220, 50)))
+    shown = cli.show_picture(wide, "png", "c-1", {"COLORTERM": "truecolor"}, is_tty=True,
+                             which=lambda name: None)  # fmt: skip
+    assert shown == "half_blocks"
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first.count("\u2580") == 200
+
+
 class Picture:
     """show_picture with every outside effect replaced and recorded."""
 
@@ -1106,6 +1121,14 @@ def test_the_picture_is_shown_the_best_way_the_terminal_allows(
         assert not Path(picture.temp_files[0]).exists(), "the temporary copy is removed"
     saved = list(home.glob("challenge-*"))
     assert bool(saved) == (expected in ("viewer", "saved"))
+    if expected == "half_blocks":
+        # Drawn in coloured blocks, the picture is kept too, to open when it is hard to read
+        # (2026-12-10): in the temporary folder, readable by its user only, never beside you.
+        kept = Path(printed.split("Hard to read? Open the picture: ", 1)[1].split()[0])
+        assert kept.read_bytes() == data
+        assert kept.parent == Path(tempfile.gettempdir())
+        assert kept.stat().st_mode & 0o077 == 0
+        kept.unlink()
     if expected == "viewer":
         assert picture.opened == [["/usr/bin/xdg-open", str(saved[0].name)]]
 
@@ -2236,31 +2259,29 @@ def _unknown(method: str, path: str, body: Any) -> Reply:
     return 404, {"error": {"code": "not_found", "message": "not found"}}, {}
 
 
-@pytest.mark.parametrize(("reply", "code"), [("y", 0), ("n", 3), ("", 3)])
-def test_an_unknown_courier_is_added_only_when_the_user_says_so(
-    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, reply: str, code: int
+def test_an_unknown_courier_is_added_at_once_without_a_question(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
+    # 2026-12-10, the owner: no y/N question for a new courier (a name nearly like a known
+    # courier's is still offered as "did you mean" first, by the Engine).
     fake = engine(_unknown)
     _terminal(monkeypatch)
     asked: list[str] = []
-    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or reply)
-    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == code
-    assert asked == ["Add it as a new courier? [y/N] "]
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "")
+    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == 0
+    assert asked == []
     posts = [r["body"] for r in fake.requests if r["method"] == "POST"]
-    if code == 0:
-        assert posts[-1] == {"provider_name": "Dumy Couer", "tracking_number": "SK123456", "new_courier": True}
-    else:
-        assert len(posts) == 1, "nothing is started"
+    assert posts[-1] == {"provider_name": "Dumy Couer", "tracking_number": "SK123456", "new_courier": True}
     printed = capsys.readouterr().out
-    assert "No courier named Dumy Couer is known yet." in printed
+    assert "Dumy Couer is a new courier: the system finds its website" in printed
     assert "new_courier" not in printed
 
 
-def test_an_unknown_courier_outside_a_terminal_exits_3_and_starts_nothing(engine: Any, capsys: Any) -> None:
+def test_an_unknown_courier_outside_a_terminal_is_added_too(engine: Any, capsys: Any) -> None:
     fake = engine(_unknown)
-    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == 3
-    assert len(fake.requests) == 1
-    assert "check the courier's name" in capsys.readouterr().err
+    assert cli.main(["track", "Dumy Couer", "SK123456"], env(fake)) == 0
+    posts = [r["body"] for r in fake.requests if r["method"] == "POST"]
+    assert posts[-1]["new_courier"] is True
 
 
 def test_none_of_these_is_the_confirmation_and_a_suggestion_says_it_is_being_set_up(
@@ -2428,3 +2449,103 @@ def test_a_moment_without_the_server_is_waited_out(
     _terminal(monkeypatch)
     assert cli.main(["track", "Sky King", "SK123456"], env(fake)) == 0
     assert "Out For Delivery" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- 2026-12-10: more details
+
+
+def _more_engine(engine: Any, more: str | None) -> Any:
+    """Sky King shows two scans to anyone and five after the customer's mobile number and code."""
+    basic = [{"occurred_at": "2026-12-07T09:05:00Z", "raw_status": "Booked", "source": "courier"}]
+    full = [*basic, {"occurred_at": "2026-12-08T09:05:00Z", "raw_status": "Out For Delivery", "source": "courier"}]
+    asked = {"details": False}
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST" and path.endswith("/refresh?details=true"):
+            asked["details"] = True
+            return 202, {"result": "job_created"}, {}
+        if method == "POST":
+            return 201, view(stage="looking_up", message="Looking up your parcel at Sky King."), {}
+        if "/events" in path:
+            # The shared history never holds what was behind the customer's details.
+            return 200, {"items": basic, "next_cursor": None}, {}
+        mine = {"fetched_at": "2026-12-08T10:00:00Z", "events": full} if asked["details"] else None
+        return 200, view(stage="tracked", message="Status: in transit.", more_details=more,
+                         details=mine, last_event_at="2026-12-08T09:05:00Z"), {}  # fmt: skip
+
+    return engine(route)
+
+
+def _terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.Cli, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+
+
+def test_the_basic_result_comes_first_then_more_details_are_offered_and_fetched_on_a_yes(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = _more_engine(engine, "mobile")
+    _terminal(monkeypatch)
+    questions: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": questions.append(prompt) or "y")
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    # The basic history is printed before the offer; the full one after the yes.
+    assert printed.index("Booked") < printed.index("after the mobile number given at booking")
+    assert questions == ["Get them now? [y/N] "], "offered once, never again after the details"
+    after = printed.split("mobile number given at booking", 1)[1]
+    assert "Full history" in after
+    assert "Out For Delivery" in after
+    assert [r["path"] for r in fake.requests if r["method"] == "POST"][-1].endswith("/refresh?details=true")
+
+
+def test_a_refused_details_lookup_leaves_the_tracked_result_a_success(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    basic = [{"occurred_at": "2026-12-07T09:05:00Z", "raw_status": "Booked", "source": "courier"}]
+
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "POST" and "details=true" in path:
+            return 409, {"error": {"code": "lookup_running", "message": "a lookup of this number is running"}}, {}
+        if method == "POST":
+            return 201, view(stage="looking_up", message="Looking up your parcel at Sky King."), {}
+        if "/events" in path:
+            return 200, {"items": basic, "next_cursor": None}, {}
+        return 200, view(stage="tracked", message="Status: booked.", more_details="mobile",
+                         last_event_at="2026-12-07T09:05:00Z"), {}  # fmt: skip
+
+    fake = engine(route)
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "No more details now" in printed
+    assert f"courier details {REQUEST_ID}" in printed
+
+
+def test_more_details_declined_are_left_for_later(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = _more_engine(engine, "email")
+    _terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    printed = capsys.readouterr().out
+    assert "after the e-mail given at booking" in printed
+    assert f"Later, if you like: courier details {REQUEST_ID}" in printed
+    assert not any("details=true" in r["path"] for r in fake.requests)
+
+
+def test_a_courier_that_shows_everything_asks_nothing_more(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = _more_engine(engine, None)
+    _terminal(monkeypatch)
+
+    def no_question(prompt: str = "") -> str:
+        raise AssertionError(f"asked: {prompt}")
+
+    monkeypatch.setattr("builtins.input", no_question)
+    assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
+    assert "more details" not in capsys.readouterr().out

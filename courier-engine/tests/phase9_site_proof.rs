@@ -597,7 +597,9 @@ async fn number_unknown_keeps_the_site_and_marks_the_shipment_not_found(pool: Pg
     assert_eq!(shown.body["stage"], "number_not_found");
     assert_eq!(
         shown.body["message"],
-        "Sky King does not know number SK123456: check it and try again."
+        "Sky King does not know number SK123456: check it and try again. If it is a particular \
+         kind of number, send it again with its kind (for example: SK123456 (LRN), or AWB \
+         SK123456)."
     );
     // Nothing is built with that number again; another requester's number is tried.
     onboarding::open_build_tasks(&pool).await.unwrap();
@@ -609,6 +611,96 @@ async fn number_unknown_keeps_the_site_and_marks_the_shipment_not_found(pool: Pg
         claimed["trial_numbers"],
         json!([{ "tracking_number": "SK999999", "expect": "requester", "events": 0 }])
     );
+}
+
+/// 2026-12-10, the owner's live test: Delhivery tracks an LRN apart from an AWB, and the
+/// build tried the bare number as an AWB. The same number sent again with its kind is looked
+/// up again: the not-found mark goes, the build tries it with its kind, and a number sent with
+/// the kind it already has changes nothing.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_number_sent_again_with_its_kind_is_tried_again_with_that_kind(pool: PgPool) {
+    let app = app(&pool);
+    let internal = internal(&pool);
+    let (code, _, user) = added(&pool, &app, "Sky King").await;
+    let id = request(&app, &user, &code, "319823622", Value::Null)
+        .await
+        .id();
+    report(&internal, &[("https://skyking.example/", seen(false))]).await;
+    let (_, reply) = finish(
+        &internal,
+        json!({ "status": "failed", "reason": "x", "proof": "number_unknown",
+                "proof_numbers": ["319823622"] }),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    assert!(tasks(&pool, &code).await.iter().all(|t| t.1 != "pending"));
+    let again = call(
+        &app,
+        Method::POST,
+        "/v1/tracking-requests",
+        Some(&user),
+        Some(json!({ "provider_code": code, "tracking_number": "319823622 (LRN)" })),
+    )
+    .await;
+    assert_eq!(again.status, 200, "the same request: {:?}", again.body);
+    assert_eq!(again.id(), id);
+    assert_eq!(again.body["stage"], "looking_up", "{:?}", again.body);
+    let (checks, kind): (i32, Option<String>) = sqlx::query_as(
+        "SELECT not_found_checks, number_type FROM shipments WHERE tracking_number = '319823622'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((checks, kind.as_deref()), (0, Some("LR")));
+    let proof: Vec<String> =
+        sqlx::query_scalar("SELECT proof_numbers FROM providers WHERE code = $1")
+            .bind(&code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(proof.is_empty(), "{proof:?}");
+    onboarding::open_build_tasks(&pool).await.unwrap();
+    let (_, _, claimed) = claim(&internal).await;
+    assert_eq!(
+        claimed["trial_numbers"],
+        json!([{ "tracking_number": "319823622", "expect": "requester", "events": 0,
+                 "number_type": "LR" }])
+    );
+    assert_eq!(
+        again.body["number_type"], "LR",
+        "the request shows the kind given last"
+    );
+
+    // Hostile (review): switching kinds back and forth starts nothing more. A kind not tried
+    // yet is looked up; one tried before is not.
+    let not_found = || {
+        sqlx::query("UPDATE shipments SET not_found_checks = 3 WHERE tracking_number = '319823622'")
+            .execute(&pool)
+    };
+    let send = |kind: &'static str| {
+        call(
+            &app,
+            Method::POST,
+            "/v1/tracking-requests",
+            Some(&user),
+            Some(
+                json!({ "provider_code": code, "tracking_number": format!("319823622 ({kind})") }),
+            ),
+        )
+    };
+    let checks = || {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT not_found_checks FROM shipments WHERE tracking_number = '319823622'",
+        )
+        .fetch_one(&pool)
+    };
+    not_found().await.unwrap();
+    assert_eq!(send("AWB").await.status, 200);
+    assert_eq!(checks().await.unwrap(), 0, "AWB was not tried yet");
+    not_found().await.unwrap();
+    assert_eq!(send("LRN").await.status, 200);
+    assert_eq!(checks().await.unwrap(), 3, "LR was tried before");
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

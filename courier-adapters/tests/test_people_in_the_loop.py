@@ -24,6 +24,7 @@ from courier_adapter_sdk import (
     TrackingEvent,
     TrackingResult,
     TrackRequest,
+    details_required,
     login_required,
     otp_required,
     relogin_required,
@@ -144,6 +145,47 @@ def test_a_challenge_with_fields_needs_one_to_eight_distinct_ones(helper: Any) -
         helper("x", [Field(f"f{i}", "F") for i in range(9)], {})
 
 
+def test_details_are_asked_shown_as_typed_and_may_be_skipped() -> None:
+    # 2026-12-10: a courier's detailed history behind the customer's mobile number. The Engine
+    # gives a question whose every value is shown as typed to the person who asked for the
+    # lookup, and an empty answer is a skip: so every field is shown as typed (a password
+    # excepted) and optional, whatever the adapter wrote.
+    raised = details_required(
+        "Delhivery shows the full history after the mobile number given at booking.",
+        (Field("mobile", "Mobile number given at booking", max_length=15),),
+        {"step": "details"},
+    )
+    assert raised.challenge.kind == "session"
+    (field,) = raised.challenge.fields or ()
+    assert (field.name, field.secret, field.optional, field.max_length) == ("mobile", False, True, 15)
+    with pytest.raises(ValueError, match="1 to 8"):
+        details_required("x", (), {})
+    # The customer's sign-in at the courier: the password stays hidden.
+    signed = details_required("x", (Field("email", "E-mail"), Field("password", "Password")), {})
+    assert [(f.name, f.secret) for f in signed.challenge.fields or ()] == [
+        ("email", False),
+        ("password", True),
+    ]
+    named = details_required(
+        "x", (Field("shipping_ref", "Ref"), Field("login_password", "Password"), Field("pin", "PIN")), {}
+    )
+    assert [f.secret for f in named.challenge.fields or ()] == [False, True, True]
+
+
+def test_a_request_says_its_numbers_kind_and_whether_a_person_waits() -> None:
+    from courier_adapter_sdk import TrackRequest
+
+    plain = TrackRequest("delhivery", "319823622")
+    assert (plain.number_type, plain.person_waiting) == (None, False)
+    asked = TrackRequest("delhivery", "319823622", {"number_type": "LR", "person_waiting": True})
+    assert (asked.number_type, asked.person_waiting) == ("LR", True)
+    # Only a real True counts: a re-check nobody watches never asks a person.
+    odd = TrackRequest("delhivery", "319823622", {"number_type": 5, "person_waiting": "yes", "details": 1})
+    assert (odd.number_type, odd.person_waiting, odd.wants_details) == (None, False, False)
+    assert TrackRequest("delhivery", "319823622", {"details": True}).wants_details
+    assert not asked.wants_details
+
+
 def test_the_contract_model_follows_the_schema_for_fields() -> None:
     message = json.loads((FIXTURES / "valid" / "job.intervention_required.relogin.json").read_text())
     parsed = InterventionRequiredEnvelope.model_validate(message)
@@ -251,9 +293,11 @@ async def test_the_resolver_reads_named_values_and_refuses_odd_ones() -> None:
         "i", "s", "j", 1
     ) == {"username": "u", "password": TYPED}
     assert await engine({"response": "424242"}).intervention_response("i", "s", "j", 1) == "424242"
+    # An empty set of values is a skip of a question whose every value is optional
+    # (``details_required``, 2026-12-10), no longer an odd answer.
+    assert await engine({"answer": {}}).intervention_response("i", "s", "j", 1) == {}
     odd: Any
     for odd in (
-        {"answer": {}},
         {"answer": {"password": 7}},
         {"answer": [TYPED]},
         {"answer": {"password": TYPED}, "response": "1"},

@@ -30,6 +30,8 @@ courier track "Sky King" AB123456789
 courier track sky king AB123456789 --ref "order 7"
 courier track "Sky King" AB123456789 --extra
 courier track "Azeem Transport" "IND-67101 (LR)"
+courier track Delhivery "319823622 (LRN)"
+courier details 0193a1b2   # the more some couriers show after your mobile number and a code
 courier track "Azeem Transport" --number "IND 67101/A"
 courier track "Sky King" 12345 --force
 ```
@@ -39,7 +41,10 @@ spelling ("SkyKing", "sky king" and "SKY-KING" are one courier). A number may ho
 any script, digits, spaces and symbols such as `# + / \ ( ) : , & ' @`, up to 100 characters:
 put it in quotes, or give it with `--number`. A label word the shell split off is kept with it
 (`LR IND-67101`, `LR: IND-67101`, `IND-67101 (LR)`); the server takes the label (LR, AWB,
-docket, consignment, C-note, waybill, GR, bilty) off the number and shows it beside it. ASCII
+docket, consignment, C-note, waybill, GR, bilty; LRN is an LR) off the number and shows it
+beside it. Give the kind when a courier tracks each kind apart (Delhivery: an LRN is not an AWB):
+the system then looks the number up as that kind. A number the courier did not know, sent again
+with its kind, is looked up again. ASCII
 letters are sent in upper case; spaces inside become one; `ab-12` and `AB 12` are one parcel.
 
 A number that cannot be one is refused at once with the rule it breaks (422, shown as
@@ -65,9 +70,16 @@ reader. What happens with the courier's name:
   spelling you picked a courier for is remembered for your organization: next time it finds
   that courier without asking. A courier that failed or has no online tracking is offered
   only on its exact name.
-- A name nobody knows: it says "No courier named ... is known yet." and asks "Add it as a new
-  courier? [y/N]" (outside a terminal: exit code 3, nothing started; `n` in the list above is
-  the same yes). Then the courier is started. The system finds its website by itself, proves
+- More details: some couriers (Delhivery) show the basic tracking to anyone and the full
+  history only after the mobile number or e-mail given at booking and a code they then send
+  there, or your sign-in with them. `courier track` prints the basic result first, then asks
+  "Get them now? [y/N]"; on a yes it asks for your number (or e-mail, or sign-in) alone, then,
+  once the courier has sent it, for the code, and prints the full history. Each may be skipped
+  with Enter. `courier details <id>` does it later. Your number, e-mail and password are used
+  for that lookup only. Couriers that show everything ask nothing (2026-12-10).
+- A name nobody knows: it says "... is a new courier: the system finds its website and sets
+  its tracking up." and starts it, without a question (2026-12-10; `n` in the list above is the
+  same). The system finds its website by itself, proves
   it with your number, and learns to read its tracking; nobody has to approve anything. You see
   the first result as soon as the system has read your parcel (stage `first_result`), and the
   lookup goes on by itself. `courier list` shows where it stands.

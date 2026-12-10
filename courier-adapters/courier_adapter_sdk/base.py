@@ -26,6 +26,31 @@ class TrackRequest:
     #: Provider-specific, non-secret parameters from the tracking request.
     params: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def number_type(self) -> str | None:
+        """The kind of number the user said it is: "LR" (also written LRN, GR or bilty),
+        "AWB", "DOCKET", "CONSIGNMENT", "CNOTE", "WAYBILL", ... or None when not said. A
+        courier that tracks each kind apart (an AWB on one page, an LRN on another) tries the
+        said kind first, then the others."""
+        value = self.params.get("number_type")
+        return value if isinstance(value, str) and value else None
+
+    @property
+    def person_waiting(self) -> bool:
+        """Whether a person asked for this lookup and is waiting for it (2026-12-10). False
+        for the automatic re-checks, which nobody watches."""
+        return self.params.get("person_waiting") is True
+
+    @property
+    def wants_details(self) -> bool:
+        """Whether the person asked for the more the courier shows after their own details
+        (2026-12-10): the mobile number or e-mail given at booking and a code the courier then
+        sends there, or their sign-in at the courier. Only then may the adapter ask for them
+        (``details_required``, then ``otp_required``), one step at a time. Every other lookup
+        returns the basic result, with ``ShipmentDetails(more_details="mobile")`` (or "email",
+        "login") where the courier shows more."""
+        return self.params.get("details") is True
+
 
 @dataclass(frozen=True)
 class TrackingResult:

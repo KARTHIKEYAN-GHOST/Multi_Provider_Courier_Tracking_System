@@ -277,7 +277,10 @@ async fn a_label_is_taken_off_the_number_and_shown_and_sent_as_its_type(pool: Pg
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(params, json!({ "number_type": "LR" }));
+    assert_eq!(
+        params,
+        json!({ "number_type": "LR", "person_waiting": true })
+    );
 
     // "LR-123" may be the number itself: nothing is taken off, no type, no params.
     let reply = track(&app, &key, "LR-123").await;

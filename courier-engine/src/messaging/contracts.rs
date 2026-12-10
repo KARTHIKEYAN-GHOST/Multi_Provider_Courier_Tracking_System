@@ -758,6 +758,11 @@ pub mod validate {
                 Some(place) => self::location(place, &format!("{path}.{key}"))?,
             }
         }
+        match shipment.get("more_details") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(m)) if matches!(m.as_str(), "mobile" | "email" | "login") => {}
+            Some(_) => return fail(path, "more_details must be mobile, email, login or null"),
+        }
         match shipment.get("weight") {
             None | Some(Value::Null) => {}
             Some(weight) => {

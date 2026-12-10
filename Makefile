@@ -157,8 +157,9 @@ smoke: env ## Start the test stack (make up-test) and check it with one dummy an
 	$(MAKE) up-test
 	bash infrastructure/smoke.sh "$(DOCKER)"
 
-down: ## Stop containers (data volumes are kept)
-	$(COMPOSE) down
+down: ## Stop containers (data volumes are kept), including the AI service, the test couriers and containers of services since removed
+	@# Every profile: a plain "down" left the AI service and the demo workers running (2026-12-10).
+	$(COMPOSE) --profile ai --profile test --profile democargo --profile demosecure down --remove-orphans
 
 destroy: ## Stop containers and delete data volumes
 	$(COMPOSE) down --volumes

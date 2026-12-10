@@ -48,6 +48,15 @@ pub enum DispatchError {
     },
     #[error("the provider's adapter is being repaired")]
     UnderRepair,
+    /// More details were asked for, but the courier shows nothing more (2026-12-10).
+    #[error("the courier shows no more details")]
+    NoMoreDetails,
+    /// More details were asked for too often (each may make the courier text the customer).
+    #[error("too many details lookups")]
+    DetailsLimit,
+    /// More details were asked for while a lookup of the shipment runs: asked again after it.
+    #[error("a lookup is running")]
+    LookupRunning,
     #[error("the provider's adapter is being built")]
     AdapterBeingBuilt,
     #[error("no adapter could be built for the provider")]
@@ -295,8 +304,9 @@ async fn try_create(
     // 2. Subscription: create, or find the caller's existing one.
     let (request_id, created) = subscribe(&mut tx, input, shipment.id, number_type).await?;
     // A request kept while the courier had no login (Phase 6) is looked up when its user asks
-    // again, now that it can be: its shipment never had a lookup.
-    let start = created || never_looked_up(&mut tx, shipment.id).await?;
+    // again, now that it can be: its shipment never had a lookup. So is a number sent again
+    // with a kind not tried before (2026-12-10): its user waits for that lookup.
+    let start = created || shipment.rekinded || never_looked_up(&mut tx, shipment.id).await?;
 
     // 3. Job: only for a new subscription, only if the shipment can still change,
     //    and only if no job is already active for the shipment.
@@ -450,12 +460,20 @@ async fn subscribe(
                 }
                 (id, true)
             }
-            None => (
-                tracking::find_active_request_id(conn, input.user_id, shipment_id)
+            None => {
+                let id = tracking::find_active_request_id(conn, input.user_id, shipment_id)
                     .await?
-                    .ok_or(sqlx::Error::RowNotFound)?,
-                false,
-            ),
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                // The kind given again is the requester's latest word (review, 2026-12-10).
+                if number_type.is_some() {
+                    sqlx::query("UPDATE tracking_requests SET number_type = $2 WHERE id = $1")
+                        .bind(id)
+                        .bind(number_type)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                (id, false)
+            }
         },
     )
 }
@@ -536,6 +554,9 @@ pub struct Refreshed {
     pub shipment_status: ShipmentStatus,
 }
 
+/// Details lookups one user may start for one number within an hour (2026-12-10).
+pub const MAX_DETAILS_PER_HOUR: i64 = 5;
+
 /// Starts a fresh lookup at the caller's explicit request.
 ///
 /// - A lookup already running for the shipment is reused; a second job is never created.
@@ -548,6 +569,7 @@ pub async fn refresh(
     user_id: Uuid,
     request_id: Uuid,
     correlation_id: Uuid,
+    details: bool,
 ) -> Result<Refreshed, DispatchError> {
     let mut tx = pool.begin().await?;
 
@@ -556,6 +578,35 @@ pub async fn refresh(
         .ok_or(DispatchError::RequestNotFound)?;
     if owned.archived_at.is_some() {
         return Err(DispatchError::ShipmentArchived);
+    }
+    // The more a courier shows after the customer's own details (2026-12-10): only where its
+    // adapter said there is more.
+    if details
+        && sqlx::query_scalar::<_, Option<String>>(
+            "SELECT more_details FROM shipments WHERE id = $1",
+        )
+        .bind(owned.shipment_id)
+        .fetch_one(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Err(DispatchError::NoMoreDetails);
+    }
+    // Each details lookup may make the courier text a code to the customer's phone: at most
+    // MAX_DETAILS_PER_HOUR per user and number (review, 2026-12-10).
+    if details
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM tracking_jobs
+              WHERE shipment_id = $1 AND initiated_by = $2 AND wants_details
+                AND created_at > clock_timestamp() - interval '1 hour'",
+        )
+        .bind(owned.shipment_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?
+            >= MAX_DETAILS_PER_HOUR
+    {
+        return Err(DispatchError::DetailsLimit);
     }
     let Some(target) = db::providers::dispatch_target_by_id(&mut tx, owned.provider_id).await?
     else {
@@ -612,7 +663,7 @@ pub async fn refresh(
     .execute(&mut *tx)
     .await?;
 
-    let result = match ensure_job(
+    let result = match ensure_job_as(
         &mut tx,
         &target,
         owned.shipment_id,
@@ -620,10 +671,13 @@ pub async fn refresh(
         JobTrigger::Manual,
         correlation_id,
         Some(user_id),
+        None,
+        details,
     )
     .await?
     {
         Some(_) => RefreshResult::JobCreated,
+        None if details => return Err(DispatchError::LookupRunning),
         None => RefreshResult::JobAlreadyActive,
     };
 
@@ -659,6 +713,7 @@ pub(crate) async fn ensure_job(
         correlation_id,
         initiated_by,
         None,
+        false,
     )
     .await
 }
@@ -676,6 +731,7 @@ pub(crate) async fn ensure_job_as(
     correlation_id: Uuid,
     initiated_by: Option<Uuid>,
     lookup: Option<&str>,
+    details: bool,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     // PostgreSQL's clock is the single time source for everything the scheduler, reaper and
     // relay will later compare against now(): the queue-wait deadline, the message's
@@ -709,6 +765,13 @@ pub(crate) async fn ensure_job_as(
             .execute(&mut *conn)
             .await?;
     }
+    // Before the message is written: its params say so (2026-12-10).
+    if details {
+        sqlx::query("UPDATE tracking_jobs SET wants_details = true WHERE id = $1")
+            .bind(job.id)
+            .execute(&mut *conn)
+            .await?;
+    }
     let attempt = 1;
     tracking::insert_attempt(conn, job.id, attempt, now).await?;
     enqueue_job_track(
@@ -728,31 +791,66 @@ pub(crate) async fn ensure_job_as(
 /// What a job asks the courier for, the same in `job.track` and in `job.resume` (review of
 /// Phase 7.3: a resume lost the label): the number to send, when not the stored one (the job's
 /// padded spelling, A12, else the spelling the courier answered to before), and the params:
-/// `padded`, and the label the user gave ("LR", "AWB"), by which an adapter with several kinds
-/// of lookup may choose. Both are absent when they do not apply, so the message is unchanged
-/// for most numbers.
+/// `padded`, the label the user gave ("LR", "AWB"), by which an adapter with several kinds
+/// of lookup may choose, and `person_waiting`. Each is absent when it does not apply.
 pub(crate) async fn lookup_of(
     conn: &mut PgConnection,
     job_id: Uuid,
-) -> Result<(Option<String>, serde_json::Map<String, serde_json::Value>), sqlx::Error> {
-    let (number_type, lookup, padded): (Option<String>, Option<String>, bool) = sqlx::query_as(
+) -> Result<Lookup, sqlx::Error> {
+    let (number_type, lookup, padded, person, details, platform): (
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = sqlx::query_as(
         "SELECT s.number_type, COALESCE(j.lookup_number, s.lookup_number),
-                j.lookup_number IS NOT NULL
+                j.lookup_number IS NOT NULL, j.initiated_by IS NOT NULL,
+                j.wants_details AND j.initiated_by IS NOT NULL,
+                s.access_scope NOT LIKE 'org:%'
            FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
           WHERE j.id = $1",
     )
     .bind(job_id)
     .fetch_optional(&mut *conn)
     .await?
-    .unwrap_or((None, None, false));
+    .unwrap_or((None, None, false, false, false, false));
     let mut params = serde_json::Map::new();
     if padded {
         params.insert("padded".into(), serde_json::Value::Bool(true));
     }
+    // A person asked for this lookup (a request or a refresh, not the automatic re-check): an
+    // adapter may ask them for more than the lookup needs, such as the mobile number and code
+    // behind a courier's detailed history (2026-12-10). Absent for an automatic lookup.
+    if person {
+        params.insert("person_waiting".into(), serde_json::Value::Bool(true));
+    }
+    // The person asked for the more a courier shows after their own details (2026-12-10): only
+    // this lookup may ask them for those details.
+    if details {
+        params.insert("details".into(), serde_json::Value::Bool(true));
+    }
     if let Some(number_type) = number_type {
         params.insert("number_type".into(), serde_json::Value::String(number_type));
     }
-    Ok((lookup, params))
+    Ok(Lookup {
+        number: lookup,
+        params,
+        // A details lookup asks the customer for their own details and sign-in: the
+        // platform's login is never handed to it, so nothing the customer types is mixed into
+        // the platform's session (review, 2026-12-10). An organization's own login stays.
+        with_login: !(details && platform),
+    })
+}
+
+/// What `lookup_of` says a job asks the courier for.
+pub(crate) struct Lookup {
+    /// The number to send, when not the stored one.
+    pub number: Option<String>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    /// Whether the job's login may be handed to the worker.
+    pub with_login: bool,
 }
 
 /// Writes the `job.track` outbox message of one attempt, honouring the provider's rate limit.
@@ -783,18 +881,21 @@ pub(crate) async fn enqueue_job_track(
             .execute(&mut *conn)
             .await?;
     }
-    let (lookup, params) = lookup_of(conn, job_id).await?;
+    let lookup = lookup_of(conn, job_id).await?;
     let mut message = job_track_message(
         Uuid::now_v7(),
         target,
         job_id,
         attempt,
-        lookup.as_deref().unwrap_or(tracking_number),
+        lookup.number.as_deref().unwrap_or(tracking_number),
         correlation_id,
         now,
         queue_deadline_at,
     );
-    message.payload.params = params;
+    message.payload.params = lookup.params;
+    if !lookup.with_login {
+        message.payload.credential_ref = None;
+    }
     outbox::enqueue_at(
         conn,
         routing::JOBS_EXCHANGE,

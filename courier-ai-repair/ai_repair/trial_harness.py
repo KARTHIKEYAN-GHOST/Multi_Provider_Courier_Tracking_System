@@ -123,6 +123,8 @@ def main() -> int:
     replaying = config.get("replay") is True
     #: The requesters' own numbers, whose results come back (Phase 9, 0b); never in a replay.
     results_for = set() if replaying else {str(n) for n in config.get("results_for", [])}
+    #: The kind each number was given with ("LR", "AWB" ...; 2026-12-10).
+    kinds = config.get("kinds") if isinstance(config.get("kinds"), dict) else {}
     #: Questions this run may still put to a person (Phase 6): at most three.
     asks_left = [3 if config.get("ask") is True and not replaying else 0]
     code_of: Any = str  # an adapter tree without status_code: every status counts as unmapped
@@ -365,7 +367,11 @@ def main() -> int:
             _browser=trial_browser if getattr(adapter, "uses_browser", False) is True else None,
         )  # fmt: skip
         ctx.saved_login = SavedLogin(trial_logins, b"t" * 32, "trial", trial_login_digest, ctx.log)
-        request = TrackRequest(provider_code=key, tracking_number=number)
+        # The kind the user said the number is, as a worker sends it (2026-12-10). Never
+        # "person_waiting" or "details": the trial checks the basic result, which asks nobody.
+        kind = kinds.get(number)
+        params = {"number_type": kind} if isinstance(kind, str) else {}
+        request = TrackRequest(provider_code=key, tracking_number=number, params=params)
         keep = number in results_for
         try:
             outcome, challenge = await outcome_of(adapter.track(request, ctx), keep)

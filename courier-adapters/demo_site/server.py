@@ -6,7 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import api, portal, secure
+from . import api, freight, portal, secure
 from .pages import Page, captcha_image, inbox, render, verify
 
 _NUMBER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
@@ -45,6 +45,13 @@ class Handler(BaseHTTPRequestHandler):
             if not _NUMBER.match(number):
                 return self._send(400, "<p>Enter a tracking number.</p>")
             return self._page(portal.track(number, cookies))
+        if url.path == "/freight/track":
+            number = query.get("number", [""])[0]
+            if not _NUMBER.match(number):
+                return self._page(freight.track("", query.get("kind", ["awb"])[0]))
+            return self._page(freight.track(number, query.get("kind", ["awb"])[0]))
+        if url.path == "/freight/inbox":
+            return self._page(freight.inbox(query.get("mobile", [""])[0]))
         if url.path == "/":
             return self._page(api.home())
         if url.path == "/api/docs":
@@ -67,7 +74,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
-        if path not in ("/verify", "/secure/login", "/portal/login", "/portal/otp", "/portal/verify"):
+        if path not in (
+            "/verify",
+            "/secure/login",
+            "/portal/login",
+            "/portal/otp",
+            "/portal/verify",
+            "/freight/details",
+            "/freight/verify",
+        ):
             return self._send(404, "<p>Page not found.</p>")
         try:
             length = int(self.headers.get("Content-Length", ""))
@@ -78,6 +93,10 @@ class Handler(BaseHTTPRequestHandler):
         form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         if path == "/secure/login":
             return self._page(secure.sign_in(form))
+        if path == "/freight/details":
+            return self._page(freight.send_code(form))
+        if path == "/freight/verify":
+            return self._page(freight.verify(form))
         cookies = self.headers.get("Cookie", "")
         if path == "/portal/login":
             return self._page(portal.sign_in(form))
