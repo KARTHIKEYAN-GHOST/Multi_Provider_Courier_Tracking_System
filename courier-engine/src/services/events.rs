@@ -413,8 +413,27 @@ async fn on_result(
         super::interventions::close_open(conn, p.job_id, "completed").await?;
     }
 
-    // Only the accepted execution's data is stored.
-    if closed.is_some() && p.outcome != JobOutcome::Failure {
+    // Only the accepted execution's data is stored. A details lookup's (2026-12-10) is behind
+    // the requester's own mobile number and code: it goes on their request alone, never on the
+    // shipment every user of the number shares (review).
+    let details_of: Option<Uuid> = sqlx::query_scalar(
+        "SELECT initiated_by FROM tracking_jobs WHERE id = $1 AND wants_details",
+    )
+    .bind(p.job_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    if closed.is_some() && p.outcome == JobOutcome::Success && details_of.is_some() {
+        sqlx::query(
+            "UPDATE tracking_requests SET details_events = $3, details_at = now(), updated_at = now()
+              WHERE shipment_id = $1 AND user_id = $2 AND status = 'active'",
+        )
+        .bind(shipment_id)
+        .bind(details_of)
+        .bind(serde_json::to_value(&p.events).unwrap_or_default())
+        .execute(&mut *conn)
+        .await?;
+    } else if closed.is_some() && p.outcome != JobOutcome::Failure && details_of.is_none() {
         store_answer(conn, shipment_id, provider_id, p).await?;
     }
     // An organization's own login is verified by its first lookup the courier answered
@@ -984,6 +1003,7 @@ async fn try_padded(
         Uuid::now_v7(),
         None,
         Some(&padded),
+        false,
     )
     .await?;
     Ok(())
@@ -1038,7 +1058,10 @@ pub(crate) async fn store_details(
                                  THEN ($2->'weight'->>'value')::numeric(14, 4) ELSE weight_value END,
              weight_unit = CASE WHEN jsonb_typeof($2->'weight') = 'object'
                                      AND round(($2->'weight'->>'value')::numeric, 4) > 0
-                                THEN $2->'weight'->>'unit' ELSE weight_unit END
+                                THEN $2->'weight'->>'unit' ELSE weight_unit END,
+             -- Left out: as known; null: nothing more (2026-12-10).
+             more_details = CASE WHEN $2 ? 'more_details' THEN $2->>'more_details'
+                                 ELSE more_details END
          WHERE id = $1"
     ))
     .bind(shipment_id)

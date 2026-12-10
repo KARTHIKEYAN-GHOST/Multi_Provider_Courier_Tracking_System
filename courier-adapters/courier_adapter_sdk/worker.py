@@ -357,6 +357,10 @@ class Worker:
             _login_key=self._login_key,
             _browser=self.browser,
         )
+        if getattr(job, "params", None) and job.params.get("details") is True:
+            # A lookup for the more behind the customer's own details (2026-12-10): a sign-in
+            # it makes is theirs; nothing of it is loaded or kept for other lookups.
+            ctx.saved_login.typed_by_a_person()
         lease: _Lease | None = None
         try:
             refused: _Outcome | None = None

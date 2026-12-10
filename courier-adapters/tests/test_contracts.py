@@ -89,6 +89,18 @@ def test_a_result_survives_a_round_trip_and_still_satisfies_the_schema(path: Pat
     )
 
 
+def test_a_result_with_shipment_details_says_whether_the_courier_shows_more() -> None:
+    """Left out keeps what the Engine knew: a courier that stopped asking for the customer's
+    details must say so, or the Engine offers "more details" for ever (review, 2026-12-10)."""
+    original = json.loads((FIXTURES / "valid" / "job.result.success_with_more_details.json").read_text())
+    resent = json.loads(JobResultEnvelope.model_validate(original).to_bytes())
+    assert resent["payload"]["shipment"]["more_details"] == "mobile"
+    del original["payload"]["shipment"]["more_details"]
+    resent = json.loads(JobResultEnvelope.model_validate(original).to_bytes())
+    assert resent["payload"]["shipment"]["more_details"] is None
+    assert schema_errors(resent) == []
+
+
 def test_timestamps_are_written_in_utc_with_a_z_suffix() -> None:
     path = fixture_files("valid", "job.started")[0]
     resent = json.loads(JobStartedEnvelope.model_validate_json(path.read_bytes()).to_bytes())

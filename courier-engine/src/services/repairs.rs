@@ -452,6 +452,10 @@ pub struct TrialNumber {
     pub expect: String,
     /// The events stored for it (0 for `any`).
     pub events: i64,
+    /// The kind the user said the number is ("LR", "AWB" ...; 2026-12-10): a courier may track
+    /// each kind apart (Delhivery: an LRN on another page than an AWB). Absent when not said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number_type: Option<String>,
 }
 
 /// Trial numbers handed out per task.
@@ -712,6 +716,7 @@ fn add_failed_numbers(numbers: &mut Vec<TrialNumber>, samples: &[Sample]) {
             tracking_number: sample.tracking_number.clone(),
             expect: "failed".into(),
             events: 0,
+            number_type: None,
         });
         added += 1;
     }
@@ -734,7 +739,8 @@ async fn trial_numbers(
             "SELECT s.tracking_number, 'found' AS expect,
                     (SELECT count(*) FROM tracking_events e
                       WHERE e.shipment_id = s.id AND e.source = 'courier'
-                               AND e.withdrawn_at IS NULL) AS events
+                               AND e.withdrawn_at IS NULL) AS events,
+                    s.number_type
                FROM shipments s JOIN adapters a ON a.provider_id = s.provider_id
               WHERE a.key = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
                 -- What the courier showed, never what a user recorded by hand (Phase 7.2).
@@ -762,7 +768,7 @@ async fn trial_numbers(
                     CASE WHEN p.site_approved_by IS NULL
                               OR p.site_approved_by IN ('auto', 'admin')
                          THEN 'requester' ELSE 'any' END AS expect,
-                    0::bigint AS events
+                    0::bigint AS events, s.number_type
                FROM shipments s JOIN providers p ON p.id = s.provider_id
               WHERE p.code = $1 AND s.archived_at IS NULL AND s.access_scope IN ('public', $3)
                 AND NOT (p.site_approved_by = 'auto' AND s.number_key = ANY(p.proof_numbers))

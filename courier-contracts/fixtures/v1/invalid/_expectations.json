@@ -306,5 +306,14 @@
       "time_precision"
     ],
     "reason": "time_precision is exact, date or none"
+  },
+  "job.result.shipment_bad_more_details.json": {
+    "keyword": "anyOf",
+    "path": [
+      "payload",
+      "shipment",
+      "more_details"
+    ],
+    "reason": "more details are behind a mobile number, an e-mail or a sign-in, or none"
   }
 }

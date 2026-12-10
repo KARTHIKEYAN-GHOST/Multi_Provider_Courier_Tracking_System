@@ -374,8 +374,10 @@ in one of your files."""
 ASK_NOTE = """\
 ask_person is for what only a person can give while you look at the courier's site: a one-time
 code it sent ("otp"), a CAPTCHA ("captcha"; give "selector", the CAPTCHA picture's element:
-only that element is shown to the person, never the whole page), or a sign-in the stored login
-cannot give ("login",
+only that element is shown to the person, never the whole page), a sign-in the stored login
+cannot give, or the customer's own details a courier wants before it shows more, such as the
+mobile number or e-mail given at booking (ask for it alone; once the courier has it and says it
+sent a code, ask for the code as its own "otp" question) ("login",
 with "fields": 1 to 8 of {"name": "username", "label": "User name", "secret": false}; secret is
 true by default). Never use it to get around a block, for anything you could find out yourself,
 or to have the person type the stored login. At most 3 questions per task (the trial run asks

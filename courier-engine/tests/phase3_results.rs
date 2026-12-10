@@ -551,3 +551,222 @@ async fn the_routes_are_for_the_repair_service_and_platform_admins(pool: PgPool)
     .await;
     assert_eq!(again.status, 404);
 }
+
+/// A successful lookup of `job_id` with these wordings, a day apart, and `shipment`.
+async fn succeed_with(pool: &PgPool, job_id: Uuid, wordings: &[&str], shipment: Value) {
+    let events: Vec<Value> = wordings
+        .iter()
+        .enumerate()
+        .map(|(i, w)| json!({ "raw_status": w, "occurred_at": format!("2026-12-0{}T09:00:00Z", i + 1) }))
+        .collect();
+    let body = json!({
+        "message_id": Uuid::now_v7(), "type": "job.result", "schema_version": "1.0",
+        "occurred_at": "2026-12-06T10:00:00Z", "correlation_id": Uuid::now_v7(),
+        "causation_id": null, "producer": "adapter-dummy@0.1.0",
+        "payload": {
+            "job_id": job_id, "attempt": 1, "execution_id": Uuid::now_v7(), "delivery_count": 0,
+            "worker_id": "dummy-test", "adapter_key": "dummy", "adapter_version": "0.1.0",
+            "started_at": "2026-12-06T10:00:00.100Z", "finished_at": "2026-12-06T10:00:00.300Z",
+            "outcome": "SUCCESS",
+            "raw_response": { "content_type": "text/plain", "body": "ok" },
+            "events": events,
+            "shipment": shipment,
+        },
+    })
+    .to_string();
+    handle_event(pool, body.as_bytes(), Sender::Engine, POLICY)
+        .await
+        .unwrap();
+}
+
+async fn newest_job(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM tracking_jobs ORDER BY created_at DESC, id DESC LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// 2026-12-10, the owner's live test of Delhivery: the basic tracking for anyone, the full
+/// history after the mobile number given at booking and a code it texts there. The basic
+/// result says there is more; the person asks for it afterwards, as a lookup of its own, which
+/// alone may ask them, never gets the platform's login, and whose result is theirs alone: it
+/// is kept on their request, never in the history every user of the number shares (review).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn more_details_are_offered_after_the_basic_result_and_fetched_by_a_lookup_of_their_own(
+    pool: PgPool,
+) {
+    let app = app(&pool);
+    let (_, key) = user(&pool, "asha@example.com").await;
+    let (_, other) = user(&pool, "ravi@example.com").await;
+    let created = track(&app, &key, "DUMMY-D2").await;
+    let id = created.id();
+    succeed_with(
+        &pool,
+        job_of(&created),
+        &["Booked", "In Transit"],
+        json!({ "more_details": "mobile" }),
+    )
+    .await;
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &key).await;
+    assert_eq!(shown.body["more_details"], "mobile", "{:?}", shown.body);
+    assert!(shown.body["details"].is_null());
+    let theirs = track(&app, &other, "DUMMY-D2").await;
+    // Their request looks the shared number up too.
+    succeed_with(
+        &pool,
+        newest_job(&pool).await,
+        &["Booked", "In Transit"],
+        json!({ "more_details": "mobile" }),
+    )
+    .await;
+
+    let details = format!("/v1/tracking-requests/{id}/refresh?details=true");
+    let asked = call(&app, Method::POST, &details, Some(&key), None).await;
+    assert_eq!(asked.status, 202, "{:?}", asked.body);
+    let job = newest_job(&pool).await;
+    let (wants, params, login): (bool, Value, Value) = sqlx::query_as(
+        "SELECT j.wants_details, m.payload->'payload'->'params',
+                COALESCE(m.payload->'payload'->'credential_ref', 'null'::jsonb)
+           FROM tracking_jobs j JOIN outbox_messages m ON m.payload->'payload'->>'job_id' = j.id::text
+          WHERE j.id = $1",
+    )
+    .bind(job)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(wants);
+    assert_eq!(params, json!({ "person_waiting": true, "details": true }));
+    assert!(login.is_null());
+    // Asked again while it runs: said so, nothing else started.
+    let again = call(&app, Method::POST, &details, Some(&key), None).await;
+    assert_eq!(
+        (again.status.as_u16(), again.body["error"]["code"].as_str()),
+        (409, Some("lookup_running")),
+        "{:?}",
+        again.body
+    );
+
+    let full = ["Booked", "In Transit", "Reached Hub", "Out For Delivery"];
+    succeed_with(&pool, job, &full, json!({ "more_details": "mobile" })).await;
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &key).await;
+    let mine = shown.body["details"]["events"].as_array().unwrap();
+    assert_eq!(mine.len(), 4, "{:?}", shown.body);
+    assert_eq!(mine[3]["raw_status"], "Out For Delivery");
+    // Nobody else sees it: not in the shared history, not on another user's request.
+    let events = get(&app, &format!("/v1/tracking-requests/{id}/events"), &key).await;
+    assert_eq!(
+        events.body["items"].as_array().unwrap().len(),
+        2,
+        "{:?}",
+        events.body
+    );
+    let other_view = get(
+        &app,
+        &format!("/v1/tracking-requests/{}", theirs.id()),
+        &other,
+    )
+    .await;
+    assert!(
+        other_view.body["details"].is_null(),
+        "{:?}",
+        other_view.body
+    );
+    let other_events = get(
+        &app,
+        &format!("/v1/tracking-requests/{}/events", theirs.id()),
+        &other,
+    )
+    .await;
+    assert_eq!(other_events.body["items"].as_array().unwrap().len(), 2);
+
+    // The next plain lookup asks nobody.
+    let plain = call(
+        &app,
+        Method::POST,
+        &format!("/v1/tracking-requests/{id}/refresh"),
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(plain.status, 202, "{:?}", plain.body);
+    let plain_job = newest_job(&pool).await;
+    let params: Value = sqlx::query_scalar(
+        "SELECT payload->'payload'->'params' FROM outbox_messages WHERE payload->'payload'->>'job_id' = $1",
+    )
+    .bind(plain_job.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        params,
+        json!({ "person_waiting": true }),
+        "only a details lookup asks"
+    );
+    succeed_with(
+        &pool,
+        plain_job,
+        &["Booked", "In Transit"],
+        json!({ "more_details": "mobile" }),
+    )
+    .await;
+
+    // At most five details lookups an hour per user and number: each may text the customer.
+    for _ in 0..4 {
+        let asked = call(&app, Method::POST, &details, Some(&key), None).await;
+        assert_eq!(asked.status, 202, "{:?}", asked.body);
+        succeed_with(
+            &pool,
+            newest_job(&pool).await,
+            &full,
+            json!({ "more_details": "mobile" }),
+        )
+        .await;
+    }
+    let limited = call(&app, Method::POST, &details, Some(&key), None).await;
+    assert_eq!(
+        (
+            limited.status.as_u16(),
+            limited.body["error"]["code"].as_str()
+        ),
+        (409, Some("details_limit")),
+        "{:?}",
+        limited.body
+    );
+
+    // The courier no longer shows more: said so, and none is asked for.
+    let plain = call(
+        &app,
+        Method::POST,
+        &format!("/v1/tracking-requests/{id}/refresh"),
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(plain.status, 202, "{:?}", plain.body);
+    succeed_with(
+        &pool,
+        newest_job(&pool).await,
+        &full,
+        json!({ "more_details": null }),
+    )
+    .await;
+    let shown = get(&app, &format!("/v1/tracking-requests/{id}"), &key).await;
+    assert!(shown.body["more_details"].is_null(), "{:?}", shown.body);
+    let refused = call(
+        &app,
+        Method::POST,
+        &format!("/v1/tracking-requests/{}/refresh?details=true", theirs.id()),
+        Some(&other),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            refused.status.as_u16(),
+            refused.body["error"]["code"].as_str()
+        ),
+        (409, Some("no_more_details")),
+        "{:?}",
+        refused.body
+    );
+}

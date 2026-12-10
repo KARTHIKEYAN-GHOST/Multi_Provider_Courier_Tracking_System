@@ -17,6 +17,10 @@ use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger, Shipmen
 pub struct ShipmentRef {
     pub id: Uuid,
     pub current_status: ShipmentStatus,
+    /// The number was given again with a kind not tried before, and is looked up again
+    /// (2026-12-10).
+    #[sqlx(default)]
+    pub rekinded: bool,
 }
 
 /// Finds the active shipment for (provider, tracking number), or creates it.
@@ -45,6 +49,36 @@ pub async fn upsert_active_shipment(
     .bind(access_scope)
     .execute(&mut *conn)
     .await?;
+    // The same number given again with another kind ("319823622 (LRN)" after a bare
+    // "319823622" the courier did not know; 2026-12-10, Delhivery tracks an LRN apart from an
+    // AWB): the kind is the user's latest word, and the number is looked up again; only for a
+    // kind not tried before, so switching back and forth starts nothing (review). Before the
+    // update below, which fills a missing kind in.
+    let rekinded = sqlx::query(
+        "UPDATE shipments s SET number_type = $4,
+                kinds_tried = s.kinds_tried || ARRAY[COALESCE(s.number_type, ''), $4],
+                not_found_checks = 0, number_not_found_at = NULL, lookup_number = NULL,
+                padding_tried = false,
+                next_poll_at = LEAST(COALESCE(s.next_poll_at, clock_timestamp()),
+                                     clock_timestamp())
+          WHERE s.id = (SELECT id FROM shipments
+                         WHERE provider_id = $1 AND access_scope = $3 AND archived_at IS NULL
+                           AND (number_key = $2 OR (number_key_version = 1 AND number_key = $5))
+                         ORDER BY created_at LIMIT 1)
+            AND $4::text IS NOT NULL
+            AND s.number_type IS DISTINCT FROM $4
+            AND NOT ($4 = ANY(s.kinds_tried))
+            AND (s.not_found_checks > 0 OR s.number_not_found_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM tracking_events e WHERE e.shipment_id = s.id)",
+    )
+    .bind(provider_id)
+    .bind(&key)
+    .bind(access_scope)
+    .bind(number_type)
+    .bind(crate::domain::tracking_number::legacy_key(tracking_number))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     let found = sqlx::query_as::<_, ShipmentRef>(
         "UPDATE shipments SET updated_at = now(), number_type = COALESCE(number_type, $4)
           WHERE id = (SELECT id FROM shipments
@@ -89,7 +123,23 @@ pub async fn upsert_active_shipment(
         .bind(number_type)
         .execute(&mut *conn)
         .await?;
-        return Ok(found);
+        if rekinded > 0 {
+            // A courier being built that said it did not know this number (its proof) tries
+            // it again: the new kind may be what its site wanted. Bounded by the kinds there
+            // are (review: a respelling, unbounded, never starts a build again).
+            sqlx::query(
+                "UPDATE providers SET proof_numbers = array_remove(proof_numbers, $2)
+                  WHERE id = $1 AND $2 = ANY(proof_numbers)",
+            )
+            .bind(provider_id)
+            .bind(&key)
+            .execute(&mut *conn)
+            .await?;
+        }
+        return Ok(ShipmentRef {
+            rekinded: rekinded > 0,
+            ..found
+        });
     }
     sqlx::query_as::<_, ShipmentRef>(
         "INSERT INTO shipments (id, provider_id, tracking_number, access_scope, number_key,
@@ -304,6 +354,9 @@ pub struct RequestRow {
     pub destination: Option<Value>,
     pub weight_value: Option<f64>,
     pub weight_unit: Option<String>,
+    pub more_details: Option<String>,
+    pub details_events: Option<Value>,
+    pub details_at: Option<Timestamp>,
     pub job_id: Option<Uuid>,
     pub job_status: Option<ExecutionStatus>,
     pub job_attempt: Option<i32>,
@@ -431,7 +484,7 @@ macro_rules! request_select {
                 GREATEST(s.last_event_at, m.occurred_at, eb.occurred_at) AS last_event_at,
                 s.next_poll_at, s.archived_at,
                 r.created_at, s.eta, s.origin, s.destination, s.weight_value::float8 AS weight_value,
-                s.weight_unit,
+                s.weight_unit, s.more_details, r.details_events, r.details_at,
                 j.id AS job_id, j.status AS job_status, j.attempt AS job_attempt,
                 j.max_attempts AS job_max_attempts, j.trigger AS job_trigger, j.outcome AS job_outcome,
                 j.last_error_class AS job_last_error_class, j.execution_count AS job_execution_count,
@@ -458,7 +511,8 @@ macro_rules! request_select {
                                 OR (hi.organization_id IS NOT NULL
                                     AND hi.organization_id = u.organization_id
                                     AND (u.role = 'org_admin' OR hi.requester_id = u.id))
-                                OR (hi.organization_id IS NULL AND hi.kind IN ('captcha', 'otp')
+                                OR (hi.organization_id IS NULL
+                                    AND hi.kind IN ('captcha', 'otp', 'session')
                                     AND hi.requester_id = u.id))) AS requester_answers,
                 EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
                          WHERE ra.provider_id = p.id AND rt.kind = 'repair'

@@ -92,6 +92,20 @@ and never a guess. `resume` takes `response: str | dict[str, str]`: a text for a
 CAPTCHA, the named values for a sign-in a person typed (`login_required(prompt, (Field("username", \
 "User name", secret=False), Field("password", "Password")), session)` from courier_adapter_sdk, \
 only when no stored login can sign in).
+- Kinds of number: couriers often track each kind apart (AWB, LR/LRN, order id) on a selector, \
+tab or address. `request.number_type` is the kind the user gave, or None (most do not know): \
+try that kind first, then every other kind; ShipmentNotFound only when none knows the number. \
+"Not a valid AWB" means try another kind. Try the users' numbers under each kind while you look.
+- More behind the customer's details (some couriers show the full history only after the \
+mobile number or e-mail given at booking and a code sent there, or the customer's sign-in): \
+ALWAYS return the basic result without asking, with ShipmentDetails(more_details="mobile" | \
+"email" | "login"). Only when `request.wants_details` ask, one step at a time: \
+details_required(prompt, (Field("mobile", "Mobile number given at booking"),), session) (a \
+sign-in: email and password fields); in resume an empty answer is a skip (return the basic \
+result), else submit it and, once the courier says it sent a code, otp_required(prompt, \
+session); in resume fetch the more and return it merged, more_details still set. No stored \
+login is given then. Any failure returns the basic result; never write the customer's values \
+anywhere. ask_person in the same order.
 - raw_status: adapters.india.status_code(text) unless the adapter already does otherwise. Return \
 the parcel's details (ShipmentDetails: eta, origin, destination, weight) when the page states \
 them; never anything about the recipient (name, phone, address, signature).
@@ -221,7 +235,8 @@ the first steps): import from courier_adapter_sdk itself; date_order: ClassVar[L
 events, shipment=None); events from courier_adapter_sdk.dates event(raw_status, when_text, \
 adapter=self, ...) / undated_event(raw_status); Location, ShipmentDetails take keyword \
 arguments; check_status(response) then ctx.keep_evidence(response); a one-time code: \
-otp_required(prompt, {page token}) and resume; never read or set a cookie."""
+otp_required(prompt, {page token}) and resume; never read or set a cookie; request.number_type \
+(or None) picks the kind; more_details / request.wants_details: see the rules."""
 
 
 def _block(title: str, text: str) -> str:
@@ -425,7 +440,8 @@ def new_provider(
         "key, a shared e-mail or account name, a token it fetches first) are part of its public "
         "request, not a login: put them in the adapter (or fetch them as the page does) and do "
         "not ask the user for them; needs_login is refused once the courier gave the requester's "
-        "parcel data without the user's login. If it is reached on a host outside the approved "
+        "parcel data without the user's login (more details behind the customer's mobile number "
+        "and a code are no login: see details_required). If it is reached on a host outside the approved "
         "ones, needs_host. A host "
         "approved for reading only is read with read_doc, never by the adapter. If the courier's "
         "own site has no tracking form, page or data request, say so with no_online_tracking "
@@ -548,8 +564,10 @@ characters), so put the most important first.
 courier-adapters/adapters/demosite/adapter.py with read_file and write the adapter the same way: \
 it hands the challenge to a person through the SDK.
 - To get past such a step yourself while you look at the site, use ask_person (when the task \
-says it is available): only for a code the courier sent, a CAPTCHA, or a sign-in the stored login \
-cannot give. Never for the stored login itself, never to get around a block. The answer comes \
+says it is available): only for a code the courier sent, a CAPTCHA, a sign-in the stored login \
+cannot give, or the customer's own details a courier wants before it shows more (the mobile \
+number given at booking: "login" with a field whose "secret" is false). Never for the stored login itself, \
+never to get around a block. The answer comes \
 back as a placeholder ({{answer.code}}, {{answer.<name>}}); you never see it.
 - run_checks checks the security rules and then runs the trial against the courier: run it as \
 soon as the adapter is written, and fix what it says with edit_file (not by reading and writing \

@@ -52,7 +52,9 @@ test couriers into `main` is how `demonova` and `demoshield` got there on 2026-1
    site of a new courier is found through Wikidata, domains made from its name and the keyless
    search. No value may start with a space (the scripts skip such a line). A daily cap on the AI's tokens:
    `AI_TOKENS_PER_DAY`.
-4. `make up-deps` (PostgreSQL, RabbitMQ, Redis); `make setup-browser` once.
+4. `make down` (stops the development stack, its AI service and its demo workers included;
+   the data is kept), then `make up-deps` (PostgreSQL, RabbitMQ, Redis); `make setup-browser`
+   once.
 5. Do not run `make auto-update`, `make up` or the Docker AI service at the same time.
 6. Use a new `TEST_STACK_NAME` for every run: a database of an earlier run may hold
    migrations that no longer exist. Another stack can run beside this one with
@@ -75,7 +77,8 @@ export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0   # the Engine is built with
 | T1 | `infrastructure/test-stack/stack.sh start` then `infrastructure/test-stack/stack.sh users` | site, Engine and every courier's worker "is up"; "user created" (an admin of the organization "Manual Traders") and "admin created" (a platform admin) |
 | T2 | `AI_REPAIR_PUSH_BRANCH=live-test AI_REPAIR_MAPPING_CHECK_S=120 infrastructure/test-stack/stack.sh ai` (one line; add `TEST_STACK_AI_DRY_RUN=true` for a run without push or pull request) | `repair_service_started … supplier=claude-code`, then the agent's steps |
 | T3 | `AUTO_UPDATE_BRANCH=live-test infrastructure/test-stack/stack.sh follow` (one line) | "following 'live-test' on GitHub", then pull, check and deploy (built from the checkout: CI publishes images for main only) |
-| T4 | `. infrastructure/test-stack/api.sh` | nothing: it loads the test commands |
+| T4 | `. infrastructure/test-stack/api.sh`, then `export COURIER_URL=http://127.0.0.1:18080 COURIER_API_KEY=$(cat infrastructure/test-stack/run/$TEST_STACK_NAME/user.key)` | nothing: it loads the test commands, and points `./courier` at this stack as the user (without the export it talks to the development stack on 8080) |
+| T5 | the same with `admin.key` | the platform admin (the service's staff): answers what only the staff may (`./courier answer <request id>`), and reads the demo portal's password and pretend phone (`portal_password`, `portal_inbox`) |
 
 `stack.sh status` lists the processes and the couriers (all `live`). Then paste into T4 once:
 
@@ -139,7 +142,9 @@ courier track dummy DUMMY-LOGIN-2       # asks username (visible) and password (
 ```
 
 Nothing tells you to run another command; a wrong picture answer brings a new picture in the
-same command. A one-time code is yours to type even when the lookup uses the service's own
+same command, to you, up to three wrong answers at one courier within an hour (then the staff
+answer: T5). The picture is drawn as wide as it is when the terminal has room, and saved too
+("Hard to read? Open the picture: challenge-....png"). A one-time code is yours to type even when the lookup uses the service's own
 account (2026-12-09), up to the job's own challenge limit; after 3 wrong codes by you, or 10 by
 everyone, at one courier within an hour, the next codes there go to the staff (2026-12-10); a sign-in on the service's own account (no organization's) is the
 staff's ("Demo Portal asks the service's staff to sign in; the lookup goes on by itself once
@@ -239,7 +244,8 @@ _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
   -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456"}' | _ts_json
 # 409 unknown_courier: "No courier named Pigeon Post is known yet. Add it as a new courier?"
-# Nothing is started until the user says so (2026-12-09):
+# The API starts nothing without new_courier; the courier tool sends it by itself (2026-12-10:
+# no y/N question; it says "Pigeon Post is a new courier: the system finds its website ..."):
 _ts_curl -s -X POST "$E/tracking-requests" -H 'Content-Type: application/json' \
   -d '{"provider_name":"Pigeon Post","tracking_number":"PP123456","new_courier":true,
        "extras":{"api_key":"demo-key-1","link":"https://pigeon.example/track?t=SECRET"}}' | _ts_json
@@ -386,6 +392,47 @@ too. Then the result is printed. Covered automatically by
 `courier-ai-repair/tests/test_first_build_behind_login.py` (the AI service with a scripted
 model against the real portal) and `courier-engine/tests/first_build_asks_the_requester.rs`
 (the Engine's API: the pause, the questions to the requester, another organization refused).
+
+### 6c. Kinds of number, and the full history behind a mobile number and a code (2026-12-10)
+
+Delhivery tracks an LRN apart from an AWB, and shows its full history only after the mobile
+number given at booking and a code then texted to it. Demo Freight does the same on this
+machine: `/freight/track?number=&kind=awb|lrn` (FR-AWB-n is known only as an AWB, FR-LRN-n only
+as an LRN; asked as the other kind it says "Please enter a valid waybill number"), two scans
+for anyone, and the full history (five scans) after the mobile number `9000000001` and the code
+sent to it (its pretend phone: http://127.0.0.1:18090/freight/inbox?mobile=9000000001; no code
+exists before the number is sent).
+
+```bash
+tdb <<'SQL'
+INSERT INTO providers (id, code, name, tracking_method, timeout_ms, queue_wait_max_ms, result_grace_ms,
+  max_attempts, retry_base_ms, retry_max_ms, status, tracking_url, hosts, notes, scraping_authorized,
+  permission_recorded_at, site_approved_by, added_by_organization)
+VALUES (gen_random_uuid(), 'demofreight', 'Demo Freight', 'scrape', 20000, 900000, 30000, 3, 5000, 300000,
+  'building', 'http://127.0.0.1:18090/freight/track', '{127.0.0.1}',
+  'Courier website on this machine (port 18090). Its tracking page is /freight/track.',
+  true, now(), 'admin', (SELECT id FROM organizations WHERE name = 'Manual Traders'));
+SQL
+./courier track demofreight FR-LRN-1   # no kind: most users do not know it
+```
+
+1. The build finds the kind selector, tries the number under each kind and finds it as an LRN;
+   the first result has the two scans. A user who knows the kind may give it
+   (`"FR-LRN-1 (LRN)"`, `LRN FR-LRN-1`, `AWB ...`): that kind is tried first.
+2. While it explores, the agent may ask you for the mobile number, alone ("Mobile number given
+   at booking (optional: press Enter to skip)"): type `9000000001`. Only then is a code sent;
+   the next question asks for it: read it on the pretend phone.
+3. After the merge (test 6), `./courier track demofreight FR-LRN-2`: the basic result (two
+   scans) is printed first, without a question. Then: "Demo Freight shows more details (the
+   full history) after the mobile number given at booking and a code it sends to it. Get them
+   now? [y/N]". `y`: the mobile number is asked alone; the code only after the courier sent it
+   (read it on the pretend phone); then the full history (five scans). Enter at the mobile
+   number skips. `N`: "Later, if you like: courier details <id>", which does the same later.
+   A courier that shows everything to anyone asks nothing more; the automatic re-checks never
+   ask, and never take away the scans the details brought.
+4. `./courier track demofreight FR-AWB-3`: the other kind, also without saying so. Had the
+   courier said it does not know a number, `./courier show` says how to send it with its kind
+   (optional), and sending it again with the kind looks it up again.
 
 ### 7. A courier that needs a login
 

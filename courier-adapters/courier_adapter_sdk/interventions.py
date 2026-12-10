@@ -170,6 +170,40 @@ def relogin_required(
     return _asking_for_fields("relogin", prompt, fields, session, expires_in_s)
 
 
+#: Names of values that are never shown as typed, whatever ``hidden`` says (review, 2026-12-10).
+_SECRET_NAME = re.compile(r"(?:^|_)(?:pass(?:word|code)?|pin|secret|token)(?:$|_)", re.IGNORECASE)
+
+
+def _hidden(name: str, hidden: set[str]) -> bool:
+    return name in hidden or _SECRET_NAME.search(name) is not None
+
+
+def details_required(
+    prompt: str,
+    fields: Iterable[Field],
+    session: dict[str, Any],
+    expires_in_s: int | None = None,
+    *,
+    hidden: Iterable[str] = ("password",),
+) -> NeedsHuman:
+    """The courier shows more (the detailed history, the delivery details) only after the
+    customer's own details: the mobile number or e-mail given at booking, then a code the
+    courier sends there, or their sign-in at the courier (2026-12-10). Raise it only when
+    ``request.wants_details`` (the person asked for the more, after the basic result). Ask for
+    the number alone: submit it to the courier in ``resume``, and only then raise
+    ``otp_required`` for the code it sent (the code does not exist before). Every value may be
+    left empty: ``resume`` then gets an empty ``dict``, and the adapter returns the basic
+    result. Make the fields with ``Field(name, label)``: each is shown as typed, except those
+    named in ``hidden`` and any named like a password ("login_password", "pin", "token"); ``secret``
+    and ``optional`` are set here."""
+    hide = set(hidden)
+    shown = tuple(
+        Field(f.name, f.label, secret=_hidden(f.name, hide), optional=True, max_length=f.max_length)
+        for f in checked_fields(fields)
+    )
+    return _asking_for_fields("session", prompt, shown, session, expires_in_s)
+
+
 def session_required(
     prompt: str, fields: Iterable[Field], session: dict[str, Any], expires_in_s: int | None = None
 ) -> NeedsHuman:

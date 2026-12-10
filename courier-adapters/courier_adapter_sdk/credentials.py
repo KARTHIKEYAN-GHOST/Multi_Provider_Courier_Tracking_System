@@ -130,10 +130,10 @@ class HttpCredentialResolver:
                 text, named = found.get("response"), found.get("answer")
                 if isinstance(text, str) and text:
                     return text
-                if (
-                    isinstance(named, dict)
-                    and named
-                    and all(isinstance(k, str) and isinstance(v, str) for k, v in named.items())
+                # An empty set of values is a person's skip of a question whose every value
+                # is optional (``details_required``, 2026-12-10).
+                if isinstance(named, dict) and all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in named.items()
                 ):
                     return dict(named)
             raise CredentialServiceUnavailable("the Engine returned an unreadable answer")

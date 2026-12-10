@@ -27,7 +27,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -188,7 +188,11 @@ def waiting_cases(task: Task, spec: ProviderSpec) -> list[Case]:
     admin set (2026-12-09). Otherwise "any": looked up, but nothing is sent."""
     trusted = spec.verify_site or spec.site_trusted
     return [
-        Case(n.tracking_number, "requester" if n.expect == "requester" and trusted else "any")
+        Case(
+            n.tracking_number,
+            "requester" if n.expect == "requester" and trusted else "any",
+            number_type=n.number_type,
+        )
         for n in task.trial_numbers
     ]
 
@@ -208,6 +212,41 @@ def probe_number(cases: list[Case]) -> str | None:
 
 #: A new courier (2026-12-09, SkyKing): the draft read the courier's answer for an unknown
 #: number (an empty list) as tracking data, and the trial's made-up number rightly failed it.
+#: The kind a user said their number is (2026-12-10, the owner's live test: the build looked an
+#: LRN up as Delhivery's AWB 80 times and gave up).
+NUMBER_KIND_NOTE = (
+    "The users say their numbers are: {kinds}. A courier often tracks each kind apart (a "
+    "selector, a tab or another address for AWB, LR/LRN, order id, reference): find where the "
+    "courier takes this kind and look it up there first. The adapter gets the kind as "
+    "request.number_type and tries that kind first, then the others."
+)
+
+#: What a stored kind is called, with the other names sites use for it.
+_KIND_WORDS = {
+    "LR": "LR (lorry receipt; sites also call it LRN, GR, bilty or consignment note)",
+    "GR": "GR (a lorry receipt; also LR, LRN or bilty)",
+    "BILTY": "bilty (a lorry receipt; also LR, LRN or GR)",
+    "AWB": "AWB (air waybill; also waybill or tracking number)",
+    "WAYBILL": "waybill (also AWB)",
+    "DOCKET": "docket number",
+    "CONSIGNMENT": "consignment number (also C-note or docket)",
+    "CNOTE": "C-note (consignment note; also docket)",
+}
+
+
+def kind_note(cases: Iterable[Case]) -> str:
+    """What the agent's task says of the kinds the users gave their numbers (2026-12-10), or
+    nothing when none gave one."""
+    kinds = sorted({case.number_type for case in cases if case.number_type})
+    if not kinds:
+        return ""
+    return "\n\n" + NUMBER_KIND_NOTE.format(kinds=", ".join(kind_words(k) for k in kinds))
+
+
+def kind_words(kind: str) -> str:
+    return _KIND_WORDS.get(kind, kind)
+
+
 NOT_FOUND_PROBE_NOTE = (
     "An invented number of the same shape, for the courier's answer to a number it does not "
     "know: {number}. Look it up once, with the same request the courier's page uses for the "
@@ -984,6 +1023,7 @@ class Repairer:
             task_text += "\n\n" + REAL_COURIER_NOTE
         if probe is not None:
             task_text += "\n\n" + NOT_FOUND_PROBE_NOTE.format(number=probe)
+        task_text += kind_note(cases or [])
         if operator and not {host for host, _ in origins_in(operator)} <= set(hosts):
             task_text += "\n\n" + TRIAL_ADDRESS_NOTE.format(
                 address=operator, variable=f"{key.upper()}_BASE_URL"
@@ -1312,7 +1352,9 @@ class Repairer:
             key, before, context, failures, hosts, domain=domain, signals=signals,
             versions=versions, running_version=task.adapter_version,
         )  # fmt: skip
-        cases = [Case(n.tracking_number, n.expect, n.events) for n in task.trial_numbers]
+        cases = [
+            Case(n.tracking_number, n.expect, n.events, number_type=n.number_type) for n in task.trial_numbers
+        ]
         for sample in task.samples:
             if all(case.number != sample.tracking_number for case in cases):
                 # The adapter failed on it: it must now read it or say not found (Phase 8.5).

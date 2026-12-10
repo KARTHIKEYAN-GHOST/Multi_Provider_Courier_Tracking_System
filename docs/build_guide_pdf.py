@@ -1071,6 +1071,13 @@ B("SkyKing: its page sends a fixed key and a shared e-mail for every visitor; th
   "A site is proven when the build sends its first result, so a task claimed again after its pull request was opened no longer loses the proof.",
   "Requesters are sent to courier challenges only for a challenge they may answer, and the message says what is asked (a code, a picture check, a login).",
   "courier track waits in a terminal and prints the result with each event's place; a name alone asks for the number; ids are listed long enough to tell apart; messages carry no API field names and times are to the minute.")
+H2("The live test of 2026-12-10 and its fixes")
+P("Allcargo was built by itself in about 8 minutes (45 agent steps) and looked up in seconds afterwards. Delhivery failed: the owner's number was an LRN, which Delhivery tracks apart from an AWB, and its full history needs the mobile number given at booking and a code it then texts there. The picture check went to the staff after one misread digit. Fixed in one batch, then reviewed independently and fixed again.")
+B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say the kind; most users do not know it, so an adapter tries every kind its courier takes. A number the courier did not know, sent again with a kind not tried before, is looked up again (switching back and forth starts nothing more).",
+  "More details: an adapter returns the basic result first and says the courier shows more after the customer's mobile number, e-mail or sign-in. courier track then offers \"Get them now? [y/N]\"; on a yes the number is asked alone, the code only after the courier sent it, each skippable. courier details <id> does it later. Couriers that show everything ask nothing.",
+  "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
+  "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
+  "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
 H1("20. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",

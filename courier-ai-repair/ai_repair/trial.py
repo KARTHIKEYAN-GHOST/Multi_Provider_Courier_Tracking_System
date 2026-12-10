@@ -100,6 +100,9 @@ class Case:
     number: str
     expect: str = "any"
     events: int = 0
+    #: The kind the user said it is ("LR", "AWB" ...): the adapter gets it as
+    #: ``request.number_type``, as in a worker (2026-12-10).
+    number_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -566,6 +569,7 @@ class Trial:
                     # Only a requester's own number brings its result back (Phase 9, 0b): never
                     # the made-up one, nor one the agent found.
                     "results_for": [case.number for case in cases if case.expect == "requester"],
+                    "kinds": {case.number: case.number_type for case in cases if case.number_type},
                 }
             )
             timeout_s = self._run_timeout(len(cases))

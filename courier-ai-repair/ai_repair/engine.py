@@ -36,6 +36,14 @@ class Sample:
     signal: str | None = None
 
 
+#: A number's kind as the Engine stores it ("LR", "AWB", "DOCKET" ...): anything else is dropped.
+_NUMBER_TYPE = re.compile(r"[A-Z]{2,12}")
+
+
+def _number_type(value: object) -> str | None:
+    return value if isinstance(value, str) and _NUMBER_TYPE.fullmatch(value) else None
+
+
 @dataclass(frozen=True)
 class TrialNumber:
     """A tracking number the finished adapter looks up once before it is published."""
@@ -47,6 +55,9 @@ class TrialNumber:
     #: (2026-12-09); its events are shown to the user at once.
     expect: str
     events: int
+    #: The kind the user said the number is ("LR", "AWB" ...; 2026-12-10), None when not said:
+    #: a courier may track each kind apart (Delhivery's LRN is not an AWB).
+    number_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +247,7 @@ class EngineClient:
                     # unknown is a number to look up, whatever the courier answers.
                     expect=str(n["expect"]) if n.get("expect") in ("found", "failed", "requester") else "any",
                     events=int(n.get("events") or 0),
+                    number_type=_number_type(n.get("number_type")),
                 )
                 for n in data.get("trial_numbers", [])
                 if isinstance(n, dict) and n.get("tracking_number")

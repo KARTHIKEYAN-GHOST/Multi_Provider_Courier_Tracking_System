@@ -42,6 +42,9 @@ pub const MAX_SUBMIT_FAILURES: i32 = 5;
 /// Wrong CAPTCHA answers a requester may give at one courier within an hour on the platform's
 /// login before its challenges go to the platform admins only (review of Phase 9).
 pub const MAX_REQUESTER_WRONG_CAPTCHAS: i64 = 3;
+/// Wrong picture answers by everyone at one courier within an hour after which its pictures
+/// go to the platform admins (review, 2026-12-10).
+pub const MAX_WRONG_CAPTCHAS_AT_A_COURIER: i64 = 10;
 /// Wrong one-time codes one requester may give at one courier within an hour on the
 /// platform's login before its codes go to the platform admins only (security review,
 /// 2026-12-10): many requests by one user could otherwise get the platform's single account
@@ -92,6 +95,7 @@ struct OpenJob {
     access_scope: String,
     initiated_by: Option<Uuid>,
     initiator_organization: Option<Uuid>,
+    wants_details: bool,
 }
 
 /// Handles `job.intervention_required`. Idempotent and order-independent like the other
@@ -178,7 +182,7 @@ pub(crate) async fn on_intervention_required(
 
     let job = sqlx::query_as::<_, OpenJob>(
         "SELECT j.challenge_count, p.max_challenges, p.intervention_ttl_s, s.access_scope,
-                j.initiated_by, u.organization_id AS initiator_organization
+                j.initiated_by, u.organization_id AS initiator_organization, j.wants_details
          FROM tracking_jobs j
          JOIN shipments s ON s.id = j.shipment_id
          JOIN providers p ON p.id = s.provider_id
@@ -247,17 +251,35 @@ pub(crate) async fn on_intervention_required(
     // bounded by the job's `max_challenges` only. A login, relogin or session on the
     // platform's own account stays with platform admins: the user must never learn the
     // service's password.
+    // In a lookup the person started for the more a courier shows after their own details
+    // (2026-12-10, the owner: Delhivery after the mobile number given at booking and a code
+    // sent there), every session question is theirs, a password for their own account at the
+    // courier too: it is used for that lookup only (which never gets the platform's login),
+    // stored encrypted like every answer, and never kept as a login. In any other lookup a
+    // session question stays with the platform admins (review: it may be about the platform's
+    // account).
+    let customers_details = p.kind == "session" && job.wants_details;
     let mut requester = job.initiated_by.filter(|_| {
         (organization.is_some() && job.initiator_organization == organization)
-            || (organization.is_none() && requester_kind(&p.kind))
+            || (organization.is_none() && (requester_kind(&p.kind) || customers_details))
     });
     // A one-time code goes to the customer's phone, which the staff never see: within one job
     // its requester keeps answering up to the job's `max_challenges` (checked above;
-    // 2026-12-09). Across jobs the wrong codes at the courier are capped per requester and for
-    // everyone (security review, 2026-12-10): past a cap the platform admins answer instead,
-    // and the request says so.
+    // 2026-12-09). A requester who misread a picture gets the next one (2026-12-10, the owner:
+    // a wrong answer sent the new picture to the staff). Each wrong answer counts against the
+    // platform's account at the courier, which may lock it for everyone (review of Phase 9):
+    // across jobs the wrong answers at the courier are capped per requester and for everyone
+    // (security reviews, 2026-12-10); past a cap the platform admins answer instead, and the
+    // request says so.
     if organization.is_none()
-        && p.kind == "otp"
+        && let Some((mine, everyone)) = match p.kind.as_str() {
+            "otp" => Some((MAX_REQUESTER_WRONG_CODES, MAX_WRONG_CODES_AT_A_COURIER)),
+            "captcha" => Some((
+                MAX_REQUESTER_WRONG_CAPTCHAS,
+                MAX_WRONG_CAPTCHAS_AT_A_COURIER,
+            )),
+            _ => None,
+        }
         && let Some(user) = requester
     {
         let wrong: (i64, i64) = sqlx::query_as(
@@ -265,7 +287,7 @@ pub(crate) async fn on_intervention_required(
                FROM human_interventions h
                JOIN tracking_jobs j ON j.id = h.job_id
                JOIN shipments s ON s.id = j.shipment_id
-              WHERE h.kind = 'otp' AND h.status = 'rejected'
+              WHERE h.kind = $3 AND h.status = 'rejected'
                 AND h.organization_id IS NULL
                 AND h.answered_at > clock_timestamp() - interval '1 hour'
                 AND s.provider_id = (SELECT provider_id FROM shipments
@@ -274,36 +296,10 @@ pub(crate) async fn on_intervention_required(
         )
         .bind(user)
         .bind(p.job_id)
+        .bind(&p.kind)
         .fetch_one(&mut *conn)
         .await?;
-        if wrong.0 >= MAX_REQUESTER_WRONG_CODES || wrong.1 >= MAX_WRONG_CODES_AT_A_COURIER {
-            requester = None;
-        }
-    }
-    if organization.is_none()
-        && p.kind == "captcha"
-        && let Some(user) = requester
-    {
-        // Each wrong answer counts against the platform's account at the courier, which may
-        // lock it for everyone (review of Phase 9). After a requester's wrong answer in this
-        // job, or three at this courier within an hour, the platform admins answer instead.
-        let wrong: (i64, i64) = sqlx::query_as(
-            "SELECT count(*) FILTER (WHERE h.job_id = $2), count(*)
-               FROM human_interventions h
-               JOIN tracking_jobs j ON j.id = h.job_id
-               JOIN shipments s ON s.id = j.shipment_id
-              WHERE h.answered_by = $1 AND h.kind = 'captcha' AND h.status = 'rejected'
-                AND h.organization_id IS NULL
-                AND h.answered_at > clock_timestamp() - interval '1 hour'
-                AND s.provider_id = (SELECT provider_id FROM shipments
-                                      WHERE id = (SELECT shipment_id FROM tracking_jobs
-                                                   WHERE id = $2))",
-        )
-        .bind(user)
-        .bind(p.job_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        if wrong.0 >= 1 || wrong.1 >= MAX_REQUESTER_WRONG_CAPTCHAS {
+        if wrong.0 >= mine || wrong.1 >= everyone {
             requester = None;
         }
     }
@@ -395,8 +391,9 @@ macro_rules! visible_to_caller {
                         OR (i.organization_id IS NOT NULL AND i.organization_id = u.organization_id
                             AND (u.role = 'org_admin' OR i.requester_id = u.id))
                         -- A public CAPTCHA or one-time code: the user whose lookup raised it
-                        -- (A20; the code since 2026-12-09).
-                        OR (i.organization_id IS NULL AND i.kind IN ('captcha', 'otp')
+                        -- (A20; the code since 2026-12-09); and a question for the customer's
+                        -- own details (a session asking only for shown values, 2026-12-10).
+                        OR (i.organization_id IS NULL AND i.kind IN ('captcha', 'otp', 'session')
                             AND i.requester_id = u.id)
                         -- A first build's question to the requester of no organization.
                         OR (i.organization_id IS NULL AND i.repair_task_id IS NOT NULL
@@ -867,7 +864,7 @@ pub async fn submit(
     .await?;
 
     // The same number and params the lookup was started with (review of Phase 7.3).
-    let (lookup, params) = super::dispatch::lookup_of(&mut tx, job_id).await?;
+    let lookup = super::dispatch::lookup_of(&mut tx, job_id).await?;
     let message = Envelope::new(
         JOB_RESUME,
         job.correlation_id,
@@ -877,11 +874,11 @@ pub async fn submit(
             attempt: job.attempt,
             adapter_key: target.adapter_key.clone(),
             provider_code: target.provider_code.clone(),
-            tracking_number: lookup.unwrap_or(job.tracking_number),
-            params,
+            tracking_number: lookup.number.unwrap_or(job.tracking_number),
+            params: lookup.params,
             timeout_ms: target.timeout_ms,
             expires_at: queue_deadline_at,
-            credential_ref: target.credential_ref(),
+            credential_ref: target.credential_ref().filter(|_| lookup.with_login),
             intervention_id: Some(intervention_id),
             session_ref: Some(session_ref),
             // At most an hour, as the contract allows (review of M18).

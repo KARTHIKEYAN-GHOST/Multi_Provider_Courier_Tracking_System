@@ -272,7 +272,7 @@ All `/v1` routes require `Authorization: Bearer <api-key>`. Every response carri
 | `GET /v1/tracking-requests/{id}` | Request + shipment status + latest job summary |
 | `GET /v1/tracking-requests/{id}/events` | Event history, oldest first: raw status, normalized status, time, location; up to 200 per page (`limit`, `cursor` = `next_cursor`) |
 | `GET /v1/tracking-requests/{id}/jobs` | Jobs, newest first, with status, attempt, error class, execution count; paged like the events |
-| `POST /v1/tracking-requests/{id}/refresh` | Explicit lookup. 202 `result: job_created`; 200 `result: job_already_active` (that job is returned); 409 `shipment_archived`; 409 `provider_unavailable`. Body also carries `shipment_status` and `shipment_terminal`. Allowed for DELIVERED / RETURNED shipments |
+| `POST /v1/tracking-requests/{id}/refresh` | Explicit lookup. 202 `result: job_created`; 200 `result: job_already_active` (that job is returned); 409 `shipment_archived`; 409 `provider_unavailable`. Body also carries `shipment_status` and `shipment_terminal`. Allowed for DELIVERED / RETURNED shipments. `?details=true` (2026-12-10): the lookup also fetches the more the courier shows after the customer's own details (the request's `more_details`: `mobile`, `email` or `login`), asking the caller one step at a time; 409 `no_more_details`, 409 `lookup_running` |
 | `DELETE /v1/tracking-requests/{id}` | Cancels the caller's subscription only; 204 |
 
 Missing, malformed, unknown or revoked key → 401. Any `{id}` not owned by the caller → 404.

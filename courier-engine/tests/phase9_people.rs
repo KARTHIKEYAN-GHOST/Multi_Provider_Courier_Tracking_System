@@ -102,8 +102,48 @@ async fn answer_failure(pool: &PgPool, class: &str, message: &str) {
 
 /// The user's lookup stops at a challenge of `kind`: its id.
 async fn hit_challenge(pool: &PgPool, key: &str, number: &str, kind: &str) -> Uuid {
+    let fields = match kind {
+        "login" => Some(json!([
+            {"name": "username", "label": "User name", "secret": false},
+            {"name": "password", "label": "Password"},
+        ])),
+        // The customer's own details (2026-12-10): every value shown as typed.
+        "session" => Some(json!([
+            {"name": "mobile", "label": "Mobile number given at booking", "secret": false,
+             "optional": true},
+        ])),
+        _ => None,
+    };
+    hit_challenge_with(pool, key, number, kind, fields).await
+}
+
+async fn hit_challenge_with(
+    pool: &PgPool,
+    key: &str,
+    number: &str,
+    kind: &str,
+    fields: Option<Value>,
+) -> Uuid {
+    hit_challenge_in(pool, key, number, kind, fields, false).await
+}
+
+/// `hit_challenge_with`, in a lookup the person asked for the more details in (`details`).
+async fn hit_challenge_in(
+    pool: &PgPool,
+    key: &str,
+    number: &str,
+    kind: &str,
+    fields: Option<Value>,
+    details: bool,
+) -> Uuid {
     let reply = track(&app(pool), key, number).await;
     let job_id = Uuid::parse_str(reply.body["latest_job"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE tracking_jobs SET wants_details = $2 WHERE id = $1")
+        .bind(job_id)
+        .bind(details)
+        .execute(pool)
+        .await
+        .unwrap();
     let execution = Uuid::now_v7();
     handle(pool, &envelope("job.started", identity(job_id, execution))).await;
     let mut payload = identity(job_id, execution);
@@ -113,11 +153,8 @@ async fn hit_challenge(pool: &PgPool, key: &str, number: &str, kind: &str) -> Uu
     payload["session_ref"] = json!(Uuid::now_v7());
     if kind == "captcha" {
         payload["image"] = json!({ "content_type": "image/png", "data": PNG });
-    } else if kind == "login" {
-        payload["fields"] = json!([
-            {"name": "username", "label": "User name", "secret": false},
-            {"name": "password", "label": "Password"},
-        ]);
+    } else if let Some(fields) = fields {
+        payload["fields"] = fields;
     } else {
         payload["response_format"] =
             json!({ "min_length": 6, "max_length": 6, "charset": "digits" });
@@ -329,30 +366,175 @@ async fn challenge_again(pool: &PgPool, job_id: Uuid, kind: &str) -> Uuid {
     .unwrap()
 }
 
-/// Hostile (review of Phase 9): a requester answering the platform login's CAPTCHA wrongly on
-/// purpose could get the platform's account locked at the courier. After one wrong answer in
-/// a job, the next CAPTCHA goes to the platform admins only.
+/// 2026-12-10, the owner: a requester who misread a picture gets the next picture, in the same
+/// command (it went to the staff after one wrong answer). Hostile (review of Phase 9): wrong
+/// answers on purpose could get the platform's account locked at the courier, so after three
+/// wrong answers by one user at one courier within an hour their next pictures go to the
+/// platform admins only, in any job.
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn after_a_requesters_wrong_captcha_answer_the_next_goes_to_platform_admins_only(
-    pool: PgPool,
-) {
+async fn a_requester_who_misread_a_captcha_gets_the_next_until_three_wrong_answers(pool: PgPool) {
     let (_, requester) = user(&pool, "requester@example.com").await;
     let (_, platform) = admin(&pool, "platform@example.com").await;
-    let first = hit_challenge(&pool, &requester, "DUMMY-WRONG", "captcha").await;
+    let mut current = hit_challenge(&pool, &requester, "DUMMY-WRONG", "captcha").await;
+    let job = latest_job(&pool).await;
+    for round in 0..2 {
+        let answered = call(
+            &app(&pool),
+            Method::POST,
+            &format!("/v1/interventions/{current}/response"),
+            Some(&requester),
+            Some(json!({ "response": "wrong" })),
+        )
+        .await;
+        assert!(answered.status.is_success(), "{round}: {:?}", answered.body);
+        let next = challenge_again(&pool, job, "captcha").await;
+        assert_ne!(current, next);
+        assert!(visible(&pool, &requester, next).await, "round {round}");
+        assert!(visible(&pool, &platform, next).await);
+        current = next;
+    }
+    // The third wrong answer: the job's own limit of three pictures ends it.
     let answered = call(
         &app(&pool),
         Method::POST,
-        &format!("/v1/interventions/{first}/response"),
+        &format!("/v1/interventions/{current}/response"),
         Some(&requester),
         Some(json!({ "response": "wrong" })),
     )
     .await;
     assert!(answered.status.is_success(), "{:?}", answered.body);
-    let job = latest_job(&pool).await;
-    let second = challenge_again(&pool, job, "captcha").await;
-    assert_ne!(first, second);
-    assert!(!visible(&pool, &requester, second).await);
-    assert!(visible(&pool, &platform, second).await);
+    assert_eq!(challenge_again(&pool, job, "captcha").await, current);
+    // Three wrong answers at this courier within the hour: the next lookup's picture is the
+    // platform admins' only.
+    let later = hit_challenge(&pool, &requester, "DUMMY-WRONG-2", "captcha").await;
+    assert!(!visible(&pool, &requester, later).await);
+    assert!(visible(&pool, &platform, later).await);
+}
+
+fn mobile_question() -> Value {
+    json!([{"name": "mobile", "label": "Mobile number given at booking", "secret": false,
+            "optional": true}])
+}
+
+/// 2026-12-10, the owner: a courier shows its detailed history only after the customer's mobile
+/// number and a code sent to it. In the lookup the person asked for those details, the
+/// question is the customer's to answer, like the code: its requester sees and answers it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_question_for_the_customers_own_details_goes_to_its_requester(pool: PgPool) {
+    let (requester_id, requester) = user(&pool, "requester@example.com").await;
+    let (_, colleague) = user(&pool, "colleague@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    let id = hit_challenge_in(
+        &pool,
+        &requester,
+        "DUMMY-DETAILS",
+        "session",
+        Some(mobile_question()),
+        true,
+    )
+    .await;
+    let stored: Option<Uuid> =
+        sqlx::query_scalar("SELECT requester_id FROM human_interventions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(requester_id));
+    assert!(visible(&pool, &requester, id).await);
+    assert!(visible(&pool, &platform, id).await);
+    assert!(!visible(&pool, &colleague, id).await);
+    let answered = call(
+        &app(&pool),
+        Method::POST,
+        &format!("/v1/interventions/{id}/response"),
+        Some(&requester),
+        Some(json!({ "answer": { "mobile": "9000000000" } })),
+    )
+    .await;
+    assert!(answered.status.is_success(), "{:?}", answered.body);
+    // Every value is optional: leaving all out is a skip, and the lookup keeps its basic
+    // result (the adapter gets an empty answer).
+    let skipped = hit_challenge_in(
+        &pool,
+        &requester,
+        "DUMMY-DETAILS-2",
+        "session",
+        Some(mobile_question()),
+        true,
+    )
+    .await;
+    let answered = call(
+        &app(&pool),
+        Method::POST,
+        &format!("/v1/interventions/{skipped}/response"),
+        Some(&requester),
+        Some(json!({ "answer": {} })),
+    )
+    .await;
+    assert!(answered.status.is_success(), "{:?}", answered.body);
+    // Hostile (review): the same question in any other lookup stays with the platform admins:
+    // it may be about the platform's own account.
+    let plain = hit_challenge_in(
+        &pool,
+        &requester,
+        "DUMMY-DETAILS-3",
+        "session",
+        Some(mobile_question()),
+        false,
+    )
+    .await;
+    assert!(!visible(&pool, &requester, plain).await);
+    assert!(visible(&pool, &platform, plain).await);
+}
+
+/// Hostile: a session question with any hidden value (a password, a token from the service's
+/// own account) stays with the platform admins on the platform's login.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_session_question_with_a_hidden_value_stays_with_platform_admins(pool: PgPool) {
+    let (_, requester) = user(&pool, "requester@example.com").await;
+    let (_, platform) = admin(&pool, "platform@example.com").await;
+    for (number, fields) in [
+        (
+            "DUMMY-SESSION-1",
+            json!([
+                {"name": "mobile", "label": "Mobile number", "secret": false},
+                {"name": "token", "label": "Token"},
+            ]),
+        ),
+        // Secret by default when not said.
+        (
+            "DUMMY-SESSION-2",
+            json!([{"name": "mobile", "label": "Mobile number"}]),
+        ),
+    ] {
+        let id = hit_challenge_with(&pool, &requester, number, "session", Some(fields)).await;
+        assert!(!visible(&pool, &requester, id).await, "{number}");
+        assert!(visible(&pool, &platform, id).await, "{number}");
+    }
+}
+
+/// 2026-12-10, the owner: in a lookup the person asked for the more a courier shows after
+/// their own sign-in there, the question for it is theirs, its password too (theirs, used for
+/// that lookup only); a colleague never sees it.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_sign_in_asked_in_a_details_lookup_goes_to_its_requester(pool: PgPool) {
+    let (_, requester) = user(&pool, "requester@example.com").await;
+    let (_, colleague) = user(&pool, "colleague@example.com").await;
+    let fields = json!([
+        {"name": "email", "label": "E-mail", "secret": false, "optional": true},
+        {"name": "password", "label": "Password", "secret": true, "optional": true},
+    ]);
+    let id = hit_challenge_in(
+        &pool,
+        &requester,
+        "DUMMY-SESSION-3",
+        "session",
+        Some(fields),
+        true,
+    )
+    .await;
+    assert!(visible(&pool, &requester, id).await);
+    assert!(!visible(&pool, &colleague, id).await);
 }
 
 /// 2026-12-09, the owner: a one-time code on the platform's login is typed by the user whose

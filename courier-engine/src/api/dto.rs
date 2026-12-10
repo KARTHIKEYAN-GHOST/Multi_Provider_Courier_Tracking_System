@@ -215,6 +215,14 @@ pub struct TrackingRequestView {
     pub origin: Option<LocationView>,
     pub destination: Option<LocationView>,
     pub weight: Option<WeightView>,
+    /// The courier shows more (the full history) after the customer's own details (2026-12-10):
+    /// "mobile" or "email" (given at booking; then a code it sends there) or "login" (their
+    /// sign-in at the courier); null: nothing more. Fetched by a refresh with `?details=true`.
+    pub more_details: Option<String>,
+    /// What the last such lookup of this request found: `{fetched_at, events}` (each event as
+    /// the courier worded it), or null. The requester's alone: it is behind their own details,
+    /// and is never part of the shipment's history every user of the number shares.
+    pub details: Option<Value>,
     /// The shipment's most recent lookup job — how the lookup is going.
     pub latest_job: Option<JobView>,
     /// Phase 6: what a courier that needs a login asks for (names only, never a value), and a
@@ -368,6 +376,10 @@ impl TrackingRequestView {
             eta: r.eta,
             origin: LocationView::from_stored(r.origin.as_ref()),
             destination: LocationView::from_stored(r.destination.as_ref()),
+            more_details: r.more_details,
+            details: r
+                .details_events
+                .map(|events| serde_json::json!({ "fetched_at": r.details_at, "events": events })),
             weight: match (r.weight_value, r.weight_unit) {
                 (Some(value), Some(unit)) => Some(WeightView { value, unit }),
                 _ => None,
@@ -509,12 +521,25 @@ pub fn user_stage(
                 );
             }
             if r.not_found_checks > 0 && r.provider_status == "building" {
-                // The site the system found does not know this number (its proof).
+                // The site the system found does not know this number (its proof). A courier may
+                // track each kind of number apart (2026-12-10: Delhivery's LRN is not an AWB):
+                // say how to give the kind.
+                let n = r.tracking_number.as_str();
+                let kind = match r.number_type.as_deref() {
+                    Some(given) => format!(
+                        " It was looked up as {} number; if it is another kind, send it again \
+                         with that kind (for example: {n} (AWB)).",
+                        kind_name(given)
+                    ),
+                    None => format!(
+                        " If it is a particular kind of number, send it again with its kind \
+                         (for example: {n} (LRN), or AWB {n})."
+                    ),
+                };
                 return (
                     "number_not_found",
                     format!(
-                        "{name} does not know number {}: check it and try again.{}",
-                        r.tracking_number,
+                        "{name} does not know number {n}: check it and try again.{}{kind}",
                         looks_like(r)
                     ),
                 );
@@ -680,6 +705,22 @@ fn standard_code(raw: &str) -> Option<ShipmentStatus> {
 
 /// " This number looks like a UPS number." for a number the courier does not know that has the
 /// shape of a recognised format the courier's own examples do not have (A13).
+/// A stored number kind as a sentence says it: "an LR", "an AWB", "a docket".
+fn kind_name(kind: &str) -> String {
+    let word = match kind {
+        "LR" => "an LR",
+        "AWB" => "an AWB",
+        "DOCKET" => "a docket",
+        "CONSIGNMENT" => "a consignment",
+        "CNOTE" => "a C-note",
+        "WAYBILL" => "a waybill",
+        "GR" => "a GR",
+        "BILTY" => "a bilty",
+        _ => "another",
+    };
+    word.to_string()
+}
+
 fn looks_like(r: &RequestRow) -> String {
     use crate::domain::number_kinds;
     let Some(kind) = number_kinds::recognise(&r.tracking_number) else {
@@ -891,7 +932,8 @@ fn asks_for(kind: Option<&str>) -> &'static str {
         Some("otp") => "a one-time code sent to you",
         Some("captcha") => "a picture check",
         Some("login" | "relogin") => "your login",
-        Some("session") => "a signed-in session",
+        // A signed-in session, or the customer's own details (2026-12-10): the question says which.
+        Some("session") => "a few details",
         _ => "a code or a picture check",
     }
 }
@@ -1061,6 +1103,9 @@ mod stage_tests {
             destination: None,
             weight_value: None,
             weight_unit: None,
+            more_details: None,
+            details_events: None,
+            details_at: None,
             job_id: None,
             job_status: None,
             job_attempt: None,
@@ -1824,7 +1869,21 @@ mod stage_tests {
         assert_eq!(word, "number_not_found");
         assert_eq!(
             message,
-            "Sky King does not know number ZZ 1: check it and try again."
+            "Sky King does not know number ZZ 1: check it and try again. If it is a particular \
+             kind of number, send it again with its kind (for example: ZZ 1 (LRN), or AWB ZZ 1)."
+        );
+        // Given with a kind, the message names it and says how to give another (2026-12-10).
+        let as_lr = RequestRow {
+            number_type: Some("LR".into()),
+            ..unknown
+        };
+        let (_, message) = stage(&as_lr, None);
+        assert!(
+            message.ends_with(
+                "It was looked up as an LR number; if it is another kind, send it again with \
+                 that kind (for example: ZZ 1 (AWB))."
+            ),
+            "{message}"
         );
     }
 
@@ -1855,7 +1914,7 @@ mod stage_tests {
             ("captcha", "a picture check"),
             ("login", "your login"),
             ("relogin", "your login"),
-            ("session", "a signed-in session"),
+            ("session", "a few details"),
         ] {
             let mine = RequestRow {
                 needs_person_kind: Some(kind.into()),

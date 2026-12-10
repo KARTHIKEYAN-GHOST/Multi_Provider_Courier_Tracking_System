@@ -68,6 +68,8 @@ const LABELS: &[(&str, NumberType)] = &[
     ("CNOTE", NumberType::Cnote),
     ("BILTY", NumberType::Bilty),
     ("AWB", NumberType::Awb),
+    // A lorry receipt number as some couriers' sites call it ("LRN"; 2026-12-10, Delhivery).
+    ("LRN", NumberType::Lr),
     ("LR", NumberType::Lr),
     ("GR", NumberType::Gr),
 ];
@@ -470,6 +472,9 @@ mod tests {
             ("LR IND-67101", "IND-67101", NumberType::Lr),
             ("LR: IND-67101", "IND-67101", NumberType::Lr),
             ("lr no. IND-67101", "IND-67101", NumberType::Lr),
+            ("319823622 (LRN)", "319823622", NumberType::Lr),
+            ("LRN: 319823622", "319823622", NumberType::Lr),
+            ("lrn 319823622", "319823622", NumberType::Lr),
             ("Docket # 123", "123", NumberType::Docket),
             ("AWB 1234", "1234", NumberType::Awb),
             ("AWB Number: 1234", "1234", NumberType::Awb),
@@ -486,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_label_joined_to_the_number_is_kept_as_part_of_it() {
-        for input in ["LR-123", "LR123", "AWBX 1", "LR NOTE5"] {
+        for input in ["LR-123", "LR123", "LRN123", "AWBX 1", "LR NOTE5"] {
             let parsed = parse(input).unwrap();
             if input == "LR NOTE5" {
                 // A space after the label still strips it, but "NOTE5" is not "No.".
