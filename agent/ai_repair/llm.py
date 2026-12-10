@@ -40,22 +40,38 @@ class ModelError(Exception):
         self.retryable = retryable
 
 
+def _count(value: Any) -> int:
+    """A whole number at least 0; anything else counts as 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 class Usage:
-    """Tokens a model's answers used, as the supplier counts them (Review_1 part 3b)."""
+    """Tokens a model's answers used, as the supplier counts them (Review_1 part 3b).
+
+    ``cache_read_tokens`` and ``cache_write_tokens`` are the part of ``input_tokens`` read from
+    and written to the model's cache (DAF v3 13 record 7); None while no answer said."""
 
     def __init__(self) -> None:
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cache_read_tokens: int | None = None
+        self.cache_write_tokens: int | None = None
 
     @property
     def total(self) -> int:
         return self.input_tokens + self.output_tokens
 
-    def add(self, input_tokens: Any, output_tokens: Any) -> None:
-        """Adds a reply's counts; anything that is not a whole number at least 0 counts as 0."""
-        for name, value in (("input_tokens", input_tokens), ("output_tokens", output_tokens)):
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                setattr(self, name, getattr(self, name) + value)
+    def add(
+        self, input_tokens: Any, output_tokens: Any, cache_read: Any = None, cache_write: Any = None
+    ) -> None:
+        """Adds a reply's counts; anything that is not a whole number at least 0 counts as 0. A
+        cache count of None leaves that count as it was (the supplier did not say)."""
+        self.input_tokens += _count(input_tokens)
+        self.output_tokens += _count(output_tokens)
+        if cache_read is not None:
+            self.cache_read_tokens = (self.cache_read_tokens or 0) + _count(cache_read)
+        if cache_write is not None:
+            self.cache_write_tokens = (self.cache_write_tokens or 0) + _count(cache_write)
 
 
 class Model(Protocol):
@@ -88,12 +104,25 @@ class Metered:
                 "(AI_TOKENS_PER_DAY, AI_TOKENS_PER_ORGANIZATION_PER_DAY); a person was told"
             )
         inner: Usage | None = getattr(self._model, "usage", None)
-        before = (inner.input_tokens, inner.output_tokens) if inner is not None else (0, 0)
+        before = (
+            (inner.input_tokens, inner.output_tokens, inner.cache_read_tokens, inner.cache_write_tokens)
+            if inner is not None
+            else (0, 0, None, None)
+        )
         try:
             return self._model.complete(system, messages)
         finally:
             if inner is not None:
-                self.usage.add(inner.input_tokens - before[0], inner.output_tokens - before[1])
+
+                def grew(now: int | None, then: int | None) -> int | None:
+                    return None if now is None else now - (then or 0)
+
+                self.usage.add(
+                    inner.input_tokens - before[0],
+                    inner.output_tokens - before[1],
+                    grew(inner.cache_read_tokens, before[2]),
+                    grew(inner.cache_write_tokens, before[3]),
+                )
 
 
 class OpenRouterModel:
@@ -314,7 +343,12 @@ class ClaudeCodeModel:
             data = None
         counted = data.get("usage") if isinstance(data, dict) else None
         if isinstance(counted, dict):
-            self.usage.add(_claude_input(counted), counted.get("output_tokens"))
+            self.usage.add(
+                _claude_input(counted),
+                counted.get("output_tokens"),
+                _count(counted.get("cache_read_input_tokens")),
+                _count(counted.get("cache_creation_input_tokens")),
+            )
         if not isinstance(data, dict):
             # The program's own error text can name the account; only its first line is kept.
             first = (done.stderr.strip().splitlines() or ["no output"])[0][:200]
@@ -405,15 +439,16 @@ class AnthropicModel:
         self.last_model = str(getattr(message, "model", "") or self.name)
         counted = getattr(message, "usage", None)
         if counted is not None:
+            parts = {
+                "input_tokens": getattr(counted, "input_tokens", 0),
+                "cache_creation_input_tokens": getattr(counted, "cache_creation_input_tokens", 0),
+                "cache_read_input_tokens": getattr(counted, "cache_read_input_tokens", 0),
+            }
             self.usage.add(
-                _claude_input(
-                    {
-                        "input_tokens": getattr(counted, "input_tokens", 0),
-                        "cache_creation_input_tokens": getattr(counted, "cache_creation_input_tokens", 0),
-                        "cache_read_input_tokens": getattr(counted, "cache_read_input_tokens", 0),
-                    }
-                ),
+                _claude_input(parts),
                 getattr(counted, "output_tokens", 0),
+                _count(parts["cache_read_input_tokens"]),
+                _count(parts["cache_creation_input_tokens"]),
             )
         if message.stop_reason == "refusal":
             raise ModelError("Claude declined this request")

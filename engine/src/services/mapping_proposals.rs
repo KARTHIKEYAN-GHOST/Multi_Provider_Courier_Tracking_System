@@ -146,6 +146,20 @@ pub async fn propose(
             .execute(&mut *tx)
             .await?;
     }
+    if input_tokens > 0 || output_tokens > 0 {
+        // One batch of proposals is one agent session, over when it is stored (13 record 7).
+        sqlx::query(
+            "INSERT INTO agent_sessions (session_ref, purpose, model, tokens_in, tokens_out,
+                                         reports, usage_source, ended_at, outcome)
+             VALUES ($1, 'candidate_proposal', $2, $3, $4, 1, 'host_accounting', now(), 'delivered')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(crate::services::spend::session_model(model))
+        .bind(input_tokens)
+        .bind(output_tokens)
+        .execute(&mut *tx)
+        .await?;
+    }
     let model = model
         .map(str::trim)
         .filter(|m| !m.is_empty() && !m.chars().any(crate::text::unsafe_to_show))

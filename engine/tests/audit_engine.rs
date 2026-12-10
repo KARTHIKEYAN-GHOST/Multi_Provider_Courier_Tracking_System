@@ -234,6 +234,7 @@ async fn old_dead_letters_are_deleted_with_the_retention(pool: PgPool) {
         retention_days: 0,
         outbox_retention_days: 0,
         inbox_retention_days: 0,
+        telemetry_retention_days: 0,
         batch: 1,
     };
     run_maintenance(&pool, &settings).await.unwrap();

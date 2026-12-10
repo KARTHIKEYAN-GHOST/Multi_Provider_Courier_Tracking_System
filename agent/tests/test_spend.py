@@ -99,6 +99,53 @@ def test_the_usage_is_reported_with_the_claim_and_nothing_is_sent_for_none() -> 
     assert json.loads(request.content) == {"input_tokens": 1200, "output_tokens": 300}
 
 
+def test_the_model_and_cached_tokens_go_with_the_usage_and_never_exceed_the_input() -> None:
+    seen: list[httpx.Request] = []
+    engine = engine_seeing(seen)
+    task = Task(id="t1", kind="repair", adapter_key="acme", adapter_version=None, attempts=1, request={},
+                claim_token="claim-1")  # fmt: skip
+    engine.usage(task, 1000, 10, model="claude-opus-5-5", cache_read=700, cache_write=200)
+    engine.usage(task, 1000, 10, cache_read=900, cache_write=900)
+    engine.usage(task, 200_000_000, 10, cache_read=150_000_000, cache_write=None)
+    bodies = [json.loads(r.content) for r in seen]
+    assert bodies[0] == {"input_tokens": 1000, "output_tokens": 10, "model": "claude-opus-5-5",
+                         "cache_read_tokens": 700, "cache_write_tokens": 200}  # fmt: skip
+    assert (bodies[1]["cache_read_tokens"], bodies[1]["cache_write_tokens"]) == (900, 100)
+    assert bodies[2] == {"input_tokens": 100_000_000, "output_tokens": 10, "cache_read_tokens": 100_000_000}
+
+
+def test_metered_passes_on_only_this_tasks_cache_counts() -> None:
+    class Cached:
+        name = "claude-opus-5-5"
+
+        def __init__(self) -> None:
+            self.usage = Usage()
+
+        def complete(self, system: str, messages: list[dict[str, str]]) -> str:
+            self.usage.add(100, 10, 60, 30)
+            return "ok"
+
+    inner = Cached()
+    inner.usage.add(5000, 50, 4000, 0)  # an earlier task's
+    metered = Metered(inner, None)
+    metered.complete("s", [])
+    metered.complete("s", [])
+    assert (
+        metered.usage.input_tokens,
+        metered.usage.cache_read_tokens,
+        metered.usage.cache_write_tokens,
+    ) == (200, 120, 60)
+
+
+def test_usage_keeps_the_cache_split_only_when_the_supplier_says() -> None:
+    usage = Usage()
+    usage.add(100, 5)
+    assert (usage.cache_read_tokens, usage.cache_write_tokens) == (None, None)
+    usage.add(300, 5, 200, 0)
+    usage.add(10, 1, True, -4)
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (410, 200, 0)
+
+
 def test_the_claims_budget_is_read_and_anything_odd_is_no_cap() -> None:
     def task_with(budget: Any) -> Task:
         return EngineClient._task(
@@ -122,7 +169,7 @@ class Engine:
     def login(self, task: Task) -> None:
         return None
 
-    def usage(self, task: Task, input_tokens: int, output_tokens: int) -> None:
+    def usage(self, task: Task, input_tokens: int, output_tokens: int, **_detail: Any) -> None:
         self.calls.append(("usage", (input_tokens, output_tokens)))
 
     def failed(

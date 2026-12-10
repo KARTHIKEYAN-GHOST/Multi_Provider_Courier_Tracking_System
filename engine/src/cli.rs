@@ -323,6 +323,95 @@ enum AdminCommand {
     },
     /// Run archiving and retention once, now, and print what was done
     RunMaintenance,
+    /// Run telemetry: check it, summarize ended runs, export it, ask a preset question
+    #[command(subcommand)]
+    Telemetry(TelemetryCommand),
+}
+
+#[derive(Subcommand)]
+enum TelemetryCommand {
+    /// Check every event, summary and index line; exits non-zero when anything is corrupt
+    Verify,
+    /// Summarize every run that ended over 30 s ago and has no summary yet (what the monitor does every 5 s)
+    Summarize,
+    /// Write events, summaries and index into a new (or empty) directory, owner-only
+    Export {
+        #[arg(long)]
+        dir: std::path::PathBuf,
+    },
+    /// A bounded, read-only question (at most 50 rows, 64 KiB)
+    #[command(subcommand)]
+    Query(QueryCommand),
+}
+
+#[derive(Subcommand)]
+enum QueryCommand {
+    /// One run's summary
+    Run {
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Earlier exceptions with this fingerprint, or this code (and stage)
+    Similar {
+        #[arg(long)]
+        fingerprint: Option<String>,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        days: u32,
+    },
+    /// The latest run in which this stage ended well
+    LastGood {
+        #[arg(long)]
+        stage: String,
+    },
+    /// Durations of a stage over its last good endings, per script version
+    Baseline {
+        #[arg(long)]
+        stage: String,
+        #[arg(long, default_value_t = 30)]
+        last: u32,
+    },
+    /// Two runs side by side
+    Diff {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        against: uuid::Uuid,
+    },
+    /// Two runs' script, task and environment versions
+    EnvDiff {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        against: uuid::Uuid,
+    },
+}
+
+impl From<QueryCommand> for crate::observe::query::Preset {
+    fn from(command: QueryCommand) -> Self {
+        use crate::observe::query::Preset;
+        match command {
+            QueryCommand::Run { run } => Preset::Run { run },
+            QueryCommand::Similar {
+                fingerprint,
+                code,
+                stage,
+                days,
+            } => Preset::Similar {
+                fingerprint,
+                code,
+                stage,
+                days,
+            },
+            QueryCommand::LastGood { stage } => Preset::LastGood { stage },
+            QueryCommand::Baseline { stage, last } => Preset::Baseline { stage, last },
+            QueryCommand::Diff { run, against } => Preset::Diff { run, against },
+            QueryCommand::EnvDiff { run, against } => Preset::EnvDiff { run, against },
+        }
+    }
 }
 
 /// The credential store, if a master key is configured.
@@ -424,6 +513,16 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     background.spawn(run_poll_scheduler(
         pool.clone(),
         Duration::from_millis(config.poll_scheduler_interval_ms),
+        shutdown.clone(),
+    ));
+    // Telemetry: this environment's snapshot, then the monitor that summarizes ended runs.
+    match crate::observe::monitor::record_environment(&pool).await {
+        Ok(digest) => tracing::info!(%digest, "environment recorded"),
+        Err(error) => tracing::error!(%error, "the environment snapshot could not be recorded"),
+    }
+    background.spawn(crate::observe::monitor::run_monitor(
+        pool.clone(),
+        crate::observe::monitor::MONITOR_EVERY,
         shutdown.clone(),
     ));
     background.spawn(run_maintenance_loop(
@@ -1341,12 +1440,50 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             let report = retention::run_maintenance(pool, &config.retention()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        AdminCommand::Telemetry(command) => telemetry_admin(pool, command).await?,
         AdminCommand::RevokeApiKey { prefix } => {
             if db::api_keys::revoke_by_prefix(pool, &prefix).await? {
                 println!("revoked");
             } else {
                 bail!("no active key with this prefix");
             }
+        }
+    }
+    Ok(())
+}
+
+async fn telemetry_admin(pool: &PgPool, command: TelemetryCommand) -> anyhow::Result<()> {
+    use crate::observe::{monitor, query, verify};
+    match command {
+        TelemetryCommand::Verify => {
+            let report = verify::verify(pool).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.corrupt() {
+                bail!("telemetry is corrupt (see the report above)");
+            }
+        }
+        TelemetryCommand::Summarize => {
+            let mut total = monitor::Pass::default();
+            loop {
+                let done = monitor::pass(pool, monitor::SUMMARY_BATCH, monitor::SETTLE).await?;
+                total.summarized += done.summarized;
+                total.blocked += done.blocked;
+                total.privacy_indexed += done.privacy_indexed;
+                total.sessions_indexed += done.sessions_indexed;
+                total.failed += done.failed;
+                if !done.progressed() {
+                    break;
+                }
+            }
+            println!("{total:?}");
+        }
+        TelemetryCommand::Export { dir } => {
+            let done = verify::export(pool, &dir).await?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
+        }
+        TelemetryCommand::Query(preset) => {
+            let answer = query::run(pool, &preset.into()).await?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
     }
     Ok(())

@@ -1078,7 +1078,26 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Current state, open points and what comes next")
+H1("20. Deterministic Automation Framework: Phases 0 and 1")
+P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
+H2("What is recorded")
+B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
+  "Every event follows the registry in contracts/telemetry/v1/registry.json; the contract tests and the Engine check the same cases (vectors.json), and the events the Engine really writes.",
+  "When a run has ended, the monitor (every 5 s, 30 s after the end) reduces its events to one summary: time per stage, waits for people, retries, failures, tokens. The same events always give the same bytes.",
+  "Before anything is written it is scanned for secrets (keys, tokens, e-mail addresses, long numbers); a hit drops the line and leaves a notice naming only the rule and the field.",
+  "Each AI task records the tokens and the model it used (an agent session); cost is worked out from contracts/telemetry/price-table.json when reported.",
+  "Events cannot be changed; retention deletes a run's events and summary after TELEMETRY_RETENTION_DAYS (400), keeping its line in the index and any run of a courier under repair.")
+H2("Reading it")
+C("""
+courier-engine admin telemetry verify          # everything re-checked; fails if anything is corrupt
+courier-engine admin telemetry query run --run <job id>
+courier-engine admin telemetry query similar --code PARSE_ERROR --stage lookup
+courier-engine admin telemetry query baseline --stage lookup
+courier-engine admin telemetry export --dir /path/to/new/folder
+""")
+P("Every question answers at most 50 rows and 64 KiB, and is itself recorded.")
+
+H1("21. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",
   "The whole system ran live with Claude five times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",

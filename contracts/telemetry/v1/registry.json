@@ -1,0 +1,206 @@
+{
+  "_comment": "The telemetry registry (DAF v3 chapter 13, milestone M0c): every event type, the writers allowed to emit it, its retention tier and the only fields its data may hold. The Engine refuses (in tests) or drops and counts (in production) any field not listed here; tests/test_telemetry.py turns this file into JSON Schemas and validates every fixture and every event the Engine produced against them. Field kinds: enum, integer, boolean, timestamp (RFC 3339 UTC), uuid, digest (sha256:<12 hex>), ref (<kind>:<value>, never a raw identity), name (a short label), refmap (an object of names to refs). nullable: null is a meaningful value. missingOk: the value may be {\"missing\": <reason>} with a reason from missingReasons.",
+  "version": 1,
+  "missingReasons": ["not_supported_by_host", "collector_failed", "not_applicable", "pre_schema"],
+  "writers": ["controller", "input-hook", "monitor", "recovery", "broker", "collector", "recorder", "miner", "preflight", "retention"],
+  "lifecyclePhases": ["proposed", "recording", "exploring", "synthesising", "offline_replay", "supervised", "production", "degraded", "retired"],
+  "transports": ["browser", "hybrid:tap", "hybrid:inpage", "direct"],
+  "tasks": {
+    "courier-tracking": {
+      "stages": ["queue", "lookup", "await_input", "retry_wait"]
+    }
+  },
+  "errorCodes": [
+    "NETWORK_TIMEOUT", "NETWORK_CONNECT", "HTTP_5XX", "RATE_LIMITED", "BLOCKED", "AUTH_INVALID",
+    "AUTH_EXPIRED", "PARSE_ERROR", "SCHEMA_DRIFT", "ADAPTER_TIMEOUT", "INTERNAL", "UNKNOWN",
+    "SESSION_LOST", "DELIVERY_LIMIT_EXCEEDED", "QUEUE_WAIT_EXCEEDED", "WORKER_LOST",
+    "INTERVENTION_EXPIRED", "CHALLENGE_LIMIT_EXCEEDED"
+  ],
+  "maxLineBytes": 4095,
+  "kindPatterns": {
+    "timestamp": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+    "uuid": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    "digest": "^sha256:[0-9a-f]{12}$",
+    "name": "^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$",
+    "refValue": "^[a-z0-9][a-z0-9_.-]{0,79}$",
+    "refmapKey": "^[a-z][A-Za-z]{0,31}$",
+    "refmapValue": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$",
+    "refmapMaxKeys": 8
+  },
+  "envelope": {
+    "_comment": "Every line: exactly these keys. runId, launchId, monoMs and attempt are set on events with \"run\": true and null otherwise; stage is one of the task's stages on events with \"stage\": true and null otherwise; transport may be set only on stage events; step stays null until steps are recorded.",
+    "keys": ["v", "id", "at", "monoMs", "writer", "seq", "taskId", "runId", "launchId", "lifecyclePhase", "scriptDigest", "taskVersion", "envDigest", "type", "stage", "step", "attempt", "transport", "data"]
+  },
+  "events": {
+    "run.started": {
+      "writers": ["controller"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "requestType": {"kind": "enum", "values": ["track"]},
+        "trigger": {"kind": "enum", "values": ["chat", "button", "schedule", "api"]},
+        "jobTrigger": {"kind": "enum", "values": ["initial", "poll", "manual"]},
+        "principal": {"kind": "ref", "prefix": "principal"},
+        "adapterRef": {"kind": "ref", "prefix": "adapter"},
+        "commandAt": {"kind": "timestamp"},
+        "maxAttempts": {"kind": "integer", "min": 1}
+      }
+    },
+    "run.ended": {
+      "writers": ["controller"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "finalState": {"kind": "enum", "values": ["complete", "not_found", "failed", "expired", "cancelled"]},
+        "outcome": {"kind": "enum", "values": ["SUCCESS", "NOT_FOUND", "FAILURE"], "nullable": true},
+        "code": {"kind": "enum", "values": "errorCodes", "nullable": true},
+        "attempts": {"kind": "integer", "min": 1},
+        "challenges": {"kind": "integer", "min": 0}
+      }
+    },
+    "stage.started": {
+      "writers": ["controller"],
+      "tier": "run_records",
+      "run": true,
+      "stage": true,
+      "data": {
+        "budgetMs": {"kind": "integer", "min": 0, "nullable": true}
+      }
+    },
+    "stage.ended": {
+      "writers": ["controller"],
+      "tier": "run_records",
+      "run": true,
+      "stage": true,
+      "data": {
+        "durMs": {"kind": "integer", "min": 0},
+        "waitKind": {"kind": "enum", "values": ["none", "human", "backoff"]},
+        "outcome": {"kind": "enum", "values": ["ok", "retry", "exception", "external_outcome", "held", "skipped"]},
+        "code": {"kind": "enum", "values": "errorCodes", "nullable": true}
+      }
+    },
+    "exception.raised": {
+      "writers": ["controller"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "code": {"kind": "enum", "values": "errorCodes"},
+        "stage": {"kind": "enum", "values": ["queue", "lookup", "await_input", "retry_wait"], "nullable": true},
+        "category": {"kind": "enum", "values": ["external", "operator", "program", "platform", "input", "unknown"]},
+        "fingerprint": {"kind": "digest"},
+        "closedBy": {"kind": "enum", "values": ["result", "dead_letter", "reaper", "engine"]},
+        "route": {"kind": "enum", "values": ["retry", "terminal"]}
+      }
+    },
+    "input.prompted": {
+      "writers": ["input-hook"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "inputKind": {"kind": "enum", "values": ["otp", "captcha", "login", "relogin", "session"]},
+        "interventionRef": {"kind": "uuid"},
+        "sequence": {"kind": "integer", "min": 1},
+        "expiresInMs": {"kind": "integer", "min": 0}
+      }
+    },
+    "input.received": {
+      "writers": ["input-hook"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "inputKind": {"kind": "enum", "values": ["otp", "captcha", "login", "relogin", "session"]},
+        "interventionRef": {"kind": "uuid"},
+        "ageAtSubmitMs": {"kind": "integer", "min": 0}
+      }
+    },
+    "input.rejected": {
+      "writers": ["input-hook"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "inputKind": {"kind": "enum", "values": ["otp", "captcha", "login", "relogin", "session"]},
+        "interventionRef": {"kind": "uuid"},
+        "rejectReason": {"kind": "enum", "values": ["refused_at_submit", "rejected_by_site"]}
+      }
+    },
+    "input.consumed": {
+      "writers": ["input-hook"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "inputKind": {"kind": "enum", "values": ["otp", "captcha", "login", "relogin", "session"]},
+        "interventionRef": {"kind": "uuid"},
+        "challengeAgeMs": {"kind": "integer", "min": 0}
+      }
+    },
+    "input.closed": {
+      "writers": ["input-hook"],
+      "tier": "run_records",
+      "run": true,
+      "data": {
+        "inputKind": {"kind": "enum", "values": ["otp", "captcha", "login", "relogin", "session"]},
+        "interventionRef": {"kind": "uuid"},
+        "reason": {"kind": "enum", "values": ["expired", "closed"]}
+      }
+    },
+    "env.snapshot": {
+      "writers": ["preflight"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "component": {"kind": "enum", "values": ["engine"]},
+        "engineVersion": {"kind": "name"},
+        "gitCommit": {"kind": "name", "missingOk": true},
+        "migrationVersion": {"kind": "integer", "min": 0},
+        "postgresVersion": {"kind": "name", "missingOk": true},
+        "osRelease": {"kind": "name", "missingOk": true}
+      }
+    },
+    "privacy.redaction_blocked": {
+      "writers": ["controller", "input-hook", "monitor", "recovery", "broker", "collector", "recorder", "miner", "preflight", "retention"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "rule": {"kind": "enum", "values": ["system_key", "bearer_token", "jwt", "private_key", "provider_key", "email", "long_digits"]},
+        "blockedType": {"kind": "name"},
+        "field": {"kind": "name"},
+        "dropped": {"kind": "boolean"}
+      }
+    },
+    "privacy.field_dropped": {
+      "writers": ["controller", "input-hook", "monitor", "recovery", "broker", "collector", "recorder", "miner", "preflight", "retention"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "rule": {"kind": "enum", "values": ["unregistered_field", "invalid_value"]},
+        "blockedType": {"kind": "name"},
+        "field": {"kind": "name"},
+        "dropped": {"kind": "boolean"}
+      }
+    },
+    "agent.query": {
+      "writers": ["broker"],
+      "tier": "run_records",
+      "run": false,
+      "data": {
+        "preset": {"kind": "enum", "values": ["run", "similar", "last-good", "baseline", "diff", "env-diff"]},
+        "args": {"kind": "refmap"},
+        "rows": {"kind": "integer", "min": 0},
+        "truncated": {"kind": "boolean"},
+        "durMs": {"kind": "integer", "min": 0}
+      }
+    },
+    "retention.deleted": {
+      "writers": ["retention"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "tier": {"kind": "enum", "values": ["run_records", "system_records"]},
+        "olderThanDays": {"kind": "integer", "min": 1},
+        "runs": {"kind": "integer", "min": 0},
+        "events": {"kind": "integer", "min": 0},
+        "summaries": {"kind": "integer", "min": 0}
+      }
+    }
+  }
+}

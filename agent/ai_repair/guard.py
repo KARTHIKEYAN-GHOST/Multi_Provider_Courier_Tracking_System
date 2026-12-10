@@ -220,6 +220,9 @@ _PRIVATE_OF_OTHERS = frozenset(
     {"_moved_note", "_observe"} |
     # Phase 7: the SDK's tracking-number check.
     {"_forbidden", "_tracking_number"} |
+    # DAF Phase 1: a run's value-fingerprint key (an adapter that read it could link a value
+    # across runs) and its helpers.
+    {"_run_fp_key", "_fp_words"} |
     # Phase 9 (A3 + A4, A19): the SDK's date reader and bot-wall check (the vendor markers
     # are lower-case words in its text).
     {"_date_is_a_whole_minute", "_exact_is_left_out", "_find_date", "_find_time", "_make",

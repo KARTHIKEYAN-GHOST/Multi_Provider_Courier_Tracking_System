@@ -250,8 +250,15 @@ async fn usage_is_taken_only_for_the_running_task_of_the_claim(pool: PgPool) {
     .unwrap();
     assert_eq!(report(claim, ok).await, 404);
     assert!(
-        !spend::record_usage(&pool, Uuid::parse_str(&task).unwrap(), Uuid::now_v7(), 1, 1)
-            .await
-            .unwrap()
+        !spend::record_usage(
+            &pool,
+            Uuid::parse_str(&task).unwrap(),
+            Uuid::now_v7(),
+            1,
+            1,
+            spend::UsageDetail::default()
+        )
+        .await
+        .unwrap()
     );
 }

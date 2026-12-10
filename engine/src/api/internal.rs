@@ -398,11 +398,21 @@ async fn first_result(
 struct Usage {
     input_tokens: i64,
     output_tokens: i64,
+    /// The model that answered (kept when it is a plain name).
+    #[serde(default)]
+    model: Option<String>,
+    /// Of the input tokens, those read from and written to the model's cache, when its host
+    /// says.
+    #[serde(default)]
+    cache_read_tokens: Option<i64>,
+    #[serde(default)]
+    cache_write_tokens: Option<i64>,
 }
 
 /// POST /internal/v1/repairs/{id}/usage
 /// The tokens a running task used (Review_1 part 3b), for the day's caps. 204: recorded; 404:
-/// no running task under this claim; 422: a count below zero or over 100 million.
+/// no running task under this claim; 422: a count below zero or over 100 million, or cache
+/// tokens that are more than the input tokens.
 async fn repair_usage(
     State(state): State<AppState>,
     super::ApiPath(id): super::ApiPath<Uuid>,
@@ -418,12 +428,29 @@ async fn repair_usage(
             return Err(ApiError::validation(field, "0 to 100000000"));
         }
     }
+    let cache = usage
+        .cache_read_tokens
+        .unwrap_or(0)
+        .checked_add(usage.cache_write_tokens.unwrap_or(0));
+    for (field, value) in [
+        ("cache_read_tokens", usage.cache_read_tokens),
+        ("cache_write_tokens", usage.cache_write_tokens),
+    ] {
+        if value.is_some_and(|v| v < 0) || !cache.is_some_and(|c| c <= usage.input_tokens) {
+            return Err(ApiError::validation(field, "0 to input_tokens, together"));
+        }
+    }
     if crate::services::spend::record_usage(
         &state.pool,
         id,
         token,
         usage.input_tokens,
         usage.output_tokens,
+        crate::services::spend::UsageDetail {
+            model: usage.model.as_deref(),
+            cache_read: usage.cache_read_tokens,
+            cache_write: usage.cache_write_tokens,
+        },
     )
     .await?
     {

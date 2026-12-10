@@ -10,6 +10,7 @@ pub mod db;
 pub mod domain;
 pub mod error;
 pub mod messaging;
+pub mod observe;
 pub mod secret;
 pub mod services;
 pub mod state;

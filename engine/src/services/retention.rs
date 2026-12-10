@@ -25,6 +25,8 @@ pub struct RetentionSettings {
     pub outbox_retention_days: i32,
     /// Days an inbox (dedupe) row is kept. 0 = keep forever.
     pub inbox_retention_days: i32,
+    /// Days a run's telemetry is kept after the run ended (its index line stays). 0 = forever.
+    pub telemetry_retention_days: i32,
     /// Rows handled per statement.
     pub batch: i64,
 }
@@ -40,6 +42,9 @@ pub struct MaintenanceReport {
     pub dead_letters_deleted: u64,
     pub held_credentials_deleted: u64,
     pub builds_failed_waiting_for_login: u64,
+    pub telemetry_runs_deleted: u64,
+    pub telemetry_events_deleted: u64,
+    pub telemetry_system_events_deleted: u64,
 }
 
 impl MaintenanceReport {
@@ -320,6 +325,31 @@ pub async fn run_maintenance(
     loop {
         let deleted = delete_stale_held(pool, settings.batch).await?;
         report.held_credentials_deleted += deleted;
+        if (deleted as i64) < settings.batch {
+            break;
+        }
+    }
+    loop {
+        let purged = crate::observe::retention::purge_runs(
+            pool,
+            settings.telemetry_retention_days,
+            settings.batch,
+        )
+        .await?;
+        report.telemetry_runs_deleted += purged.runs;
+        report.telemetry_events_deleted += purged.events;
+        if (purged.runs as i64) < settings.batch {
+            break;
+        }
+    }
+    loop {
+        let deleted = crate::observe::retention::purge_system(
+            pool,
+            settings.telemetry_retention_days,
+            settings.batch,
+        )
+        .await?;
+        report.telemetry_system_events_deleted += deleted;
         if (deleted as i64) < settings.batch {
             break;
         }

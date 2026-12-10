@@ -30,6 +30,7 @@ const SETTINGS: RetentionSettings = RetentionSettings {
     retention_days: 180,
     outbox_retention_days: 7,
     inbox_retention_days: 30,
+    telemetry_retention_days: 400,
     batch: 2, // small, so the tests also cover "more than one batch"
 };
 
@@ -909,6 +910,7 @@ async fn retention_zero_keeps_everything(pool: PgPool) {
         retention_days: 0,
         outbox_retention_days: 0,
         inbox_retention_days: 0,
+        telemetry_retention_days: 0,
         batch: 10,
     };
     assert!(

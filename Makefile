@@ -194,6 +194,7 @@ test-engine: env ## Engine: format check, lints as errors, unit + integration te
 update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (developer action; review and commit the diff)
 	@test -z "$$CI" || (echo "refusing to regenerate contract fixtures in CI" && exit 1)
 	cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test contracts the_engines_job_track_message
+	. infrastructure/lib/dotenv.sh && dotenv_load .env && cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test telemetry
 	$(MAKE) test-contracts
 
 test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ and Redis: make up-deps; makes the worker accounts; the Redis tests skip without Redis unless REQUIRE_EVERY_TEST=1)
