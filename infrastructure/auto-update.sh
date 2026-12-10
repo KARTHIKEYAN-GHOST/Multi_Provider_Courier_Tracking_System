@@ -22,7 +22,7 @@
 #      GitHub (and not by the AI's own account). A commit pushed straight to the branch is
 #      not pulled; a person looks at it and runs --approve.
 #   1. Before anything is pulled, every commit of the AI repair service is checked
-#      (courier-ai-repair/ai_repair/deploy_gate.py): it may change only one adapter, its
+#      (agent/ai_repair/deploy_gate.py): it may change only one adapter, its
 #      tests and fixtures, and for a new courier the queues, worker service and migration
 #      exactly as the templates write them. If one does more, nothing is pulled; a person
 #      looks at it and runs --approve, or removes it on GitHub.
@@ -92,7 +92,7 @@ LOCK="$(git rev-parse --git-dir)/courier-auto-update.lock"
 #: then run that adapter's checks only (deploy_gate.only_adapter; the owner's choice, 2026-12-06).
 DEPLOYED="$(git rev-parse --git-dir)/courier-auto-update-deployed"
 #: What goes into the images or decides how they are built and run.
-BUILT=(courier-engine courier-adapters courier-contracts courier-ai-repair
+BUILT=(engine workers contracts agent
        infrastructure Makefile .dockerignore)
 
 say() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
@@ -120,7 +120,7 @@ local_changes() {
 # The gate is the version in this checkout, not the one being pulled: new commits cannot
 # change the rules they are checked by.
 gate() {
-    (cd courier-ai-repair && AUTO_UPDATE_BRANCH=$BRANCH \
+    (cd agent && AUTO_UPDATE_BRANCH=$BRANCH \
         uv run --quiet --frozen python -m ai_repair.deploy_gate gate .. "$1" "$2" 9>&-)
 }
 

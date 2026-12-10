@@ -389,8 +389,8 @@ courier track demoportalpic PORTAL-CAPTCHA-1
 terminal, or saved and opened) and asks for the 5 digits right there. The trial asks once more
 with its own picture, also in the same command; a wrong answer brings a new picture, asked
 too. Then the result is printed. Covered automatically by
-`courier-ai-repair/tests/test_first_build_behind_login.py` (the AI service with a scripted
-model against the real portal) and `courier-engine/tests/first_build_asks_the_requester.rs`
+`agent/tests/test_first_build_behind_login.py` (the AI service with a scripted
+model against the real portal) and `engine/tests/first_build_asks_the_requester.rs`
 (the Engine's API: the pause, the questions to the requester, another organization refused).
 
 ### 6c. Kinds of number, and the full history behind a mobile number and a code (2026-12-10)

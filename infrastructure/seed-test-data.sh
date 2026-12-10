@@ -5,7 +5,7 @@
 # A user who already has an active API key keeps it and gets no new one (bug fixes L56):
 # keys are shown once, so running this again says that the existing key is kept. To get a
 # new key for such a user, revoke the old one first:
-#   cd courier-engine && cargo run -- admin revoke-api-key --prefix <prefix>
+#   cd engine && cargo run -- admin revoke-api-key --prefix <prefix>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . infrastructure/lib/dotenv.sh
@@ -31,6 +31,6 @@ SQL
         continue
     fi
     printf '%-28s ' "$email"
-    (cd courier-engine && cargo run --quiet -- admin create-api-key --email "$email" --name test-data) \
+    (cd engine && cargo run --quiet -- admin create-api-key --email "$email" --name test-data) \
         | sed -n 's/^api_key: //p'
 done

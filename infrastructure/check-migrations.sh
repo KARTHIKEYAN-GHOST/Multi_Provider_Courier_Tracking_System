@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BASE=${1:?usage: check-migrations.sh BASE [HEAD]}
 HEAD=${2:-HEAD}
-DIR=courier-engine/migrations
+DIR=engine/migrations
 # No usable BASE (for example github.event.before on the first push of a new branch, which is
 # all zeros): compare with origin/main instead. With neither, refuse: a check that cannot
 # compare must not pass (bug fixes L58).

@@ -44,7 +44,7 @@ More in [docs/architecture.md](docs/architecture.md).
 ## Adapters that ship with the system
 
 Only the two test couriers: **dummy** (no network; its tracking number picks a behaviour)
-and **demosite** (the demo courier website in `courier-adapters/demo_site`, with one-time
+and **demosite** (the demo courier website in `workers/demo_site`, with one-time
 codes, CAPTCHAs, a redesigned page and a courier behind a login). Every other courier is
 added before it has an adapter, and the AI repair service writes the adapter, tests it,
 opens a pull request for it; once a person merges it, the automatic update pulls and deploys
@@ -86,10 +86,10 @@ Professional Couriers) were removed on 2026-11-30; migration 0021 removes their 
 
 | Path | Contents |
 |---|---|
-| `courier-engine/` | Rust Engine: HTTP API, database migrations, business logic |
-| `courier-contracts/` | JSON Schemas, fixtures and RabbitMQ topology shared by Rust and Python |
-| `courier-adapters/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website (the demo website and the demo and dummy adapters are for tests only) |
-| `courier-ai-repair/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, opens a pull request on GitHub (Phase 9, S4) |
+| `engine/` | Rust Engine: HTTP API, database migrations, business logic |
+| `contracts/` | JSON Schemas, fixtures and RabbitMQ topology shared by Rust and Python |
+| `workers/` | Python Adapter SDK (worker runtime, message contracts, credentials, HTTP), the dummy and demo-site adapters, the shared helpers the AI's adapters use, and the demo courier website (the demo website and the demo and dummy adapters are for tests only) |
+| `agent/` | AI repair service: has a model repair or write an adapter, checks and sandboxes the result, opens a pull request on GitHub (Phase 9, S4) |
 | `courier` | The command-line tool for users and admins: one Python file, standard library only ([docs/courier-cli.md](docs/courier-cli.md)) |
 | `install.sh` | Sets up a server, or brings it up to date, with the images CI published ([docs/install.md](docs/install.md)) |
 | `infrastructure/` | Docker Compose, PostgreSQL, RabbitMQ and Redis configuration |
@@ -161,7 +161,7 @@ make down             # stop (data kept); make destroy also deletes the volumes
 ### Trying the API
 
 ```
-cd courier-engine
+cd engine
 cargo run -- admin create-organization --name "Acme Traders"
 cargo run -- admin create-user --email you@example.com --organization "Acme Traders"   # prints an API key once
 cd .. && make run-engine                                   # http://127.0.0.1:8080, as the Engine's own database account

@@ -71,7 +71,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
         with:
-          workspaces: courier-engine
+          workspaces: engine
       - name: Start PostgreSQL, RabbitMQ and Redis
         run: make up-deps
       - name: Migrations apply, and are a no-op the second time
@@ -100,7 +100,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Install the browser the adapters' browser tests use
-        run: cd courier-adapters && uv sync && uv run playwright install --with-deps chromium-headless-shell
+        run: cd workers && uv sync && uv run playwright install --with-deps chromium-headless-shell
       # Every test must run here: a browser or Redis test that skips fails.
       - name: Format, lint, type-check, test
         env:
@@ -128,7 +128,7 @@ jobs:
           fi
       # The agent's browser with the system libraries it needs.
       - name: Install the agent's browser (only this job needs it)
-        run: cd courier-ai-repair && uv sync && uv run playwright install --with-deps chromium-headless-shell
+        run: cd agent && uv sync && uv run playwright install --with-deps chromium-headless-shell
       # Every test must run here: a sandbox or browser test that skips fails (bug fixes 7a).
       - name: Format, lint, type-check, test
         env:
@@ -146,7 +146,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
         with:
-          workspaces: courier-engine
+          workspaces: engine
           cache-targets: false
       - name: Install shellcheck and cargo-audit (pinned)
         run: |
@@ -168,7 +168,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
         with:
-          workspaces: courier-engine
+          workspaces: engine
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86   # v5.4.2
       - name: Start PostgreSQL, RabbitMQ and Redis
         run: make up-deps

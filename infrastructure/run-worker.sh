@@ -36,5 +36,5 @@ WORKER_SESSION_STORE_URL=${store/@redis:6379\//@127.0.0.1:${REDIS_HOST_PORT:-563
 WORKER_SESSION_KEY=$(dotenv_get "$file" WORKER_SESSION_KEY || true)
 export WORKER_AMQP_URL WORKER_SESSION_STORE_URL WORKER_SESSION_KEY
 unset amqp store
-cd courier-adapters
+cd workers
 exec uv run python -m "adapters.$key"

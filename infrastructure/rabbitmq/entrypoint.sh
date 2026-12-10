@@ -3,7 +3,7 @@
 # then hands over to the image's normal entrypoint.
 #
 # Queues are NOT defined here: the Engine declares them at startup from
-# courier-contracts/topology.yaml. The one exception is the courier.events exchange,
+# contracts/topology.yaml. The one exception is the courier.events exchange,
 # declared exactly as the Engine does: the workers' topic permissions name it, and RabbitMQ
 # refuses those for an exchange that does not exist yet. This file also creates the vhost, the
 # administrator and the Engine's account. The Engine may configure, write and read only the

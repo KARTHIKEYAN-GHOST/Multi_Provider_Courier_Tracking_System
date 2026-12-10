@@ -1,0 +1,34 @@
+# Browser worker image (Review_1 part 3d): the adapter worker image plus a headless Chromium,
+# only for couriers whose adapter says `uses_browser = True`. Every other worker keeps the
+# small image (Dockerfile). Build from the repository root:
+#   docker build -f workers/Dockerfile.browser .
+#
+# Chromium runs inside bubblewrap (courier_adapter_sdk/browser.py), so the container needs the
+# same seccomp and AppArmor profiles as the AI repair service (infrastructure/docker-compose.yml,
+# x-browser-worker-hardening); every connection goes through the worker's fence.
+
+# pinned to the version the images run (audit L52)
+FROM python:3.13.18-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.33 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
+
+# (libatomic1: Playwright's driver needs it and the slim image lacks it.)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap ca-certificates libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/workers
+COPY workers/pyproject.toml workers/uv.lock workers/.python-version ./
+RUN uv sync --frozen --no-dev --extra browser \
+    && .venv/bin/playwright install --with-deps chromium-headless-shell \
+    && rm -rf /var/lib/apt/lists/*
+COPY contracts/topology.yaml /app/contracts/topology.yaml
+COPY workers/courier_adapter_sdk courier_adapter_sdk
+COPY workers/adapters adapters
+
+RUN useradd --system --uid 10001 --no-create-home worker
+USER worker
+# No secrets are baked in: WORKER_AMQP_URL and WORKER_TOKEN come from the environment.
+ENTRYPOINT ["/app/workers/.venv/bin/python"]
+CMD ["-m", "adapters.dummy"]

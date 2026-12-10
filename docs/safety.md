@@ -16,7 +16,7 @@ as long as the checks passed.
 
 **Now.** The update goes fetch, then gate, then merge, then the sandboxed checks, then deploy.
 
-1. **The gate** (`courier-ai-repair/ai_repair/deploy_gate.py`, `gate`) runs *before*
+1. **The gate** (`agent/ai_repair/deploy_gate.py`, `gate`) runs *before*
    anything is pulled. It checks every new commit made by the AI repair service. A commit
    counts as the service's if its author or committer is
    `courier-ai-repair@users.noreply.github.com` or its message has a `Repair-Task:` line.
@@ -36,7 +36,7 @@ as long as the checks passed.
    `make check-ai-push` writes to prove pushing works. A commit with only that file passes.
 
    The gate in use is the one already on this device, not the one being pulled, so new commits
-   cannot change the rules they are checked by. The AI may not change `courier-ai-repair/` at
+   cannot change the rules they are checked by. The AI may not change `agent/` at
    all, so the templates it is compared against were always written by a person.
 
    If a commit is refused, **nothing is pulled**; what is running stays as it was. The update
@@ -79,7 +79,7 @@ as long as the checks passed.
      `ruff format --check`, `ruff check`, `mypy` and `pytest`, which runs every other adapter
      test (412 at present), including every test the AI wrote. The sandbox works on an export
      of the tracked files (`git archive`). It has no `.git`, no `.env`, no worker tokens, no
-     untracked files, no network and an empty environment. `courier-adapters/.venv` (built
+     untracked files, no network and an empty environment. `workers/.venv` (built
      from the lock file, which the AI may not change) is mounted read-only. Without
      bubblewrap the check fails, and nothing is deployed.
 
@@ -88,7 +88,7 @@ as long as the checks passed.
 
 ### Tested
 
-- `courier-ai-repair/tests/test_deploy_gate.py`, 25 tests:
+- `agent/tests/test_deploy_gate.py`, 25 tests:
   - a new courier made by the templates passes (with and without a login);
   - a repair of one adapter passes, including a fixture it deletes;
   - refused:
@@ -226,7 +226,7 @@ size. Without `prlimit`, the sandbox refuses to run anything.
 - **Guard** (`tests/test_guard.py`): 24 ways around the module rules are refused, while public
   names and type annotations stay allowed and a test may still use `httpx.MockTransport`. All
   56 files of the adapters that exist today pass as repairs under the new rules.
-- **Worker fence** (`courier-adapters/tests/test_fence.py`, 9 tests, against a real local
+- **Worker fence** (`workers/tests/test_fence.py`, 9 tests, against a real local
   server):
   - the adapter's own local origin is reached; another local port and the metadata address
     are refused;
@@ -236,7 +236,7 @@ size. Without `prlimit`, the sandbox refuses to run anything.
   - the operator's `demo-site` is reached;
   - a transport the adapter brings is checked, and `proxy=` is refused;
   - the fence cannot be replaced.
-- **Agent network** (`courier-ai-repair/tests/test_net_fence.py`, 8 tests):
+- **Agent network** (`agent/tests/test_net_fence.py`, 8 tests):
   - DNS rebinding is refused for the HTTP client and for the agent's `http` action;
   - in the real browser, redirects to another local port, to `localhost` and to
     `169.254.169.254` are refused at the hop, and the internal page never appears;
@@ -289,7 +289,7 @@ three more things:
 
 ### What changed
 
-1. **A seccomp filter of our own** (`courier-ai-repair/ai_repair/seccomp.py`), built as a
+1. **A seccomp filter of our own** (`agent/ai_repair/seccomp.py`), built as a
    classic BPF program, so no library is needed. It refuses, with "Operation not permitted":
    - reading or steering other processes (`ptrace`, `process_vm_readv`/`writev`, `kcmp`,
      `pidfd_getfd`);
@@ -332,7 +332,7 @@ three more things:
 
 ### Tested
 
-- `courier-ai-repair/tests/test_seccomp.py`, 9 tests:
+- `agent/tests/test_seccomp.py`, 9 tests:
   - the syscall numbers match the kernel headers, for x86_64 and aarch64;
   - a small BPF interpreter runs the filter. Ordinary calls and threads are allowed; the
     listed calls get EPERM; `clone3` gets ENOSYS; `clone` with `CLONE_NEWUSER` or
@@ -1224,7 +1224,7 @@ Tested (each fails without its fix):
 - `tests/test_clients.py`: unreadable claims, a stop after a push;
 - `tests/test_service.py`: a pull request whose answer was lost;
 - `tests/test_net_fence.py`: IPv6 forms, and a real Chromium sending no UDP;
-- `courier-adapters/tests/test_fence.py`: the same IPv6 forms;
+- `workers/tests/test_fence.py`: the same IPv6 forms;
 - `tests/test_scaffold.py`: names;
 - `tests/test_trial.py`: malformed requests, TAB;
 - `tests/test_sandbox_limits.py`: `/dev`, `/dev/shm`, output cap, a program that stops
@@ -1341,7 +1341,7 @@ Tested (each fails without its fix):
 - `tests/test_guard.py`: tests that check nothing, an assert in a nested function, another
   object's `raises`, skipped or xfail tests, a skip imported from pytest, `pytest.raises`
   counts, the fixture in a docstring or a bare f-string, every variable but `<KEY>_BASE_URL`;
-- `courier-adapters/tests/test_fence.py`: only the adapter's own address is trusted;
+- `workers/tests/test_fence.py`: only the adapter's own address is trusted;
 - `tests/test_net_fence.py`: a stand-in browser writes its profile and its own /tmp, not the
   host's /tmp.
 
@@ -1526,7 +1526,7 @@ without them and completes the job; an unreadable dead-letter with a NUL is reco
 dated 2099 recorded two hours ago does not outrank one delivered an hour ago; a mapping change
 waits for a result being stored and then fixes its event; a result waits for a mapping change
 and then uses it; future-dated events of one result keep the courier's order),
-`courier-ai-repair/tests/test_clients.py` (NULs removed from a summary and a reason). Eleven
+`agent/tests/test_clients.py` (NULs removed from a summary and a reason). Eleven
 mutations, all caught.
 
 ## Bug fixes 4c3: repairs
@@ -1702,7 +1702,7 @@ an answer to repair from".
 Tested: `tests/bug_fixes_6a.rs` (two organizations and a shared user failing; a platform login
 with only one organization failing; no login left; a new courier's build; the login changed
 after the claim; a task from before the migration; wrong owners refused by the database),
-`courier-ai-repair/tests/test_guard.py` (eleven first lines that change the encoding, three of
+`agent/tests/test_guard.py` (eleven first lines that change the encoding, three of
 them after a lone CR; a byte order mark; four that must pass; text outside ASCII; 240
 combinations of first lines, each either refused or read by Python as the guard read it),
 `test_deploy_gate.py` (six AI commits refused, one in plain UTF-8 that passes),
@@ -1827,7 +1827,7 @@ they are: a "Booked by ..." in them is stored and shown to whoever may see the s
 A lookup whose login changed while it waited stays withheld on every later resume, even if
 the adapter signed in again with the new one (safe, and rare).
 
-Tested: `courier-adapters/tests/test_bug_fixes_6b.py` (an answer at the limit and one byte
+Tested: `workers/tests/test_bug_fixes_6b.py` (an answer at the limit and one byte
 over; gzip, x-gzip, deflate and raw deflate whole and in pieces; a gzip bomb, whole and in
 100-byte pieces, refused with memory well under 40 MB; data after the end of a compressed
 answer, little and too much, in one piece and many; 4.5 MB of empty blocks; four encodings
@@ -1858,7 +1858,7 @@ value cut inside a byte; "pin" only as a word of a field's name; the lease of a 
 log; no sample from a withheld page; the SDK's own messages; the
 session size with the login reference; a newest-first page of one minute; a 300-character
 city), `tests/test_credentials.py` (the id of the login handed out),
-`courier-engine/tests/credentials.rs` (a replaced login: the new one's id),
+`engine/tests/credentials.rs` (a replaced login: the new one's id),
 `tests/test_resume_lease.py` (the stuck copy is acknowledged and another lookup of the same
 worker finishes). A hundred and fifty mutations, all caught (three more, which changed
 nothing, led to simpler code); two parts of the size limit that could never carry data were
@@ -1933,13 +1933,13 @@ deleting a login row reads the attempts (logins are revoked, never deleted, toda
 bytes), and the command line refuses a longer one too. A pull request whose branch a person
 renamed to another name, and whose commit they replaced, is taken for never linked.
 
-Tested: `courier-engine/tests/bug_fixes_6c.rs` (a NUL byte in every text the API takes; a
+Tested: `engine/tests/bug_fixes_6c.rs` (a NUL byte in every text the API takes; a
 message of another job naming an execution, as started, result and challenge; a second
 result of the execution's own; a login saved in a transaction begun before the dispatch; the
 first login handed out is the one marked, and a later lookup's is; a refusal without a login
 handed out; a pull request never linked, also through the internal API, with another commit
 refused; labels with escapes, C1 controls, direction marks and line breaks, and one in
-Unicode, directly and through the API), `src/text.rs` (what a listing shows), `courier-ai-repair/tests/test_pull_requests.py`
+Unicode, directly and through the API), `src/text.rs` (what a listing shows), `agent/tests/test_pull_requests.py`
 (three days and just under, an Engine that gives no time, an open pull request however old,
 one GitHub no longer links to the commit or that points at another branch, a branch with no
 pull request, someone else's copy, one merged after a rebase with its branch deleted; the
@@ -1999,7 +1999,7 @@ Tested: `tests/test_resume_lease.py` (a lease taken over between the read and th
 left to its new holder; the release by its holder, by a stranger, twice), the worker
 accounts on a separate Redis (lease taken and released; `EVAL`, `EVALSHA`, `FCALL` and
 another worker's keys inside `MULTI` refused), `tests/test_worker_integration.py` (scripts
-refused to a worker's account, after `make worker-accounts`), `courier-ai-repair/tests/
+refused to a worker's account, after `make worker-accounts`), `agent/tests/
 test_deploy_gate.py` (no password: the deploy is refused), `src/config.rs` (the test
 couriers off unless switched on), the Compose file refused without a password, and `make
 env` (the published value and an empty one replaced, a chosen one kept, the file private).
@@ -2010,14 +2010,14 @@ The second review's remaining items (Review_1.html, checked again against the co
 
 1. **A test of 6d broke the type check of the adapters (high, introduced in 6d).** The
    test of the lease release patched methods in a way mypy refuses; `mypy` over
-   `courier-adapters` (the deploy gate's check, and CI's adapter job) failed, so every
+   `workers` (the deploy gate's check, and CI's adapter job) failed, so every
    deploy was refused; CI's AI repair job failed too, since its deploy-gate test runs that
    check on the real adapters. The test now patches through `monkeypatch`.
 2. **Sandbox and browser tests skipped quietly in CI (medium).** Where bubblewrap or the
    browser could not start, those tests were skipped and CI stayed green. CI now lets
    bubblewrap create its namespaces (Ubuntu's AppArmor forbids it by default), installs the
    kernel headers the seccomp tests read, and sets `REQUIRE_EVERY_TEST=1`: with it, a test
-   of the AI service that skips fails (`courier-ai-repair/tests/conftest.py`). On a
+   of the AI service that skips fails (`agent/tests/conftest.py`). On a
    developer's machine they still skip.
 3. **CI never started the AI-written couriers' workers nor built the AI image (low).** The
    container job now runs `make deploy`, as the automatic update does (the stack, the
@@ -2029,7 +2029,7 @@ The second review's remaining items (Review_1.html, checked again against the co
    `tables.in_time_order`, as the others do. The demo site's own scans are hours apart, so
    no result changed.
 
-Tested: `courier-adapters/tests/test_bug_fixes_7a.py` (newest-first and oldest-first pages
+Tested: `workers/tests/test_bug_fixes_7a.py` (newest-first and oldest-first pages
 with two scans of one minute; the old sort fails it), the hook with a skip in a test and in a
 fixture (fail with the setting, skip without; an expected failure stays one), the whole AI
 suite with `REQUIRE_EVERY_TEST=1` on this machine (nothing skipped), `mypy` over every
@@ -2069,7 +2069,7 @@ address, so they share one allowance (valid keys never do). A key over its limit
 marked as used before its 429. The test stack (`infrastructure/test-stack/stack.sh`) keeps
 the defaults, as production does.
 
-Tested: `courier-engine/tests/bug_fixes_7b.rs` (a key's allowance and `Retry-After`; another
+Tested: `engine/tests/bug_fixes_7b.rs` (a key's allowance and `Retry-After`; another
 key from the same address; refused keys limited per address while a valid key from it is
 not; another address; 0 is no limit; a real socket served as `serve` does), the limiter's
 unit tests (refill, never more than a minute's worth, a full table, a request that read the
@@ -2120,7 +2120,7 @@ lines without a colon, a name the page does not label, a table whose header row 
 with the people in the rows below, and a person's address under a wrapper field (`"data":
 {"address": …}`). The pages the agent reads live while it works go to the model unchanged.
 
-Tested: `courier-ai-repair/tests/test_scrub.py` (labelled values in cells, definition lists,
+Tested: `agent/tests/test_scrub.py` (labelled values in cells, definition lists,
 spans after a colon and plain lines; header rows, statuses, words containing a label and empty
 values left alone; JSON person and address fields, nested ones, event names and hub addresses
 kept, e-mail and IP address fields kept; HTML inside JSON text; dash and closing-tag
@@ -2206,11 +2206,11 @@ Considered and left out:
 - **Pushing twice when "published" is not reported**: already handled; the next claim of the
   task finds its pull request (bug fixes 2, item 9).
 
-Tested: `courier-adapters/tests/test_bug_fixes_8a.py` (a crash while reading sends the answer,
+Tested: `workers/tests/test_bug_fixes_8a.py` (a crash while reading sends the answer,
 with the login hidden; a session store, fence, network or time-budget failure and a crash
 before any answer send none; the courier's and the machine's errors are not counted as
 crashes), `tests/test_evidence.py` (an adapter's `RuntimeError` now sends the answer; a
-courier's server error does not) and `courier-engine/tests/bug_fixes_8a.rs` (three crashes with the answer open a repair,
+courier's server error does not) and `engine/tests/bug_fixes_8a.rs` (three crashes with the answer open a repair,
 two do not); `tests/repairs.rs` also checks that INTERNAL without the answer and
 ADAPTER_TIMEOUT with one keep no sample. Six mutations, all caught.
 
@@ -2241,7 +2241,7 @@ Not looked up again: a shipment whose sample was dropped (ten are kept per adapt
 failed on an older version, and a lookup still running at the merge that then fails on the
 old adapter; these wait for their next poll or a refresh, as before.
 
-Tested: `courier-engine/tests/bug_fixes_8b.rs` (after the merge, a failed shipment of a courier
+Tested: `engine/tests/bug_fixes_8b.rs` (after the merge, a failed shipment of a courier
 that is never polled is due in 15 minutes and polling then starts its lookup; shipments
 suddenly "not found" are due too; a finished one and one whose last lookup worked are not
 moved; an earlier poll stays; a repeated report moves nothing). Five mutations, all caught.
@@ -2285,7 +2285,7 @@ the cap is reached, each claim (once a minute) looks through a day of the audit 
 day's record, which is cheap at today's volumes (an index on the audit log's action would
 make it a point lookup).
 
-Tested: `courier-engine/tests/bug_fixes_8c.rs` (two a day: the third waits, a day later it is
+Tested: `engine/tests/bug_fixes_8c.rs` (two a day: the third waits, a day later it is
 handed out, 0 is no limit; told once, and not when nothing waits; twelve claims at once with a
 cap of four hand out four; the endpoint keeps to the configured cap; an adapter failing after
 three repairs today is recorded once and gets no fourth; one with repairs left opens a repair
@@ -2298,7 +2298,7 @@ with it in place.
 
 Section 3 of the review ("One common result"): a courier's wording that no mapping covers is
 stored as UNKNOWN until someone maps it, and only the command line could list such wordings and
-map them. Now platform admins can over the API (`courier-engine/src/api/status_mappings.rs`):
+map them. Now platform admins can over the API (`engine/src/api/status_mappings.rs`):
 
 | Route | What it does |
 |---|---|
@@ -2334,7 +2334,7 @@ another page exists, and is passed back as `cursor`.
   wording into seven fixed codes that every courier's migration maps, so an unmapped wording
   means an adapter put out something unexpected: an admin maps it here or asks for a repair.
 
-Tested: `courier-engine/tests/bug_fixes_9a.rs` (members and organization admins get 403 on
+Tested: `engine/tests/bug_fixes_9a.rs` (members and organization admins get 403 on
 every route and change nothing, no key 401; an admin lists an unmapped wording with control
 characters exactly, its example without them, maps it, the stored event follows, the audit
 names the admin, the list shows it and the unmapped list is empty, removing it makes the event
@@ -2372,7 +2372,7 @@ new edge case in when that scan should alert, so it was dropped.
   exists.
 - **Kept 90 days**, then deleted by the maintenance pass.
 
-Tested: `courier-engine/tests/bug_fixes_9b.rs` (three failures raise one `adapter_failing`,
+Tested: `engine/tests/bug_fixes_9b.rs` (three failures raise one `adapter_failing`,
 two do not; a merge raises one `adapter_repaired`, twice reported still one; a new courier's
 build task is no failing adapter; two build failures with a rebuild between give two alerts,
 staying failed none, no failure text copied; a challenge raises one without its prompt; an
@@ -2477,7 +2477,7 @@ test stack's user).
 ## Intake Phase 4: a courier's domain, secrets pinned to hosts, automatic approval
 
 - **What opens.** An approved site opens its registrable domain (public suffix list snapshot in
-  `courier-contracts/`), never a public suffix or shared hosting (denylist). Requests without
+  `contracts/`), never a public suffix or shared hosting (denylist). Requests without
   secrets may reach any host under it written out in full; a login or an answer goes only to the
   approved host and to hosts the courier's own page sent it to (critique H1). The agent's HTTP
   client, its browser's page gate, the trial run, the guard and the deploy gate all apply this.
@@ -2516,7 +2516,7 @@ test stack's user).
   secrets of the courier are deleted, not only revoked (the ciphertext is gone). `needs_host`
   names a host outside the domain: a public name under a company's own registrable domain, never
   an address, internal or punycode name, public suffix, shared hosting, paste site or file
-  sharing (`courier-contracts/paste_denylist.txt`, read by the Engine and the AI service alike).
+  sharing (`contracts/paste_denylist.txt`, read by the Engine and the AI service alike).
 - **Hosts outside the domain** wait for one platform admin, who approves exactly the waiting host:
   `doc` is read by the AI once, as plain text (`read_doc`: one GET, no cookie, no login, no
   custom header, never in `allowed()`); `api` (only a host the AI asked for) becomes one of the

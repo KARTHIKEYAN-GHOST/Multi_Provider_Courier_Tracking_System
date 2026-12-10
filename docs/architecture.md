@@ -85,7 +85,7 @@ Single crate, single binary, several Tokio tasks; a `--role` flag allows splitti
 | `api` | Axum routes, API-key authentication, validation, timeouts; later the internal worker API and rate limiting |
 | `domain` | Status enums, state machines, error taxonomy, backoff — pure and unit-tested |
 | `db` | SQLx repositories, embedded migrations |
-| `messaging::topology` | Declares exchanges and queues from `courier-contracts/topology.yaml` |
+| `messaging::topology` | Declares exchanges and queues from `contracts/topology.yaml` |
 | `messaging::outbox_relay` | Publishes pending outbox rows with broker confirms |
 | `messaging::event_consumer` | Consumes `engine.events`, validates, deduplicates, dispatches to handlers |
 | `messaging::dead_letter_consumer` | Consumes job DLQs and closes the affected attempt |
@@ -168,7 +168,7 @@ A plain `UNIQUE(provider_id, tracking_number)` is wrong for two reasons: courier
 
 ## 7. Messaging
 
-Topology lives in `courier-contracts/topology.yaml`. The Engine declares it; workers look their queue up passively. All durable queues are quorum queues with a delivery limit and a dead-letter route.
+Topology lives in `contracts/topology.yaml`. The Engine declares it; workers look their queue up passively. All durable queues are quorum queues with a delivery limit and a dead-letter route.
 
 | Exchange (topic) | Routing key | Queue | Consumer |
 |---|---|---|---|

@@ -110,10 +110,10 @@ T(["Part", "Technology"], [
   ["Tests", "cargo test with a database per test, pytest, a process-level end-to-end suite"]], [40, 126])
 H2("Repository layout")
 T(["Path", "Contents"], [
-  ["courier-contracts/", "JSON Schemas, example messages (fixtures), RabbitMQ topology. Shared by Rust and Python; the source of truth for the message format."],
-  ["courier-engine/", "The Rust Engine: src/api (HTTP), src/db (queries), src/services (business logic), src/messaging (RabbitMQ), migrations/, tests/"],
-  ["courier-adapters/", "courier_adapter_sdk/ (worker runtime and contracts), adapters/dummy/, tests/"],
-  ["courier-ai-repair/", "The AI repair service: asks a model to repair or write an adapter, checks and tests the result, opens a pull request on GitHub (Phase 9, S4)"],
+  ["contracts/", "JSON Schemas, example messages (fixtures), RabbitMQ topology. Shared by Rust and Python; the source of truth for the message format."],
+  ["engine/", "The Rust Engine: src/api (HTTP), src/db (queries), src/services (business logic), src/messaging (RabbitMQ), migrations/, tests/"],
+  ["workers/", "courier_adapter_sdk/ (worker runtime and contracts), adapters/dummy/, tests/"],
+  ["agent/", "The AI repair service: asks a model to repair or write an adapter, checks and tests the result, opens a pull request on GitHub (Phase 9, S4)"],
   ["tests-e2e/", "End-to-end tests that run the real Engine and worker"],
   ["infrastructure/", "docker-compose.yml, PostgreSQL and RabbitMQ setup scripts, smoke.sh"],
   ["docs/", "architecture.md (whole system), milestone-1.md (detailed plan + notes), contracts.md (messages)"],
@@ -197,7 +197,7 @@ P("When a worker crashes, every job that process was running is lost with it. A 
 # ---------------------------------------------------------------- 5
 H1("5. Data model")
 P("PostgreSQL, owned by the Engine. All IDs are UUID version 7 (time-ordered). Nine migrations in "
-  "courier-engine/migrations create everything.")
+  "engine/migrations create everything.")
 T(["Table", "Purpose"], [
   ["users, api_keys", "Callers. Only the SHA-256 hash and a 12-character prefix of each API key are stored."],
   ["providers", "Courier definitions: timeout_ms, queue_wait_max_ms, result_grace_ms, max_attempts, retry delays."],
@@ -263,7 +263,7 @@ B("RabbitMQ accounts: the Engine account manages the topology; each worker has i
 # ---------------------------------------------------------------- 7
 H1("7. Messages between Engine and workers")
 P("All messages are JSON inside one common envelope. The exact definitions are the JSON Schemas in "
-  "courier-contracts/schemas/v1; docs/contracts.md explains them in prose.")
+  "contracts/schemas/v1; docs/contracts.md explains them in prose.")
 T(["Envelope field", "Meaning"], [
   ["message_id", "Unique per message. Consumers deduplicate on it."],
   ["type, schema_version", "job.track / job.started / job.result, version \"1.0\". Unknown fields are ignored; an unknown major version is rejected."],
@@ -273,7 +273,7 @@ T(["Message", "Direction", "Content"], [
   ["job.track", "Engine -> worker", "job_id, attempt, adapter_key, provider_code, tracking_number, params, timeout_ms, expires_at"],
   ["job.started", "worker -> Engine", "job_id, attempt, execution_id, delivery_count, worker_id, adapter version, started_at"],
   ["job.result", "worker -> Engine", "The same identity plus finished_at, outcome (SUCCESS / NOT_FOUND / FAILURE), raw_response and events on success, error (class, message, retryable) on failure"]], [26, 30, 110])
-H2("RabbitMQ topology (courier-contracts/topology.yaml)")
+H2("RabbitMQ topology (contracts/topology.yaml)")
 T(["Queue", "Receives", "Consumer"], [
   ["adapter.dummy.jobs", "job.track for the dummy adapter (delivery limit 3, then dead-lettered)", "Dummy workers"],
   ["engine.events", "job.started and job.result", "Engine event consumer"],
@@ -285,7 +285,7 @@ B("The same fixture files (valid and invalid examples) are run through the Rust 
 
 # ---------------------------------------------------------------- 8
 H1("8. Important functions: the Engine (Rust)")
-P("Paths are relative to courier-engine/src.")
+P("Paths are relative to engine/src.")
 H2("Dispatch and API keys")
 M("services/dispatch.rs: create request / refresh", "Starting a lookup must be all-or-nothing and safe under simultaneous requests.",
   "One transaction: upsert the shipment (ON CONFLICT locks the row), insert the subscription, insert the job only if no active job exists, then the attempt row and the outbox row. Deadlines use the database clock.")
@@ -322,7 +322,7 @@ M("cli.rs: serve / migrate / admin", "One binary for running, migrating and admi
 
 # ---------------------------------------------------------------- 9
 H1("9. Important functions: Adapter SDK and dummy adapter (Python)")
-P("Paths are relative to courier-adapters. An adapter author writes one class with one method; the SDK does the rest.")
+P("Paths are relative to workers. An adapter author writes one class with one method; the SDK does the rest.")
 C("""
 class MyCourier(Adapter):
     key = "mycourier"; version = "1.0.0"
@@ -385,7 +385,7 @@ T(["Command", "What it does"], [
 H2("Trying it by hand")
 C("""
 make up-deps && make migrate
-cd courier-engine && cargo run -- admin create-organization --name "Acme Traders"
+cd engine && cargo run -- admin create-organization --name "Acme Traders"
 cargo run -- admin create-user --email you@example.com --organization "Acme Traders"   # key printed once
 make run-engine          # terminal 1
 make run-worker          # terminal 2
@@ -451,7 +451,7 @@ M("DemoSiteAdapter.track and parse_tracking_page (adapters/demosite)",
 H2("Operating it")
 C("""
 make master-key        # put the output in .env as CREDENTIAL_MASTER_KEY
-cd courier-engine
+cd engine
 cargo run -- admin set-credential --provider dhl < dhl.json     # {"api_key": "..."}
 cargo run -- admin create-worker-token --adapter dhl            # printed once
 """)

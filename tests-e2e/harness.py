@@ -33,8 +33,8 @@ import redis
 from psycopg.rows import dict_row
 
 REPO = Path(__file__).resolve().parents[1]
-ENGINE_DIR = REPO / "courier-engine"
-ADAPTERS_DIR = REPO / "courier-adapters"
+ENGINE_DIR = REPO / "engine"
+ADAPTERS_DIR = REPO / "workers"
 E2E_DATABASE = "courier_e2e"
 
 # Timings of the dummy provider during the tests: short, so failures play out in seconds.
