@@ -1,0 +1,17 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "exceptions",
+        "routes",
+        "MADE_UP"
+      ],
+      "value": {
+        "disposition": "person"
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "handlers": [
+    "download",
+    "outbox",
+    "signIn",
+    "signOut",
+    "validate"
+  ],
+  "resume": [
+    "resumeDeliver"
+  ],
+  "validators": [
+    "csvHeader",
+    "weekEndingMatches"
+  ],
+  "adapters": [
+    "folderListing",
+    "sharedFolder",
+    "signOut"
+  ],
+  "parsers": [],
+  "migrations": []
+}

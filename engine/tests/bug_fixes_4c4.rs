@@ -302,8 +302,9 @@ async fn the_lists_come_a_page_at_a_time(pool: PgPool) {
          SELECT gen_random_uuid(), s.id, a.id, 'poll', 'COMPLETED', 1, 3, gen_random_uuid(),
                 now() - n * interval '1 minute', now(), 'SUCCESS'
            FROM shipments s, adapters a, generate_series(1, 4) n WHERE a.key = 'dummy';
-         INSERT INTO job_attempts (id, job_id, attempt, dispatched_at, closed_at, outcome, closed_by)
-         SELECT gen_random_uuid(), j.id, 1, j.created_at, now(), 'SUCCESS', 'result'
+         INSERT INTO job_attempts (id, job_id, attempt, dispatched_at, closed_at, outcome, closed_by,
+                                   accepted_execution_id)
+         SELECT gen_random_uuid(), j.id, 1, j.created_at, now(), 'SUCCESS', 'result', gen_random_uuid()
            FROM tracking_jobs j WHERE j.status = 'COMPLETED';
          COMMIT;",
     )

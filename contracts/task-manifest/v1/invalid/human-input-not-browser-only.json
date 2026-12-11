@@ -1,0 +1,21 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "await_challenge",
+        "transport"
+      ],
+      "value": {
+        "current": "browser",
+        "allowed": [
+          "browser",
+          "hybrid:tap"
+        ]
+      }
+    }
+  ]
+}

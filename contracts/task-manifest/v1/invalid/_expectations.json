@@ -1,0 +1,154 @@
+{
+  "dangling-hold-point": {
+    "rules": [
+      1
+    ],
+    "schemaValid": true
+  },
+  "dangling-path-stage": {
+    "rules": [
+      1,
+      2
+    ],
+    "schemaValid": true
+  },
+  "dangling-produced-by": {
+    "rules": [
+      1
+    ],
+    "schemaValid": true
+  },
+  "unknown-route-code": {
+    "rules": [
+      1
+    ],
+    "schemaValid": true
+  },
+  "path-not-complete": {
+    "rules": [
+      2
+    ],
+    "schemaValid": true
+  },
+  "path-skips-a-stage": {
+    "rules": [
+      1,
+      2
+    ],
+    "schemaValid": true
+  },
+  "retry-of-irreversible-stage": {
+    "rules": [
+      3
+    ],
+    "schemaValid": true
+  },
+  "retry-after-irreversible": {
+    "rules": [
+      3
+    ],
+    "schemaValid": true
+  },
+  "delivery-without-receipt": {
+    "rules": [
+      4
+    ],
+    "schemaValid": false
+  },
+  "receipt-not-required": {
+    "rules": [
+      4
+    ],
+    "schemaValid": false
+  },
+  "live-hold-without-probe": {
+    "rules": [
+      5
+    ],
+    "schemaValid": true
+  },
+  "live-hold-too-long": {
+    "rules": [
+      5
+    ],
+    "schemaValid": true
+  },
+  "missing-route": {
+    "rules": [
+      7
+    ],
+    "schemaValid": true
+  },
+  "missing-ambiguous-route": {
+    "rules": [
+      7
+    ],
+    "schemaValid": true
+  },
+  "unknown-top-level-field": {
+    "rules": [
+      0
+    ],
+    "schemaValid": false
+  },
+  "irreversible-without-key": {
+    "rules": [
+      0
+    ],
+    "schemaValid": false
+  },
+  "human-input-not-browser-only": {
+    "rules": [
+      8
+    ],
+    "schemaValid": true
+  },
+  "transport-without-browser": {
+    "rules": [
+      9
+    ],
+    "schemaValid": false
+  },
+  "direct-not-allowed": {
+    "rules": [
+      10
+    ],
+    "schemaValid": true
+  },
+  "fallback-not-read-only": {
+    "rules": [
+      11
+    ],
+    "schemaValid": true
+  },
+  "promotion-not-in-ledger": {
+    "rules": [
+      12
+    ],
+    "schemaValid": true
+  },
+  "probe-without-separation": {
+    "rules": [
+      13
+    ],
+    "schemaValid": true
+  },
+  "path-id-not-in-inventory": {
+    "rules": [
+      14
+    ],
+    "schemaValid": true
+  },
+  "telemetry-without-day-one": {
+    "rules": [
+      15
+    ],
+    "schemaValid": true
+  },
+  "lifecycle-mismatch": {
+    "rules": [
+      16
+    ],
+    "schemaValid": true
+  }
+}

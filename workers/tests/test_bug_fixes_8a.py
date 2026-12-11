@@ -119,7 +119,7 @@ async def test_the_answer_sent_with_a_crash_has_the_login_hidden() -> None:
         async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
             return Secret({"email": EMAIL, "password": "pa-ss-word-42"})
 
-        async def intervention_response(self, *args: Any) -> str:
+        async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
             raise AssertionError("not used")
 
     publisher = FakePublisher()

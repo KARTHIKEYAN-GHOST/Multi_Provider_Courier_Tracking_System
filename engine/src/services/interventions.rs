@@ -187,7 +187,8 @@ pub(crate) async fn on_intervention_required(
          JOIN shipments s ON s.id = j.shipment_id
          JOIN providers p ON p.id = s.provider_id
          LEFT JOIN users u ON u.id = j.initiated_by
-         WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')",
+         WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')
+         FOR UPDATE OF j",
     )
     .bind(p.job_id)
     .bind(p.attempt)
@@ -201,6 +202,8 @@ pub(crate) async fn on_intervention_required(
 
     // A challenge that follows an answered one means the provider refused that answer.
     close_open(conn, p.job_id, "rejected").await?;
+    // The courier replied to the answers handed out before it (DAF 09 §3.4).
+    super::journal::complete_open(conn, p.job_id, "challenge_shown").await?;
 
     if job.challenge_count >= job.max_challenges {
         let closure = Closure::Failed {
@@ -813,9 +816,13 @@ pub async fn submit(
             // The answer belongs to the adapter being replaced and is not used; the lookup is
             // held for the repair like a retry, instead of expiring with its challenge (bug
             // fixes 4c3: it was lost, and the person had to look the shipment up again).
-            hold_for_repair(&mut tx, job_id, job.attempt).await?;
+            let held = hold_for_repair(&mut tx, job_id, job.attempt).await?;
             tx.commit().await?;
-            return Err(SubmitError::HeldForRepair);
+            return Err(if held {
+                SubmitError::HeldForRepair
+            } else {
+                SubmitError::Unavailable(ENDED_FOR_REPAIR)
+            });
         }
         super::retry_scheduler::MayContinue::No(_, reason) => {
             return Err(SubmitError::Unavailable(reason));
@@ -977,13 +984,48 @@ async fn submit_for_build(
 /// done and then looks the shipment up afresh. The try and the challenge are given back (it
 /// was not the lookup's fault): with `max_challenges` 1, the retry's challenge failed at once.
 /// The caller holds the job row, waiting at `attempt`.
+///
+/// A job that already handed a person's answer to a worker is not retried (DAF 09 §3.5): it
+/// ends FAILED instead, and this returns `false`.
 async fn hold_for_repair(
     conn: &mut PgConnection,
     job_id: Uuid,
     attempt: i32,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     const MESSAGE: &str =
         "the courier's adapter is being repaired; the lookup starts again once it is done";
+    if super::journal::state(conn, job_id).await?.any_intent {
+        let ended: Option<(Uuid,)> = sqlx::query_as(
+            "UPDATE tracking_jobs SET status = 'FAILED', outcome = 'FAILURE',
+                    next_attempt_at = NULL, intervention_deadline_at = NULL,
+                    last_error_class = 'INTERNAL', last_error_message = $3,
+                    completed_at = clock_timestamp(), updated_at = clock_timestamp()
+              WHERE id = $1 AND attempt = $2 AND status IN ('WAITING_FOR_OTP', 'WAITING_FOR_CAPTCHA')
+              RETURNING shipment_id",
+        )
+        .bind(job_id)
+        .bind(attempt)
+        .bind(ENDED_FOR_REPAIR)
+        .fetch_optional(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE job_attempts SET closed_at = clock_timestamp(), outcome = 'FAILURE',
+                    error_class = 'INTERNAL', error_message = $3, closed_by = 'engine'
+              WHERE job_id = $1 AND attempt = $2 AND closed_at IS NULL",
+        )
+        .bind(job_id)
+        .bind(attempt)
+        .bind(ENDED_FOR_REPAIR)
+        .execute(&mut *conn)
+        .await?;
+        close_open(conn, job_id, "closed").await?;
+        // As when the retry scheduler ends a lookup: polling picks the shipment up again.
+        if let Some((shipment_id,)) = ended {
+            super::polling::schedule_next_poll_unless_busy(conn, shipment_id).await?;
+        }
+        tracing::info!(%job_id, attempt, "a challenge was answered during a repair; the lookup used an earlier answer, so it ends");
+        return Ok(false);
+    }
     sqlx::query(
         "UPDATE tracking_jobs SET status = 'RETRYING', max_attempts = max_attempts + 1,
                 challenge_count = GREATEST(challenge_count - 1, 0),
@@ -1009,8 +1051,13 @@ async fn hold_for_repair(
     .await?;
     close_open(conn, job_id, "closed").await?;
     tracing::info!(%job_id, attempt, "a challenge was answered during a repair; the lookup is held for it");
-    Ok(())
+    Ok(true)
 }
+
+/// Why a lookup answered during a repair ends instead of waiting for it.
+const ENDED_FOR_REPAIR: &str = "the courier's adapter is being repaired, and this lookup already \
+    used an earlier answer, so it cannot start again by itself; this answer was not used. Look \
+    the shipment up again once the repair is done";
 
 // ----------------------------------------------------------------------------- the worker fetches
 
@@ -1020,6 +1067,8 @@ pub struct ResponseRequest {
     pub session_ref: Uuid,
     pub job_id: Uuid,
     pub attempt: i32,
+    /// The execution asking, when the worker says (recorded with the journal's intent).
+    pub execution_id: Option<Uuid>,
 }
 
 pub enum ResponseResolved {
@@ -1044,7 +1093,9 @@ struct StoredAnswer {
 
 /// Hands a worker the user's answer for the job it is resuming. Allowed only to the worker
 /// of the job's adapter, for the job's current attempt while it is in flight, for the exact
-/// session the challenge was raised with, and only while the answer has not been used up. Repeatable, so a redelivered `job.resume` still works.
+/// session the challenge was raised with, and only once: the hand-out is journalled (DAF
+/// M3) and a second request is refused, so a redelivered `job.resume` cannot submit the
+/// answer twice.
 /// Every request is audited (never with the answer).
 pub async fn resolve_response(
     pool: &PgPool,
@@ -1052,12 +1103,15 @@ pub async fn resolve_response(
     worker: &WorkerIdentity,
     request: ResponseRequest,
 ) -> Result<ResponseResolved, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    let job: Option<(String, i32, Uuid)> =
-        sqlx::query_as("SELECT status::text, attempt, adapter_id FROM tracking_jobs WHERE id = $1")
-            .bind(request.job_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+    // One transaction: the job row is held while the answer is journalled, so it cannot be
+    // handed out twice nor while the attempt is being closed.
+    let mut conn = pool.begin().await?;
+    let job: Option<(String, i32, Uuid)> = sqlx::query_as(
+        "SELECT status::text, attempt, adapter_id FROM tracking_jobs WHERE id = $1 FOR UPDATE",
+    )
+    .bind(request.job_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let stored = sqlx::query_as::<_, StoredAnswer>(
         "SELECT job_id, session_ref, attempt, kind, status, key_version, wrapped_key, key_nonce,
                 ciphertext, nonce
@@ -1067,7 +1121,7 @@ pub async fn resolve_response(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let decision: Result<Answer, &'static str> = 'decide: {
+    let mut decision: Result<Answer, &'static str> = 'decide: {
         let Some((status, attempt, adapter_id)) = job else {
             break 'decide Err("unknown_job");
         };
@@ -1118,6 +1172,21 @@ pub async fn resolve_response(
             }
         }
     };
+    // The submission journal's intent (DAF M3): an answer is handed out once. A second
+    // request (a redelivered `job.resume`, a copy of the worker) is refused; the courier
+    // may have seen the answer already, so it is never submitted again.
+    if decision.is_ok()
+        && !super::journal::record_intent(
+            &mut conn,
+            request.job_id,
+            request.attempt,
+            request.intervention_id,
+            request.execution_id,
+        )
+        .await?
+    {
+        decision = Err("answer_already_handed_out");
+    }
 
     audit(
         &mut conn,
@@ -1136,6 +1205,7 @@ pub async fn resolve_response(
         },
     )
     .await?;
+    conn.commit().await?;
     Ok(match decision {
         Ok(response) => ResponseResolved::Response(response),
         Err(reason) => ResponseResolved::Denied(reason),

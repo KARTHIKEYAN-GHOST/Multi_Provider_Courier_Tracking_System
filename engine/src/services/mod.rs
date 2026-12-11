@@ -74,6 +74,7 @@ pub mod events;
 pub mod health;
 pub mod intake;
 pub mod interventions;
+pub mod journal;
 pub mod mapping_proposals;
 pub mod mappings;
 pub mod onboarding;

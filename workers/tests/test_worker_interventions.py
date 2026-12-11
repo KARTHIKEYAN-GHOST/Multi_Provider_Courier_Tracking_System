@@ -71,14 +71,22 @@ class Answers:
         self.answer = answer
         #: (intervention_id, session_ref, job_id, attempt) of every request.
         self.asked: list[tuple[str, str, str, int]] = []
+        self.executions: list[str | None] = []
 
     async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
         raise AssertionError("not used")
 
     async def intervention_response(
-        self, intervention_id: str, session_ref: str, job_id: str, attempt: int
+        self,
+        intervention_id: str,
+        session_ref: str,
+        job_id: str,
+        attempt: int,
+        *,
+        execution_id: str | None = None,
     ) -> str:
         self.asked.append((intervention_id, session_ref, job_id, attempt))
+        self.executions.append(execution_id)
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -187,6 +195,10 @@ async def test_resume_continues_with_the_saved_session_and_the_users_answer() ->
     assert rig.adapter.resumed == [({"cookie": "s3cr3t-cookie", "step": 1}, ANSWER)]  # type: ignore[attr-defined]
     # The answer is asked for by naming the session that is being continued.
     assert rig.answers.asked == [(intervention_id, session_ref, track["payload"]["job_id"], 1)]
+    # The execution asking is named, so the Engine knows which one has the answer (DAF M3).
+    (execution,) = rig.answers.executions
+    assert execution is not None
+    assert len(execution) == 36
     (outcome,) = rig.results
     assert outcome["outcome"] == "SUCCESS"
     assert outcome["attempt"] == 1, "the same logical attempt"

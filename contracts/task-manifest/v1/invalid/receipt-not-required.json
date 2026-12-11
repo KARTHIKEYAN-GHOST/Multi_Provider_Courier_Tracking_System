@@ -1,0 +1,16 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "delivery",
+        0,
+        "receipt",
+        "required"
+      ],
+      "value": false
+    }
+  ]
+}

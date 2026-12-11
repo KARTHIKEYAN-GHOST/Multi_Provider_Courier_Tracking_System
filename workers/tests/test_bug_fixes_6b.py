@@ -344,7 +344,7 @@ class Engine:
     async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
         return Secret({"email": EMAIL, "password": PASSWORD, "pin": "20261"})
 
-    async def intervention_response(self, *args: Any) -> str:
+    async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
         raise AssertionError("not used")
 
 
@@ -523,7 +523,7 @@ async def login_context(**values: str) -> JobContext:
         async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
             return Secret(values)
 
-        async def intervention_response(self, *args: Any) -> str:
+        async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
             raise AssertionError("not used")
 
     ctx = JobContext(new_id(), 1, new_id(), 0, new_id(), get_logger(), new_id(), Resolver())
@@ -643,7 +643,7 @@ class Answers(Engine):
         secret = await super().resolve(credential_ref, job_id, attempt)
         return Secret(dict(secret), self.hands_out.get(self.calls, credential_ref))
 
-    async def intervention_response(self, *args: Any) -> str:
+    async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
         return "123456"
 
 

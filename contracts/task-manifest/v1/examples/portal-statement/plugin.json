@@ -1,0 +1,58 @@
+{
+  "handlers": [
+    "awaitChallenge",
+    "balanceWidgetTap",
+    "captureBalance",
+    "captureBalanceUi",
+    "composeSummary",
+    "exportFiles",
+    "exportXlsInPage",
+    "exportXlsUi",
+    "logout",
+    "noop",
+    "openStatement",
+    "outbox",
+    "prepareLogin",
+    "resultRowsTap",
+    "submitLogin",
+    "submitOtp",
+    "submitSearch",
+    "submitSearchUi",
+    "validateBalance",
+    "validateStatement"
+  ],
+  "resume": [
+    "resumeAfterSearch",
+    "resumeAuthenticated",
+    "resumeDeliverFromCheckpoint"
+  ],
+  "validators": [
+    "balanceSemantics",
+    "pdfContainer",
+    "pngSignature",
+    "statementAccountAndDates",
+    "xlsContainer"
+  ],
+  "adapters": [
+    "<CHAT_CHANNEL>",
+    "<VISION_READER>",
+    "chatSentLog",
+    "closeBrowser",
+    "credentialsRejectedText",
+    "logout",
+    "mailSentFolder",
+    "mailer",
+    "otpRejectedText",
+    "portalErrorPage",
+    "projectionInject",
+    "sessionAlive",
+    "sessionExpiredPage"
+  ],
+  "parsers": [
+    "go_or_choice_or_5chars_then_6digits",
+    "statement_grammar"
+  ],
+  "migrations": [
+    "v4_2_to_v4_3_add_transport_defaults"
+  ]
+}

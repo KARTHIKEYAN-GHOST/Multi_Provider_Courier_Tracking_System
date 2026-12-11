@@ -368,10 +368,17 @@ def test_the_answer_is_handed_out_only_for_the_session_of_its_challenge(stack: S
         granted = httpx.post(url, json={**body, "session_ref": own}, headers=worker)
         assert granted.status_code == 200
         assert granted.json() == {"response": code}
+        # Handed out once (DAF M3): a second request is refused, even with the right session.
+        again = httpx.post(url, json={**body, "session_ref": own}, headers=worker)
+        assert again.status_code == 403
+        assert code not in again.text
     finally:
         stack.set_provider("demosite", queue_wait_max_ms=8000)
         stack.start_worker(adapter="demosite")
-    assert user.wait_for(request_id)["latest_job"]["status"] == "COMPLETED"
+    # The test took the answer, so the worker's resume gets none: whether the code reached the
+    # courier is not known, and the lookup ends for review instead of submitting it again.
+    job = user.wait_for(request_id)["latest_job"]
+    assert (job["status"], job["last_error_class"]) == ("FAILED", "AMBIGUOUS_LOOKUP")
 
 
 def test_copies_of_a_resume_message_submit_the_answer_to_the_site_once(stack: Stack, user: User) -> None:

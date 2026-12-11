@@ -173,10 +173,10 @@ class _LeftToLeaseHolder(Exception):
 
 
 class AnswerAlreadyUsed(AdapterError):
-    """This resume's answer was already given to the provider by an earlier execution whose
-    outcome never reached the Engine. A one-time code is not submitted twice (a courier may
-    lock the account); the Engine starts the lookup again, which leads to a fresh challenge
-    (bug fixes 2, item 7)."""
+    """This resume's answer was already given to the provider by another execution. A
+    one-time code is not submitted twice (a courier may lock the account). The Engine ignores
+    this failure while the execution holding the answer may still report (DAF M3); if that one
+    is lost, the lookup ends as AMBIGUOUS_LOOKUP and is not retried (bug fixes 2, item 7)."""
 
     error_class = ErrorClass.SESSION_LOST
     retryable = True
@@ -717,7 +717,7 @@ class Worker:
         if await self.sessions.was_answer_used(job.session_ref):
             raise AnswerAlreadyUsed("an earlier execution already gave this answer to the provider")
         response = await self.resolver.intervention_response(
-            job.intervention_id, job.session_ref, job.job_id, job.attempt
+            job.intervention_id, job.session_ref, job.job_id, job.attempt, execution_id=ctx.execution_id
         )
         if isinstance(response, dict):
             # A login a person typed is never kept for other lookups: it could be anybody's.

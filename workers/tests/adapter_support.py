@@ -18,7 +18,13 @@ class StaticResolver:
         return self.secret
 
     async def intervention_response(
-        self, intervention_id: str, session_ref: str, job_id: str, attempt: int
+        self,
+        intervention_id: str,
+        session_ref: str,
+        job_id: str,
+        attempt: int,
+        *,
+        execution_id: str | None = None,
     ) -> str:
         raise AssertionError("not used")
 

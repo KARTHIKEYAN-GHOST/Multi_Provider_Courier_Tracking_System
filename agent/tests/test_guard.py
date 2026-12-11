@@ -1188,6 +1188,55 @@ def test_a_path_or_query_built_at_run_time_is_still_allowed() -> None:
     check_domain(with_line('PAGE = "https://status.acme.example" + "/track"'), "acme.example")
 
 
+# ----------------------------------------------------------------------------- DAF M3: no replay
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "async def _again(page):\n    await page.reload()",
+        "async def _again(page):\n    await page.goto(page.url)",
+        "async def _again(page):\n    here = page.url\n    await page.goto(url=here)",
+    ],
+)
+def test_an_adapter_that_replays_a_request_is_refused(line: str) -> None:
+    with pytest.raises(Rejected, match="start from the first page"):
+        check_domain(with_line(line), "acme.example")
+
+
+_REPLAY_SAMPLES = [
+    "await page.reload()",
+    "await page.go_back()",
+    "await getattr(page, 'reload')()",
+    "await page.evaluate('() => location.reload()')",
+    "here = page.url\nawait page.goto(here)",
+    "async def f(page):\n    here = page.url\n    await page.goto(url=here)",
+    "def a(page):\n    here = page.url\n\nasync def b(page, here):\n    await page.goto(here)",
+    "import importlib\nimportlib.reload(module)",
+    "await page.goto('https://track.example.com/')",
+]
+
+
+def test_the_gate_and_the_workers_lint_agree_on_replays() -> None:
+    import importlib.util
+
+    from ai_repair.guard import _replay_problems
+
+    spec = importlib.util.spec_from_file_location("no_replay_lint", ROOT / "workers" / "no_replay_lint.py")
+    assert spec is not None
+    assert spec.loader is not None
+    lint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lint)
+    for source in _REPLAY_SAMPLES:
+        assert _replay_problems(ast.parse(source), "a.py") == lint.problems(source, "a.py"), source
+
+
+def test_an_adapter_that_starts_again_from_its_first_page_passes() -> None:
+    check_domain(
+        with_line("async def _again(page):\n    seen = page.url\n    await page.goto(URL)"), "acme.example"
+    )
+
+
 # ----------------------------------------------------------------------------- Phase 5: no keys in code
 
 FETCHING_ADAPTER = GOOD_ADAPTER.replace(

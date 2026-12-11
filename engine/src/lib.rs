@@ -14,6 +14,7 @@ pub mod observe;
 pub mod secret;
 pub mod services;
 pub mod state;
+pub mod task;
 pub mod telemetry;
 pub mod text;
 pub mod timestamp;

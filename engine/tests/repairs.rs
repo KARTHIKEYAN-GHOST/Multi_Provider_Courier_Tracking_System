@@ -814,12 +814,14 @@ async fn a_lookup_asked_for_during_a_repair_runs_after_it_even_for_a_quiet_shipm
     assert_eq!(jobs, 2);
 
     // Owed once: after that lookup the quiet shipment stops being polled, as before.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        "UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now(),
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "{}
+         UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now(),
                                   queue_deadline_at = NULL
           WHERE status = 'QUEUED';
          UPDATE shipments SET next_poll_at = now() - interval '1 second';",
-    ))
+        common::receipt_sql("j.status = 'QUEUED'")
+    )))
     .execute(&pool)
     .await
     .unwrap();

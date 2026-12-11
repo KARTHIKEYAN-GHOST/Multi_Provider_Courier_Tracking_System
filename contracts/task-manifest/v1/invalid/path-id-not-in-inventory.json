@@ -1,0 +1,19 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "submit_search",
+        "pathIds"
+      ],
+      "value": [
+        "P-001",
+        "P-003",
+        "P-999"
+      ]
+    }
+  ]
+}

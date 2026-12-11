@@ -44,6 +44,94 @@ enum Command {
     /// Manage organizations, users, API keys and the platform
     #[command(subcommand)]
     Admin(AdminCommand),
+    /// Check a task manifest and print what is generated from it (no database needed)
+    #[command(subcommand)]
+    Task(TaskCommand),
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Check task.json against every rule; exits non-zero with every fault (CONFIG_FAULT).
+    /// Without --dir, the courier-tracking manifest built into this binary.
+    Check {
+        /// A task directory (task.json and the files it refers to); rule 6 is skipped for it
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// The agent runs as its own OS user (09 §11), for rule 13
+        #[arg(long)]
+        agent_separated: bool,
+    },
+    /// Print the generated transition table, as published in tasks/<task>/transitions.json
+    Table {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        agent_separated: bool,
+    },
+    /// Run the generated conformance cases this layer can run, list the rest
+    Conformance {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        agent_separated: bool,
+    },
+}
+
+/// The manifest a `task` command works on.
+fn task_manifest(
+    dir: Option<&std::path::Path>,
+    agent_separated: bool,
+) -> anyhow::Result<crate::task::manifest::Manifest> {
+    let loaded = match dir {
+        None => crate::task::courier::load().cloned(),
+        Some(dir) => crate::task::load::load_dir(dir, None, agent_separated).map(|(m, _)| m),
+    };
+    loaded.map_err(|fault| anyhow::anyhow!("{fault}"))
+}
+
+fn task_command(command: TaskCommand) -> anyhow::Result<()> {
+    use crate::task::{conformance, graph};
+    match command {
+        TaskCommand::Check {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            println!("{} {}: valid", m.id, m.version);
+        }
+        TaskCommand::Table {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            print!("{}", graph::publish(&m, &graph::generate(&m)));
+        }
+        TaskCommand::Conformance {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            let suite = conformance::generate(&m);
+            let failures = conformance::run(&m, &suite);
+            for f in &failures {
+                println!("FAIL {}: {}", f.case, f.detail);
+            }
+            for p in &suite.pending {
+                println!("pending {} {}: runs in {}", p.kind, p.subject, p.runs_in);
+            }
+            println!(
+                "{} tables, {} hold cases, {} budget checks: {} failures",
+                suite.tables.len(),
+                suite.hold.len(),
+                suite.budget.len(),
+                failures.len()
+            );
+            if !failures.is_empty() {
+                bail!("{} conformance failures", failures.len());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -435,6 +523,11 @@ pub async fn run() -> anyhow::Result<()> {
         println!("{}", MasterKey::generate_hex());
         return Ok(());
     }
+    let cli = match cli.command {
+        // Needs neither configuration nor a database.
+        Some(Command::Task(command)) => return task_command(command),
+        command => Cli { command },
+    };
     let config = Config::from_env()?;
     telemetry::init(&config.log_format);
     // Checked for every command: `admin retry-provider` and `serve` both schedule re-checks.
@@ -459,12 +552,17 @@ pub async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Admin(command) => admin(&pool, &config, command).await,
+        Command::Task(_) => unreachable!("handled before the configuration is read"),
     }
 }
 
 /// Runs the HTTP API together with the background work: the broker session (outbox relay,
 /// event consumer, dead-letter consumer), the retry scheduler and the reaper.
 async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
+    // The task manifest built into this binary passes every rule, or nothing runs
+    // (09 §2: a manifest that fails validation is a CONFIG_FAULT).
+    let task = crate::task::courier::load().map_err(|fault| anyhow::anyhow!("{fault}"))?;
+    tracing::info!(task = %task.id, version = %task.version, "task manifest checked");
     // A token too short refused every request of the repair service, without a word (bug
     // fixes 4c3). Unset or empty: those endpoints are off, as before.
     if let Some(problem) = config.repair_token_problem() {

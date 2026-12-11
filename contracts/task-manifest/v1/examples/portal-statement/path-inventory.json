@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "taskId": "portal-statement",
+  "paths": [
+    {
+      "pathId": "P-001",
+      "title": "Native export, transactions in range",
+      "kind": "happy",
+      "branchesFrom": null,
+      "status": "live_proven",
+      "route": "handled"
+    },
+    {
+      "pathId": "P-003",
+      "title": "No transactions in range",
+      "kind": "alternative",
+      "branchesFrom": {
+        "stage": "submit_search",
+        "signature": "explicit_no_results"
+      },
+      "status": "scripted",
+      "route": "handled"
+    },
+    {
+      "pathId": "P-007",
+      "title": "Range longer than one year",
+      "kind": "alternative",
+      "branchesFrom": {
+        "stage": "submit_search",
+        "signature": null
+      },
+      "status": "refused",
+      "route": "agent"
+    }
+  ]
+}

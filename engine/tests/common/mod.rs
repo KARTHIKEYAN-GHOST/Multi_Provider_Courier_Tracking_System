@@ -186,14 +186,35 @@ pub async fn count(pool: &PgPool, table: &'static str) -> i64 {
         .unwrap()
 }
 
-/// Simulates a finished lookup, which Phase 3 will do through real result messages.
-pub async fn complete_all_jobs(pool: &PgPool) {
-    sqlx::query(
-        "UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now()",
+/// SQL that closes the current attempt of the jobs `filter` (a condition on `tracking_jobs j`)
+/// selects as a worker's result would: the receipt a COMPLETED job needs at commit (DAF
+/// Phase 2, migration 0075). Put it before the UPDATE that completes them, in one
+/// `raw_sql` call (one transaction).
+pub fn receipt_sql(filter: &str) -> String {
+    format!(
+        "UPDATE job_attempts a SET closed_at = now(), outcome = 'SUCCESS', closed_by = 'result',
+                accepted_execution_id = gen_random_uuid()
+           FROM tracking_jobs j
+          WHERE a.job_id = j.id AND a.attempt = j.attempt AND a.closed_at IS NULL AND ({filter});"
     )
-    .execute(pool)
-    .await
-    .unwrap();
+}
+
+/// The jobs still running, for [`receipt_sql`].
+pub const RUNNING: &str =
+    "j.status IN ('QUEUED', 'PROCESSING', 'WAITING_FOR_OTP', 'WAITING_FOR_CAPTCHA')";
+
+/// Simulates a finished lookup of every running job, as a worker's result would.
+pub async fn complete_all_jobs(pool: &PgPool) {
+    let sql = format!(
+        "{}
+         UPDATE tracking_jobs j SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now()
+          WHERE {RUNNING};",
+        receipt_sql(RUNNING)
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// Inserts one tracking event directly, standing in for the result handler of Phase 3.

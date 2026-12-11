@@ -124,6 +124,7 @@ Assigned only by the Engine, never accepted from a worker:
 | `DELIVERY_LIMIT_EXCEEDED` | RabbitMQ dead-lettered the job message after repeated failed deliveries |
 | `INTERVENTION_EXPIRED` | Nobody answered a one-time-code or CAPTCHA challenge in time (job `EXPIRED`) |
 | `CHALLENGE_LIMIT_EXCEEDED` | The provider kept asking; the per-job limit of challenges was reached |
+| `AMBIGUOUS_LOOKUP` | A person's answer was handed to a worker and the courier's reply to it was never seen; it may have been submitted, so the lookup is not retried (DAF Phase 2) |
 
 ## What happens to a bad message
 

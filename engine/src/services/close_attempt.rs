@@ -16,6 +16,7 @@ use crate::timestamp::Timestamp;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::journal;
 use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome};
 
 /// Who closed the attempt (PostgreSQL enum `attempt_closed_by`).
@@ -143,6 +144,62 @@ pub async fn close_attempt(
                 *execution_id,
             ),
         };
+    // The submission journal (DAF 09 §3.4, §3.5). The job row is locked first, so no answer
+    // is handed out between reading the journal and closing the attempt.
+    let open: Option<(i32,)> = sqlx::query_as(
+        "SELECT attempt FROM tracking_jobs
+          WHERE id = $1 AND attempt = $2 AND status IN ('QUEUED', 'PROCESSING') FOR UPDATE",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if open.is_none() {
+        return Ok(None);
+    }
+    // A worker's failure from a copy of the resume that never had the answer (a redelivered
+    // `job.resume` refused it): the execution holding the answer may still be submitting it,
+    // so its result decides. If that execution dies, the reaper closes the attempt.
+    if let (false, ClosedBy::Result, Some(execution_id)) = (answered, closed_by, execution_id)
+        && journal::answer_held_by_another(conn, job_id, execution_id).await?
+    {
+        return Ok(None);
+    }
+    // The courier's reply completes the answers handed out before it: its result, or a
+    // refusal the adapter recognised (the lookup stage's negative signatures).
+    let evidence = match (answered, class) {
+        (true, _) => Some("result_reported".to_string()),
+        (false, Some(class)) if closed_by == ClosedBy::Result && observed_failure(class) => {
+            Some(format!(
+                "negative_signature:{}",
+                class_code(class).to_ascii_lowercase()
+            ))
+        }
+        _ => None,
+    };
+    if let Some(evidence) = evidence {
+        journal::complete_open(conn, job_id, &evidence).await?;
+    }
+    let journal = journal::state(conn, job_id).await?;
+    let ambiguous_message;
+    let (class, message, retryable) = if !answered && journal.open_intent {
+        // An answer went to a worker and nothing the courier did with it was seen: it may
+        // have been submitted. Never repeated, so never retried.
+        ambiguous_message = format!(
+            "a person's answer was handed to the worker and the courier's reply to it was never seen; \
+             it may have been submitted, so the lookup is not repeated ({}: {})",
+            class.map(class_code).unwrap_or_default(),
+            message.unwrap_or_default()
+        );
+        (
+            Some(ErrorClass::AmbiguousLookup),
+            Some(truncate(&ambiguous_message, 2000)),
+            false,
+        )
+    } else {
+        // No retry once a person's answer was used in the job.
+        (class, message, retryable && !journal.any_intent)
+    };
     let is_dead_letter = closed_by == ClosedBy::DeadLetter;
     // ±20 % jitter, so jobs that failed together do not all retry at the same instant.
     let jitter = 0.8 + 0.4 * rand::random::<f64>();
@@ -217,6 +274,22 @@ pub async fn close_attempt(
         .await?;
     }
     Ok(closed)
+}
+
+/// The code of an error class, as the manifest and the database spell it.
+fn class_code(class: ErrorClass) -> String {
+    serde_json::to_value(class)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Whether a worker's failure of this class means the courier answered what it was sent.
+fn observed_failure(class: ErrorClass) -> bool {
+    // The manifest is checked when the Engine starts (`serve`); a fault here means none.
+    crate::task::courier::observed_failure_codes()
+        .map(|codes| codes.contains(&class_code(class)))
+        .unwrap_or(false)
 }
 
 fn truncate(text: &str, max_chars: usize) -> &str {

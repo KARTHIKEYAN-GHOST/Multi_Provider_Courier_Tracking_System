@@ -1,0 +1,323 @@
+{
+  "schemaVersion": 1,
+  "id": "supplier-report",
+  "version": "1.0.0",
+  "requestTypes": {
+    "weekly": {
+      "operation": "supplier_report",
+      "path": [
+        "sign_in",
+        "download",
+        "validate",
+        "sign_out",
+        "deliver"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "weekEnding"
+        ],
+        "properties": {
+          "weekEnding": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      }
+    }
+  },
+  "triggers": [
+    {
+      "kind": "schedule",
+      "cron": "0 7 * * 1",
+      "timezone": "<TZ>",
+      "requestType": "weekly",
+      "mode": "start",
+      "principal": "allowlist:scheduler"
+    }
+  ],
+  "authorisation": {
+    "allowListRef": "<RUNTIME_DIR>/allowlist.json",
+    "checkpoints": [
+      "entry",
+      "launch",
+      "recovery",
+      "disposition",
+      "clear"
+    ]
+  },
+  "resources": [
+    {
+      "name": "supplier_credential",
+      "scope": "credential"
+    }
+  ],
+  "stages": {
+    "sign_in": {
+      "handler": "signIn",
+      "next": [
+        "download"
+      ],
+      "budgetMs": 60000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:signin",
+      "positiveEvidence": [
+        "dashboard_visible"
+      ],
+      "negativeSignatures": [
+        "credentials_rejected"
+      ],
+      "sessionActive": true
+    },
+    "download": {
+      "handler": "download",
+      "next": [
+        "validate"
+      ],
+      "budgetMs": 90000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:download",
+      "positiveEvidence": [
+        "download_complete"
+      ],
+      "sessionActive": true
+    },
+    "validate": {
+      "handler": "validate",
+      "next": [
+        "sign_out"
+      ],
+      "budgetMs": 10000,
+      "positiveEvidence": [
+        "artifacts_valid"
+      ],
+      "sessionActive": true,
+      "checkpoint": {
+        "resumable": "logged_out",
+        "resumeHandler": "resumeDeliver"
+      }
+    },
+    "sign_out": {
+      "handler": "signOut",
+      "next": [
+        "deliver"
+      ],
+      "budgetMs": 30000,
+      "positiveEvidence": [
+        "signed_out"
+      ],
+      "sessionActive": false,
+      "holdPoint": "before_delivery"
+    },
+    "deliver": {
+      "handler": "outbox",
+      "next": [
+        "$complete"
+      ],
+      "budgetMs": 60000,
+      "sessionActive": false
+    }
+  },
+  "holdPoints": {
+    "before_delivery": {
+      "sessionActive": false,
+      "defaultHoldMs": 0,
+      "maxHoldMs": 1800000,
+      "onAbort": "end_undelivered",
+      "onTimeout": "end_undelivered"
+    }
+  },
+  "artifacts": {
+    "report_csv": {
+      "producedBy": "download",
+      "container": "csv",
+      "validators": [
+        "csvHeader",
+        "weekEndingMatches"
+      ]
+    }
+  },
+  "delivery": [
+    {
+      "key": "drop:report",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "artifacts": [
+        "report_csv"
+      ],
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 30000,
+        "reconcile": "folderListing"
+      }
+    }
+  ],
+  "cleanup": [
+    {
+      "name": "sign_out",
+      "adapter": "signOut",
+      "evidence": [
+        "logout_verified",
+        "unknown"
+      ],
+      "budgetMs": 30000,
+      "runOn": [
+        "success",
+        "abort",
+        "timeout",
+        "sigterm",
+        "kill_switch"
+      ]
+    }
+  ],
+  "exceptions": {
+    "routes": {
+      "PROGRAM_DEFECT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "resume",
+          "disposition",
+          "propose_change"
+        ]
+      },
+      "CREDENTIALS_REJECTED": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "UNKNOWN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "disposition"
+        ]
+      },
+      "HUMAN_CANCEL": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "INPUT_TIMEOUT": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "INPUT_STALE": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_REJECTED": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_ACK_UNCONFIRMED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "disposition"
+        ]
+      },
+      "EXTERNAL_REJECTION": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "EXTERNAL_ERROR": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "SESSION_EXPIRED": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "ENV_FAULT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "CONFIG_FAULT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "CONTROLLER_START_FAILED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "TRANSPORT_FALLBACK": {
+        "disposition": "message_only",
+        "wake": "never"
+      },
+      "PROBE_STOP": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "DELIVERY_UNCERTAIN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "reconcile",
+          "resume",
+          "disposition"
+        ]
+      },
+      "CONTROLLER_EXITED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "resume",
+          "disposition"
+        ]
+      },
+      "HELD_ABORTED": {
+        "disposition": "closed",
+        "wake": "never",
+        "terminal": true
+      },
+      "HELD_TIMEOUT": {
+        "disposition": "closed",
+        "wake": "never",
+        "terminal": true
+      },
+      "AMBIGUOUS_*": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "reconcile",
+          "disposition"
+        ]
+      }
+    }
+  },
+  "budgets": {
+    "commandToStartMs": 5000,
+    "runMaxMs": 600000
+  }
+}

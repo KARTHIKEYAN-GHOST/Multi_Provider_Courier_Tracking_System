@@ -155,6 +155,11 @@ struct ResolveInterventionBody {
     session_ref: Uuid,
     job_id: Uuid,
     attempt: i32,
+    /// The execution asking (DAF M3): the journal records which one received the answer, so
+    /// a failure of another copy of the resume does not end the lookup. Optional for workers
+    /// from before it was sent.
+    #[serde(default)]
+    execution_id: Option<Uuid>,
 }
 
 /// POST /internal/v1/interventions/resolve
@@ -174,6 +179,7 @@ async fn resolve_intervention(
         session_ref: body.session_ref,
         job_id: body.job_id,
         attempt: body.attempt,
+        execution_id: body.execution_id,
     };
     match interventions::resolve_response(&state.pool, store.master(), &worker, request).await? {
         ResponseResolved::Response(answer) => {

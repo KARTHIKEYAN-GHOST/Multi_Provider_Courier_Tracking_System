@@ -1,0 +1,17 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "download",
+        "retry"
+      ],
+      "value": {
+        "maxAttempts": 2
+      }
+    }
+  ]
+}

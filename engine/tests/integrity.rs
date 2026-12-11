@@ -130,11 +130,20 @@ async fn a_completed_job_needs_a_provider_answer(pool: PgPool) {
             "{sql}"
         );
     }
-    accepted(
-        &pool,
-        "UPDATE tracking_jobs SET status = 'COMPLETED', completed_at = now(), outcome = 'NOT_FOUND'",
-    )
-    .await;
+    // With an answer, and the receipt of it (DAF Phase 2): the attempt closed by the result.
+    let sql = format!(
+        "{} UPDATE tracking_jobs SET status = 'COMPLETED', completed_at = now(), outcome = 'NOT_FOUND';",
+        common::receipt_sql(common::RUNNING)
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status::text FROM tracking_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "COMPLETED");
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

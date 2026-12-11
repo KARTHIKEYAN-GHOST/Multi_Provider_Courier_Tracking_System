@@ -411,7 +411,7 @@ T(["Setting", "Meaning"], [
 
 # ---------------------------------------------------------------- 11
 H1("11. Phase 6: credentials, real adapters, rate limiting")
-P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 20). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
+P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 19). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
 P("Phase 6 lets the system talk to real couriers. That needs three things the dummy courier never did: secrets (API keys), "
   "politeness towards the courier (rate limits). Full details are in docs/phase-6.md.")
 H2("How a secret travels")
@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 and 1")
+H1("20. Deterministic Automation Framework: Phases 0 to 2")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1096,6 +1096,19 @@ courier-engine admin telemetry query baseline --stage lookup
 courier-engine admin telemetry export --dir /path/to/new/folder
 """)
 P("Every question answers at most 50 rows and 64 KiB, and is itself recorded.")
+
+H2("Phase 2: the task manifest, the stage machine, one submission per answer")
+P("tasks/courier-tracking/task.json describes the lookup as the DAF spec describes a task: the stages queue and lookup, the person's answer as the one irreversible step, every error code and where it goes. The Engine checks it against 17 rules when it starts and refuses to run on a fault (CONFIG_FAULT). Details: docs/task-manifest.md.")
+B("From the manifest the Engine generates the table of allowed run states (tasks/courier-tracking/transitions.json) and a conformance suite that tries every legal and illegal move.",
+  "Each job records its run state (running:lookup, waiting_input:lookup, complete, ...). The database refuses a move the table does not allow, and a job marked complete without the worker's result.",
+  "A person's answer is handed to a worker once. A repeated request, such as a message delivered twice, is refused, so a code is never submitted twice.",
+  "A lookup that used a person's answer is not retried after a later failure. If the courier's reply to the answer was never seen, the lookup ends as AMBIGUOUS_LOOKUP for review: the answer may have been used.",
+  "No adapter may reload a page or go back to the address it is on: either could send a submission again. make test-adapters checks every adapter, and the AI deploy gate checks every AI-written one.")
+C("""
+courier-engine task check          # the manifest against every rule
+courier-engine task table          # the generated transition table
+courier-engine task conformance    # the conformance suite
+""")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")

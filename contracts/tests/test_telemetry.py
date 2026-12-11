@@ -188,6 +188,7 @@ def test_every_engine_error_class_is_a_registered_code() -> None:
         "WORKER_LOST",
         "INTERVENTION_EXPIRED",
         "CHALLENGE_LIMIT_EXCEEDED",
+        "AMBIGUOUS_LOOKUP",
     }
     assert set(REGISTRY["errorCodes"]) == worker_classes | engine_only
 
