@@ -378,17 +378,36 @@ class EngineClient:
         if response.status_code != 200:
             raise EngineUnavailable(f"the Engine did not take the proposals: {_error(response)}")
 
-    def usage(self, task: Task, input_tokens: int, output_tokens: int) -> None:
+    def usage(
+        self,
+        task: Task,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        model: str | None = None,
+        cache_read: int | None = None,
+        cache_write: int | None = None,
+    ) -> None:
         """Reports the tokens a task used (Review_1 part 3b), before its result: the Engine
-        counts them against the day's caps. Nothing to report: nothing is sent."""
+        counts them against the day's caps and keeps them as the task's agent session, with
+        the model and the cached part of the input when known. Nothing to report: nothing is
+        sent."""
         if input_tokens <= 0 and output_tokens <= 0:
             return
         cap = 100_000_000
-        response = self._post(
-            f"/internal/v1/repairs/{task.id}/usage",
-            {"input_tokens": min(input_tokens, cap), "output_tokens": min(output_tokens, cap)},
-            claim_token=task.claim_token,
-        )
+        body: dict[str, Any] = {
+            "input_tokens": min(input_tokens, cap),
+            "output_tokens": min(output_tokens, cap),
+        }
+        if model:
+            body["model"] = model
+        # The cached tokens are part of the input: never more than it, together.
+        left = body["input_tokens"]
+        for key, value in (("cache_read_tokens", cache_read), ("cache_write_tokens", cache_write)):
+            if value is not None:
+                body[key] = max(0, min(value, left))
+                left -= body[key]
+        response = self._post(f"/internal/v1/repairs/{task.id}/usage", body, claim_token=task.claim_token)
         if response.status_code != 204:
             raise EngineUnavailable(f"the Engine did not take the task's usage: {_error(response)}")
 
@@ -524,6 +543,22 @@ class EngineClient:
             return True
         log.warning("first_result_not_taken", task=task.id, status=response.status_code)
         return False
+
+    def finished_lookups(self, task: Task, results: list[dict[str, Any]]) -> int:
+        """DAF Phase 4 (M9): what the repair's candidate fix read for the courier's stopped
+        lookups. Returns how many handoffs the Engine finished (0: none open for these numbers,
+        or refused; logged, never fatal)."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/finished-lookups",
+            {"results": results},
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 200:
+            finished = response.json().get("finished")
+            return finished if isinstance(finished, int) else 0
+        if response.status_code != 404:
+            log.warning("finished_lookups_not_taken", task=task.id, status=response.status_code)
+        return 0
 
     def awaiting_review(self) -> list[AwaitingReview]:
         """The published tasks whose pull request is not merged yet, with the commit each

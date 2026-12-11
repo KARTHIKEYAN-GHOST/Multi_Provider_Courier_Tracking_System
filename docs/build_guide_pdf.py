@@ -411,7 +411,7 @@ T(["Setting", "Meaning"], [
 
 # ---------------------------------------------------------------- 11
 H1("11. Phase 6: credentials, real adapters, rate limiting")
-P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 20). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
+P("<b>Since removed:</b> the DHL adapter of this chapter was removed on 2026-11-30 with the other hand-written courier adapters (chapter 19). Credentials, the resolve API and rate limiting work as described; the Engine's tests now use a test courier that needs a key.")
 P("Phase 6 lets the system talk to real couriers. That needs three things the dummy courier never did: secrets (API keys), "
   "politeness towards the courier (rate limits). Full details are in docs/phase-6.md.")
 H2("How a secret travels")
@@ -1078,7 +1078,63 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Current state, open points and what comes next")
+H1("20. Deterministic Automation Framework: Phases 0 to 4")
+P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
+H2("What is recorded")
+B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
+  "Every event follows the registry in contracts/telemetry/v1/registry.json; the contract tests and the Engine check the same cases (vectors.json), and the events the Engine really writes.",
+  "When a run has ended, the monitor (every 5 s, 30 s after the end) reduces its events to one summary: time per stage, waits for people, retries, failures, tokens. The same events always give the same bytes.",
+  "Before anything is written it is scanned for secrets (keys, tokens, e-mail addresses, long numbers); a hit drops the line and leaves a notice naming only the rule and the field.",
+  "Each AI task records the tokens and the model it used (an agent session); cost is worked out from contracts/telemetry/price-table.json when reported.",
+  "Events cannot be changed; retention deletes a run's events and summary after TELEMETRY_RETENTION_DAYS (400), keeping its line in the index and any run of a courier under repair.")
+H2("Reading it")
+C("""
+courier-engine admin telemetry verify          # everything re-checked; fails if anything is corrupt
+courier-engine admin telemetry query run --run <job id>
+courier-engine admin telemetry query similar --code PARSE_ERROR --stage lookup
+courier-engine admin telemetry query baseline --stage lookup
+courier-engine admin telemetry export --dir /path/to/new/folder
+""")
+P("Every question answers at most 50 rows and 64 KiB, and is itself recorded.")
+
+H2("Phase 2: the task manifest, the stage machine, one submission per answer")
+P("tasks/courier-tracking/task.json describes the lookup as the DAF spec describes a task: the stages queue and lookup, the person's answer as the one irreversible step, every error code and where it goes. The Engine checks it against 17 rules when it starts and refuses to run on a fault (CONFIG_FAULT). Details: docs/task-manifest.md.")
+B("From the manifest the Engine generates the table of allowed run states (tasks/courier-tracking/transitions.json) and a conformance suite that tries every legal and illegal move.",
+  "Each job records its run state (running:lookup, waiting_input:lookup, complete, ...). The database refuses a move the table does not allow, and a job marked complete without the worker's result.",
+  "A person's answer is handed to a worker once. A repeated request, such as a message delivered twice, is refused, so a code is never submitted twice.",
+  "A lookup that used a person's answer is not retried after a later failure. If the courier's reply to the answer was never seen, the lookup ends as AMBIGUOUS_LOOKUP for review: the answer may have been used.",
+  "No adapter may reload a page or go back to the address it is on: either could send a submission again. make test-adapters checks every adapter, and the AI deploy gate checks every AI-written one.")
+C("""
+courier-engine task check          # the manifest against every rule
+courier-engine task table          # the generated transition table
+courier-engine task conformance    # the conformance suite
+""")
+
+H2("Phase 3: kill switch, sign-out, webhooks sent once, sorted errors")
+P("Details: docs/delivery-cleanup-exceptions.md.")
+B("The kill switch: a platform admin stops every lookup or one courier's. No new request or refresh is accepted, no job is launched, and no person's answer is handed to the courier until it is cleared. Each change is audited.",
+  "A webhook whose outcome was never recorded (the Engine stopped mid-send) is marked uncertain and never sent again.",
+  "A lookup signs out of the courier once when it ends (also when the worker is stopped), never while waiting for a person. Its result says how: logout_verified, external_expiry, resource_closed or unknown.",
+  "Every error belongs to a class of the spec's fixed list, with a reason: a rejected code is not rejected credentials, and an error page is not a timeout. The API shows it with each job, next to one progress text taken from task.json.",
+  "A failed lookup carries a cleaned list of the addresses it called: method, host, path with any value masked, status. No query, header, body or cookie.")
+C("""
+courier pause <courier>|all --reason TEXT      # platform admins
+courier paused
+courier unpause <courier>|all
+""")
+
+H2("Phase 4: the agent finishes a stopped lookup, then fixes the program")
+P("Details: docs/agent-handoffs.md.")
+B("A lookup the program could not finish (a parsing error or a changed page, say) is handed to the agent once. Each step is a new line in an append-only journal: handed over, woken, followed up, told to the owner. Nothing is ever overwritten.",
+  "Every 5 seconds a monitor checks the handoffs. One nothing settled is followed up after 5 minutes, twice at most, then the owner is told. Never while a repair of the courier is running.",
+  "The repair of the courier tries its candidate fix on the stopped number. When the trial passes, what it read finishes the lookup at once, before the fix is merged. The Engine checks first that the lookup is still stopped and that finishing is allowed.",
+  "A lookup where a person's answer may already have been used is never finished by the agent: it stays paused and goes to the owner.",
+  "A repair that fails leaves the lookup unresolved, with the action a person must take; the owner is told.")
+C("""
+courier handoffs        # platform admins: open, finished, told to the owner
+""")
+
+H1("21. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",
   "The whole system ran live with Claude five times: repairs and new couriers, one with a login, written, pushed, pulled and deployed with no person involved (chapter 19).",

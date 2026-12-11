@@ -232,6 +232,17 @@ async def test_an_answer_is_requested_for_one_named_session() -> None:
     }
 
 
+async def test_the_execution_asking_for_an_answer_is_named() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"response": "424242"})
+
+    await engine(handler).intervention_response("int-1", "session-1", "job-1", 3, execution_id="exe-1")
+    assert json.loads(seen[0].content)["execution_id"] == "exe-1"
+
+
 @pytest.mark.parametrize(
     ("status", "error", "retryable"),
     [

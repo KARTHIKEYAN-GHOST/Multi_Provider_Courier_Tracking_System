@@ -220,6 +220,14 @@ _PRIVATE_OF_OTHERS = frozenset(
     {"_moved_note", "_observe"} |
     # Phase 7: the SDK's tracking-number check.
     {"_forbidden", "_tracking_number"} |
+    # DAF Phase 1: a run's value-fingerprint key (an adapter that read it could link a value
+    # across runs) and its helpers.
+    {"_run_fp_key", "_fp_words"} |
+    # DAF Phase 3: the sign-out the SDK runs once (an adapter must not run it again or mark it
+    # done) and the network journal (an adapter must not forge or read its lines).
+    {"_cleanup_at_end", "_cleanup_before_result", "_journal_browser", "_journal_lines",
+     "_logout_hook", "_masked_part", "_sign_out_once", "_sign_out_done", "_keep_session",
+     "_cleanup_result", "_network_journal"} |
     # Phase 9 (A3 + A4, A19): the SDK's date reader and bot-wall check (the vendor markers
     # are lower-case words in its text).
     {"_date_is_a_whole_minute", "_exact_is_left_out", "_find_date", "_find_time", "_make",
@@ -1065,6 +1073,121 @@ def _built_address(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
 
 
+# The no-replay lint (DAF v3 M3): the same rules as workers/no_replay_lint.py, kept in step
+# by agent/tests/test_guard.py (the agent cannot import the workers' package).
+_REPLAY_CALLS = frozenset({"reload", "go_back", "go_forward"})
+_REPLAY_SCRIPTS = ("location.reload", "history.back", "history.forward", "history.go(")
+
+
+def _replay_reads_url(node: ast.AST, tainted: set[str]) -> bool:
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Attribute) and inner.attr == "url":
+            return True
+        if isinstance(inner, ast.Name) and inner.id in tainted:
+            return True
+    return False
+
+
+def _replay_scopes(tree: ast.AST) -> list[ast.AST]:
+    """The module and each function: names are followed within one of them."""
+    return [tree] + [
+        n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+    ]
+
+
+def _replay_own_nodes(scope: ast.AST) -> list[ast.AST]:
+    """The nodes of ``scope`` outside the functions nested in it."""
+    found: list[ast.AST] = []
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        found.append(node)
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _replay_tainted_names(nodes: list[ast.AST]) -> set[str]:
+    """Names given a value read from ``.url``, directly or through another such name."""
+    tainted: set[str] = set()
+    while True:
+        before = len(tainted)
+        for node in nodes:
+            targets: list[ast.expr] = []
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                targets, value = [node.target], node.value
+            if value is None or not _replay_reads_url(value, tainted):
+                continue
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        tainted.add(name.id)
+        if len(tainted) == before:
+            return tainted
+
+
+def _replay_text(node: ast.AST) -> str:
+    return "".join(
+        n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    )
+
+
+def _replay_problems(tree: ast.AST, path: str) -> list[str]:
+    """Every refused call in ``source``, as ``path:line: reason``. Best effort: it reads the
+    code as written and does not follow values across functions or modules."""
+    found: list[str] = []
+    for scope in _replay_scopes(tree):
+        nodes = _replay_own_nodes(scope)
+        tainted = _replay_tainted_names(nodes)
+        for node in nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            where = f"{path}:{node.lineno}"
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
+                name = node.args[1]
+                if isinstance(name, ast.Constant) and name.value in _REPLAY_CALLS:
+                    found.append(f"{where}: {name.value} sends a request again; start from the first page")
+                continue
+            if not isinstance(func, ast.Attribute):
+                continue
+            if func.attr in _REPLAY_CALLS:
+                if (
+                    func.attr == "reload"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "importlib"
+                ):
+                    continue
+                found.append(f"{where}: {func.attr} sends a request again; start from the first page")
+            elif func.attr in ("evaluate", "evaluate_handle", "add_init_script") and any(
+                marker in _replay_text(arg) for arg in node.args for marker in _REPLAY_SCRIPTS
+            ):
+                found.append(f"{where}: the script sends a request again; start from the first page")
+            elif func.attr == "goto":
+                target = (
+                    node.args[0]
+                    if node.args
+                    else next((k.value for k in node.keywords if k.arg == "url"), None)
+                )
+                if target is not None and _replay_reads_url(target, tainted):
+                    found.append(
+                        f"{where}: going to the current address loads the answer to a submission again; "
+                        "start from the first page"
+                    )
+    return sorted(set(found), key=lambda line: (line.split(":")[0], int(line.split(":")[1])))
+
+
+def _check_no_replay(tree: ast.AST, path: str) -> None:
+    """Refuses a reload, going back or forward, or going to the current address: each could
+    send a submission again. A lookup that must look again starts from its first page."""
+    found = _replay_problems(tree, path)
+    if found:
+        raise Rejected(found[0])
+
+
 def _check_raw_number_in_url(tree: ast.AST, path: str) -> None:
     """Refuses a tracking number put into an address unquoted (Phase 7): numbers now hold
     spaces, "#", "/", "?" and "&", which would cut the address or add parameters the courier
@@ -1142,6 +1265,7 @@ def check_python(
         # Tests start their own servers on ports chosen at run time; they never reach a courier.
         _check_computed_hosts(tree, file.path)
         _check_raw_number_in_url(tree, file.path)
+        _check_no_replay(tree, file.path)
     if kind == "adapter":
         # An approved local host is not every port on it: 127.0.0.1:8090 is not 127.0.0.1:6379.
         approved = {(h.lower().strip("[]"), p) for h, p in allowed_origins or set()}

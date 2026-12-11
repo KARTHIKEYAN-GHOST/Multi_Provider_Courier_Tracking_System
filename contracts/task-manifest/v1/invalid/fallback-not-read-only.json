@@ -1,0 +1,32 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "capture_balance",
+        "transport",
+        "fallback"
+      ],
+      "value": {
+        "to": "browser",
+        "allowedWhen": [
+          "read_only_and_sequence_neutral"
+        ]
+      }
+    },
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "capture_balance",
+        "transport",
+        "properties",
+        "sequenceNeutral"
+      ],
+      "value": false
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "taskId": "portal-statement",
+  "requestTypes": [
+    "statement",
+    "balance"
+  ],
+  "riskClass": "B",
+  "concurrency": "single_session",
+  "allowDirectTransport": false,
+  "termsConfirmed": {
+    "by": "principal:owner",
+    "at": "2026-11-16T00:00:00Z",
+    "note": "Fixture: the owner confirmed automated access to their own account."
+  },
+  "approvedBy": "principal:owner",
+  "approvedAt": "2026-11-16T00:00:00Z"
+}

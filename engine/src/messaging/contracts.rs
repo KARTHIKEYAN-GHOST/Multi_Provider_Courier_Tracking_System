@@ -398,6 +398,55 @@ pub mod validate {
         Err(Invalid(format!("{path}: {problem}")))
     }
 
+    /// How a lookup's cleanup may end (DAF Phase 3, M6; 09 §7).
+    pub const CLEANUP_RESULTS: &[&str] = &[
+        "logout_verified",
+        "external_expiry",
+        "resource_closed",
+        "unknown",
+    ];
+
+    /// One line of the sanitised network journal (DAF Phase 3, M7): a method, an http(s)
+    /// address without query or fragment, a status; nothing else (no headers, bodies, cookies).
+    fn network_line(line: &Value) -> Check {
+        let path = "payload.metrics.network";
+        let Some(fields) = line.as_object() else {
+            return fail(path, "a line must be an object");
+        };
+        if fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "method" | "url" | "status"))
+        {
+            return fail(path, "a line holds only method, url and status");
+        }
+        const METHODS: &[&str] = &[
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER",
+        ];
+        if !fields
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| METHODS.contains(&m))
+        {
+            return fail(path, "method is not a known method");
+        }
+        let url = fields.get("url").and_then(Value::as_str).unwrap_or("");
+        if url.is_empty()
+            || url.chars().count() > 400
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.contains(['?', '#'])
+        {
+            return fail(
+                path,
+                "url must be an http(s) address without query or fragment",
+            );
+        }
+        match fields.get("status") {
+            None | Some(Value::Null) => Ok(()),
+            Some(v) if v.as_i64().is_some_and(|n| (100..=599).contains(&n)) => Ok(()),
+            Some(_) => fail(path, "status must be an HTTP status"),
+        }
+    }
+
     fn object<'a>(v: &'a Value, path: &str) -> Result<&'a serde_json::Map<String, Value>, Invalid> {
         v.as_object()
             .map_or_else(|| fail(path, "must be an object"), Ok)
@@ -853,6 +902,22 @@ pub mod validate {
                 && !d.as_i64().is_some_and(|n| n >= 0)
             {
                 return fail(path, "duration_ms must be a non-negative integer");
+            }
+            // DAF Phase 3 (M6): how the cleanup ended.
+            match metrics.get("cleanup") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(c)) if CLEANUP_RESULTS.contains(&c.as_str()) => {}
+                Some(_) => return fail(path, "cleanup is not a known cleanup result"),
+            }
+            // DAF Phase 3 (M7): the sanitised network journal of a failure.
+            match metrics.get("network") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(lines)) if lines.len() <= 50 => {
+                    for line in lines {
+                        network_line(line)?;
+                    }
+                }
+                Some(_) => return fail(path, "network must be a list of at most 50 lines"),
             }
         }
 

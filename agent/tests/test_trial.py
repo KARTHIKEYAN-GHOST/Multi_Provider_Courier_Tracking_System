@@ -1390,3 +1390,19 @@ def test_a_made_up_number_is_never_put_to_a_person() -> None:
     cases = trial_module.with_negative_control([Case(NUMBER, "requester")], "ACME-4712-REAL")
     assert made.run(Path("/nonexistent"), "x", cases, [], new=True).ok
     assert len(put) == 1
+
+
+# ----------------------------------------------------------------------------- DAF Phase 4 (M9)
+
+
+def test_what_a_repair_reads_for_a_stopped_number_is_kept_for_finishing(
+    sandbox: Bubblewrap, source: Path
+) -> None:
+    report = demo(sandbox, source, [Case(NUMBER, "failed")], page("ok.html"))
+    assert report.ok, report.problems
+    assert set(report.finished_results) == {NUMBER}
+    assert len(report.finished_results[NUMBER]["events"]) == 5
+    assert report.first_results == {}
+    shown = report.note() + " ".join(report.problems)
+    for event in report.finished_results[NUMBER]["events"]:
+        assert event["raw_status"] not in shown

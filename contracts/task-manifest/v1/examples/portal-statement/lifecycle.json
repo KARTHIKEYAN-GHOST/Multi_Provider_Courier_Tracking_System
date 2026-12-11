@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "taskId": "portal-statement",
+  "state": "production",
+  "since": "2026-11-16T00:00:00Z",
+  "riskClass": "B",
+  "taskVersion": "4.3.0",
+  "gates": [],
+  "history": "index/lifecycle.jsonl"
+}

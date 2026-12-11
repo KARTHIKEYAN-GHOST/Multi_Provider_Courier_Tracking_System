@@ -173,10 +173,10 @@ class _LeftToLeaseHolder(Exception):
 
 
 class AnswerAlreadyUsed(AdapterError):
-    """This resume's answer was already given to the provider by an earlier execution whose
-    outcome never reached the Engine. A one-time code is not submitted twice (a courier may
-    lock the account); the Engine starts the lookup again, which leads to a fresh challenge
-    (bug fixes 2, item 7)."""
+    """This resume's answer was already given to the provider by another execution. A
+    one-time code is not submitted twice (a courier may lock the account). The Engine ignores
+    this failure while the execution holding the answer may still report (DAF M3); if that one
+    is lost, the lookup ends as AMBIGUOUS_LOOKUP and is not retried (bug fixes 2, item 7)."""
 
     error_class = ErrorClass.SESSION_LOST
     retryable = True
@@ -357,6 +357,8 @@ class Worker:
             _login_key=self._login_key,
             _browser=self.browser,
         )
+        adapter = self.adapter
+        ctx._logout_hook = lambda: adapter.logout(ctx)
         if getattr(job, "params", None) and job.params.get("details") is True:
             # A lookup for the more behind the customer's own details (2026-12-10): a sign-in
             # it makes is theirs; nothing of it is loaded or kept for other lookups.
@@ -387,11 +389,17 @@ class Worker:
             if result is None:  # a simulated hang: nothing more happens for this job
                 return
             duplicate, outcome = result
+            if outcome.challenge is None:
+                # DAF Phase 3 (M6): the courier session is signed out and the job's resources
+                # closed before the result is reported, which says how that ended.
+                await ctx._cleanup_before_result(self.settings.worker_cleanup_timeout_s)
             try:
                 if outcome.challenge is not None:
                     await self._publish_intervention(execution, started_at, clock, outcome)
                 else:
-                    await self._publish_result(execution, started_at, clock, outcome, duplicate=duplicate)
+                    await self._publish_result(
+                        execution, started_at, clock, outcome, duplicate=duplicate, ctx=ctx
+                    )
             except ValidationError as error:
                 # What the adapter returned does not fit the message contract (for example more
                 # than 1,000 events, or a prompt that is too long). Report that as the outcome:
@@ -409,7 +417,7 @@ class Worker:
                         retryable=False,
                     ),
                 )
-                await self._publish_result(execution, started_at, clock, broken, duplicate=False)
+                await self._publish_result(execution, started_at, clock, broken, duplicate=False, ctx=ctx)
             if lease is not None:
                 await self._mark_reported(execution, lease)
             await delivery.ack()
@@ -442,7 +450,7 @@ class Worker:
                 if lease is not None:
                     await self._release_lease(execution, lease)
             finally:
-                await ctx._close(self.settings.worker_cleanup_timeout_s)
+                await ctx._cleanup_at_end(self.settings.worker_cleanup_timeout_s)
 
     # ------------------------------------------------------------------ resume lease
 
@@ -454,7 +462,9 @@ class Worker:
         execution therefore finishes inside its lease unless the process stalls; a lease that
         outlives its worker is gone after this time at the latest."""
         learning = LEARN_LOGIN_TIMEOUT_S if job.credential_ref is not None else 0.0
-        return job.timeout_ms / 1000 + learning + self.settings.worker_resume_lease_margin_s
+        # Plus the sign-out and the closing before the result (DAF Phase 3), each bounded.
+        cleanup = 2 * self.settings.worker_cleanup_timeout_s
+        return job.timeout_ms / 1000 + learning + cleanup + self.settings.worker_resume_lease_margin_s
 
     async def _take_lease(self, execution: _Execution, job: JobResume) -> _Lease:
         """Waits for the exclusive right to continue the session of a ``job.resume``.
@@ -624,6 +634,8 @@ class Worker:
                 )
             return duplicate, _Outcome(Outcome.SUCCESS, answer=answer)
         except NeedsHuman as pause:
+            # The courier session waits for the person's answer: it is not signed out.
+            ctx._keep_session = True
             # The prompt is shown to the user, who may not own the login (bug fixes 6b).
             # "[login]" can be longer than what it replaces; only what that adds is cut (a prompt
             # over the contract's 500 characters still fails the job, as before).
@@ -717,7 +729,7 @@ class Worker:
         if await self.sessions.was_answer_used(job.session_ref):
             raise AnswerAlreadyUsed("an earlier execution already gave this answer to the provider")
         response = await self.resolver.intervention_response(
-            job.intervention_id, job.session_ref, job.job_id, job.attempt
+            job.intervention_id, job.session_ref, job.job_id, job.attempt, execution_id=ctx.execution_id
         )
         if isinstance(response, dict):
             # A login a person typed is never kept for other lookups: it could be anybody's.
@@ -915,9 +927,17 @@ class Worker:
         outcome: _Outcome,
         *,
         duplicate: bool,
+        ctx: JobContext | None = None,
     ) -> None:
         duration_ms = int((time.monotonic() - clock) * 1000)
         assert outcome.outcome is not None
+        # DAF Phase 3: how the cleanup ended, and where a failed lookup went (evidence.py).
+        cleanup = ctx._cleanup_result if ctx is not None else None
+        network = (
+            ctx._network_journal.lines() or None
+            if ctx is not None and outcome.outcome is Outcome.FAILURE
+            else None
+        )
         payload = JobResult(
             **self._identity(execution, started_at),
             finished_at=utc_now(),
@@ -929,7 +949,7 @@ class Worker:
             events=outcome.answer.events if outcome.answer else None,
             shipment=outcome.answer.shipment if outcome.answer else None,
             error=outcome.error,
-            metrics=Metrics(duration_ms=duration_ms),
+            metrics=Metrics(duration_ms=duration_ms, cleanup=cleanup, network=network),
         )
         message = JobResultEnvelope.model_validate(
             {**self._envelope(execution, JOB_RESULT), "payload": payload}

@@ -1,0 +1,14 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "remove",
+      "path": [
+        "stages",
+        "sign_in",
+        "idempotencyKey"
+      ]
+    }
+  ]
+}

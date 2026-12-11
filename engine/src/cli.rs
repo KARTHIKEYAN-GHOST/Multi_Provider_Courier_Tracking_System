@@ -44,6 +44,94 @@ enum Command {
     /// Manage organizations, users, API keys and the platform
     #[command(subcommand)]
     Admin(AdminCommand),
+    /// Check a task manifest and print what is generated from it (no database needed)
+    #[command(subcommand)]
+    Task(TaskCommand),
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Check task.json against every rule; exits non-zero with every fault (CONFIG_FAULT).
+    /// Without --dir, the courier-tracking manifest built into this binary.
+    Check {
+        /// A task directory (task.json and the files it refers to); rule 6 is skipped for it
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// The agent runs as its own OS user (09 §11), for rule 13
+        #[arg(long)]
+        agent_separated: bool,
+    },
+    /// Print the generated transition table, as published in tasks/<task>/transitions.json
+    Table {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        agent_separated: bool,
+    },
+    /// Run the generated conformance cases this layer can run, list the rest
+    Conformance {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        agent_separated: bool,
+    },
+}
+
+/// The manifest a `task` command works on.
+fn task_manifest(
+    dir: Option<&std::path::Path>,
+    agent_separated: bool,
+) -> anyhow::Result<crate::task::manifest::Manifest> {
+    let loaded = match dir {
+        None => crate::task::courier::load().cloned(),
+        Some(dir) => crate::task::load::load_dir(dir, None, agent_separated).map(|(m, _)| m),
+    };
+    loaded.map_err(|fault| anyhow::anyhow!("{fault}"))
+}
+
+fn task_command(command: TaskCommand) -> anyhow::Result<()> {
+    use crate::task::{conformance, graph};
+    match command {
+        TaskCommand::Check {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            println!("{} {}: valid", m.id, m.version);
+        }
+        TaskCommand::Table {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            print!("{}", graph::publish(&m, &graph::generate(&m)));
+        }
+        TaskCommand::Conformance {
+            dir,
+            agent_separated,
+        } => {
+            let m = task_manifest(dir.as_deref(), agent_separated)?;
+            let suite = conformance::generate(&m);
+            let failures = conformance::run(&m, &suite);
+            for f in &failures {
+                println!("FAIL {}: {}", f.case, f.detail);
+            }
+            for p in &suite.pending {
+                println!("pending {} {}: runs in {}", p.kind, p.subject, p.runs_in);
+            }
+            println!(
+                "{} tables, {} hold cases, {} budget checks: {} failures",
+                suite.tables.len(),
+                suite.hold.len(),
+                suite.budget.len(),
+                failures.len()
+            );
+            if !failures.is_empty() {
+                bail!("{} conformance failures", failures.len());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -323,6 +411,95 @@ enum AdminCommand {
     },
     /// Run archiving and retention once, now, and print what was done
     RunMaintenance,
+    /// Run telemetry: check it, summarize ended runs, export it, ask a preset question
+    #[command(subcommand)]
+    Telemetry(TelemetryCommand),
+}
+
+#[derive(Subcommand)]
+enum TelemetryCommand {
+    /// Check every event, summary and index line; exits non-zero when anything is corrupt
+    Verify,
+    /// Summarize every run that ended over 30 s ago and has no summary yet (what the monitor does every 5 s)
+    Summarize,
+    /// Write events, summaries and index into a new (or empty) directory, owner-only
+    Export {
+        #[arg(long)]
+        dir: std::path::PathBuf,
+    },
+    /// A bounded, read-only question (at most 50 rows, 64 KiB)
+    #[command(subcommand)]
+    Query(QueryCommand),
+}
+
+#[derive(Subcommand)]
+enum QueryCommand {
+    /// One run's summary
+    Run {
+        #[arg(long)]
+        run: uuid::Uuid,
+    },
+    /// Earlier exceptions with this fingerprint, or this code (and stage)
+    Similar {
+        #[arg(long)]
+        fingerprint: Option<String>,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        days: u32,
+    },
+    /// The latest run in which this stage ended well
+    LastGood {
+        #[arg(long)]
+        stage: String,
+    },
+    /// Durations of a stage over its last good endings, per script version
+    Baseline {
+        #[arg(long)]
+        stage: String,
+        #[arg(long, default_value_t = 30)]
+        last: u32,
+    },
+    /// Two runs side by side
+    Diff {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        against: uuid::Uuid,
+    },
+    /// Two runs' script, task and environment versions
+    EnvDiff {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        against: uuid::Uuid,
+    },
+}
+
+impl From<QueryCommand> for crate::observe::query::Preset {
+    fn from(command: QueryCommand) -> Self {
+        use crate::observe::query::Preset;
+        match command {
+            QueryCommand::Run { run } => Preset::Run { run },
+            QueryCommand::Similar {
+                fingerprint,
+                code,
+                stage,
+                days,
+            } => Preset::Similar {
+                fingerprint,
+                code,
+                stage,
+                days,
+            },
+            QueryCommand::LastGood { stage } => Preset::LastGood { stage },
+            QueryCommand::Baseline { stage, last } => Preset::Baseline { stage, last },
+            QueryCommand::Diff { run, against } => Preset::Diff { run, against },
+            QueryCommand::EnvDiff { run, against } => Preset::EnvDiff { run, against },
+        }
+    }
 }
 
 /// The credential store, if a master key is configured.
@@ -346,6 +523,11 @@ pub async fn run() -> anyhow::Result<()> {
         println!("{}", MasterKey::generate_hex());
         return Ok(());
     }
+    let cli = match cli.command {
+        // Needs neither configuration nor a database.
+        Some(Command::Task(command)) => return task_command(command),
+        command => Cli { command },
+    };
     let config = Config::from_env()?;
     telemetry::init(&config.log_format);
     // Checked for every command: `admin retry-provider` and `serve` both schedule re-checks.
@@ -370,12 +552,17 @@ pub async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Admin(command) => admin(&pool, &config, command).await,
+        Command::Task(_) => unreachable!("handled before the configuration is read"),
     }
 }
 
 /// Runs the HTTP API together with the background work: the broker session (outbox relay,
 /// event consumer, dead-letter consumer), the retry scheduler and the reaper.
 async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
+    // The task manifest built into this binary passes every rule, or nothing runs
+    // (09 §2: a manifest that fails validation is a CONFIG_FAULT).
+    let task = crate::task::courier::load().map_err(|fault| anyhow::anyhow!("{fault}"))?;
+    tracing::info!(task = %task.id, version = %task.version, "task manifest checked");
     // A token too short refused every request of the repair service, without a word (bug
     // fixes 4c3). Unset or empty: those endpoints are off, as before.
     if let Some(problem) = config.repair_token_problem() {
@@ -424,6 +611,22 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     background.spawn(run_poll_scheduler(
         pool.clone(),
         Duration::from_millis(config.poll_scheduler_interval_ms),
+        shutdown.clone(),
+    ));
+    // Telemetry: this environment's snapshot, then the monitor that summarizes ended runs.
+    match crate::observe::monitor::record_environment(&pool).await {
+        Ok(digest) => tracing::info!(%digest, "environment recorded"),
+        Err(error) => tracing::error!(%error, "the environment snapshot could not be recorded"),
+    }
+    background.spawn(crate::observe::monitor::run_monitor(
+        pool.clone(),
+        crate::observe::monitor::MONITOR_EVERY,
+        shutdown.clone(),
+    ));
+    // DAF Phase 4: stopped lookups handed to the agent, followed up and escalated.
+    background.spawn(crate::services::handoffs::run_monitor(
+        pool.clone(),
+        Duration::from_secs(5),
         shutdown.clone(),
     ));
     background.spawn(run_maintenance_loop(
@@ -1341,12 +1544,50 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             let report = retention::run_maintenance(pool, &config.retention()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        AdminCommand::Telemetry(command) => telemetry_admin(pool, command).await?,
         AdminCommand::RevokeApiKey { prefix } => {
             if db::api_keys::revoke_by_prefix(pool, &prefix).await? {
                 println!("revoked");
             } else {
                 bail!("no active key with this prefix");
             }
+        }
+    }
+    Ok(())
+}
+
+async fn telemetry_admin(pool: &PgPool, command: TelemetryCommand) -> anyhow::Result<()> {
+    use crate::observe::{monitor, query, verify};
+    match command {
+        TelemetryCommand::Verify => {
+            let report = verify::verify(pool).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.corrupt() {
+                bail!("telemetry is corrupt (see the report above)");
+            }
+        }
+        TelemetryCommand::Summarize => {
+            let mut total = monitor::Pass::default();
+            loop {
+                let done = monitor::pass(pool, monitor::SUMMARY_BATCH, monitor::SETTLE).await?;
+                total.summarized += done.summarized;
+                total.blocked += done.blocked;
+                total.privacy_indexed += done.privacy_indexed;
+                total.sessions_indexed += done.sessions_indexed;
+                total.failed += done.failed;
+                if !done.progressed() {
+                    break;
+                }
+            }
+            println!("{total:?}");
+        }
+        TelemetryCommand::Export { dir } => {
+            let done = verify::export(pool, &dir).await?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
+        }
+        TelemetryCommand::Query(preset) => {
+            let answer = query::run(pool, &preset.into()).await?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
     }
     Ok(())

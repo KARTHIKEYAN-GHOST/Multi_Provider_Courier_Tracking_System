@@ -119,6 +119,7 @@ def test_workers_cannot_express_engine_only_error_classes() -> None:
         "WORKER_LOST",
         "INTERVENTION_EXPIRED",
         "CHALLENGE_LIMIT_EXCEEDED",
+        "AMBIGUOUS_LOOKUP",
     ):
         with pytest.raises(ValidationError):
             ErrorInfo.model_validate({"class": engine_only, "message": "x", "retryable": True})

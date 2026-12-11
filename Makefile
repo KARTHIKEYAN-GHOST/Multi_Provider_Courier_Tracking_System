@@ -194,6 +194,8 @@ test-engine: env ## Engine: format check, lints as errors, unit + integration te
 update-contract-fixtures: ## Regenerate the Engine-produced contract fixtures (developer action; review and commit the diff)
 	@test -z "$$CI" || (echo "refusing to regenerate contract fixtures in CI" && exit 1)
 	cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test contracts the_engines_job_track_message
+	. infrastructure/lib/dotenv.sh && dotenv_load .env && cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test telemetry
+	cd engine && UPDATE_CONTRACT_FIXTURES=1 cargo test --quiet --test task_manifest the_published_transition_table_is_current
 	$(MAKE) test-contracts
 
 test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs RabbitMQ and Redis: make up-deps; makes the worker accounts; the Redis tests skip without Redis unless REQUIRE_EVERY_TEST=1)
@@ -203,6 +205,8 @@ test-adapters: env ## Adapter SDK and all adapters: ruff, mypy, pytest (needs Ra
 		uv run ruff format --check $${x:+--extend-exclude "$$x"} . && \
 		uv run ruff check $${x:+--extend-exclude "$$x"} .
 	cd workers && x="$$(uv run python lint_scope.py mypy-exclude)" && uv run mypy $${x:+--exclude "$$x"}
+	@# DAF M3: no adapter, whoever wrote it, sends a submission again (reload, goto the current address).
+	cd workers && uv run python no_replay_lint.py
 	@cd workers && ai="$$(uv run python lint_scope.py ai-paths)" && if [ -n "$$ai" ]; then \
 		echo "AI-written adapters: ruff and mypy findings below are warnings, not failures"; \
 		uv run ruff check --output-format concise $$ai || true; \

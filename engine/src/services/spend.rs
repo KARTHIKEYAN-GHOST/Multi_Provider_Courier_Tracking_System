@@ -61,32 +61,93 @@ pub(crate) use tokens_left;
 /// The most tokens one report may claim (the table's CHECK).
 pub const MAX_REPORTED_TOKENS: i64 = 100_000_000;
 
-/// Records the tokens a running task used, for its current claim. False: no such running
-/// task under this claim (nothing is recorded).
+/// What a usage report may add beyond the two counts, for the agent session it belongs to
+/// (DAF v3 13 record 7). Cache tokens are part of the input tokens; None: the model's host did
+/// not say.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UsageDetail<'a> {
+    pub model: Option<&'a str>,
+    pub cache_read: Option<i64>,
+    pub cache_write: Option<i64>,
+}
+
+/// The model's name as an agent session keeps it: a plain identifier that passes the
+/// telemetry deny-list, else nothing (the session is still counted).
+pub fn session_model(model: Option<&str>) -> Option<String> {
+    let model = model?.trim();
+    let b = model.as_bytes();
+    let plain = (1..=100).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:/+-".contains(c));
+    (plain && crate::observe::privacy::scan(model).is_none()).then(|| model.to_string())
+}
+
+/// Records the tokens a running task used, for its current claim, and adds them to the claim's
+/// agent session (one session per claim; it ends when the claim does, migration 0073). False:
+/// no such running task under this claim (nothing is recorded).
 pub async fn record_usage(
     pool: &PgPool,
     task_id: Uuid,
     claim_token: Uuid,
     input_tokens: i64,
     output_tokens: i64,
+    detail: UsageDetail<'_>,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let recorded = sqlx::query(concat!(
         "INSERT INTO ai_usage (id, task_id, organization_id, input_tokens, output_tokens)
          SELECT $1, t.id, ",
         task_organization!(),
         ", $4, $5
            FROM repair_tasks t
-          WHERE t.id = $2 AND t.status = 'running' AND t.claim_token = $3"
+          WHERE t.id = $2 AND t.status = 'running' AND t.claim_token = $3
+          -- Held until the session is written: the claim cannot end in between (its ending
+          -- closes the session, migration 0073), and an ended claim is seen as ended.
+          FOR SHARE OF t"
     ))
     .bind(Uuid::now_v7())
     .bind(task_id)
     .bind(claim_token)
     .bind(input_tokens)
     .bind(output_tokens)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    Ok(recorded > 0)
+    if recorded == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO agent_sessions AS s (session_ref, purpose, repair_task_id, model, tokens_in,
+                                          tokens_out, cache_read, cache_write, reports, usage_source)
+         SELECT $1, CASE t.kind WHEN 'repair' THEN 'diagnose_fix'
+                                WHEN 'new_provider' THEN 'recording'
+                                ELSE 'exploration' END,
+                t.id, $3, $4, $5, $6, $7, 1, 'host_accounting'
+           FROM repair_tasks t WHERE t.id = $2
+         ON CONFLICT (session_ref) DO UPDATE
+            SET tokens_in = s.tokens_in + EXCLUDED.tokens_in,
+                tokens_out = s.tokens_out + EXCLUDED.tokens_out,
+                cache_read = CASE WHEN EXCLUDED.cache_read IS NULL THEN s.cache_read
+                                  ELSE coalesce(s.cache_read, 0) + EXCLUDED.cache_read END,
+                cache_write = CASE WHEN EXCLUDED.cache_write IS NULL THEN s.cache_write
+                                   ELSE coalesce(s.cache_write, 0) + EXCLUDED.cache_write END,
+                model = coalesce(EXCLUDED.model, s.model),
+                reports = s.reports + 1,
+                updated_at = now()
+          WHERE s.ended_at IS NULL",
+    )
+    .bind(claim_token)
+    .bind(task_id)
+    .bind(session_model(detail.model))
+    .bind(input_tokens)
+    .bind(output_tokens)
+    .bind(detail.cache_read)
+    .bind(detail.cache_write)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Marks the waiting tasks that wait for tokens (and unmarks the others), and tells a person

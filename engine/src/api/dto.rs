@@ -142,10 +142,41 @@ pub struct JobView {
     pub execution_count: i32,
     pub created_at: Timestamp,
     pub completed_at: Option<Timestamp>,
+    /// DAF Phase 3 (M6): the one progress text, from the task manifest and the job's run state.
+    pub progress: Option<String>,
+    /// DAF Phase 3 (M7): the last error in the closed taxonomy (class and reason).
+    pub exception: Option<crate::task::taxonomy::Exception>,
+}
+
+/// The progress text and exception of a job (DAF Phase 3); none if the manifest is not loaded
+/// (the Engine refuses to start without it).
+fn daf_view(
+    run_state: Option<&str>,
+    error: Option<ErrorClass>,
+    challenge_kind: Option<&str>,
+) -> (Option<String>, Option<crate::task::taxonomy::Exception>) {
+    let Ok(m) = crate::task::courier::load() else {
+        return (None, None);
+    };
+    let progress = run_state.map(|state| crate::task::taxonomy::progress(m, state));
+    let exception = error.and_then(|class| {
+        let code = serde_json::to_value(class).ok()?;
+        Some(crate::task::taxonomy::classify(
+            m,
+            code.as_str()?,
+            challenge_kind,
+        ))
+    });
+    (progress, exception)
 }
 
 impl From<JobRow> for JobView {
     fn from(j: JobRow) -> Self {
+        let (progress, exception) = daf_view(
+            Some(&j.run_state),
+            j.last_error_class,
+            j.challenge_kind.as_deref(),
+        );
         JobView {
             id: j.id,
             status: j.status,
@@ -157,6 +188,8 @@ impl From<JobRow> for JobView {
             execution_count: j.execution_count,
             created_at: j.created_at,
             completed_at: j.completed_at,
+            progress,
+            exception,
         }
     }
 }
@@ -342,6 +375,18 @@ impl TrackingRequestView {
                 execution_count: r.job_execution_count.unwrap_or(0),
                 created_at,
                 completed_at: r.job_completed_at,
+                progress: daf_view(
+                    r.job_run_state.as_deref(),
+                    r.job_last_error_class,
+                    r.job_challenge_kind.as_deref(),
+                )
+                .0,
+                exception: daf_view(
+                    None,
+                    r.job_last_error_class,
+                    r.job_challenge_kind.as_deref(),
+                )
+                .1,
             }),
             _ => None,
         };
@@ -1116,6 +1161,8 @@ mod stage_tests {
             job_execution_count: None,
             job_created_at: None,
             job_completed_at: None,
+            job_run_state: None,
+            job_challenge_kind: None,
             discovery: None,
             waiting_for_login: false,
             build_failure: Some(SENTINEL.into()),
@@ -1169,6 +1216,8 @@ mod stage_tests {
             execution_count: 1,
             created_at: Timestamp::now(),
             completed_at: None,
+            progress: None,
+            exception: None,
         }
     }
 

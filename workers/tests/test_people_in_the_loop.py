@@ -66,7 +66,13 @@ class Engine:
         return Secret(self.logins[credential_ref], credential_ref)
 
     async def intervention_response(
-        self, intervention_id: str, session_ref: str, job_id: str, attempt: int
+        self,
+        intervention_id: str,
+        session_ref: str,
+        job_id: str,
+        attempt: int,
+        *,
+        execution_id: str | None = None,
     ) -> str | dict[str, str]:
         return self.answer
 

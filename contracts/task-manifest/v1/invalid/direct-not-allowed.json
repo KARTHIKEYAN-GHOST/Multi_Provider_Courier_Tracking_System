@@ -1,0 +1,34 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "export_files",
+        "steps",
+        "export_xls",
+        "transport",
+        "allowed"
+      ],
+      "value": [
+        "browser",
+        "hybrid:inpage",
+        "direct"
+      ]
+    },
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "export_files",
+        "steps",
+        "export_xls",
+        "transport",
+        "maxTransport"
+      ],
+      "value": "direct"
+    }
+  ]
+}

@@ -30,6 +30,7 @@ const SETTINGS: RetentionSettings = RetentionSettings {
     retention_days: 180,
     outbox_retention_days: 7,
     inbox_retention_days: 30,
+    telemetry_retention_days: 400,
     batch: 2, // small, so the tests also cover "more than one batch"
 };
 
@@ -396,11 +397,7 @@ async fn concurrent_schedulers_start_exactly_one_poll_per_shipment(pool: PgPool)
     for n in 0..6 {
         track(&app(&pool), &key, &format!("DUMMY-{n}")).await;
     }
-    exec(
-        &pool,
-        "UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now()",
-    )
-    .await;
+    common::complete_all_jobs(&pool).await;
     exec(
         &pool,
         "UPDATE job_attempts SET closed_at = now(), outcome = 'SUCCESS', closed_by = 'result'",
@@ -806,9 +803,21 @@ async fn an_abandoned_shipment_is_archived_but_a_watched_or_busy_one_is_not(pool
     .await;
 
     // A lookup is running: never archived underneath it.
-    exec(&pool, "UPDATE tracking_jobs SET status = 'PROCESSING', execution_deadline_at = now() + interval '1 minute', completed_at = NULL, outcome = NULL").await;
+    // (A new job: a completed one never runs again, DAF Phase 2.)
+    sqlx::raw_sql(
+        "INSERT INTO tracking_jobs (id, shipment_id, adapter_id, trigger, status, attempt, max_attempts,
+                                    correlation_id, execution_deadline_at)
+         SELECT gen_random_uuid(), shipment_id, adapter_id, 'manual', 'PROCESSING', 1, 3,
+                gen_random_uuid(), now() + interval '1 minute'
+           FROM tracking_jobs;
+         INSERT INTO job_attempts (id, job_id, attempt, dispatched_at)
+         SELECT gen_random_uuid(), id, 1, now() FROM tracking_jobs WHERE status = 'PROCESSING';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(retention::archive_due(&pool, 10).await.unwrap(), 0);
-    exec(&pool, "UPDATE tracking_jobs SET status = 'COMPLETED', outcome = 'SUCCESS', completed_at = now(), execution_deadline_at = NULL").await;
+    common::complete_all_jobs(&pool).await;
 
     assert_eq!(retention::archive_due(&pool, 10).await.unwrap(), 1);
     let unscheduled: bool = scalar(&pool, "SELECT next_poll_at IS NULL FROM shipments").await;
@@ -909,6 +918,7 @@ async fn retention_zero_keeps_everything(pool: PgPool) {
         retention_days: 0,
         outbox_retention_days: 0,
         inbox_retention_days: 0,
+        telemetry_retention_days: 0,
         batch: 10,
     };
     assert!(

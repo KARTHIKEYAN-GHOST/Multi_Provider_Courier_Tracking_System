@@ -206,6 +206,7 @@ async fn resolve(pool: &PgPool, job_id: Uuid, id: Uuid) -> Result<Answer, &'stat
         session_ref,
         job_id,
         attempt: 1,
+        execution_id: None,
     };
     match interventions::resolve_response(pool, &master(), &worker, request)
         .await

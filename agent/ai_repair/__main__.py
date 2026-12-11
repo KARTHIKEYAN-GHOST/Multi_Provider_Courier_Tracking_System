@@ -96,7 +96,14 @@ def _report_usage(engine: EngineClient, repairer: Repairer, task: Task) -> None:
     if metered is None:
         return
     try:
-        engine.usage(task, metered.usage.input_tokens, metered.usage.output_tokens)
+        engine.usage(
+            task,
+            metered.usage.input_tokens,
+            metered.usage.output_tokens,
+            model=str(getattr(metered, "last_model", metered.name) or "") or None,
+            cache_read=metered.usage.cache_read_tokens,
+            cache_write=metered.usage.cache_write_tokens,
+        )
     except EngineUnavailable as error:
         log.warning("usage_not_reported", task=task.id, reason=str(error)[:200])
 

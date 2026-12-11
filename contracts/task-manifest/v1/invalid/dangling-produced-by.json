@@ -1,0 +1,15 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "artifacts",
+        "report_csv",
+        "producedBy"
+      ],
+      "value": "nowhere"
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+# Telemetry (DAF v3 milestone M0c)
+
+Every lookup is a **run** of the `courier-tracking` task. This page covers what is recorded about each run, how to read it, and what never gets recorded. Each record is a registered **event**, and the registry is `contracts/telemetry/v1/registry.json`. Process logs (`tracing`) are a separate thing.
+
+## How events are written
+
+- **Same transaction as the change.** Database triggers (migration 0073) append each event in the same transaction as the state change it describes, for jobs, attempts and challenges. If the change committed, its event exists. A trigger that fails is counted in `telemetry_write_failures` and never blocks the change.
+- **Writers and sequence numbers.** Each writer numbers its own events 1, 2, 3 and so on, per run. The writers are:
+  - `controller`: run, stage and exception events;
+  - `input-hook`: challenge events;
+  - `monitor`, `broker`, `preflight`, `retention`: events outside a run.
+
+  A hole in a writer's numbers is a lost write, and `telemetry verify` reports it.
+- **Stages.** A run moves through these stages:
+  - `queue`: waiting for a worker;
+  - `lookup`: at the courier;
+  - `await_input`: waiting for a person's code;
+  - `retry_wait`: backoff before the next attempt.
+- **Missing values are stated.** A value that is not known is written as `{"missing": <reason>}`, never guessed. In tests the environment digest is missing (`not_supported_by_host`), because only the Engine's own connections carry it.
+- **Append-only.** Events, summaries and index lines cannot be changed. Only retention may delete them, and only inside its own transaction.
+
+## What is never written
+
+No tracking number, prompt, answer, page text or error message ever reaches an event. Only labels, counts, ids and timestamps do.
+
+Before anything is written, a deny-list scan runs over it. The scan looks for:
+- this system's keys;
+- bearer tokens, JWTs and private keys;
+- model and GitHub keys;
+- email addresses;
+- runs of nine or more digits.
+
+A hit drops the whole line, and a `privacy.redaction_blocked` event records which rule fired and which field held it (never the value).
+
+## Summaries and indexes
+
+The monitor runs inside `serve`, every 5 s. It reduces each run that ended at least 30 s ago (so a late challenge event from a bulk close is in before it) to `run-summary.json`. That summary is canonical bytes and can be re-derived exactly from the run's events. The monitor also appends one line per run, environment, privacy notice and agent session to the indexes. Index lines are kept for good.
+
+## Commands
+
+```
+courier-engine admin telemetry verify            # every event, summary and index line re-checked; non-zero exit if corrupt
+courier-engine admin telemetry summarize         # what the monitor does, now (runs ended over 30 s ago)
+courier-engine admin telemetry export --dir D    # runs/<id>/events.<writer>.jsonl, run-summary.json, system/, index/ (0700/0600)
+courier-engine admin telemetry query run --run <id>
+courier-engine admin telemetry query similar --code PARSE_ERROR --stage lookup [--days 60]
+courier-engine admin telemetry query similar --fingerprint sha256:<12 hex>
+courier-engine admin telemetry query last-good --stage lookup
+courier-engine admin telemetry query baseline --stage lookup [--last 30]
+courier-engine admin telemetry query diff --run <a> --against <b>
+courier-engine admin telemetry query env-diff --run <a> --against <b>
+```
+
+Every answer is limited to 50 rows and 64 KiB, and says whether it was cut (`truncated`). Each question asked is logged as an `agent.query` event.
+
+## Agent sessions
+
+Each claim of an AI task is one agent session. The session adds up the tokens that the model's host reported: input, output, and cache read and write when the host gives them. It also records the model. The session ends with its claim, and its outcome is one of `script_written`, `failed` or `parked`. A batch of status-mapping proposals counts as one session of its own.
+
+Money is never stored: costs come from `contracts/telemetry/price-table.json` at report time. Prices that are unknown are `null` there, never guessed.
+
+## Retention
+
+`TELEMETRY_RETENTION_DAYS` (default 400; 0 keeps everything) is how long a run's events and summary are kept after the run ended. Retention runs in the maintenance pass and has three rules:
+- **The index line stays:** cross-run counts still include the deleted run.
+- **Runs under repair are kept:** a run whose courier has a repair pending or running is kept, because a fix may need it.
+- **Only summarized runs go:** a run that has not been summarized yet is never deleted.
+
+Each batch that retention deletes leaves a `retention.deleted` event.
+
+## Known limits
+
+- **A rare deadlock between two challenges of one lookup.** A challenge event is numbered under a per-run counter row, held until its transaction commits. Two transactions that each change a different challenge of the same lookup, in opposite order, can therefore deadlock. PostgreSQL then cancels one of them, and the step that issued it tries again on its next pass. This needs a lookup with two open challenges, and the system opens one at a time.
+- **Bulk updates make subtransactions.** Each trigger call is a subtransaction, so a single statement that changes more than about 64 jobs or challenges at once pushes PostgreSQL past its subtransaction cache. Other sessions slow down slightly until it commits.
+- **The append-only guard stops mistakes, not people with database access.** Any session that sets `daf.retention` can delete. Access to the database itself is the protection.
+- **Retention also removes:**
+  - runs whose end was never recorded, at twice the retention age;
+  - events outside a run, after the retention age (privacy notices only once indexed).

@@ -1,0 +1,16 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "requestTypes",
+        "weekly",
+        "path",
+        1
+      ],
+      "value": "nowhere"
+    }
+  ]
+}

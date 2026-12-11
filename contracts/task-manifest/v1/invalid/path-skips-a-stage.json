@@ -1,0 +1,20 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "requestTypes",
+        "weekly",
+        "path"
+      ],
+      "value": [
+        "sign_in",
+        "validate",
+        "sign_out",
+        "deliver"
+      ]
+    }
+  ]
+}

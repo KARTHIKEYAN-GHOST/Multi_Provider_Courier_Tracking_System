@@ -1,0 +1,12 @@
+{
+  "_comment": "Prices per million tokens, used ONLY when a report is made (DAF v3 13 principle 8): telemetry stores token counts and the model, never money. A null price is unknown: a cost that needs it is reported as {\"missing\": \"not_supported_by_host\"}, never guessed. A model not listed here has no cost estimate. Source: Anthropic first-party API prices as of 2026-11-03; Claude Haiku 5.5 prices are for prompts up to 100K tokens. Bump version whenever a price changes.",
+  "version": "2026-12-10.1",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "models": {
+    "claude-opus-5-5": {"in": 4.0, "out": 20.0, "cacheRead": 0.2, "cacheWrite": null},
+    "claude-sonnet-5-5": {"in": 2.0, "out": 10.0, "cacheRead": 0.1, "cacheWrite": null},
+    "claude-haiku-5-5": {"in": 0.1, "out": 0.5, "cacheRead": null, "cacheWrite": null},
+    "claude-fable-5-2": {"in": 8.0, "out": 40.0, "cacheRead": 0.2, "cacheWrite": null}
+  }
+}

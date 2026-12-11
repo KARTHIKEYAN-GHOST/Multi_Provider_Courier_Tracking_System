@@ -304,6 +304,10 @@ class Report:
     #: once). Real data: never put into lines or problems, never shown to the model.
     requester_outcomes: dict[str, str] = field(default_factory=dict)
     first_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: DAF Phase 4 (M9): what the candidate fix read for a repair's "failed" numbers (among
+    #: them the courier's stopped lookups): the agent finishes those lookups with it. Real
+    #: data, kept as ``first_results`` is.
+    finished_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: The numbers users wait for that were looked up, and those of them that met a
     #: bot-protection page (Phase 9, A19: the SDK's ``Blocked("bot_wall: ...")``).
     waiting_numbers: list[str] = field(default_factory=list)
@@ -567,8 +571,9 @@ class Trial:
                     "fields": fields,
                     "ask": self._ask is not None,
                     # Only a requester's own number brings its result back (Phase 9, 0b): never
-                    # the made-up one, nor one the agent found.
-                    "results_for": [case.number for case in cases if case.expect == "requester"],
+                    # the made-up one, nor one the agent found. A repair's "failed" numbers too
+                    # (DAF Phase 4): they finish the courier's stopped lookups.
+                    "results_for": [case.number for case in cases if case.expect in ("requester", "failed")],
                     "kinds": {case.number: case.number_type for case in cases if case.number_type},
                 }
             )
@@ -660,6 +665,10 @@ class Trial:
                     and str(outcome.get("message", "")).startswith("bot_wall: ")
                 ):
                     report.bot_walls.add(case.number)
+            if case.expect == "failed" and outcome.get("outcome") == "events":
+                read = outcome.get("result")
+                if isinstance(read, dict) and read.get("events"):
+                    report.finished_results[case.number] = read
             if case.expect == "requester":
                 report.requester_outcomes[case.number] = str(outcome.get("outcome"))
                 result = outcome.get("result")

@@ -1,0 +1,17 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "telemetry",
+        "records"
+      ],
+      "value": [
+        1,
+        2
+      ]
+    }
+  ]
+}

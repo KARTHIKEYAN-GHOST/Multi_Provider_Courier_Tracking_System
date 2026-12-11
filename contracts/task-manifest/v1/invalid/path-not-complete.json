@@ -1,0 +1,15 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "deliver",
+        "next"
+      ],
+      "value": []
+    }
+  ]
+}

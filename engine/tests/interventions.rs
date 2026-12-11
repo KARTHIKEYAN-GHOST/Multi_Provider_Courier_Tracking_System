@@ -193,6 +193,7 @@ async fn fetch_with_session(
         session_ref,
         job_id,
         attempt: 1,
+        execution_id: None,
     };
     match interventions::resolve_response(pool, &master(), &worker(pool, adapter).await, request)
         .await
@@ -405,20 +406,22 @@ async fn an_answer_requeues_the_job_and_only_its_worker_can_fetch_it(pool: PgPoo
         json!([])
     );
 
-    // The job's own adapter may fetch it, repeatedly; another adapter may not.
-    assert_eq!(
-        fetch_answer(&pool, "dummy", job_id, &id).await.as_deref(),
-        Some(ANSWER)
-    );
-    assert_eq!(
-        fetch_answer(&pool, "dummy", job_id, &id).await.as_deref(),
-        Some(ANSWER)
-    );
+    // Another adapter may not fetch it; the job's own adapter may, once (DAF M3: a second
+    // hand-out could submit the answer twice).
     assert_eq!(fetch_answer(&pool, "demosite", job_id, &id).await, None);
-    assert_eq!(scalar(&pool, "SELECT count(*) FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'allowed'").await, 2);
     assert_eq!(
-        text(&pool, "SELECT reason FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'denied'").await,
-        "job_belongs_to_another_adapter"
+        fetch_answer(&pool, "dummy", job_id, &id).await.as_deref(),
+        Some(ANSWER)
+    );
+    let session_ref = session_of(&pool, &id).await;
+    assert_eq!(
+        fetch_with_session(&pool, "dummy", job_id, &id, session_ref).await,
+        Err("answer_already_handed_out")
+    );
+    assert_eq!(scalar(&pool, "SELECT count(*) FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'allowed'").await, 1);
+    assert_eq!(
+        text(&pool, "SELECT string_agg(reason, ',' ORDER BY reason) FROM audit_log WHERE action = 'intervention.resolve' AND outcome = 'denied'").await,
+        "answer_already_handed_out,job_belongs_to_another_adapter"
     );
     assert!(
         !text(

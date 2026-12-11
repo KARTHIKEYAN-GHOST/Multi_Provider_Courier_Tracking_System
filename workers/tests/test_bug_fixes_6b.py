@@ -344,7 +344,7 @@ class Engine:
     async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
         return Secret({"email": EMAIL, "password": PASSWORD, "pin": "20261"})
 
-    async def intervention_response(self, *args: Any) -> str:
+    async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
         raise AssertionError("not used")
 
 
@@ -523,7 +523,7 @@ async def login_context(**values: str) -> JobContext:
         async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret:
             return Secret(values)
 
-        async def intervention_response(self, *args: Any) -> str:
+        async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
             raise AssertionError("not used")
 
     ctx = JobContext(new_id(), 1, new_id(), 0, new_id(), get_logger(), new_id(), Resolver())
@@ -643,7 +643,7 @@ class Answers(Engine):
         secret = await super().resolve(credential_ref, job_id, attempt)
         return Secret(dict(secret), self.hands_out.get(self.calls, credential_ref))
 
-    async def intervention_response(self, *args: Any) -> str:
+    async def intervention_response(self, *args: Any, **kwargs: Any) -> str:
         return "123456"
 
 
@@ -1245,11 +1245,13 @@ async def test_a_prompt_that_is_not_text_fails_the_lookup_as_before() -> None:
 
 
 def test_a_lease_for_a_lookup_with_a_login_leaves_time_to_fetch_it() -> None:
-    worker = Worker(SignedIn(), make_settings(worker_resume_lease_margin_s=1.0), FakePublisher())
+    settings = make_settings(worker_resume_lease_margin_s=1.0, worker_cleanup_timeout_s=0.5)
+    worker = Worker(SignedIn(), settings, FakePublisher())
     without = JobTrack.model_validate(job_message(timeout_ms=2000)["payload"])
     with_login = without.model_copy(update={"credential_ref": "0193f000-0000-7000-8000-000000000001"})
-    assert worker._lease_lifetime_s(without) == 3.0
-    assert worker._lease_lifetime_s(with_login) == 3.0 + context_module.LEARN_LOGIN_TIMEOUT_S
+    # The budget, the margin, and the sign-out and closing before the result (DAF Phase 3).
+    assert worker._lease_lifetime_s(without) == 4.0
+    assert worker._lease_lifetime_s(with_login) == 4.0 + context_module.LEARN_LOGIN_TIMEOUT_S
 
 
 async def test_a_failed_cleanup_is_logged_without_the_login(capfd: pytest.CaptureFixture[str]) -> None:

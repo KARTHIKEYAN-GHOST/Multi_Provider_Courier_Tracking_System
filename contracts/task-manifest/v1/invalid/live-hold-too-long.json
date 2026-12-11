@@ -1,0 +1,15 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "holdPoints",
+        "after_authentication",
+        "maxHoldMs"
+      ],
+      "value": 180001
+    }
+  ]
+}

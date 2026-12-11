@@ -1,0 +1,14 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "lifecycle",
+        "phase"
+      ],
+      "value": "supervised"
+    }
+  ]
+}

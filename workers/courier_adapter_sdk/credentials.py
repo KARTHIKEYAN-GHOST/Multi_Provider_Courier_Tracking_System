@@ -72,13 +72,22 @@ class CredentialResolver(Protocol):
     async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret: ...
 
     async def intervention_response(
-        self, intervention_id: str, session_ref: str, job_id: str, attempt: int
+        self,
+        intervention_id: str,
+        session_ref: str,
+        job_id: str,
+        attempt: int,
+        *,
+        execution_id: str | None = None,
     ) -> str | dict[str, str]:
         """The user's answer to a challenge, for the job being resumed: one text (a one-time
         code, a CAPTCHA) or the named values of a login, relogin or session.
 
         ``session_ref`` names the session the worker is about to continue. The Engine hands
-        the answer out only if it is the session that challenge was raised with."""
+        the answer out only if it is the session that challenge was raised with, and only once
+        (DAF M3). ``execution_id`` names the execution asking: the Engine records which one
+        received the answer, so a failure of another copy of the resume does not end the
+        lookup while this one submits it."""
         ...
 
 
@@ -110,7 +119,13 @@ class HttpCredentialResolver:
             ) from None
 
     async def intervention_response(
-        self, intervention_id: str, session_ref: str, job_id: str, attempt: int
+        self,
+        intervention_id: str,
+        session_ref: str,
+        job_id: str,
+        attempt: int,
+        *,
+        execution_id: str | None = None,
     ) -> str | dict[str, str]:
         body: dict[str, object] = {
             "intervention_id": intervention_id,
@@ -118,6 +133,8 @@ class HttpCredentialResolver:
             "job_id": job_id,
             "attempt": attempt,
         }
+        if execution_id is not None:
+            body["execution_id"] = execution_id
         response = await self._post("/internal/v1/interventions/resolve", body)
         if response.status_code == 200:
             # {"response": "<text>"} for a code or a CAPTCHA, {"answer": {...}} for named

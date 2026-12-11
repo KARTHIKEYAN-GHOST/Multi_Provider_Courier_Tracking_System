@@ -47,6 +47,10 @@ pub struct Config {
     /// Days an inbox (dedupe) row is kept. 0 = forever.
     #[serde(default = "default_inbox_retention_days")]
     pub inbox_retention_days: i32,
+    /// Days a run's telemetry (events and summary) is kept after the run ended; its index line
+    /// is kept for good. 0 = forever.
+    #[serde(default = "default_telemetry_retention_days")]
+    pub telemetry_retention_days: i32,
     /// How many times a job is retried after its message was dead-lettered.
     #[serde(default = "default_max_dead_letter_retries")]
     pub max_dead_letter_retries: i32,
@@ -194,6 +198,9 @@ fn default_outbox_retention_days() -> i32 {
 fn default_inbox_retention_days() -> i32 {
     30
 }
+fn default_telemetry_retention_days() -> i32 {
+    400
+}
 fn default_max_dead_letter_retries() -> i32 {
     1
 }
@@ -241,6 +248,7 @@ impl std::fmt::Debug for Config {
             .field("retention_days", &self.retention_days)
             .field("outbox_retention_days", &self.outbox_retention_days)
             .field("inbox_retention_days", &self.inbox_retention_days)
+            .field("telemetry_retention_days", &self.telemetry_retention_days)
             .field("max_dead_letter_retries", &self.max_dead_letter_retries)
             .field("engine_topology_prefix", &self.engine_topology_prefix)
             .field("engine_internal_addr", &self.engine_internal_addr)
@@ -285,6 +293,7 @@ impl Config {
             retention_days: self.retention_days,
             outbox_retention_days: self.outbox_retention_days,
             inbox_retention_days: self.inbox_retention_days,
+            telemetry_retention_days: self.telemetry_retention_days,
             batch: 500,
         }
     }
@@ -377,6 +386,7 @@ impl Config {
             retention_days: default_retention_days(),
             outbox_retention_days: default_outbox_retention_days(),
             inbox_retention_days: default_inbox_retention_days(),
+            telemetry_retention_days: default_telemetry_retention_days(),
             max_dead_letter_retries: default_max_dead_letter_retries(),
             engine_topology_prefix: String::new(),
             engine_internal_addr: None,

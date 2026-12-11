@@ -1,0 +1,24 @@
+{
+  "base": "supplier-report",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "holdPoints",
+        "before_delivery",
+        "sessionActive"
+      ],
+      "value": true
+    },
+    {
+      "op": "set",
+      "path": [
+        "holdPoints",
+        "before_delivery",
+        "maxHoldMs"
+      ],
+      "value": 180000
+    }
+  ]
+}

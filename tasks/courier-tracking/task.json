@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "id": "courier-tracking",
+  "version": "1.0.0",
+  "description": "Look up a shipment at its courier by name and number (plus whatever else the courier gave the user), asking a person for a one-time code or CAPTCHA when the courier wants one, and store the result.",
+  "requestTypes": {
+    "track": {
+      "operation": "track",
+      "path": ["queue", "lookup"],
+      "parameters": {
+        "type": "object",
+        "required": ["tracking_number"],
+        "additionalProperties": false,
+        "properties": {
+          "provider_code": { "type": "string" },
+          "provider_name": { "type": "string" },
+          "tracking_number": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "reference": { "type": "string" },
+          "extras": { "type": "object" }
+        }
+      }
+    }
+  },
+  "triggers": [
+    { "kind": "api", "endpoint": "tracking_requests.create", "authn": "broker_token" },
+    { "kind": "api", "endpoint": "tracking_requests.refresh", "authn": "broker_token" },
+    { "kind": "schedule", "cron": "* * * * *", "timezone": "UTC", "requestType": "track", "mode": "start",
+      "principal": "allowlist:poll-scheduler" }
+  ],
+  "authorisation": {
+    "allowListRef": "engine:users-and-api-keys",
+    "checkpoints": ["entry", "input", "clear"]
+  },
+  "resources": [
+    { "name": "shipment", "scope": "task", "maxConcurrent": 1, "onBusy": "reject" }
+  ],
+  "humanInputs": {
+    "challenge": {
+      "kind": "captcha_plus_otp",
+      "channel": "engineApi",
+      "binding": ["sender_is_conversation", "allow_listed", "run", "card_reply", "provider_timestamp", "one_use", "challenge_identity"],
+      "maxAgeMs": 3600000,
+      "notBeforeCardReady": true,
+      "format": "challengeAnswer",
+      "timeoutMs": 3600000
+    }
+  },
+  "stages": {
+    "queue": {
+      "handler": "dispatch",
+      "next": ["lookup"],
+      "budgetMs": 900000,
+      "retry": {
+        "maxAttempts": 5,
+        "backoffMs": [300000],
+        "retryOn": ["NETWORK_TIMEOUT", "NETWORK_CONNECT", "HTTP_5XX", "RATE_LIMITED", "SESSION_LOST", "ADAPTER_TIMEOUT",
+                    "INTERNAL", "WORKER_LOST", "QUEUE_WAIT_EXCEEDED", "DELIVERY_LIMIT_EXCEEDED"],
+        "onlyBeforeFirstIrreversible": true,
+        "notifyUserAfterAttempt": 1
+      },
+      "positiveEvidence": ["worker_claimed"],
+      "sessionActive": false,
+      "progressLabel": "Waiting for a worker"
+    },
+    "lookup": {
+      "handler": "lookup",
+      "next": ["$complete"],
+      "budgetMs": 4261000,
+      "humanInput": "challenge",
+      "idempotencyKey": "{runId}:challenge:{challengeId}",
+      "steps": {
+        "search": { "kind": "read" },
+        "submit_answer": { "kind": "submit", "irreversible": true }
+      },
+      "positiveEvidence": ["result_reported", "challenge_shown"],
+      "negativeSignatures": ["blocked", "auth_invalid", "auth_expired", "parse_error", "schema_drift"],
+      "sessionActive": true,
+      "progressLabel": "Looking up"
+    }
+  },
+  "artifacts": {
+    "tracking_result": {
+      "producedBy": "lookup",
+      "container": "json",
+      "validators": ["resultContract", "shipmentMatches"]
+    }
+  },
+  "delivery": [
+    { "key": "store:result", "target": "api", "adapter": "resultStore", "artifacts": ["tracking_result"],
+      "requiresCleanupBefore": false,
+      "receipt": { "required": true, "proofFields": ["jobId", "attempt", "executionId"], "budgetMs": 30000 } }
+  ],
+  "cleanup": [
+    { "name": "close_session", "adapter": "workerSession", "evidence": ["resource_closed", "external_expiry", "unknown"],
+      "budgetMs": 30000, "runOn": ["success", "exception", "abort", "timeout", "sigterm", "kill_switch"] }
+  ],
+  "exceptions": {
+    "signatures": [
+      { "code": "BLOCKED", "adapter": "adapterErrors", "stages": ["lookup"] },
+      { "code": "AUTH_INVALID", "adapter": "adapterErrors", "stages": ["lookup"] },
+      { "code": "AUTH_EXPIRED", "adapter": "adapterErrors", "stages": ["lookup"] },
+      { "code": "PARSE_ERROR", "adapter": "adapterErrors", "stages": ["lookup"] },
+      { "code": "SCHEMA_DRIFT", "adapter": "adapterErrors", "stages": ["lookup"] },
+      { "code": "INTERVENTION_EXPIRED", "adapter": "engineClassifier", "stages": ["lookup"] },
+      { "code": "CHALLENGE_LIMIT_EXCEEDED", "adapter": "engineClassifier", "stages": ["lookup"] },
+      { "code": "AMBIGUOUS_LOOKUP", "adapter": "engineClassifier", "stages": ["lookup"] }
+    ],
+    "routes": {
+      "HUMAN_CANCEL":            { "disposition": "message_only", "wake": "never", "terminal": true },
+      "INPUT_TIMEOUT":           { "disposition": "message_only", "wake": "never", "terminal": true,
+                                   "userMessage": "Nobody answered in time. Refresh the lookup to try again." },
+      "INPUT_STALE":             { "disposition": "message_only", "wake": "if_bound_and_repeating" },
+      "INPUT_REJECTED":          { "disposition": "message_only", "wake": "if_bound_and_repeating" },
+      "INPUT_ACK_UNCONFIRMED":   { "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect"] },
+      "EXTERNAL_REJECTION":      { "disposition": "message_only", "wake": "never", "terminal": true },
+      "EXTERNAL_ERROR":          { "disposition": "message_only", "wake": "never", "terminal": true },
+      "SESSION_EXPIRED":         { "disposition": "message_only", "wake": "never", "terminal": true },
+      "ENV_FAULT":               { "disposition": "person", "wake": "never", "terminal": true },
+      "CONFIG_FAULT":            { "disposition": "person", "wake": "never", "terminal": true },
+      "CONTROLLER_START_FAILED": { "disposition": "person", "wake": "never", "terminal": true },
+      "PROGRAM_DEFECT":          { "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
+      "AMBIGUOUS_*":             { "reason": "intent_without_completion", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect"],
+                                   "userMessage": "The answer was sent but its result is unknown; it is not sent again. Refresh the lookup to start over." },
+      "AMBIGUOUS_LOOKUP":        { "reason": "intent_without_completion", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect"],
+                                   "userMessage": "The answer was sent but its result is unknown; it is not sent again. Refresh the lookup to start over." },
+      "TRANSPORT_FALLBACK":      { "disposition": "message_only", "wake": "never" },
+      "PROBE_STOP":              { "disposition": "person", "wake": "never", "terminal": true },
+      "DELIVERY_UNCERTAIN":      { "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "reconcile"] },
+      "CONTROLLER_EXITED":       { "disposition": "person", "wake": "never", "terminal": true },
+      "HELD_ABORTED":            { "disposition": "closed", "wake": "never", "terminal": true },
+      "HELD_TIMEOUT":            { "disposition": "closed", "wake": "never", "terminal": true },
+      "INPUT_CHALLENGE_UNAVAILABLE": { "class": "INPUT_REJECTED", "reason": "challenge_unavailable", "disposition": "message_only", "wake": "if_bound_and_repeating" },
+      "UNKNOWN":                 { "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
+      "NETWORK_TIMEOUT":         { "class": "EXTERNAL_ERROR", "reason": "timeout", "disposition": "auto_retry", "wake": "never" },
+      "NETWORK_CONNECT":         { "class": "EXTERNAL_ERROR", "reason": "unreachable", "disposition": "auto_retry", "wake": "never" },
+      "HTTP_5XX":                { "class": "EXTERNAL_ERROR", "reason": "error_page", "disposition": "auto_retry", "wake": "never" },
+      "RATE_LIMITED":            { "class": "EXTERNAL_ERROR", "reason": "rate_limited", "disposition": "auto_retry", "wake": "never" },
+      "SESSION_LOST":            { "class": "SESSION_EXPIRED", "reason": "session_lost", "disposition": "auto_retry", "wake": "never" },
+      "ADAPTER_TIMEOUT":         { "class": "PROGRAM_DEFECT", "reason": "readiness_timeout", "disposition": "auto_retry", "wake": "never" },
+      "INTERNAL":                { "class": "PROGRAM_DEFECT", "reason": "internal", "disposition": "auto_retry", "wake": "never" },
+      "WORKER_LOST":             { "class": "CONTROLLER_EXITED", "reason": "worker_lost", "disposition": "auto_retry", "wake": "never" },
+      "QUEUE_WAIT_EXCEEDED":     { "class": "CONTROLLER_START_FAILED", "reason": "no_worker", "disposition": "auto_retry", "wake": "never" },
+      "DELIVERY_LIMIT_EXCEEDED": { "class": "CONTROLLER_EXITED", "reason": "redelivered", "disposition": "auto_retry", "wake": "never" },
+      "BLOCKED":                 { "class": "EXTERNAL_REJECTION", "reason": "blocked", "disposition": "message_only", "wake": "never", "terminal": true,
+                                   "userMessage": "The courier refused this lookup; it is not tried again." },
+      "AUTH_INVALID":            { "class": "EXTERNAL_REJECTION", "reason": "credentials_rejected", "disposition": "person", "wake": "never", "terminal": true },
+      "AUTH_EXPIRED":            { "class": "SESSION_EXPIRED", "reason": "login_expired", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "propose_change"] },
+      "PARSE_ERROR":             { "class": "PROGRAM_DEFECT", "reason": "parsing", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
+      "SCHEMA_DRIFT":            { "class": "PROGRAM_DEFECT", "reason": "changed_ui", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
+      "INTERVENTION_EXPIRED":    { "class": "INPUT_TIMEOUT", "reason": "no_answer", "disposition": "message_only", "wake": "never", "terminal": true },
+      "CHALLENGE_LIMIT_EXCEEDED": { "class": "EXTERNAL_REJECTION", "reason": "{kind}_rejected", "disposition": "message_only", "wake": "never", "terminal": true }
+    },
+    "escalation": { "repeatThreshold": 3, "windowDays": 14, "to": "owner" }
+  },
+  "progress": {
+    "template": "{label}",
+    "stageLabels": {
+      "created": "Received",
+      "waiting_input": "Waiting for your answer",
+      "complete": "Done",
+      "agent_review_required": "Stopped for review; nothing is sent again",
+      "ended_external": "Ended",
+      "cleared": "Cleared"
+    }
+  },
+  "budgets": { "commandToStartMs": 10000, "runMaxMs": 10800000, "slowNoticeMs": 15000 },
+  "telemetry": {
+    "envelopeVersion": 1,
+    "records": [1, 2, 4, 5, 6, 7, 9, 11, 12, 13],
+    "writers": ["controller", "input-hook", "monitor", "retention"],
+    "usageSource": "host_accounting",
+    "priceTableRef": "contracts/telemetry/v1/price-table.json",
+    "retention": { "runRecordsDays": 400 },
+    "queryPresets": ["run", "similar", "last-good", "baseline", "diff", "env-diff"]
+  }
+}

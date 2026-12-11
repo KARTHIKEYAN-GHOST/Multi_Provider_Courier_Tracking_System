@@ -1,0 +1,18 @@
+{
+  "base": "portal-statement",
+  "agentSeparated": true,
+  "patch": [
+    {
+      "op": "set",
+      "path": [
+        "stages",
+        "capture_balance",
+        "transport",
+        "allowed"
+      ],
+      "value": [
+        "hybrid:tap"
+      ]
+    }
+  ]
+}

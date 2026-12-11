@@ -667,6 +667,22 @@ pub async fn claim_within(
     .await?;
     let mut trial_numbers = trial_numbers(&mut tx, &kind, &adapter_key, &scope).await?;
     if kind == "repair" {
+        // DAF Phase 4 (M9): the numbers of the courier's stopped lookups first, so the candidate
+        // fix's trial reads them and the agent finishes those lookups before the fix ships
+        // (`handoffs::finish_lookups`). Read or "not found", never failing the same way.
+        for number in
+            super::handoffs::finishable_numbers(&mut tx, &adapter_key, &scope, TRIAL_NUMBERS / 2)
+                .await?
+        {
+            if !trial_numbers.iter().any(|n| n.tracking_number == number) {
+                trial_numbers.push(TrialNumber {
+                    tracking_number: number,
+                    expect: "failed".into(),
+                    events: 0,
+                    number_type: None,
+                });
+            }
+        }
         add_failed_numbers(&mut trial_numbers, &samples);
     }
     audit(
@@ -1107,6 +1123,21 @@ pub async fn finish(
     let Some((adapter_key, kind)) = task else {
         return Ok(false);
     };
+    // DAF Phase 4 (M8): a repair that failed for good leaves its stopped lookups unfinished:
+    // they are `unresolved`, and the monitor tells the owner. Not for a try that only met an
+    // unreachable internet, nor a dry run: those are tried again.
+    if kind == "repair"
+        && status == "failed"
+        && !matches!(
+            outcome,
+            Finish::Failed {
+                network_unreachable: true,
+                ..
+            } | Finish::Failed { dry_run: true, .. }
+        )
+    {
+        super::handoffs::unresolved_for_adapter(&mut tx, id, &adapter_key).await?;
+    }
     if let Finish::Failed {
         network_unreachable: true,
         ..
@@ -2564,7 +2595,7 @@ pub enum FirstResult {
 /// The events of a first result must be text a terminal may show: no control character (but
 /// a line break or a tab in a description) and no direction mark. Checked on every string the
 /// result carries, at any depth.
-fn shows_safely(value: &Value) -> bool {
+pub(crate) fn shows_safely(value: &Value) -> bool {
     match value {
         Value::String(text) => text
             .chars()

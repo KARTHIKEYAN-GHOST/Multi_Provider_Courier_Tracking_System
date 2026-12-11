@@ -1,0 +1,1124 @@
+{
+  "schemaVersion": 1,
+  "id": "portal-statement",
+  "version": "4.3.0",
+  "description": "Sign in to <BANK_PORTAL>, download a statement (PDF+XLS) or capture a balance view for account ending XXXX, log out, deliver with receipts.",
+  "requestTypes": {
+    "statement": {
+      "operation": "statement",
+      "path": [
+        "prepare_login",
+        "await_challenge",
+        "submit_login",
+        "submit_otp",
+        "authenticated",
+        "open_statement",
+        "submit_search",
+        "export_files",
+        "validate_statement",
+        "logout",
+        "deliver"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "deliveryMode"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "deliveryMode": {
+            "enum": [
+              "chat",
+              "email"
+            ]
+          }
+        }
+      }
+    },
+    "balance": {
+      "operation": "balance",
+      "path": [
+        "prepare_login",
+        "await_challenge",
+        "submit_login",
+        "submit_otp",
+        "authenticated",
+        "capture_balance",
+        "validate_balance",
+        "logout",
+        "compose_summary",
+        "deliver"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "deliveryMode"
+        ],
+        "properties": {
+          "deliveryMode": {
+            "const": "chat"
+          },
+          "extraAccounts": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  },
+  "triggers": [
+    {
+      "kind": "chat_command",
+      "channel": "<CHAT_CHANNEL>",
+      "command": "bank_statement",
+      "aliases": [
+        "bank-statement"
+      ],
+      "grammar": "statement_grammar",
+      "privateOnly": true
+    },
+    {
+      "kind": "schedule",
+      "cron": "0 10 * * 1-6",
+      "timezone": "<TZ>",
+      "requestType": "statement",
+      "mode": "remind_with_button",
+      "principal": "allowlist:owner"
+    }
+  ],
+  "authorisation": {
+    "allowListRef": "<RUNTIME_DIR>/allowlist.json",
+    "checkpoints": [
+      "entry",
+      "launch",
+      "input",
+      "handback",
+      "inject",
+      "recovery",
+      "disposition",
+      "clear"
+    ],
+    "startGrant": {
+      "oneUse": true,
+      "ttlMs": 900000,
+      "bindTo": [
+        "providerMessageId",
+        "principal",
+        "requestType",
+        "launchId"
+      ]
+    }
+  },
+  "resources": [
+    {
+      "name": "portal_credential",
+      "scope": "credential",
+      "maxConcurrent": 1,
+      "onBusy": "reject"
+    },
+    {
+      "name": "chat_lane",
+      "scope": "chat_lane",
+      "maxConcurrent": 1,
+      "onBusy": "reject"
+    }
+  ],
+  "humanInputs": {
+    "login_challenge": {
+      "kind": "captcha_plus_otp",
+      "channel": "<CHAT_CHANNEL>",
+      "binding": [
+        "sender_is_conversation",
+        "allow_listed",
+        "run",
+        "card_reply",
+        "provider_timestamp",
+        "one_use",
+        "challenge_identity"
+      ],
+      "maxAgeMs": 45000,
+      "notBeforeCardReady": true,
+      "format": "go_or_choice_or_5chars_then_6digits",
+      "suggestions": {
+        "reader": "<VISION_READER>",
+        "maxRanked": 3
+      },
+      "cardDeliveryBudgetMs": 60000,
+      "refreshChallengeAfterMs": 300000,
+      "timeoutMs": 900000,
+      "captionVersion": 3
+    }
+  },
+  "stages": {
+    "prepare_login": {
+      "handler": "prepareLogin",
+      "next": [
+        "await_challenge"
+      ],
+      "budgetMs": 120000,
+      "retry": {
+        "maxAttempts": 3,
+        "backoffMs": [
+          45000,
+          60000,
+          90000
+        ],
+        "retryOn": [
+          "PAGE_NOT_READY"
+        ],
+        "onlyBeforeFirstIrreversible": true,
+        "notifyUserAfterAttempt": 1
+      },
+      "positiveEvidence": [
+        "login_form_ready",
+        "challenge_image_loaded"
+      ],
+      "progressLabel": "Opening portal"
+    },
+    "await_challenge": {
+      "handler": "awaitChallenge",
+      "next": [
+        "submit_login"
+      ],
+      "budgetMs": 900000,
+      "humanInput": "login_challenge",
+      "positiveEvidence": [
+        "input_consumed"
+      ],
+      "progressLabel": "Waiting for your reply"
+    },
+    "submit_login": {
+      "handler": "submitLogin",
+      "next": [
+        "submit_otp"
+      ],
+      "budgetMs": 60000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:login",
+      "armBefore": [
+        "otp_field_watch"
+      ],
+      "freshness": {
+        "inputMaxAgeMs": 45000,
+        "pageMaxAgeMs": 45000,
+        "recheckImmediatelyBefore": true
+      },
+      "positiveEvidence": [
+        "otp_field_visible"
+      ],
+      "negativeSignatures": [
+        "captcha_rejected",
+        "credentials_rejected",
+        "external_error_page"
+      ],
+      "sessionActive": true,
+      "transport": {
+        "current": "browser",
+        "allowed": [
+          "browser"
+        ],
+        "maxTransport": "browser",
+        "neverDirect": true
+      }
+    },
+    "submit_otp": {
+      "handler": "submitOtp",
+      "next": [
+        "authenticated"
+      ],
+      "budgetMs": 60000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:otp",
+      "freshness": {
+        "inputMaxAgeMs": 45000,
+        "pageMaxAgeMs": 45000,
+        "recheckImmediatelyBefore": true
+      },
+      "positiveEvidence": [
+        "authenticated_home"
+      ],
+      "negativeSignatures": [
+        "otp_rejected",
+        "external_error_page"
+      ],
+      "sessionActive": true,
+      "transport": {
+        "current": "browser",
+        "allowed": [
+          "browser"
+        ],
+        "maxTransport": "browser",
+        "neverDirect": true
+      },
+      "checkpoint": {
+        "resumable": "same_session",
+        "resumeHandler": "resumeAuthenticated"
+      }
+    },
+    "authenticated": {
+      "handler": "noop",
+      "next": [
+        "open_statement",
+        "capture_balance"
+      ],
+      "budgetMs": 1000,
+      "sessionActive": true,
+      "holdPoint": "after_authentication"
+    },
+    "open_statement": {
+      "handler": "openStatement",
+      "next": [
+        "submit_search"
+      ],
+      "budgetMs": 60000,
+      "requestTypes": [
+        "statement"
+      ],
+      "positiveEvidence": [
+        "statement_filter_visible"
+      ],
+      "sessionActive": true
+    },
+    "submit_search": {
+      "handler": "submitSearch",
+      "next": [
+        "export_files"
+      ],
+      "budgetMs": 60000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:search",
+      "requestTypes": [
+        "statement"
+      ],
+      "positiveEvidence": [
+        "results_with_exact_dates",
+        "explicit_no_results"
+      ],
+      "sessionActive": true,
+      "pathIds": [
+        "P-001",
+        "P-003"
+      ],
+      "transport": {
+        "current": "browser",
+        "allowed": [
+          "browser",
+          "hybrid:tap"
+        ],
+        "maxTransport": "hybrid:inpage",
+        "implementations": {
+          "browser": {
+            "handler": "submitSearchUi",
+            "status": "production"
+          },
+          "hybrid:tap": {
+            "handler": "resultRowsTap",
+            "endpointRef": "ep_51b",
+            "status": "shadow",
+            "role": "validator"
+          }
+        },
+        "properties": {
+          "readOnly": true,
+          "sequenceNeutral": false,
+          "irreversible": true,
+          "browserResync": "not_possible"
+        },
+        "fallback": {
+          "to": "browser",
+          "allowedWhen": [
+            "no_request_sent"
+          ],
+          "otherwise": "agent_review_required"
+        },
+        "equivalence": {
+          "kind": "tap_value"
+        },
+        "state": "shadowing"
+      },
+      "checkpoint": {
+        "resumable": "same_session",
+        "resumeHandler": "resumeAfterSearch"
+      }
+    },
+    "export_files": {
+      "handler": "exportFiles",
+      "next": [
+        "validate_statement"
+      ],
+      "budgetMs": 90000,
+      "irreversible": true,
+      "idempotencyKey": "{runId}:export:{format}",
+      "requestTypes": [
+        "statement"
+      ],
+      "positiveEvidence": [
+        "download_complete"
+      ],
+      "sessionActive": true,
+      "steps": {
+        "export_pdf": {
+          "kind": "download",
+          "irreversible": true,
+          "transport": {
+            "current": "browser",
+            "allowed": [
+              "browser"
+            ],
+            "maxTransport": "hybrid:inpage",
+            "state": "browser_only"
+          }
+        },
+        "export_xls": {
+          "kind": "download",
+          "irreversible": true,
+          "transport": {
+            "current": "browser",
+            "allowed": [
+              "browser",
+              "hybrid:inpage"
+            ],
+            "maxTransport": "hybrid:inpage",
+            "neverDirect": false,
+            "implementations": {
+              "browser": {
+                "handler": "exportXlsUi",
+                "status": "production"
+              },
+              "hybrid:inpage": {
+                "handler": "exportXlsInPage",
+                "endpointRef": "ep_a93",
+                "status": "shadow"
+              }
+            },
+            "properties": {
+              "readOnly": true,
+              "sequenceNeutral": true,
+              "irreversible": false,
+              "browserResync": "none"
+            },
+            "fallback": {
+              "to": "browser",
+              "allowedWhen": [
+                "no_request_sent",
+                "read_only_and_sequence_neutral"
+              ],
+              "otherwise": "agent_review_required"
+            },
+            "budgetMs": 3000,
+            "maxAttemptsPerRun": 1,
+            "equivalence": {
+              "kind": "xls_semantic",
+              "ignore": [
+                "generatedAt"
+              ]
+            },
+            "promotion": {
+              "shadowRequired": 10,
+              "minParameterSets": 2,
+              "primaryRunsRequired": 10,
+              "browserKeepAliveEvery": 10
+            },
+            "probe": {
+              "level": "L2",
+              "mode": "shadow_after_artifacts_validated",
+              "budgetRef": "probe-budget.json"
+            },
+            "state": "shadowing"
+          }
+        }
+      }
+    },
+    "validate_statement": {
+      "handler": "validateStatement",
+      "next": [
+        "logout"
+      ],
+      "budgetMs": 30000,
+      "requestTypes": [
+        "statement"
+      ],
+      "positiveEvidence": [
+        "artifacts_valid"
+      ],
+      "sessionActive": true,
+      "holdPoint": "after_artifact_validated",
+      "checkpoint": {
+        "resumable": "logged_out",
+        "resumeHandler": "resumeDeliverFromCheckpoint"
+      }
+    },
+    "capture_balance": {
+      "handler": "captureBalance",
+      "next": [
+        "validate_balance"
+      ],
+      "budgetMs": 60000,
+      "requestTypes": [
+        "balance"
+      ],
+      "positiveEvidence": [
+        "balance_view_stable"
+      ],
+      "sessionActive": true,
+      "transport": {
+        "current": "browser",
+        "allowed": [
+          "browser",
+          "hybrid:tap"
+        ],
+        "maxTransport": "hybrid:tap",
+        "implementations": {
+          "browser": {
+            "handler": "captureBalanceUi",
+            "status": "production"
+          },
+          "hybrid:tap": {
+            "handler": "balanceWidgetTap",
+            "endpointRef": "ep_7c1",
+            "status": "shadow",
+            "role": "validator"
+          }
+        },
+        "properties": {
+          "readOnly": true,
+          "sequenceNeutral": true,
+          "irreversible": false,
+          "browserResync": "none"
+        },
+        "equivalence": {
+          "kind": "tap_value"
+        },
+        "promotion": {
+          "shadowRequired": 10
+        },
+        "state": "shadowing"
+      }
+    },
+    "validate_balance": {
+      "handler": "validateBalance",
+      "next": [
+        "logout"
+      ],
+      "budgetMs": 15000,
+      "requestTypes": [
+        "balance"
+      ],
+      "positiveEvidence": [
+        "balance_semantics_ok"
+      ],
+      "sessionActive": true,
+      "holdPoint": "after_artifact_validated",
+      "checkpoint": {
+        "resumable": "logged_out",
+        "resumeHandler": "resumeDeliverFromCheckpoint"
+      }
+    },
+    "logout": {
+      "handler": "logout",
+      "next": [
+        "compose_summary",
+        "deliver"
+      ],
+      "budgetMs": 60000,
+      "positiveEvidence": [
+        "signed_out_text"
+      ],
+      "sessionActive": false,
+      "holdPoint": "before_delivery",
+      "transport": {
+        "current": "browser",
+        "allowed": [
+          "browser"
+        ],
+        "maxTransport": "browser",
+        "neverDirect": true
+      }
+    },
+    "compose_summary": {
+      "handler": "composeSummary",
+      "next": [
+        "deliver"
+      ],
+      "budgetMs": 30000,
+      "requestTypes": [
+        "balance"
+      ],
+      "injectPoint": "balance_projection",
+      "positiveEvidence": [
+        "summary_composed"
+      ],
+      "sessionActive": false
+    },
+    "deliver": {
+      "handler": "outbox",
+      "next": [
+        "$complete"
+      ],
+      "budgetMs": 120000,
+      "sessionActive": false
+    }
+  },
+  "holdPoints": {
+    "after_authentication": {
+      "sessionActive": true,
+      "defaultHoldMs": 120000,
+      "maxHoldMs": 180000,
+      "probe": "sessionAlive",
+      "probeEveryMs": 5000,
+      "onContinue": "re-probe, then continue the path",
+      "onAbort": "end_undelivered",
+      "onTimeout": "end_undelivered"
+    },
+    "after_artifact_validated": {
+      "sessionActive": true,
+      "defaultHoldMs": 120000,
+      "maxHoldMs": 180000,
+      "probe": "sessionAlive",
+      "probeEveryMs": 5000,
+      "onContinue": "re-probe, then logout and deliver",
+      "onAbort": "end_undelivered",
+      "onTimeout": "end_undelivered"
+    },
+    "before_delivery": {
+      "sessionActive": false,
+      "defaultHoldMs": 600000,
+      "maxHoldMs": 1800000,
+      "onContinue": "deliver with receipts",
+      "onAbort": "end_undelivered",
+      "onTimeout": "end_undelivered"
+    }
+  },
+  "injectPoints": {
+    "balance_projection": {
+      "kind": "balance_projection",
+      "adapter": "projectionInject",
+      "semantics": "at_most_once",
+      "labelInOutput": "(projected)",
+      "effect": "replaces the live figure for one configured account in this run's summary only",
+      "payloadSchema": {
+        "type": "object",
+        "required": [
+          "accountRef",
+          "actual",
+          "sourceUpdatedAt",
+          "basis"
+        ],
+        "properties": {
+          "accountRef": {
+            "type": "string"
+          },
+          "actual": {
+            "type": "string",
+            "pattern": "^-?[0-9]+\\.[0-9]{2}$"
+          },
+          "sourceUpdatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "basis": {
+            "const": "after_all_todays_payments"
+          },
+          "sourceMessageRef": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "artifacts": {
+    "statement_pdf": {
+      "producedBy": "export_files",
+      "container": "pdf",
+      "validators": [
+        "pdfContainer",
+        "statementAccountAndDates"
+      ],
+      "allowGeneratedSubstitute": true,
+      "retention": {
+        "keepAccepted": true,
+        "neverWhileExceptionOpen": true
+      }
+    },
+    "statement_xls": {
+      "producedBy": "export_files",
+      "container": "xls",
+      "validators": [
+        "xlsContainer",
+        "statementAccountAndDates"
+      ],
+      "allowGeneratedSubstitute": true,
+      "retention": {
+        "keepAccepted": true,
+        "neverWhileExceptionOpen": true
+      }
+    },
+    "balance_png": {
+      "producedBy": "capture_balance",
+      "container": "png",
+      "validators": [
+        "pngSignature",
+        "balanceSemantics"
+      ],
+      "retention": {
+        "keepAccepted": false,
+        "ttlDays": 30,
+        "neverWhileExceptionOpen": true
+      }
+    }
+  },
+  "delivery": [
+    {
+      "key": "chat:statement",
+      "target": "chat",
+      "adapter": "<CHAT_CHANNEL>",
+      "requestTypes": [
+        "statement"
+      ],
+      "artifacts": [
+        "statement_pdf",
+        "statement_xls"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId"
+        ],
+        "budgetMs": 60000,
+        "reconcile": "chatSentLog"
+      }
+    },
+    {
+      "key": "email:statement",
+      "target": "email",
+      "adapter": "mailer",
+      "requestTypes": [
+        "statement"
+      ],
+      "when": "deliveryMode == email",
+      "artifacts": [
+        "statement_pdf",
+        "statement_xls"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId"
+        ],
+        "budgetMs": 60000,
+        "reconcile": "mailSentFolder"
+      }
+    },
+    {
+      "key": "chat:balance",
+      "target": "chat",
+      "adapter": "<CHAT_CHANNEL>",
+      "requestTypes": [
+        "balance"
+      ],
+      "artifacts": [
+        "balance_png"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId"
+        ],
+        "budgetMs": 60000,
+        "reconcile": "chatSentLog"
+      }
+    }
+  ],
+  "cleanup": [
+    {
+      "name": "portal_logout",
+      "adapter": "logout",
+      "evidence": [
+        "logout_verified",
+        "external_expiry",
+        "unknown"
+      ],
+      "budgetMs": 60000,
+      "runOn": [
+        "success",
+        "abort",
+        "timeout",
+        "sigterm",
+        "kill_switch"
+      ]
+    },
+    {
+      "name": "close_browser",
+      "adapter": "closeBrowser",
+      "evidence": [
+        "resource_closed"
+      ],
+      "budgetMs": 10000,
+      "runOn": [
+        "success",
+        "exception",
+        "abort",
+        "timeout",
+        "sigterm",
+        "kill_switch"
+      ]
+    }
+  ],
+  "exceptions": {
+    "signatures": [
+      {
+        "code": "EXTERNAL_ERROR",
+        "adapter": "portalErrorPage"
+      },
+      {
+        "code": "OTP_REJECTED",
+        "adapter": "otpRejectedText",
+        "stages": [
+          "submit_otp"
+        ]
+      },
+      {
+        "code": "CREDENTIALS_REJECTED",
+        "adapter": "credentialsRejectedText",
+        "stages": [
+          "submit_login"
+        ]
+      },
+      {
+        "code": "SESSION_EXPIRED",
+        "adapter": "sessionExpiredPage"
+      }
+    ],
+    "routes": {
+      "HUMAN_CANCEL": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "INPUT_TIMEOUT": {
+        "disposition": "message_only",
+        "wake": "never",
+        "userMessage": "No reply in time. Send a fresh command.",
+        "terminal": true
+      },
+      "INPUT_STALE": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_REJECTED": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_ACK_UNCONFIRMED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "disposition"
+        ]
+      },
+      "CAPTCHA_REJECTED": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "CREDENTIALS_REJECTED": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "OTP_REJECTED": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "EXTERNAL_ERROR": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "SESSION_EXPIRED": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "PAGE_NOT_READY": {
+        "disposition": "auto_retry",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "disposition"
+        ]
+      },
+      "PROGRAM_DEFECT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "resume",
+          "disposition",
+          "propose_change"
+        ]
+      },
+      "ENV_FAULT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "CONFIG_FAULT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "DELIVERY_UNCERTAIN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "reconcile",
+          "resume",
+          "disposition"
+        ]
+      },
+      "CONTROLLER_EXITED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "resume",
+          "disposition"
+        ]
+      },
+      "CONTROLLER_START_FAILED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change",
+          "disposition"
+        ]
+      },
+      "HELD_ABORTED": {
+        "disposition": "closed",
+        "wake": "never",
+        "terminal": true
+      },
+      "HELD_TIMEOUT": {
+        "disposition": "closed",
+        "wake": "never",
+        "userMessage": "Hold expired; nothing was delivered.",
+        "terminal": true
+      },
+      "UNKNOWN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "resume",
+          "disposition",
+          "propose_change"
+        ]
+      },
+      "EXTERNAL_REJECTION": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "TRANSPORT_FALLBACK": {
+        "disposition": "message_only",
+        "wake": "never"
+      },
+      "PROBE_STOP": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "AMBIGUOUS_*": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "reconcile",
+          "disposition"
+        ]
+      }
+    },
+    "escalation": {
+      "repeatThreshold": 3,
+      "windowDays": 14,
+      "to": "owner"
+    }
+  },
+  "budgets": {
+    "commandToStartMs": 240000,
+    "fastPreflightMs": 2500,
+    "fullPreflightMs": 60000,
+    "runMaxMs": 1800000,
+    "slowNoticeMs": 15000
+  },
+  "slo": {
+    "commandToFirstPromptP50Ms": 12000,
+    "commandToFirstPromptP90Ms": 20000,
+    "successRate30d": 0.95,
+    "noAgentRate30d": 0.9,
+    "agentHandoffRate30dMax": 0.1,
+    "handoffToResolutionP90Ms": 1800000
+  },
+  "agent": {
+    "skillRef": "tasks/portal-statement/SKILL.md",
+    "wakeInstructionRef": "tasks/portal-statement/wake.txt",
+    "wakeInstructionVersion": 2
+  },
+  "migrations": [
+    "v4_2_to_v4_3_add_transport_defaults"
+  ],
+  "lifecycle": {
+    "phase": "production",
+    "riskClass": "B",
+    "concurrency": "single_session",
+    "charterRef": "tasks/portal-statement/charter.json",
+    "stateRef": "tasks/portal-statement/lifecycle.json",
+    "pathInventoryRef": "tasks/portal-statement/path-inventory.json",
+    "procedureRef": "tasks/portal-statement/procedure.md",
+    "explorationStance": "ask",
+    "explorationDecisionTtlHours": 72,
+    "maxRecordingAttempts": 3,
+    "promotion": {
+      "supervisedRunsRequired": 3,
+      "holdFirstRunBeforeDelivery": true,
+      "recognitionRateRequired": 1.0,
+      "maxStageSlowdown": 2.0
+    },
+    "probation": {
+      "runs": 20,
+      "agentFreeRateMin": 0.9
+    },
+    "drift": {
+      "distinctDefectFingerprints": 3,
+      "windowDays": 14,
+      "onCanaryDigestMismatch": "degrade_stage"
+    },
+    "staleAfterDays": 180
+  },
+  "recording": {
+    "driverVersion": "1.0.0",
+    "capture": {
+      "observations": "every_page_change",
+      "screenshots": "on_page_change",
+      "network": "v2",
+      "timings": true,
+      "rationaleRequired": true
+    },
+    "inScriptedRuns": {
+      "observations": "stage_boundary_digest",
+      "network": "v2",
+      "screenshots": "exception_only"
+    },
+    "sanitiser": {
+      "version": "1",
+      "denyListRef": "<RUNTIME_DIR>/deny-list.json",
+      "failClosed": true
+    },
+    "valueRefsOnly": true,
+    "planBurstFor": [
+      "submit_login",
+      "submit_otp"
+    ]
+  },
+  "telemetry": {
+    "envelopeVersion": 1,
+    "records": "all",
+    "writers": [
+      "controller",
+      "input-hook",
+      "monitor",
+      "recovery",
+      "broker",
+      "collector",
+      "recorder",
+      "miner"
+    ],
+    "usageSource": "host_accounting",
+    "priceTableRef": "<RUNTIME_DIR>/price-table.json",
+    "network": {
+      "journal": "v2",
+      "valueFingerprints": "hmac_per_run",
+      "tier2Vault": false
+    },
+    "retention": {
+      "runRecordsDays": 400,
+      "tracesDays": 30,
+      "restrictedDays": 30,
+      "debugScreenshotDays": 7,
+      "browserProfile": "delete_at_run_end",
+      "implicitAcceptanceDays": 7
+    },
+    "queryPresets": [
+      "brief",
+      "similar",
+      "last-good",
+      "diff",
+      "baseline",
+      "env-diff",
+      "net",
+      "endpoint",
+      "path",
+      "repairs"
+    ]
+  },
+  "transportPolicy": {
+    "killSwitchRef": "<RUNTIME_DIR>/transport-disabled.json",
+    "probing": "disabled_until_owner_enables",
+    "budgetRef": "<RUNTIME_DIR>/probe-budget.json",
+    "maxProbesPerRun": 1,
+    "maxProbesPerDay": 1,
+    "probeWindow": "after_artifacts_validated_before_logout",
+    "notDuring": [
+      "recovery",
+      "hold",
+      "retry",
+      "recording",
+      "supervised",
+      "exception",
+      "slow_run"
+    ],
+    "allowDirectTransport": false,
+    "termsConfirmedRef": "tasks/portal-statement/charter.json#termsConfirmed",
+    "neverProbe": [
+      "prepare_login",
+      "await_challenge",
+      "submit_login",
+      "submit_otp",
+      "logout",
+      "third_party_device_telemetry"
+    ],
+    "candidacy": {
+      "explainedRunsRequired": 5
+    },
+    "demotion": {
+      "fallbackRate30dMax": 0.02,
+      "fallbackRate7dMax": 0.1,
+      "secondDemotionWithinDays": 30
+    },
+    "requiresPrivilegeSeparationAbove": "L1"
+  }
+}

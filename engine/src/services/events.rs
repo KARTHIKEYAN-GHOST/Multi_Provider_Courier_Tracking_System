@@ -593,6 +593,8 @@ async fn store_answer(
 pub enum EventOrigin {
     Worker,
     BuildTrial,
+    /// DAF Phase 4: what the agent read while it finished a stopped lookup.
+    AgentFinish,
 }
 
 impl EventOrigin {
@@ -600,6 +602,7 @@ impl EventOrigin {
         match self {
             EventOrigin::Worker => "worker",
             EventOrigin::BuildTrial => "build_trial",
+            EventOrigin::AgentFinish => "agent_finish",
         }
     }
 }
