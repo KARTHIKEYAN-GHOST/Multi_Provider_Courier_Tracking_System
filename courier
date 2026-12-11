@@ -107,6 +107,15 @@ courier: track parcels with the courier tracking system.
       Build a failed courier again now, or check one without online tracking again now.
   courier retire <courier> [--successor <courier>] [--reason TEXT] [--yes]   (platform admins)
       A courier that closed its tracking: its requests say so and name the successor.
+  courier pause <courier>|all --reason TEXT [--yes]               (platform admins)
+      The kill switch: no new lookup starts, none is launched and no answer is handed to the
+      courier, for one courier or for all, until it is cleared.
+  courier unpause <courier>|all                                   (platform admins)
+      Clear the kill switch; held lookups start again.
+  courier paused                                                  (platform admins)
+      What the kill switch stops now, and why.
+  courier handoffs                                                (platform admins)
+      Lookups stopped for the agent: open, waiting, finished or told to the owner.
   courier login <courier> [--expires 2027-01-31]                (an organization's admin)
       Store your organization's login for a courier (typed hidden); a warning comes 7 days
       before it expires.
@@ -791,6 +800,70 @@ class Cli:
             self.dump(answer)
             return
         out(f"{name}: retired; {clean(answer.get('requests_ended', 0))} request(s) told{successor_name}")
+
+    def _switch_scope(self, given: str) -> tuple[str, str]:
+        """`all`, or a courier (its code and name)."""
+        if given == "all":
+            return "all", "every courier"
+        item = self.courier_of(given)
+        return str(item["code"]), clean(item.get("name", ""))
+
+    def pause(self, args: list[str]) -> None:
+        """The kill switch (DAF Phase 3): stops one courier's lookups, or all."""
+        given, options = split_options(args, {"--reason": True, "--yes": False})
+        reason = str(options.get("--reason") or "").strip()
+        if not reason:
+            usage("courier pause <courier>|all --reason TEXT [--yes]")
+        scope, name = self._switch_scope(given)
+        confirm(options, f"Stop the lookups of {name}? [y/N] ")
+        answer = self.api.ok(
+            "PUT", f"/v1/kill-switch/{urllib.parse.quote(scope, safe='')}", {"reason": reason}
+        )
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"{name}: paused; nothing starts until `courier unpause {clean(scope)}`")
+
+    def unpause(self, args: list[str]) -> None:
+        given, _ = split_options(args, {})
+        scope, name = self._switch_scope(given)
+        self.api.ok("DELETE", f"/v1/kill-switch/{urllib.parse.quote(scope, safe='')}")
+        if self.as_json:
+            self.dump({"scope": scope, "cleared": True})
+            return
+        out(f"{name}: lookups go on again")
+
+    def paused(self, args: list[str]) -> None:
+        if args:
+            usage("courier paused")
+        answer = self.api.ok("GET", "/v1/kill-switch")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or [] if isinstance(answer, dict) else []
+        if not items:
+            out("nothing is paused")
+        for item in items:
+            out(f"{clean(item.get('scope', ''))}: {clean(item.get('reason', ''))} (since {clean(item.get('set_at', ''))})")
+
+    def handoffs(self, args: list[str]) -> None:
+        if args:
+            usage("courier handoffs")
+        answer = self.api.ok("GET", "/v1/handoffs")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or [] if isinstance(answer, dict) else []
+        if not items:
+            out("no lookup was handed to the agent")
+        for item in items:
+            line = (
+                f"{clean(str(item.get('job_id', '')))}: {clean(item.get('code', ''))}, "
+                f"{clean(item.get('state', ''))}, follow-ups {clean(str(item.get('followups', 0)))}"
+            )
+            if item.get("required_action"):
+                line += f"; needed: {clean(item.get('required_action', ''))}"
+            out(line)
 
     def disable_user(self, args: list[str]) -> None:
         """A user who left (an organization's admin for its users, or a platform admin)."""
@@ -2265,6 +2338,10 @@ COMMANDS = {
     "no-tracking": "no_tracking",
     "retry": "retry",
     "retire": "retire",
+    "pause": "pause",
+    "unpause": "unpause",
+    "paused": "paused",
+    "handoffs": "handoffs",
     "disable-user": "disable_user",
     "api-keys": "api_keys",
 }

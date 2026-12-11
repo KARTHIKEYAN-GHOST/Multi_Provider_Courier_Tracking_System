@@ -17,6 +17,7 @@ import structlog
 
 from .contracts import RawResponse, ShipmentDetails, TrackingEvent
 from .credentials import CredentialDenied, CredentialResolver, Secret
+from .evidence import CLEANUP_RESULTS, NetworkJournal
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
 from .saved_logins import LoginStore, SavedLogin, login_digest
@@ -165,6 +166,16 @@ class JobContext:
     last_status: int | None = field(default=None, repr=False)
     last_url_changed: bool = field(default=False, repr=False)
     _moved_note: str | None = field(default=None, repr=False)
+    #: DAF Phase 3 (M7): where the job's requests went, sanitised (evidence.py); sent with a
+    #: failure only.
+    _network_journal: NetworkJournal = field(default_factory=NetworkJournal, repr=False)
+    #: DAF Phase 3 (M6): the adapter's sign-out (``Adapter.logout``, bound by the worker), run
+    #: at most once per job, also on shutdown; not when the courier session is kept for a
+    #: person's answer (``_keep_session``). ``_cleanup_result`` is how the cleanup ended.
+    _logout_hook: Callable[[], Awaitable[Any]] | None = field(default=None, repr=False)
+    _keep_session: bool = field(default=False, repr=False)
+    _cleanup_result: str | None = field(default=None, repr=False)
+    _sign_out_done: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         self.saved_login = SavedLogin(
@@ -317,6 +328,7 @@ class JobContext:
         else:
             context, page = await self._browser.new_page(BROWSER_ACTION_TIMEOUT_S)
         self._browser_contexts.append(context)
+        self._journal_browser(page)
 
         async def close() -> None:
             with contextlib.suppress(Exception):
@@ -324,6 +336,24 @@ class JobContext:
 
         self._stack.push_async_callback(close)
         return Page(page)
+
+    def _journal_browser(self, page: Any) -> None:
+        """Notes the browser's requests in the network journal (never fails the lookup)."""
+        on = getattr(page, "on", None)
+        if on is None:
+            return
+
+        def answered(response: Any) -> None:
+            with contextlib.suppress(Exception):
+                self._network_journal.note(response.request.method, response.url, int(response.status))
+
+        def failed(request: Any) -> None:
+            with contextlib.suppress(Exception):
+                self._network_journal.note(request.method, request.url, None)
+
+        with contextlib.suppress(Exception):
+            on("response", answered)
+            on("requestfailed", failed)
 
     async def _browser_state_for_pause(self) -> dict[str, Any] | None:
         """The state of the newest browser context of this job, to keep with a paused lookup
@@ -351,6 +381,7 @@ class JobContext:
         host and path are kept: a query can hold the number or a key."""
         status = response.status_code
         self.last_status = status
+        self._network_journal.note(request.method, str(request.url), status)
         moved = status in (404, 410)
         location = response.headers.get("location", "")
         target = ""
@@ -386,11 +417,55 @@ class JobContext:
         """Register an async callback to run when the job ends (last registered runs first)."""
         self._stack.push_async_callback(callback, *args)
 
-    async def _close(self, timeout_s: float) -> None:
-        """Run all cleanup. Shielded: a cancelled job still releases what it opened."""
+    async def _sign_out_once(self, timeout_s: float) -> str | None:
+        """The adapter's sign-out, at most once per job and never for a kept session: what it
+        said (``logout_verified``, ``external_expiry``), ``unknown`` if it failed, ran out of
+        time or said something else, None if it signed nothing out."""
+        if self._sign_out_done or self._logout_hook is None or self._keep_session or not self.adapter_started:
+            # Also not for a lookup whose adapter never ran (it opened no courier session).
+            return None
+        self._sign_out_done = True
+        try:
+            said = await asyncio.wait_for(self._logout_hook(), timeout_s)
+        except TimeoutError:
+            self.log.warning("logout_timed_out", timeout_s=timeout_s)
+            return "unknown"
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.log.warning("logout_failed", error_type=type(error).__name__)
+            return "unknown"
+        if said is None:
+            return None
+        if said in CLEANUP_RESULTS - {"resource_closed", "unknown"}:
+            return str(said)
+        self.log.warning("logout_result_not_understood")
+        return "unknown"
+
+    async def _cleanup_before_result(self, timeout_s: float) -> str:
+        """Cleanup before the result is reported (DAF Phase 3, M6): the sign-out, then the
+        job's resources; how it ended, for the result."""
+        said = await self._sign_out_once(timeout_s)
+        closed = await self._close(timeout_s)
+        if self._cleanup_result is None:
+            self._cleanup_result = said or ("resource_closed" if closed else "unknown")
+        return self._cleanup_result
+
+    async def _cleanup_at_end(self, timeout_s: float) -> None:
+        """The job's last cleanup, however it ended (also cancelled on SIGTERM): the sign-out
+        if it has not run, then the resources. Each is bounded."""
+        try:
+            await self._sign_out_once(timeout_s)
+        finally:
+            await self._close(timeout_s)
+
+    async def _close(self, timeout_s: float) -> bool:
+        """Run all cleanup. Shielded: a cancelled job still releases what it opened. True if
+        everything closed in time."""
         closing = asyncio.ensure_future(self._stack.aclose())
         try:
             await asyncio.wait_for(asyncio.shield(closing), timeout_s)
+            return True
         except TimeoutError:
             closing.cancel()
             self.log.error("cleanup_timed_out", timeout_s=timeout_s)
@@ -403,6 +478,7 @@ class JobContext:
             raise
         except Exception:
             self._cleanup_failed()
+        return False
 
     def _cleanup_failed(self) -> None:
         """Logs the failure of a cleanup the adapter registered; its text may quote a page."""

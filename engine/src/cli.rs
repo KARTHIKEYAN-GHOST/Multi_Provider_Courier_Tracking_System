@@ -623,6 +623,12 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         crate::observe::monitor::MONITOR_EVERY,
         shutdown.clone(),
     ));
+    // DAF Phase 4: stopped lookups handed to the agent, followed up and escalated.
+    background.spawn(crate::services::handoffs::run_monitor(
+        pool.clone(),
+        Duration::from_secs(5),
+        shutdown.clone(),
+    ));
     background.spawn(run_maintenance_loop(
         pool.clone(),
         Duration::from_millis(config.maintenance_interval_ms),

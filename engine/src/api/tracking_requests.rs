@@ -177,7 +177,7 @@ fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| NOT_FOUND)
 }
 
-fn is_valid_provider_code(code: &str) -> bool {
+pub(crate) fn is_valid_provider_code(code: &str) -> bool {
     let mut chars = code.chars();
     code.len() <= 50
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -217,6 +217,18 @@ pub async fn create(
             "provider_name",
             "give the courier's name (or its provider_code)",
         ));
+    }
+    // DAF Phase 3 (M6): the kill switch is checked at entry. A courier picked by name is
+    // checked at launch (the relay holds its job).
+    {
+        let mut conn = state.pool.acquire().await?;
+        let paused = match code {
+            Some(code) => crate::services::kill_switch::paused(&mut conn, code).await?,
+            None => crate::services::kill_switch::paused_all(&mut conn).await?,
+        };
+        if paused.is_some() {
+            return Err(ApiError::Paused);
+        }
     }
     // A key pasted into a plain field is refused before it is stored or logged anywhere.
     if intake::looks_like_key(&body.tracking_number) {
@@ -1380,10 +1392,33 @@ pub async fn refresh(
     super::ApiPath(id): super::ApiPath<String>,
     super::ApiQuery(query): super::ApiQuery<RefreshQuery>,
 ) -> Result<Response, ApiError> {
+    let request_id = parse_id(&id)?;
+    // DAF Phase 3 (M6): the kill switch is checked at entry (the caller's own request only;
+    // anything else is left to `dispatch::refresh`, which answers "not found").
+    {
+        let mut conn = state.pool.acquire().await?;
+        let code: Option<String> = sqlx::query_scalar(
+            "SELECT p.code FROM tracking_requests r
+               JOIN shipments s ON s.id = r.shipment_id
+               JOIN providers p ON p.id = s.provider_id
+              WHERE r.id = $1 AND r.user_id = $2",
+        )
+        .bind(request_id)
+        .bind(caller.user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(code) = code
+            && crate::services::kill_switch::paused(&mut conn, &code)
+                .await?
+                .is_some()
+        {
+            return Err(ApiError::Paused);
+        }
+    }
     let refreshed = dispatch::refresh(
         &state.pool,
         caller.user_id,
-        parse_id(&id)?,
+        request_id,
         correlation_id,
         query.details,
     )

@@ -315,5 +315,35 @@
       "more_details"
     ],
     "reason": "more details are behind a mobile number, an e-mail or a sign-in, or none"
+  },
+  "job.result.network_with_query.json": {
+    "keyword": "pattern",
+    "path": [
+      "payload",
+      "metrics",
+      "network",
+      0,
+      "url"
+    ],
+    "reason": "the network journal keeps no query string (DAF Phase 3)"
+  },
+  "job.result.network_with_headers.json": {
+    "keyword": "additionalProperties",
+    "path": [
+      "payload",
+      "metrics",
+      "network",
+      0
+    ],
+    "reason": "the network journal keeps no headers (DAF Phase 3)"
+  },
+  "job.result.unknown_cleanup.json": {
+    "keyword": "enum",
+    "path": [
+      "payload",
+      "metrics",
+      "cleanup"
+    ],
+    "reason": "a cleanup ends in one of four known ways (DAF Phase 3)"
   }
 }

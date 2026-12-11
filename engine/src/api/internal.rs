@@ -37,6 +37,10 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
         .route("/internal/v1/repairs/{id}/first-result", post(first_result))
+        .route(
+            "/internal/v1/repairs/{id}/finished-lookups",
+            post(finished_lookups),
+        )
         .route("/internal/v1/repairs/{id}/usage", post(repair_usage))
         .route("/internal/v1/status-mappings/wanted", post(mappings_wanted))
         .route(
@@ -396,6 +400,31 @@ async fn first_result(
         repairs::FirstResult::Stored { .. } => Ok(StatusCode::NO_CONTENT.into_response()),
         repairs::FirstResult::Unknown => Err(ApiError::NotFound("waiting shipment of the task")),
         repairs::FirstResult::Invalid(problem) => Err(ApiError::validation("result", problem)),
+    }
+}
+
+/// POST /internal/v1/repairs/{id}/finished-lookups
+/// DAF Phase 4 (M9): what a repair's candidate fix read for the courier's stopped lookups; the
+/// agent finished them from their checkpoint (`handoffs::finish_lookups`). 200 with how many;
+/// 404: no running repair for this claim, or no open handoff these results finish; 422: a
+/// result the contract refuses.
+async fn finished_lookups(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    match crate::services::handoffs::finish_lookups(&state.pool, id, token, &body).await? {
+        crate::services::handoffs::Finished::Stored(finished) => {
+            Ok(Json(serde_json::json!({ "finished": finished })).into_response())
+        }
+        crate::services::handoffs::Finished::Unknown => {
+            Err(ApiError::NotFound("open handoff of the task"))
+        }
+        crate::services::handoffs::Finished::Invalid(problem) => {
+            Err(ApiError::validation("results", problem))
+        }
     }
 }
 

@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal
 
 from .context import JobContext
 from .contracts import RawResponse, ShipmentDetails, TrackingEvent
+from .evidence import CleanupResult
 from .interventions import Field
 
 #: What a person answered: one text (a one-time code, a CAPTCHA) or named values (a login, a
@@ -107,6 +108,17 @@ class Adapter(ABC):
 
     async def shutdown(self) -> None:  # noqa: B027 - optional hook
         """Release process-wide resources (called once after the last job)."""
+
+    async def logout(self, ctx: JobContext) -> CleanupResult | None:
+        """Sign the courier session out when a lookup ends (DAF Phase 3, M6). Called at most
+        once per job, before the result is reported, also when the worker is stopped; never
+        while the session waits for a person's answer. Return ``"logout_verified"`` once the
+        courier's page shows the sign-out (poll for it: a slow page is normal),
+        ``"external_expiry"`` when the courier had already ended the session, or None when
+        nothing was signed out (the default; also for an adapter that keeps a saved sign-in
+        for later lookups). It is bounded by the worker's cleanup time; an error or anything
+        else counts as ``"unknown"``. The job's clients and pages are still open here."""
+        return None
 
     @abstractmethod
     async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:

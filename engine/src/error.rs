@@ -72,6 +72,9 @@ pub enum ApiError {
     Timeout,
     #[error("service unavailable: {0}")]
     Unavailable(&'static str),
+    /// The platform's kill switch stops these lookups (DAF Phase 3, M6).
+    #[error("lookups of this courier are paused by the platform's kill switch; try again later")]
+    Paused,
     /// Over the API's rate limit; how long until the next request is allowed (bug fixes 7b).
     #[error("too many requests; try again later")]
     TooManyRequests(std::time::Duration),
@@ -158,6 +161,12 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
+                self.to_string(),
+                Value::Null,
+            ),
+            ApiError::Paused => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "paused",
                 self.to_string(),
                 Value::Null,
             ),

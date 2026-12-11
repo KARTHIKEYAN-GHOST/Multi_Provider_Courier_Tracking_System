@@ -1172,6 +1172,23 @@ pub async fn resolve_response(
             }
         }
     };
+    // DAF Phase 3 (M6): the kill switch is checked before the irreversible stage. The answer
+    // is not handed out (nor journalled) while it stops the job's courier.
+    if decision.is_ok() {
+        let code: Option<String> = sqlx::query_scalar(
+            "SELECT daf_paused(p.code) FROM tracking_jobs j
+               JOIN shipments s ON s.id = j.shipment_id
+               JOIN providers p ON p.id = s.provider_id
+              WHERE j.id = $1",
+        )
+        .bind(request.job_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        if code.is_some() {
+            decision = Err("kill_switch");
+        }
+    }
     // The submission journal's intent (DAF M3): an answer is handed out once. A second
     // request (a redelivered `job.resume`, a copy of the worker) is refused; the courier
     // may have seen the answer already, so it is never submitted again.

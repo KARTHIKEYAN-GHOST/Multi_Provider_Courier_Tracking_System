@@ -142,7 +142,26 @@
     "metrics": {
       "type": "object",
       "properties": {
-        "duration_ms": { "type": "integer", "minimum": 0 }
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "cleanup": {
+          "description": "DAF Phase 3 (M6): how the lookup's cleanup ended.",
+          "enum": ["logout_verified", "external_expiry", "resource_closed", "unknown", null]
+        },
+        "network": {
+          "description": "DAF Phase 3 (M7): where a failed lookup went, sanitised: no headers, bodies, query strings or cookies; a path part that could be a value is masked as ':x'.",
+          "type": ["array", "null"],
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["method", "url"],
+            "additionalProperties": false,
+            "properties": {
+              "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"] },
+              "url": { "type": "string", "minLength": 1, "maxLength": 400, "pattern": "^https?://[^?#]*$" },
+              "status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 }
+            }
+          }
+        }
       }
     }
   }

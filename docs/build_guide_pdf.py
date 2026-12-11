@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 to 2")
+H1("20. Deterministic Automation Framework: Phases 0 to 4")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1108,6 +1108,30 @@ C("""
 courier-engine task check          # the manifest against every rule
 courier-engine task table          # the generated transition table
 courier-engine task conformance    # the conformance suite
+""")
+
+H2("Phase 3: kill switch, sign-out, webhooks sent once, sorted errors")
+P("Details: docs/delivery-cleanup-exceptions.md.")
+B("The kill switch: a platform admin stops every lookup or one courier's. No new request or refresh is accepted, no job is launched, and no person's answer is handed to the courier until it is cleared. Each change is audited.",
+  "A webhook whose outcome was never recorded (the Engine stopped mid-send) is marked uncertain and never sent again.",
+  "A lookup signs out of the courier once when it ends (also when the worker is stopped), never while waiting for a person. Its result says how: logout_verified, external_expiry, resource_closed or unknown.",
+  "Every error belongs to a class of the spec's fixed list, with a reason: a rejected code is not rejected credentials, and an error page is not a timeout. The API shows it with each job, next to one progress text taken from task.json.",
+  "A failed lookup carries a cleaned list of the addresses it called: method, host, path with any value masked, status. No query, header, body or cookie.")
+C("""
+courier pause <courier>|all --reason TEXT      # platform admins
+courier paused
+courier unpause <courier>|all
+""")
+
+H2("Phase 4: the agent finishes a stopped lookup, then fixes the program")
+P("Details: docs/agent-handoffs.md.")
+B("A lookup the program could not finish (a parsing error or a changed page, say) is handed to the agent once. Each step is a new line in an append-only journal: handed over, woken, followed up, told to the owner. Nothing is ever overwritten.",
+  "Every 5 seconds a monitor checks the handoffs. One nothing settled is followed up after 5 minutes, twice at most, then the owner is told. Never while a repair of the courier is running.",
+  "The repair of the courier tries its candidate fix on the stopped number. When the trial passes, what it read finishes the lookup at once, before the fix is merged. The Engine checks first that the lookup is still stopped and that finishing is allowed.",
+  "A lookup where a person's answer may already have been used is never finished by the agent: it stays paused and goes to the owner.",
+  "A repair that fails leaves the lookup unresolved, with the action a person must take; the owner is told.")
+C("""
+courier handoffs        # platform admins: open, finished, told to the owner
 """)
 
 H1("21. Current state, open points and what comes next")

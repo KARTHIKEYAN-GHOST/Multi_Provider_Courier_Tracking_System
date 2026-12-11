@@ -544,6 +544,22 @@ class EngineClient:
         log.warning("first_result_not_taken", task=task.id, status=response.status_code)
         return False
 
+    def finished_lookups(self, task: Task, results: list[dict[str, Any]]) -> int:
+        """DAF Phase 4 (M9): what the repair's candidate fix read for the courier's stopped
+        lookups. Returns how many handoffs the Engine finished (0: none open for these numbers,
+        or refused; logged, never fatal)."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/finished-lookups",
+            {"results": results},
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 200:
+            finished = response.json().get("finished")
+            return finished if isinstance(finished, int) else 0
+        if response.status_code != 404:
+            log.warning("finished_lookups_not_taken", task=task.id, status=response.status_code)
+        return 0
+
     def awaiting_review(self) -> list[AwaitingReview]:
         """The published tasks whose pull request is not merged yet, with the commit each
         proposed (bug fixes 3b)."""

@@ -127,8 +127,23 @@ class ErrorInfo(Contract):
     model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
 
 
+class NetworkLine(Contract):
+    """One sanitised request of a failed lookup (DAF Phase 3, evidence.py). Nothing beyond
+    its three fields: a line with headers or a body is refused, as by the schema."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"]
+    url: Annotated[str, Field(min_length=1, max_length=400, pattern=r"^https?://[^?#]*$")]
+    status: Annotated[int, Field(ge=100, le=599)] | None = None
+
+
 class Metrics(Contract):
     duration_ms: Annotated[int, Field(ge=0)] | None = None
+    #: How the lookup's cleanup ended (DAF Phase 3, M6).
+    cleanup: Literal["logout_verified", "external_expiry", "resource_closed", "unknown"] | None = None
+    #: Where a failed lookup went, sanitised (DAF Phase 3, M7); failures only.
+    network: list[NetworkLine] | None = Field(default=None, max_length=50)
 
 
 class JobResult(ExecutionIdentity):

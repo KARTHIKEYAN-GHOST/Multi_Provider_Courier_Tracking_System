@@ -460,6 +460,8 @@ class Repairer:
         self._proof_verdict: tuple[str, list[str]] | None = None
         self._answered_without_data = False
         self._first_sent: set[str] = set()
+        #: DAF Phase 4: the stopped lookups already finished from this task's trial.
+        self._finished_sent: set[str] = set()
         self._early_sent: set[str] = set()
         self._asker: Asker | None = None
         self._deadline: float | None = None
@@ -976,6 +978,8 @@ class Repairer:
                 " (the courier could not always be asked)" if report.inconclusive else ""
             )
             log.info("trial_run", adapter=key, ok=report.ok, result=report.note()[:300])
+            if report.ok:
+                self._finish_lookups(report)
             if report.ok and ask_method:
                 return self._check_credential_claim(trial, ws, key, tried, tools, report)
             if report.ok:
@@ -1233,6 +1237,34 @@ class Repairer:
         if not trusted or verify_site or not new or not report.ok:
             return
         self._send_first_results(report, {case.number for case in cases if case.expect == "requester"})
+
+    def _finish_lookups(self, report: Report) -> None:
+        """DAF Phase 4 (M9): a repair's candidate fix passed its trial; what it read for the
+        "failed" numbers finishes the courier's stopped lookups among them, before the fix
+        ships. The Engine checks each checkpoint (the run still stopped for the agent, the
+        handoff open, finishing allowed) and ignores the rest. Once per number; never shown
+        to the model; failures logged, never fatal (the handoff is then followed up)."""
+        task = self._task
+        if self._engine is None or task is None or task.kind != "repair":
+            return
+        numbers = [number for number in report.finished_results if number not in self._finished_sent][:10]
+        if not numbers:
+            return
+        results: list[dict[str, Any]] = [
+            {
+                "tracking_number": number,
+                "events": report.finished_results[number].get("events") or [],
+                "shipment": report.finished_results[number].get("shipment"),
+            }
+            for number in numbers
+        ]
+        self._finished_sent.update(numbers)
+        try:
+            finished = self._engine.finished_lookups(task, results)
+            if finished:
+                log.info("lookups_finished", task=task.id, finished=finished)
+        except Exception as error:  # an unfinished lookup is followed up, then escalated
+            log.warning("lookups_not_finished", task=task.id, error=type(error).__name__)
 
     def _send_first_results(self, report: Report, requester: set[str]) -> None:
         """Each requester's first result, once, to the Engine (failures logged, never fatal).
@@ -1611,6 +1643,7 @@ class Repairer:
         self._proof_verdict, self._answered_without_data = None, False
         self._first_sent = set()
         self._early_sent = set()
+        self._finished_sent = set()
         requested_hosts = task.request.get("hosts") if task.kind == "new_provider" else None
         self.courier_hosts = (
             [str(h) for h in requested_hosts if isinstance(h, str)][:5]

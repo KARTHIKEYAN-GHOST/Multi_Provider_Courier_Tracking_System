@@ -385,6 +385,8 @@ struct Due {
     shipment_status: Option<String>,
     previous_status: Option<String>,
     created_at: Timestamp,
+    /// Set by a claim whose outcome was never written (DAF Phase 3, M6).
+    sending_since: Option<Timestamp>,
     url: Option<String>,
     key_version: Option<i32>,
     wrapped_key: Option<Vec<u8>>,
@@ -510,7 +512,7 @@ pub async fn deliver_due(
                 CASE WHEN d.event = 'courier.failed' THEN p2.next_round_at
                      WHEN d.event = 'courier.no_online_tracking' THEN p2.recheck_at
                 END AS retry_at,
-                d.shipment_status, d.previous_status, d.created_at,
+                d.shipment_status, d.previous_status, d.created_at, d.sending_since,
                 w.url, w.key_version, w.wrapped_key, w.key_nonce, w.ciphertext, w.nonce
          FROM webhook_deliveries d
          LEFT JOIN human_interventions i ON i.id = d.intervention_id
@@ -531,6 +533,19 @@ pub async fn deliver_due(
     .await?;
     let mut calls = Vec::new();
     for d in &due {
+        // DAF Phase 3 (M6): still claimed after the claim ran out, so an Engine sent it and
+        // stopped before it wrote the outcome. The receiver may have it: never sent again.
+        if d.sending_since.is_some() {
+            sqlx::query(
+                "UPDATE webhook_deliveries SET status = 'uncertain', last_error = $2 WHERE id = $1",
+            )
+            .bind(d.id)
+            .bind(UNCERTAIN)
+            .execute(&mut *tx)
+            .await?;
+            tracing::error!(delivery = %d.id, event = %d.event, "webhook delivery uncertain, not sent again");
+            continue;
+        }
         // What cannot be sent is settled now, without a try.
         let target = 'target: {
             if !d.still_waiting {
@@ -603,7 +618,7 @@ pub async fn deliver_due(
                 // Claimed for longer than the batch can take to send (another Engine must not
                 // send the same try meanwhile); the wait for the next try is set after it.
                 sqlx::query(
-                    "UPDATE webhook_deliveries SET attempts = $2,
+                    "UPDATE webhook_deliveries SET attempts = $2, sending_since = clock_timestamp(),
                             next_attempt_at = clock_timestamp() + $3 * interval '1 second'
                      WHERE id = $1",
                 )
@@ -686,7 +701,7 @@ pub async fn deliver_due(
             tracing::warn!(delivery = %id, tries, %error, "webhook not delivered");
         }
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = $2, last_error = $3,
+            "UPDATE webhook_deliveries SET status = $2, last_error = $3, sending_since = NULL,
                     sent_at = CASE WHEN $2 = 'sent' THEN clock_timestamp() END,
                     next_attempt_at = clock_timestamp() + $4 * interval '1 second'
              WHERE id = $1 AND status = 'pending' AND attempts = $5",
@@ -703,6 +718,10 @@ pub async fn deliver_due(
     }
     Ok(due.len())
 }
+
+/// Why a delivery is `uncertain` (DAF Phase 3, M6).
+pub const UNCERTAIN: &str =
+    "sent, but the Engine stopped before it recorded the answer; not sent again";
 
 /// Sends due webhook deliveries every few seconds until shutdown.
 pub async fn run_deliveries(

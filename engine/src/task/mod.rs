@@ -13,6 +13,7 @@ pub mod load;
 pub mod manifest;
 pub mod rules;
 pub mod strict;
+pub mod taxonomy;
 
 use std::fmt;
 

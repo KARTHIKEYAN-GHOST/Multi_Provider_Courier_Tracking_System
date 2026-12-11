@@ -223,6 +223,11 @@ _PRIVATE_OF_OTHERS = frozenset(
     # DAF Phase 1: a run's value-fingerprint key (an adapter that read it could link a value
     # across runs) and its helpers.
     {"_run_fp_key", "_fp_words"} |
+    # DAF Phase 3: the sign-out the SDK runs once (an adapter must not run it again or mark it
+    # done) and the network journal (an adapter must not forge or read its lines).
+    {"_cleanup_at_end", "_cleanup_before_result", "_journal_browser", "_journal_lines",
+     "_logout_hook", "_masked_part", "_sign_out_once", "_sign_out_done", "_keep_session",
+     "_cleanup_result", "_network_journal"} |
     # Phase 9 (A3 + A4, A19): the SDK's date reader and bot-wall check (the vendor markers
     # are lower-case words in its text).
     {"_date_is_a_whole_minute", "_exact_is_left_out", "_find_date", "_find_time", "_make",

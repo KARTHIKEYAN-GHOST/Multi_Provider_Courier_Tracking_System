@@ -987,6 +987,15 @@
         },
         "terminal": {
           "type": "boolean"
+        },
+        "class": {
+          "type": "string",
+          "description": "DAF Phase 3 (M7): the taxonomy class (02 \u00a76) of a code outside the taxonomy; a taxonomy code is its own class."
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "^[a-z{][a-z_{}]{0,47}$",
+          "description": "Tells codes of one class apart (an OTP rejected is not credentials rejected). `{kind}` is the kind of the challenge answered."
         }
       }
     },

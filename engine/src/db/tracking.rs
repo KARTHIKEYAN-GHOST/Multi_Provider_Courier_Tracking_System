@@ -367,6 +367,9 @@ pub struct RequestRow {
     pub job_execution_count: Option<i32>,
     pub job_created_at: Option<Timestamp>,
     pub job_completed_at: Option<Timestamp>,
+    /// DAF Phase 3: the job's run state and its last challenge's kind (progress, exception).
+    pub job_run_state: Option<String>,
+    pub job_challenge_kind: Option<String>,
     // Where the courier stands, for the request's stage (Phase 3, `dto::stage`).
     pub discovery: Option<String>,
     pub waiting_for_login: bool,
@@ -489,6 +492,7 @@ macro_rules! request_select {
                 j.max_attempts AS job_max_attempts, j.trigger AS job_trigger, j.outcome AS job_outcome,
                 j.last_error_class AS job_last_error_class, j.execution_count AS job_execution_count,
                 j.created_at AS job_created_at, j.completed_at AS job_completed_at,
+                j.run_state AS job_run_state, (SELECT hk.kind FROM human_interventions hk WHERE hk.job_id = j.id ORDER BY hk.created_at DESC, hk.id DESC LIMIT 1) AS job_challenge_kind,
                 p.discovery, p.waiting_for_login, p.build_failure,
                 t.status AS task_status, t.merged_at AS task_merged_at,
                 -- An expired challenge waits for nobody (2026-12-09).
@@ -919,6 +923,9 @@ pub struct JobRow {
     pub execution_count: i32,
     pub created_at: Timestamp,
     pub completed_at: Option<Timestamp>,
+    /// DAF Phase 3: the run state (migration 0075) and the last challenge's kind.
+    pub run_state: String,
+    pub challenge_kind: Option<String>,
 }
 
 macro_rules! job_select {
@@ -926,7 +933,8 @@ macro_rules! job_select {
         "SELECT j.id, j.status, j.attempt, j.max_attempts, j.trigger, j.outcome, j.last_error_class,
                 (SELECT COALESCE(SUM(a.execution_count), 0)::int
                  FROM job_attempts a WHERE a.job_id = j.id) AS execution_count,
-                j.created_at, j.completed_at
+                j.created_at, j.completed_at,
+                j.run_state, (SELECT hk.kind FROM human_interventions hk WHERE hk.job_id = j.id ORDER BY hk.created_at DESC, hk.id DESC LIMIT 1) AS challenge_kind
          FROM tracking_jobs j"
     };
 }

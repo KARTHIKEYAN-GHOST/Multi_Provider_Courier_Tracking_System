@@ -70,6 +70,10 @@ pub async fn relay_once<P: Publish>(
         "WITH claimed AS (
              SELECT message_id, available_at FROM outbox_messages
               WHERE status = 'pending' AND available_at <= clock_timestamp()
+                -- DAF Phase 3 (M6): a lookup is not launched while the kill switch stops
+                -- its courier; its message waits here until the switch is cleared.
+                AND NOT (message_type IN ('job.track', 'job.resume')
+                         AND daf_paused(payload -> 'payload' ->> 'provider_code') IS NOT NULL)
               ORDER BY available_at, message_id
               LIMIT $1
               FOR UPDATE SKIP LOCKED)

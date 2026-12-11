@@ -3,9 +3,11 @@
 pub mod alerts;
 pub mod auth;
 pub mod dto;
+pub mod handoffs;
 pub mod health;
 pub mod internal;
 pub mod interventions;
+pub mod kill_switch;
 pub mod people;
 pub mod providers;
 pub mod rate_limit;
@@ -139,6 +141,12 @@ pub fn router(state: AppState) -> Router {
             post(status_mappings::reject),
         )
         .route("/alerts", get(alerts::list))
+        .route("/kill-switch", get(kill_switch::list))
+        .route("/handoffs", get(handoffs::list))
+        .route(
+            "/kill-switch/{scope}",
+            put(kill_switch::set).delete(kill_switch::clear),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,

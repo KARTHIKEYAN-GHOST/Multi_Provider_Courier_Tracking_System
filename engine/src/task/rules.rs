@@ -1242,6 +1242,45 @@ fn rule7_routes(c: &mut Checker) {
             c.fault(1, format!("exceptions.routes.{code}"), "is not a code of the taxonomy, a signature, a retry policy or a negative signature");
         }
     }
+    // DAF Phase 3 (M7): a route's class is one of the closed taxonomy (02 §6). A code of the
+    // taxonomy (or of the AMBIGUOUS_<STAGE> family) is its own class. Any other code may name
+    // one; without it the code counts as UNKNOWN (`taxonomy::classify`). The spec's own
+    // manifests name none, so a missing class is not a fault; the courier task names one for
+    // every code the Engine can record (a test in `taxonomy` checks it).
+    for (code, r) in routes.iter() {
+        let own = TAXONOMY.contains(&code.as_str()) || code.starts_with("AMBIGUOUS_");
+        let at = format!("exceptions.routes.{code}.class");
+        match (&r.class, own) {
+            (None, true) => {}
+            (Some(class), true) if class == code => {}
+            (Some(_), true) => c.fault(7, at, "a code of the taxonomy is its own class"),
+            (None, false) => {}
+            (Some(class), false)
+                if TAXONOMY.contains(&class.as_str())
+                    || (class.starts_with("AMBIGUOUS_") && class != AMBIGUOUS_ANY) => {}
+            (Some(class), false) => {
+                c.fault(7, at, format!("`{class}` is not a class of the taxonomy"))
+            }
+        }
+        if let Some(reason) = &r.reason {
+            let well_formed = !reason.is_empty()
+                && reason.len() <= 48
+                && reason
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch == '_' || ch == '{' || ch == '}')
+                && reason
+                    .replace("{kind}", "")
+                    .chars()
+                    .all(|ch| ch != '{' && ch != '}');
+            if !well_formed {
+                c.fault(
+                    7,
+                    format!("exceptions.routes.{code}.reason"),
+                    "must be lowercase words joined by _ (with {kind} at most)",
+                );
+            }
+        }
+    }
     // Sanity (rule 0): an agent route grants the agent at least one action (09 §11).
     for (code, r) in routes.iter() {
         if r.disposition == Disposition::Agent && r.allowed_agent_actions.is_empty() {

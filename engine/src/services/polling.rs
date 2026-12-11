@@ -224,6 +224,8 @@ pub async fn poll_due(pool: &PgPool, limit: i64) -> Result<PollStats, sqlx::Erro
          FROM shipments s
          JOIN providers p ON p.id = s.provider_id
          WHERE s.next_poll_at <= clock_timestamp() AND s.archived_at IS NULL
+           -- DAF Phase 3 (M6): no job is made while the kill switch stops the courier.
+           AND daf_paused(p.code) IS NULL
          ORDER BY s.next_poll_at
          LIMIT $1
          FOR UPDATE OF s SKIP LOCKED",

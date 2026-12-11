@@ -491,6 +491,12 @@ pub struct Route {
     pub allowed_agent_actions: Vec<String>,
     #[serde(default)]
     pub terminal: Option<bool>,
+    /// DAF Phase 3 (M7): the taxonomy class of a code outside the taxonomy (rule 7).
+    #[serde(default)]
+    pub class: Option<String>,
+    /// What tells codes of one class apart (`taxonomy::classify`).
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
