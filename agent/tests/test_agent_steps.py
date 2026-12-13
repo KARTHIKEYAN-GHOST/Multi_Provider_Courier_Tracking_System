@@ -19,6 +19,7 @@ from ai_repair.agent import Action, Agent, AgentGaveUp
 from ai_repair.agent.actions import parse_action
 from ai_repair.agent.loop import _logged_target, _shortened, sent_size
 from ai_repair.agent.tools import untrusted
+from ai_repair.recording import DRIVER_ACTIONS
 
 from .conftest import ROOT
 
@@ -28,6 +29,9 @@ CHARS_PER_TOKEN = 2.5
 
 
 def act(name: str, /, **arguments: object) -> str:
+    if name in DRIVER_ACTIONS:
+        # A recorded run (DAF Phase 6): every browser action says why.
+        arguments = {"why": "a scripted step of this test", **arguments}
     return json.dumps({"action": name, **arguments})
 
 

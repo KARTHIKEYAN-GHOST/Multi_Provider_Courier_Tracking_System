@@ -148,7 +148,11 @@ pub async fn close_attempt(
     // is handed out between reading the journal and closing the attempt.
     let open: Option<(i32,)> = sqlx::query_as(
         "SELECT attempt FROM tracking_jobs
-          WHERE id = $1 AND attempt = $2 AND status IN ('QUEUED', 'PROCESSING') FOR UPDATE",
+          WHERE id = $1 AND attempt = $2 AND status IN ('QUEUED', 'PROCESSING')
+            -- A job whose result the operator holds is closed only through the hold (DAF
+            -- Phase 5): a refused login, a dead letter or the reaper leave it alone.
+            AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = tracking_jobs.id AND h.state = 'held')
+          FOR UPDATE",
     )
     .bind(job_id)
     .bind(attempt)
@@ -236,6 +240,7 @@ pub async fn close_attempt(
          FROM shipments s
          JOIN providers p ON p.id = s.provider_id
          WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')
+           AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = j.id AND h.state = 'held')
            AND s.id = j.shipment_id
          RETURNING j.status, j.shipment_id, j.dead_letter_count, j.next_attempt_at"
     ))

@@ -5,9 +5,11 @@ pub mod auth;
 pub mod dto;
 pub mod handoffs;
 pub mod health;
+pub mod holds;
 pub mod internal;
 pub mod interventions;
 pub mod kill_switch;
+pub mod lifecycle;
 pub mod people;
 pub mod providers;
 pub mod rate_limit;
@@ -143,6 +145,17 @@ pub fn router(state: AppState) -> Router {
         .route("/alerts", get(alerts::list))
         .route("/kill-switch", get(kill_switch::list))
         .route("/handoffs", get(handoffs::list))
+        .route("/holds", get(holds::list))
+        .route("/jobs/{id}/hold", post(holds::arm))
+        .route("/jobs/{id}/handback", post(holds::handback))
+        .route(
+            "/tasks/{key}/lifecycle",
+            get(lifecycle::view).post(lifecycle::propose),
+        )
+        .route("/tasks/{key}/lifecycle/step", post(lifecycle::step))
+        .route("/tasks/{key}/supervised-runs", post(lifecycle::supervised))
+        .route("/explorations", get(lifecycle::explorations))
+        .route("/explorations/{id}/decide", post(lifecycle::decide))
         .route(
             "/kill-switch/{scope}",
             put(kill_switch::set).delete(kill_switch::clear),

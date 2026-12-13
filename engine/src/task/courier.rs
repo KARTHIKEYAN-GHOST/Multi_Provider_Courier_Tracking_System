@@ -86,6 +86,10 @@ pub fn recorded_states() -> std::collections::BTreeSet<super::graph::State> {
         State::Cleared,
         State::AgentReviewRequired,
         State::EndedExternal("*".into()),
+        // DAF Phase 5 (M10): the operator's hold before the result is shown.
+        State::Held("before_delivery".into()),
+        State::HeldAborted,
+        State::HeldTimeout,
     ]
     .into_iter()
     .collect()

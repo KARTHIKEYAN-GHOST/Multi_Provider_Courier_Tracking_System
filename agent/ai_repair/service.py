@@ -26,6 +26,8 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import sys
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -49,10 +51,11 @@ from .agent.tools import (
     stalled_kind,
 )
 from .config import Settings
-from .engine import EngineClient, Task, TaskQuestions
+from .engine import EngineClient, EngineUnavailable, Task, TaskQuestions
 from .github import GitHub, GitHubError, PullRequest
 from .guard import ADAPTERS, TESTS, ProposedFile, Rejected
 from .llm import BudgetUsedUp, Metered, Model, ModelError
+from .recording import Recorder, RecordingRefused, recordings_dir
 from .sandbox import Sandbox
 from .scaffold import (
     COMPOSE,
@@ -1003,6 +1006,10 @@ class Repairer:
             advice=lambda: list(self._agent_notes),
             public=[*hosts, *(f"{host}:{port}" for host, port in origins or set()), *(public or ()),
                     *([domain] if domain else [])],
+            recorder=Recorder(
+                recordings_dir(settings.ai_repair_work_dir), key,
+                purpose="first_run" if not before else "recovery",
+            ),
         )  # fmt: skip
         try:
             for name, body, kind, number in samples:
@@ -1054,6 +1061,10 @@ class Repairer:
             self._used = agent.used
             self._built_method = tools.method
             self._built_kinds = list(tools.credential_kinds)
+            # The task's real end: a run that passed a trial once and then gave up, or stopped
+            # for a login, is not a successful recording.
+            ended_well = sys.exc_info()[0] is None and progress.passed and not tools.stopped_short()
+            self._close_recording(tools, agent, passed=ended_well)
             tools.close()
         if tools.needs_login is not None:
             log.warning("needs_login", adapter=key, kinds=tools.needs_login, steps=agent.steps)
@@ -1205,6 +1216,57 @@ class Repairer:
         except Exception as error:  # never turns a failure into a crash
             log.warning("offline_check_failed", task=task.id, error=type(error).__name__)
             return False
+
+    #: Recordings kept on this machine (the newest).
+    KEPT_RECORDINGS = 50
+
+    def _close_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> None:
+        """DAF Phase 6 (M13): writes the run's recording bundle on this machine and logs its
+        G1 result (never a value). A refused bundle (a value survived) is not written. Never
+        fatal: a lost recording never fails the task (it runs while the task ends)."""
+        try:
+            self._write_recording(tools, agent, passed=passed)
+        except Exception as error:
+            log.warning("recording_failed", error=type(error).__name__)
+
+    def _write_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> None:
+        recorder = tools.recorder
+        if recorder is None:
+            return
+        # Counted here, from the model supplier's answers (never the model's own word): the
+        # metered model's usage when the task has one, else the steps alone.
+        usage: dict[str, Any] = {"steps": agent.steps, "model": str(agent.used)[:80]}
+        if self.metered is not None:
+            usage["input_tokens"] = int(self.metered.usage.input_tokens)
+            usage["output_tokens"] = int(self.metered.usage.output_tokens)
+        # Values learned after the last browser action (a late capture or answer) too.
+        recorder.deny = tools.deny_values()
+        try:
+            bundle = recorder.close(outcome="success" if passed else "failure", usage=usage)
+        except RecordingRefused as error:
+            log.warning("recording_refused", rec=recorder.rec_id, error=str(error)[:200])
+            return
+        except Exception as error:  # a disk problem never fails the task
+            log.warning("recording_not_written", rec=recorder.rec_id, error=type(error).__name__)
+            return
+        failed = [c["name"] for c in bundle["g1"]["criteria"] if not c["pass"]]
+        log.info("recording_written", rec=recorder.rec_id, g1=bundle["g1"]["passed"], failed=failed,
+                 actions=bundle["counts"]["actions"])  # fmt: skip
+        task = self._task
+        if self._engine is not None and task is not None:
+            try:
+                answer = self._engine.recording(task, bundle)
+            except EngineUnavailable as error:
+                log.warning("recording_not_reported", rec=recorder.rec_id, error=str(error)[:200])
+            else:
+                if answer is not None:
+                    log.info("recording_reported", rec=recorder.rec_id, state=answer.get("state"))
+        try:
+            folders = sorted(recorder.root.glob("rec_*"), key=lambda p: p.stat().st_mtime)
+            for old in folders[: max(0, len(folders) - self.KEPT_RECORDINGS)]:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
 
     def _send_early_result(self, number: str, body: str, content_type: str) -> None:
         """An early first result (2026-12-09): the agent's own request, or the page's request to

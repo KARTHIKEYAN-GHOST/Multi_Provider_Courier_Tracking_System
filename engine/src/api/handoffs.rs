@@ -19,4 +19,3 @@ pub async fn list(
     let items = crate::services::handoffs::list(&state.pool, 100).await?;
     Ok(Json(json!({ "items": items })))
 }
-

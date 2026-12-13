@@ -45,6 +45,10 @@
       "timeoutMs": 3600000
     }
   },
+  "holdPoints": {
+    "before_delivery": { "sessionActive": false, "defaultHoldMs": 600000, "maxHoldMs": 1800000,
+                         "onAbort": "end_undelivered", "onTimeout": "end_undelivered", "notify": true }
+  },
   "stages": {
     "queue": {
       "handler": "dispatch",
@@ -75,6 +79,7 @@
       "positiveEvidence": ["result_reported", "challenge_shown"],
       "negativeSignatures": ["blocked", "auth_invalid", "auth_expired", "parse_error", "schema_drift"],
       "sessionActive": true,
+      "holdPoint": "before_delivery",
       "progressLabel": "Looking up"
     }
   },
@@ -160,7 +165,8 @@
       "complete": "Done",
       "agent_review_required": "Stopped for review; nothing is sent again",
       "ended_external": "Ended",
-      "cleared": "Cleared"
+      "cleared": "Cleared", "held": "Held for the operator's check; nothing is shown yet",
+                     "held_aborted": "Stopped by the operator; nothing was shown", "held_timeout": "The operator's hold ran out; nothing was shown"
     }
   },
   "budgets": { "commandToStartMs": 10000, "runMaxMs": 10800000, "slowNoticeMs": 15000 },

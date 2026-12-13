@@ -123,7 +123,10 @@ async fn stopped(pool: &PgPool, code: &str) -> (Uuid, String, String) {
         Handled::Processed
     );
     // A test owns the repairs: none opened by the failure itself.
-    sqlx::query("DELETE FROM repair_tasks").execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM repair_tasks")
+        .execute(pool)
+        .await
+        .unwrap();
     (job_id, key, code.to_string())
 }
 
@@ -172,9 +175,15 @@ async fn a_stopped_lookup_is_handed_over_once_with_a_separate_wake(pool: PgPool)
     assert_eq!(first.enqueued, 1);
     // Retried passes never duplicate an event.
     for _ in 0..3 {
-        assert_eq!(handoffs::monitor_once(&pool, 300).await.unwrap(), Pass::default());
+        assert_eq!(
+            handoffs::monitor_once(&pool, 300).await.unwrap(),
+            Pass::default()
+        );
     }
-    assert_eq!(events_of(&pool, job_id).await, ["enqueued", "wake_requested"]);
+    assert_eq!(
+        events_of(&pool, job_id).await,
+        ["enqueued", "wake_requested"]
+    );
     // Identifiers only: the code and the allowed actions, never the number.
     let (code, caps, version): (String, Vec<String>, i32) = sqlx::query_as(
         "SELECT code, capabilities, wake_version FROM daf_handoffs WHERE event = 'enqueued'",
@@ -189,15 +198,27 @@ async fn a_stopped_lookup_is_handed_over_once_with_a_separate_wake(pool: PgPool)
     assert!(wake.starts_with("Wake instruction v1."), "{wake}");
     assert!(!wake.contains("DUMMY-OK-1"));
     // Enqueued is not resolved.
-    let listed = get(&app(&pool), "/v1/handoffs", &admin(&pool, "a2@example.com").await.1).await;
-    assert_eq!(listed.body["items"][0]["state"], "open", "{:?}", listed.body);
+    let listed = get(
+        &app(&pool),
+        "/v1/handoffs",
+        &admin(&pool, "a2@example.com").await.1,
+    )
+    .await;
+    assert_eq!(
+        listed.body["items"][0]["state"], "open",
+        "{:?}",
+        listed.body
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_lookup_the_agent_has_no_part_in_is_never_handed_over(pool: PgPool) {
     // A courier that refused the lookup: no wake.
     stopped(&pool, "BLOCKED").await;
-    assert_eq!(handoffs::monitor_once(&pool, 0).await.unwrap(), Pass::default());
+    assert_eq!(
+        handoffs::monitor_once(&pool, 0).await.unwrap(),
+        Pass::default()
+    );
     assert_eq!(scalar(&pool, "SELECT count(*) FROM daf_handoffs").await, 0);
 }
 
@@ -210,10 +231,20 @@ async fn follow_ups_stop_at_two_then_the_owner_is_told(pool: PgPool) {
     }
     assert_eq!(
         events_of(&pool, job_id).await,
-        ["enqueued", "wake_requested", "followup:1", "followup:2", "escalated"]
+        [
+            "enqueued",
+            "wake_requested",
+            "followup:1",
+            "followup:2",
+            "escalated"
+        ]
     );
     assert_eq!(
-        scalar(&pool, "SELECT count(*) FROM audit_log WHERE action = 'handoff.escalated'").await,
+        scalar(
+            &pool,
+            "SELECT count(*) FROM audit_log WHERE action = 'handoff.escalated'"
+        )
+        .await,
         1
     );
 }
@@ -226,7 +257,10 @@ async fn no_follow_up_while_a_repair_of_the_courier_runs(pool: PgPool) {
     for _ in 0..4 {
         handoffs::monitor_once(&pool, 0).await.unwrap();
     }
-    assert_eq!(events_of(&pool, job_id).await, ["enqueued", "wake_requested"]);
+    assert_eq!(
+        events_of(&pool, job_id).await,
+        ["enqueued", "wake_requested"]
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -269,30 +303,47 @@ async fn the_agent_finishes_the_lookup_from_its_checkpoint(pool: PgPool) {
     let (task, token) = running_repair(&pool).await;
     // A wrong claim finishes nothing.
     assert_eq!(
-        handoffs::finish_lookups(&pool, task, Uuid::now_v7(), &read("DUMMY-OK-1")).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, Uuid::now_v7(), &read("DUMMY-OK-1"))
+            .await
+            .unwrap(),
         Finished::Unknown
     );
     // Not a number of a stopped lookup.
     assert_eq!(
-        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-9")).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-9"))
+            .await
+            .unwrap(),
         Finished::Unknown
     );
     assert!(matches!(
-        handoffs::finish_lookups(&pool, task, token, &json!({ "results": [], "x": 1 })).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, token, &json!({ "results": [], "x": 1 }))
+            .await
+            .unwrap(),
         Finished::Invalid(_)
     ));
     assert_eq!(
-        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1")).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1"))
+            .await
+            .unwrap(),
         Finished::Stored(1)
     );
     assert_eq!(
-        scalar(&pool, "SELECT count(*) FROM tracking_events WHERE origin = 'agent_finish'").await,
+        scalar(
+            &pool,
+            "SELECT count(*) FROM tracking_events WHERE origin = 'agent_finish'"
+        )
+        .await,
         1
     );
-    assert_eq!(text(&pool, "SELECT current_status::text FROM shipments").await, "DELIVERED");
+    assert_eq!(
+        text(&pool, "SELECT current_status::text FROM shipments").await,
+        "DELIVERED"
+    );
     // Never twice, and nothing is followed up after.
     assert_eq!(
-        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1")).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1"))
+            .await
+            .unwrap(),
         Finished::Unknown
     );
     for _ in 0..4 {
@@ -308,12 +359,18 @@ async fn the_agent_finishes_the_lookup_from_its_checkpoint(pool: PgPool) {
 async fn a_lookup_whose_answer_may_have_been_used_is_not_finished(pool: PgPool) {
     // The ambiguous route allows only `inspect`: an unsupported checkpoint stays paused.
     let (job_id, _, _) = stopped(&pool, "PARSE_ERROR").await;
-    sqlx::query("ALTER TABLE tracking_jobs DISABLE TRIGGER USER").execute(&pool).await.unwrap();
+    sqlx::query("ALTER TABLE tracking_jobs DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE tracking_jobs SET last_error_class = 'AMBIGUOUS_LOOKUP'")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("ALTER TABLE tracking_jobs ENABLE TRIGGER USER").execute(&pool).await.unwrap();
+    sqlx::query("ALTER TABLE tracking_jobs ENABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
     handoffs::monitor_once(&pool, 300).await.unwrap();
     let caps: Vec<String> =
         sqlx::query_scalar("SELECT capabilities FROM daf_handoffs WHERE event = 'enqueued'")
@@ -323,10 +380,15 @@ async fn a_lookup_whose_answer_may_have_been_used_is_not_finished(pool: PgPool) 
     assert_eq!(caps, ["inspect"]);
     let (task, token) = running_repair(&pool).await;
     assert_eq!(
-        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1")).await.unwrap(),
+        handoffs::finish_lookups(&pool, task, token, &read("DUMMY-OK-1"))
+            .await
+            .unwrap(),
         Finished::Unknown
     );
-    assert_eq!(events_of(&pool, job_id).await, ["enqueued", "wake_requested"]);
+    assert_eq!(
+        events_of(&pool, job_id).await,
+        ["enqueued", "wake_requested"]
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -334,20 +396,33 @@ async fn a_failed_repair_leaves_the_lookup_unresolved_for_the_owner(pool: PgPool
     let (job_id, _, _) = stopped(&pool, "PARSE_ERROR").await;
     handoffs::monitor_once(&pool, 300).await.unwrap();
     let (task, token) = running_repair(&pool).await;
-    let failed: Finish = serde_json::from_value(
-        json!({ "status": "failed", "reason": "the trial failed" }),
-    )
-    .unwrap();
+    let failed: Finish =
+        serde_json::from_value(json!({ "status": "failed", "reason": "the trial failed" }))
+            .unwrap();
     assert!(repairs::finish(&pool, task, token, &failed).await.unwrap());
     let pass = handoffs::monitor_once(&pool, 300).await.unwrap();
     assert_eq!(pass.escalated, 1);
     assert_eq!(
         events_of(&pool, job_id).await,
-        ["enqueued", "wake_requested", "disposition:unresolved", "escalated"]
+        [
+            "enqueued",
+            "wake_requested",
+            "disposition:unresolved",
+            "escalated"
+        ]
     );
-    let listed = get(&app(&pool), "/v1/handoffs", &admin(&pool, "a2@example.com").await.1).await;
+    let listed = get(
+        &app(&pool),
+        "/v1/handoffs",
+        &admin(&pool, "a2@example.com").await.1,
+    )
+    .await;
     assert_eq!(listed.body["items"][0]["state"], "escalated");
-    assert!(listed.body["items"][0]["required_action"].as_str().is_some());
+    assert!(
+        listed.body["items"][0]["required_action"]
+            .as_str()
+            .is_some()
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -365,7 +440,10 @@ async fn a_later_finished_lookup_supersedes_the_handoff(pool: PgPool) {
     .await;
     assert!(refresh.status.is_success(), "{:?}", refresh.body);
     complete_all_jobs(&pool).await;
-    assert_eq!(handoffs::monitor_once(&pool, 0).await.unwrap().superseded, 1);
+    assert_eq!(
+        handoffs::monitor_once(&pool, 0).await.unwrap().superseded,
+        1
+    );
     for _ in 0..3 {
         handoffs::monitor_once(&pool, 0).await.unwrap();
     }
@@ -386,7 +464,10 @@ async fn only_a_platform_admin_sees_the_handoffs(pool: PgPool) {
 async fn an_archived_shipment_closes_its_handoff_and_nothing_is_escalated(pool: PgPool) {
     let (job_id, _, _) = stopped(&pool, "PARSE_ERROR").await;
     handoffs::monitor_once(&pool, 300).await.unwrap();
-    sqlx::query("UPDATE shipments SET archived_at = now()").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shipments SET archived_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
     for _ in 0..4 {
         handoffs::monitor_once(&pool, 0).await.unwrap();
     }
@@ -410,8 +491,12 @@ async fn a_failed_repair_leaves_a_handoff_it_never_tried_open(pool: PgPool) {
         .unwrap();
     handoffs::monitor_once(&pool, 300).await.unwrap();
     let failed: Finish =
-        serde_json::from_value(json!({ "status": "failed", "reason": "the trial failed" })).unwrap();
+        serde_json::from_value(json!({ "status": "failed", "reason": "the trial failed" }))
+            .unwrap();
     assert!(repairs::finish(&pool, task, token, &failed).await.unwrap());
     handoffs::monitor_once(&pool, 300).await.unwrap();
-    assert_eq!(events_of(&pool, job_id).await, ["enqueued", "wake_requested"]);
+    assert_eq!(
+        events_of(&pool, job_id).await,
+        ["enqueued", "wake_requested"]
+    );
 }

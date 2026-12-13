@@ -36,6 +36,7 @@ import pytest
 from ai_repair.config import Settings
 from ai_repair.engine import EngineClient, Task, TrialNumber
 from ai_repair.guard import ADAPTERS, TESTS
+from ai_repair.recording import DRIVER_ACTIONS
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.service import Repairer, TaskFailed
 
@@ -53,6 +54,9 @@ PICTURE_NUMBER = "PORTAL-CAPTCHA-1"
 
 
 def act(name: str, /, **arguments: object) -> str:
+    if name in DRIVER_ACTIONS:
+        # A recorded run (DAF Phase 6): every browser action says why.
+        arguments = {"why": "a scripted step of this test", **arguments}
     return json.dumps({"action": name, **arguments})
 
 

@@ -125,6 +125,23 @@ pub async fn handle_event(
         tx.rollback().await?;
         return Ok(Handled::Rejected(reason));
     }
+    // DAF Phase 5 (M10): a result the operator asked to hold is kept, not applied (and not
+    // put in the inbox: it is applied as this same message once the operator continues).
+    if let IncomingEvent::Result(envelope) = &event {
+        let p = &envelope.payload;
+        let shows = p.outcome != JobOutcome::Failure;
+        match super::holds::intercept(&mut tx, p.job_id, p.attempt, shows, body).await? {
+            super::holds::Intercepted::Pass => {}
+            super::holds::Intercepted::Held => {
+                tx.commit().await?;
+                return Ok(Handled::Processed);
+            }
+            super::holds::Intercepted::AlreadyHeld => {
+                tx.rollback().await?;
+                return Ok(Handled::Duplicate);
+            }
+        }
+    }
     if !record_in_inbox(&mut tx, CONSUMER, event.message_id()).await? {
         return Ok(Handled::Duplicate);
     }
@@ -252,6 +269,8 @@ async fn on_started(
              FROM shipments s
              JOIN providers p ON p.id = s.provider_id
              WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')
+               -- A late start of a job whose result is held changes nothing (DAF Phase 5).
+               AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = j.id AND h.state = 'held')
                AND s.id = j.shipment_id",
         )
         .bind(p.job_id)

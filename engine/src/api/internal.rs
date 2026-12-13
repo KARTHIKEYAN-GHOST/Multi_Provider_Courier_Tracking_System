@@ -23,7 +23,7 @@ use crate::{
         credentials::{self, ResolveRequest, Resolved},
         discovery::{self, DiscoveryError, Found},
         interventions::{self, ResponseRequest, ResponseResolved},
-        mapping_proposals,
+        lifecycle, mapping_proposals,
         repairs::{self, Finish},
         worker_tokens::{self, WorkerIdentity},
     },
@@ -59,6 +59,18 @@ pub fn router(state: AppState) -> Router {
             post(repair_not_merged),
         )
         .route("/internal/v1/repairs/{id}/merged", post(repair_merged))
+        .route(
+            "/internal/v1/repairs/{id}/recording",
+            post(repair_recording),
+        )
+        .route(
+            "/internal/v1/repairs/{id}/explorations",
+            post(repair_exploration),
+        )
+        .route(
+            "/internal/v1/repairs/{id}/explorations/{exploration}/actions",
+            post(exploration_actions),
+        )
         .route(
             "/internal/v1/repairs/awaiting-review",
             axum::routing::get(repairs_awaiting_review),
@@ -426,6 +438,143 @@ async fn finished_lookups(
             Err(ApiError::validation("results", problem))
         }
     }
+}
+
+// ------------------------------------------------------------------ DAF Phase 6 (M13)
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Criterion {
+    name: String,
+    pass: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecordingBody {
+    rec_id: String,
+    purpose: String,
+    outcome: String,
+    criteria: Vec<Criterion>,
+    #[serde(default)]
+    counts: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    exploration_id: Option<Uuid>,
+    #[serde(default)]
+    path_id: Option<String>,
+}
+
+/// POST /internal/v1/repairs/{id}/recording
+/// The G1 summary of a recorded run of the claim's task (never a value). 204 when the claim is
+/// not current or the courier has no lifecycle.
+async fn repair_recording(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<RecordingBody>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    if body.criteria.len() > 20 {
+        return Err(ApiError::validation("criteria", "the eight G1 criteria"));
+    }
+    let summary = lifecycle::RecordingSummary {
+        rec_id: body.rec_id,
+        purpose: body.purpose,
+        outcome: body.outcome,
+        criteria: body
+            .criteria
+            .into_iter()
+            .map(|c| (c.name, c.pass))
+            .collect(),
+        counts: body.counts,
+        exploration_id: body.exploration_id,
+        path_id: body.path_id,
+    };
+    Ok(
+        match lifecycle::record_recording(&state.pool, id, token, summary).await? {
+            Ok(Some(recorded)) => Json(json!(recorded)).into_response(),
+            Ok(None) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => super::lifecycle::refused(error),
+        },
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExplorationItemBody {
+    path_id: String,
+    question: String,
+    why: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExplorationBody {
+    items: Vec<ExplorationItemBody>,
+    max_actions: i32,
+    #[serde(default)]
+    ttl_hours: Option<i64>,
+}
+
+/// POST /internal/v1/repairs/{id}/explorations
+/// G2: the agent asks the owner to explore more paths (one request, approve/refuse per item).
+async fn repair_exploration(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<ExplorationBody>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    if body.items.len() > 10 {
+        return Err(ApiError::validation("items", "1 to 10"));
+    }
+    let items = body
+        .items
+        .into_iter()
+        .map(|i| lifecycle::ExplorationItem {
+            path_id: i.path_id,
+            question: i.question,
+            why: i.why,
+        })
+        .collect();
+    let ttl = body.ttl_hours.unwrap_or(72);
+    Ok(
+        match lifecycle::request_exploration(&state.pool, id, token, items, body.max_actions, ttl)
+            .await?
+        {
+            Ok(Some(exploration)) => (
+                StatusCode::CREATED,
+                Json(json!({"exploration": exploration, "state": "requested"})),
+            )
+                .into_response(),
+            Ok(None) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => super::lifecycle::refused(error),
+        },
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionsBody {
+    actions: i32,
+}
+
+/// POST /internal/v1/repairs/{id}/explorations/{exploration}/actions
+/// The agent spends part of an approved exploration's budget, before it acts.
+async fn exploration_actions(
+    State(state): State<AppState>,
+    super::ApiPath((id, exploration)): super::ApiPath<(Uuid, Uuid)>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<ActionsBody>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    Ok(
+        match lifecycle::use_exploration(&state.pool, id, token, exploration, body.actions).await? {
+            Ok(Some(left)) => Json(json!({"left": left})).into_response(),
+            Ok(None) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => super::lifecycle::refused(error),
+        },
+    )
 }
 
 #[derive(Debug, serde::Deserialize)]

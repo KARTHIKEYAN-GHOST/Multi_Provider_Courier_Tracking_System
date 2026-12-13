@@ -131,7 +131,11 @@ fn the_courier_conformance_cases_pass() {
     let failures = conformance::run(m, &suite);
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(suite.tables.len(), 1);
-    assert!(suite.hold.is_empty(), "the courier task has no hold points");
+    // DAF Phase 5: one hold point (before_delivery), its outcomes generated as cases.
+    assert!(
+        !suite.hold.is_empty(),
+        "the courier task holds before delivery"
+    );
     let submits: Vec<_> = suite
         .single_submit
         .iter()

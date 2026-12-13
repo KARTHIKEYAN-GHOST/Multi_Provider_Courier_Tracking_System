@@ -188,6 +188,8 @@ pub(crate) async fn on_intervention_required(
          JOIN providers p ON p.id = s.provider_id
          LEFT JOIN users u ON u.id = j.initiated_by
          WHERE j.id = $1 AND j.attempt = $2 AND j.status IN ('QUEUED', 'PROCESSING')
+           -- Not a job whose result the operator holds (DAF Phase 5).
+           AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = j.id AND h.state = 'held')
          FOR UPDATE OF j",
     )
     .bind(p.job_id)

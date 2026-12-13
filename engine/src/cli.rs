@@ -623,6 +623,19 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         crate::observe::monitor::MONITOR_EVERY,
         shutdown.clone(),
     ));
+    // DAF Phase 5: holds that ran out, continued results not applied yet.
+    background.spawn(crate::services::holds::run_sweeper(
+        pool.clone(),
+        Duration::from_secs(5),
+        policy,
+        shutdown.clone(),
+    ));
+    // DAF Phase 6: explorations nobody decided on in time (refused), budgets that ran out.
+    background.spawn(crate::services::lifecycle::run_sweeper(
+        pool.clone(),
+        Duration::from_secs(60),
+        shutdown.clone(),
+    ));
     // DAF Phase 4: stopped lookups handed to the agent, followed up and escalated.
     background.spawn(crate::services::handoffs::run_monitor(
         pool.clone(),
