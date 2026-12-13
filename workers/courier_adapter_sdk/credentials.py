@@ -12,7 +12,7 @@ across jobs and never written to disk.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -179,6 +179,18 @@ class HttpCredentialResolver:
         if response.status_code >= 500:
             raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
         raise CredentialDenied(f"the Engine's internal API answered {response.status_code}")
+
+    async def transport_plan(self, job_id: str, attempt: int, stage: str, step: str) -> dict[str, Any] | None:
+        """DAF Phase 7 (M15): the Engine's transport decision for one step of this job; None
+        (the browser) when it has none."""
+        response = await self._post(
+            "/internal/v1/transport/plan",
+            {"job_id": job_id, "attempt": attempt, "stage": stage, "step": step},
+        )
+        if response.status_code != 200:
+            return None
+        answer = response.json()
+        return answer if isinstance(answer, dict) else None
 
     async def aclose(self) -> None:
         await self._client.aclose()

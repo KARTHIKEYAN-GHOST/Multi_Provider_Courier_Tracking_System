@@ -406,6 +406,284 @@ pub mod validate {
         "unknown",
     ];
 
+    fn pattern_ok(text: &str, max: usize, allowed: impl Fn(char) -> bool) -> bool {
+        !text.is_empty() && text.chars().count() <= max && text.chars().all(allowed)
+    }
+
+    fn fp_ok(value: &Value) -> bool {
+        value.as_str().is_some_and(|fp| {
+            fp == "h:REDACTED"
+                || (fp.len() == 10
+                    && fp.starts_with("h:")
+                    && fp[2..]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
+        })
+    }
+
+    /// A field's name: no value can hide in it as a run of 6 digits or more.
+    fn field_name_ok(name: &str) -> bool {
+        pattern_ok(name, 64, |c| {
+            c.is_ascii_alphanumeric() || "_.[]:-".contains(c)
+        }) && !name
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.iter().all(u8::is_ascii_digit))
+    }
+
+    fn word_ok(value: Option<&Value>) -> bool {
+        value.and_then(Value::as_str).is_some_and(|w| {
+            w.len() <= 40
+                && w.starts_with(|c: char| c.is_ascii_lowercase())
+                && w.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
+    }
+
+    /// One line of the network journal v2 (DAF Phase 7, M14): names, shapes and per-run
+    /// fingerprints only (no value can pass: every string is a name, a template or a digest).
+    fn journal_line(line: &Value) -> Check {
+        let path = "payload.metrics.journal";
+        let Some(fields) = line.as_object() else {
+            return fail(path, "a line must be an object");
+        };
+        const KEYS: &[&str] = &[
+            "v",
+            "seq",
+            "phase",
+            "req_id",
+            "stage",
+            "step",
+            "method",
+            "origin",
+            "path_template",
+            "initiator",
+            "third_party",
+            "content_type",
+            "fields",
+            "shape_digest",
+            "status",
+            "download",
+        ];
+        if fields.keys().any(|k| !KEYS.contains(&k.as_str())) {
+            return fail(path, "a line holds an unknown field");
+        }
+        let positive = |k: &str| {
+            fields
+                .get(k)
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n >= 1)
+        };
+        if fields.get("v").and_then(Value::as_i64) != Some(2)
+            || !positive("seq")
+            || !positive("req_id")
+        {
+            return fail(path, "v must be 2, seq and req_id positive integers");
+        }
+        if !matches!(
+            fields.get("phase").and_then(Value::as_str),
+            Some("request" | "response")
+        ) {
+            return fail(path, "phase must be request or response");
+        }
+        for key in ["stage", "step"] {
+            if fields.get(key).is_some_and(|v| !word_ok(Some(v))) {
+                return fail(path, "stage and step are lowercase names");
+            }
+        }
+        let text = |k: &str, max: usize, allowed: fn(char) -> bool| {
+            fields
+                .get(k)
+                .is_none_or(|v| v.as_str().is_some_and(|t| pattern_ok(t, max, allowed)))
+        };
+        if !text("method", 10, |c| c.is_ascii_uppercase())
+            || !text("origin", 253, |c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c)
+            })
+            || !text("content_type", 80, |c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || ".+/-".contains(c)
+            })
+            || !fields.get("path_template").is_none_or(|v| {
+                v.as_str().is_some_and(|t| {
+                    t.starts_with('/')
+                        && t.chars().count() <= 200
+                        && t.chars().all(|c| c.is_ascii_alphanumeric() || "_.{}/-".contains(c))
+                        // A path template holds no digit outside its placeholders.
+                        && !t.chars().any(|c| c.is_ascii_digit())
+                })
+            })
+            || !fields.get("shape_digest").is_none_or(|v| {
+                v.as_str().is_some_and(|t| {
+                    t.len() == 11
+                        && t.starts_with("fn:")
+                        && t[3..].chars().all(|c| c.is_ascii_hexdigit())
+                })
+            })
+        {
+            return fail(path, "a name, template or digest is not well formed");
+        }
+        if !fields.get("initiator").is_none_or(|v| {
+            matches!(
+                v.as_str(),
+                Some("http" | "xhr" | "fetch" | "document" | "form" | "nav" | "script" | "other")
+            )
+        }) || !["third_party", "download"]
+            .iter()
+            .all(|k| fields.get(*k).is_none_or(Value::is_boolean))
+            || !fields
+                .get("status")
+                .is_none_or(|v| v.as_i64().is_some_and(|n| (100..=599).contains(&n)))
+        {
+            return fail(path, "initiator, flags or status not valid");
+        }
+        match fields.get("fields") {
+            None => Ok(()),
+            Some(Value::Array(list)) if list.len() <= 60 => {
+                for field in list {
+                    let Some(f) = field.as_object() else {
+                        return fail(path, "a field must be an object");
+                    };
+                    if f.keys()
+                        .any(|k| !matches!(k.as_str(), "name" | "in" | "fp" | "shape"))
+                        || !f
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(field_name_ok)
+                        || !matches!(
+                            f.get("in").and_then(Value::as_str),
+                            Some("query" | "body" | "json" | "hidden")
+                        )
+                        || !f.get("fp").is_some_and(fp_ok)
+                        || !f.get("shape").is_none_or(|v| {
+                            v.as_str().is_some_and(|t| {
+                                let mut parts = t.split(':');
+                                parts.next() == Some("s")
+                                    && parts.next().is_some_and(|k| {
+                                        (1..=8).contains(&k.len())
+                                            && k.chars().all(|c| c.is_ascii_lowercase())
+                                    })
+                                    && parts.next().is_some_and(|n| {
+                                        (1..=4).contains(&n.len())
+                                            && n.chars().all(|c| c.is_ascii_digit())
+                                    })
+                                    && parts.next().is_none()
+                            })
+                        })
+                    {
+                        return fail(
+                            path,
+                            "a field holds only a name, where, a fingerprint and a shape",
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Some(_) => fail(path, "fields must be a list of at most 60"),
+        }
+    }
+
+    /// One transport attempt (DAF Phase 7, M15). Values-free.
+    fn transport_attempt(attempt: &Value) -> Check {
+        let path = "payload.metrics.transport";
+        let Some(a) = attempt.as_object() else {
+            return fail(path, "an attempt must be an object");
+        };
+        let one_of = |k: &str, options: &[&str], required: bool| match a.get(k) {
+            None | Some(Value::Null) => !required,
+            Some(v) => v.as_str().is_some_and(|s| options.contains(&s)),
+        };
+        const KEYS: &[&str] = &[
+            "stage",
+            "step",
+            "transport",
+            "mode",
+            "endpoint_id",
+            "budget_id",
+            "precheck_ok",
+            "sent",
+            "dur_ms",
+            "equivalence",
+            "equal",
+            "session_after",
+            "outcome",
+            "fallback_reason",
+            "stop",
+            "variant",
+        ];
+        let ok = a.keys().all(|k| KEYS.contains(&k.as_str()))
+            && word_ok(a.get("stage"))
+            && word_ok(a.get("step"))
+            && one_of(
+                "transport",
+                &["browser", "hybrid:tap", "hybrid:inpage", "direct"],
+                true,
+            )
+            && one_of(
+                "mode",
+                &[
+                    "browser",
+                    "keepalive_browser",
+                    "shadow",
+                    "primary",
+                    "tap_compare",
+                    "fallback",
+                ],
+                true,
+            )
+            && one_of("equivalence", &["byte", "events", "text", "tap"], false)
+            && one_of("session_after", &["alive", "expired", "unknown"], false)
+            && one_of(
+                "outcome",
+                &["ok", "equal", "mismatch", "failed", "skipped"],
+                false,
+            )
+            && one_of(
+                "fallback_reason",
+                &["precheck", "invalid", "timeout"],
+                false,
+            )
+            && one_of(
+                "stop",
+                &[
+                    "login_page",
+                    "error_page",
+                    "unexpected_status",
+                    "session_check_failed",
+                    "new_anti_automation",
+                    "security_notice",
+                ],
+                false,
+            )
+            && ["precheck_ok", "sent", "equal"]
+                .iter()
+                .all(|k| a.get(*k).is_none_or(|v| v.is_boolean() || v.is_null()))
+            && a.get("dur_ms")
+                .is_none_or(|v| v.as_i64().is_some_and(|n| (0..=3_600_000).contains(&n)))
+            && a.get("endpoint_id").is_none_or(|v| {
+                v.is_null()
+                    || v.as_str().is_some_and(|t| {
+                        t.len() == 11
+                            && t.starts_with("ep_")
+                            && t[3..].chars().all(|c| c.is_ascii_hexdigit())
+                    })
+            })
+            && a.get("budget_id").is_none_or(|v| {
+                v.is_null() || v.as_str().is_some_and(|t| uuid::Uuid::parse_str(t).is_ok())
+            })
+            && a.get("variant").is_none_or(|v| {
+                v.is_null()
+                    || v.as_str().is_some_and(|t| {
+                        (1..=20).contains(&t.len())
+                            && t.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    })
+            });
+        if ok {
+            Ok(())
+        } else {
+            fail(path, "an attempt holds an unknown or invalid field")
+        }
+    }
+
     /// One line of the sanitised network journal (DAF Phase 3, M7): a method, an http(s)
     /// address without query or fragment, a status; nothing else (no headers, bodies, cookies).
     fn network_line(line: &Value) -> Check {
@@ -918,6 +1196,32 @@ pub mod validate {
                     }
                 }
                 Some(_) => return fail(path, "network must be a list of at most 50 lines"),
+            }
+            // DAF Phase 7 (M14, M15): the journal v2, the run's parameters, the transport steps.
+            match metrics.get("journal") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(lines)) if lines.len() <= 100 => {
+                    for line in lines {
+                        journal_line(line)?;
+                    }
+                }
+                Some(_) => return fail(path, "journal must be a list of at most 100 lines"),
+            }
+            match metrics.get("run_params") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(params))
+                    if params.len() <= 10
+                        && params.iter().all(|(k, v)| field_name_ok(k) && fp_ok(v)) => {}
+                Some(_) => return fail(path, "run_params maps up to 10 names to fingerprints"),
+            }
+            match metrics.get("transport") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(attempts)) if attempts.len() <= 5 => {
+                    for attempt in attempts {
+                        transport_attempt(attempt)?;
+                    }
+                }
+                Some(_) => return fail(path, "transport must be a list of at most 5 attempts"),
             }
         }
 

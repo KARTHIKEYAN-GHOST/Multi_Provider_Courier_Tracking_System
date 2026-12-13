@@ -138,8 +138,78 @@ class NetworkLine(Contract):
     status: Annotated[int, Field(ge=100, le=599)] | None = None
 
 
+_FP = r"^h:([0-9a-f]{8}|REDACTED)$"
+_FIELD_NAME = r"^[A-Za-z0-9_.\[\]:-]{1,64}$"
+
+
+class JournalField(Contract):
+    """A field of a request or an answer: its name, where it was, its per-run fingerprint and
+    (requests) its shape. Never its value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Annotated[str, Field(pattern=_FIELD_NAME)]
+    in_: Annotated[Literal["query", "body", "json", "hidden"], Field(alias="in")]
+    fp: Annotated[str, Field(pattern=_FP)]
+    shape: Annotated[str, Field(pattern=r"^s:[a-z]{1,8}:[0-9]{1,4}$")] | None = None
+
+
+class JournalLine(Contract):
+    """One line of the network journal v2 (DAF Phase 7, M14; journal_v2.py)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+
+    v: Literal[2]
+    seq: Annotated[int, Field(ge=1)]
+    phase: Literal["request", "response"]
+    req_id: Annotated[int, Field(ge=1)]
+    stage: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")] | None = None
+    step: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")] | None = None
+    method: Annotated[str, Field(pattern=r"^[A-Z]{1,10}$")] | None = None
+    origin: Annotated[str, Field(pattern=r"^[a-z0-9.-]{1,253}$")] | None = None
+    path_template: Annotated[str, Field(pattern=r"^/[A-Za-z0-9_.{}/-]{0,199}$")] | None = None
+    initiator: Literal["http", "xhr", "fetch", "document", "form", "nav", "script", "other"] | None = None
+    third_party: bool | None = None
+    content_type: Annotated[str, Field(pattern=r"^[a-z0-9.+/-]{1,80}$")] | None = None
+    fields: list[JournalField] = Field(default_factory=list, max_length=60)
+    shape_digest: Annotated[str, Field(pattern=r"^fn:[0-9a-f]{8}$")] | None = None
+    status: Annotated[int, Field(ge=100, le=599)] | None = None
+    download: bool | None = None
+
+
+class TransportAttempt(Contract):
+    """What one transport step did (DAF Phase 7, M15; transport.py). Values-free."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stage: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
+    step: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
+    transport: Literal["browser", "hybrid:tap", "hybrid:inpage", "direct"]
+    mode: Literal["browser", "keepalive_browser", "shadow", "primary", "tap_compare", "fallback"]
+    endpoint_id: Annotated[str, Field(pattern=r"^ep_[0-9a-f]{8}$")] | None = None
+    budget_id: Annotated[str, Field(pattern=r"^[0-9a-f-]{36}$")] | None = None
+    precheck_ok: bool = True
+    sent: bool = False
+    dur_ms: Annotated[int, Field(ge=0)] = 0
+    equivalence: Literal["byte", "events", "text", "tap"] | None = None
+    equal: bool | None = None
+    session_after: Literal["alive", "expired", "unknown"] = "unknown"
+    outcome: Literal["ok", "equal", "mismatch", "failed", "skipped"] = "skipped"
+    fallback_reason: Literal["precheck", "invalid", "timeout"] | None = None
+    stop: Literal["login_page", "error_page", "unexpected_status", "session_check_failed",
+                  "new_anti_automation", "security_notice"] | None = None  # fmt: skip
+    variant: Annotated[str, Field(pattern=r"^[a-z_]{1,20}$")] | None = None
+
+
 class Metrics(Contract):
     duration_ms: Annotated[int, Field(ge=0)] | None = None
+    #: DAF Phase 7 (M14): the values-free journal v2, and the run's parameters fingerprinted by
+    #: the same per-run key; (M15) what each transport step did.
+    journal: list[JournalLine] | None = Field(default=None, max_length=100)
+    run_params: (
+        dict[Annotated[str, Field(pattern=_FIELD_NAME)], Annotated[str, Field(pattern=_FP)]] | None
+    ) = Field(default=None, max_length=10)
+    transport: list[TransportAttempt] | None = Field(default=None, max_length=5)
     #: How the lookup's cleanup ended (DAF Phase 3, M6).
     cleanup: Literal["logout_verified", "external_expiry", "resource_closed", "unknown"] | None = None
     #: Where a failed lookup went, sanitised (DAF Phase 3, M7); failures only.

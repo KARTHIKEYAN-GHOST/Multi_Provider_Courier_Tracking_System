@@ -81,6 +81,7 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/internal/v1/credentials/resolve", post(resolve))
+        .route("/internal/v1/transport/plan", post(transport_plan))
         .route(
             "/internal/v1/interventions/resolve",
             post(resolve_intervention),
@@ -160,6 +161,46 @@ async fn resolve(
         Resolved::Denied(_) => Err(ApiError::Forbidden {
             code: "resolve_denied",
             message: "the credential cannot be resolved for this job",
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanBody {
+    job_id: Uuid,
+    attempt: i32,
+    stage: String,
+    step: String,
+}
+
+/// DAF Phase 7 (M15): the transport for one step of the worker's own running job.
+async fn transport_plan(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<PlanBody>,
+) -> Result<Response, ApiError> {
+    let manifest =
+        crate::task::courier::load().map_err(|_| ApiError::Unavailable("task manifest"))?;
+    match crate::services::transport::plan(
+        &state.pool,
+        manifest,
+        worker.adapter_id,
+        body.job_id,
+        body.attempt,
+        &body.stage,
+        &body.step,
+    )
+    .await?
+    {
+        Ok(plan) => Ok(Json(plan).into_response()),
+        Err(crate::services::transport::PlanError::BadName) => Err(ApiError::validation(
+            "stage",
+            "stage and step are lowercase names",
+        )),
+        Err(crate::services::transport::PlanError::NotYours) => Err(ApiError::Forbidden {
+            code: "not_this_workers_job",
+            message: "the job is not this worker's running attempt",
         }),
     }
 }

@@ -90,6 +90,7 @@ pub mod repairs;
 pub mod retention;
 pub mod retry_scheduler;
 pub mod spend;
+pub mod transport;
 pub mod verification;
 pub mod webhooks;
 pub mod worker_tokens;

@@ -67,6 +67,9 @@ pub fn structural(s: &str) -> bool {
         || is_timestamp(s)
         || s.strip_prefix("sha256:")
             .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(is_lower_hex))
+        // A person named by their id (`approvedBy`): a random id can hold nine digits in a row
+        // (about one in twenty), which dropped every line that person approved.
+        || s.strip_prefix("principal:").is_some_and(is_uuid)
 }
 
 /// Scans every key and string of a JSON value, but [`structural`] ids; returns the rule and
@@ -206,6 +209,14 @@ fn long_digits(b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_principal_id_is_never_read_as_a_number() {
+        let owner = "principal:01a26d67-8007-730f-9834-852012345678";
+        assert!(scan_value(&json!({"approvedBy": owner}), "data").is_none());
+        // Only an id: anything else after the prefix is scanned as before.
+        assert!(scan_value(&json!({"approvedBy": "principal:123456789"}), "data").is_some());
+    }
 
     #[test]
     fn values_and_keys_are_scanned_with_their_path() {

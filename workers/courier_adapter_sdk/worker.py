@@ -359,6 +359,8 @@ class Worker:
         )
         adapter = self.adapter
         ctx._logout_hook = lambda: adapter.logout(ctx)
+        # DAF Phase 7 (M14): the run's own parameter, fingerprinted by the run's key.
+        ctx._journal_v2.param("tracking_number", job.tracking_number)
         if getattr(job, "params", None) and job.params.get("details") is True:
             # A lookup for the more behind the customer's own details (2026-12-10): a sign-in
             # it makes is theirs; nothing of it is loaded or kept for other lookups.
@@ -417,7 +419,10 @@ class Worker:
                         retryable=False,
                     ),
                 )
-                await self._publish_result(execution, started_at, clock, broken, duplicate=False, ctx=ctx)
+                # Without the journal and attempts: nothing of them can break this one too.
+                await self._publish_result(
+                    execution, started_at, clock, broken, duplicate=False, ctx=ctx, telemetry=False
+                )
             if lease is not None:
                 await self._mark_reported(execution, lease)
             await delivery.ack()
@@ -450,6 +455,8 @@ class Worker:
                 if lease is not None:
                     await self._release_lease(execution, lease)
             finally:
+                # The run's fingerprint key is wiped (journal v2: unlinkable across runs).
+                ctx._journal_v2.close()
                 await ctx._cleanup_at_end(self.settings.worker_cleanup_timeout_s)
 
     # ------------------------------------------------------------------ resume lease
@@ -928,6 +935,7 @@ class Worker:
         *,
         duplicate: bool,
         ctx: JobContext | None = None,
+        telemetry: bool = True,
     ) -> None:
         duration_ms = int((time.monotonic() - clock) * 1000)
         assert outcome.outcome is not None
@@ -949,7 +957,12 @@ class Worker:
             events=outcome.answer.events if outcome.answer else None,
             shipment=outcome.answer.shipment if outcome.answer else None,
             error=outcome.error,
-            metrics=Metrics(duration_ms=duration_ms, cleanup=cleanup, network=network),
+            metrics=Metrics(
+                duration_ms=duration_ms,
+                cleanup=cleanup,
+                network=network,
+                **(ctx._telemetry() if ctx is not None and telemetry else {}),
+            ),
         )
         message = JobResultEnvelope.model_validate(
             {**self._envelope(execution, JOB_RESULT), "payload": payload}

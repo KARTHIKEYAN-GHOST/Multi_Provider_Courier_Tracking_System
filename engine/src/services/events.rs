@@ -373,6 +373,9 @@ async fn on_result(
     if inserted {
         count_execution(conn, p.job_id, p.attempt).await?;
     }
+    // DAF Phase 7: the journal v2 for the miner, and what the transport steps did (the
+    // execution's first result only: the upsert above refuses a second one).
+    super::transport::store(conn, p.job_id, p.attempt, p.metrics.as_ref()).await?;
 
     let closure = match (&p.outcome, &p.error) {
         (JobOutcome::Failure, Some(error)) => Closure::Failed {

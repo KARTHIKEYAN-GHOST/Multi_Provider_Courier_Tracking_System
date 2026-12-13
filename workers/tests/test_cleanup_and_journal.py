@@ -106,8 +106,11 @@ async def test_a_failure_carries_a_sanitised_journal() -> None:
     assert entry == {"method": "GET", "url": f"https://courier.example/track/{MASK}", "status": 502}
     text = str(payload["metrics"])
     assert NUMBER not in text
-    assert "awb" not in text
     assert "key=" not in text
+    # The v1 lines name no query parameter; journal v2 names fields (never their values).
+    assert "awb" not in str(payload["metrics"]["network"])
+    v2 = {f["name"]: f for line in payload["metrics"]["journal"] for f in line.get("fields", [])}
+    assert v2["awb"]["fp"] == payload["metrics"]["run_params"]["tracking_number"]
 
 
 async def test_a_paused_lookup_is_not_signed_out() -> None:
