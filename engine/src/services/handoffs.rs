@@ -13,6 +13,9 @@
 //!    nothing settled it; none while a repair of the courier runs (the recovery is alive) or
 //!    the agent said it waits for a person (`waiting_user`).
 //! 4. `escalated` to the owner after the last follow-up, or at once on `unresolved`.
+//!
+//!    A handoff the agent may only inspect is `waiting_user` at once after the wake (DAF Phase
+//!    8): it waits for a person to look the shipment up again (no follow-up, no escalation).
 //! 5. `superseded`: a later lookup of the shipment finished; nothing is left to do.
 //!
 //! The agent's channel writes the only other event, `disposition`: `delivered` when the agent
@@ -86,6 +89,8 @@ pub struct Pass {
     pub followups: usize,
     pub escalated: usize,
     pub superseded: usize,
+    /// Handoffs the agent may only inspect, now waiting for a person (DAF Phase 8).
+    pub waiting_user: usize,
 }
 
 /// One pass of the monitor. `followup_after_s`: [`FOLLOWUP_AFTER_S`] in production.
@@ -152,6 +157,27 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
     if woken > 0 {
         tracing::info!(woken, "agent handoffs woken");
     }
+    // DAF Phase 8 (02 §7): a woken handoff the agent may only inspect (neither finish nor
+    // change anything: an answer whose result is unknown, an unconfirmed input) waits for a
+    // person to look again. No follow-up wakes the agent for it, and the owner is not told;
+    // a later lookup that finishes supersedes it.
+    pass.waiting_user = sqlx::query(
+        "INSERT INTO daf_handoffs
+             (id, job_id, handoff_key, event, written_by, disposition, blocker, required_action)
+         SELECT gen_random_uuid(), s.job_id, s.handoff_key, 'disposition', 'monitor', 'waiting_user',
+                'the agent may only inspect this lookup',
+                'the person looks the shipment up again'
+           FROM daf_handoff_state s
+          WHERE s.last_wake_at IS NOT NULL AND s.disposition IS NULL
+            AND NOT s.escalated AND NOT s.superseded
+            -- Only inspect: a route with any other action (finish, a change, a reconcile)
+            -- keeps its follow-ups and escalation.
+            AND s.capabilities <@ ARRAY['inspect']::text[]
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as usize;
 
     // 5: nothing is left to do: a later lookup of the shipment finished, the run is no longer
     // stopped for the agent (cancelled), or the shipment was archived.

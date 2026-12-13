@@ -40,7 +40,13 @@ The monitor runs every 5 s inside the Engine (`services::handoffs::run_monitor`)
 
 ## Limits
 
-- Nothing writes `waiting_user` yet: the agent has no channel to a person for a handoff.
+- `waiting_user` is written by the monitor (DAF Phase 8, migration 0081) for a handoff the agent
+  may only inspect: its route's only action is `inspect` (today: an answer whose result is
+  unknown, `AMBIGUOUS_LOOKUP`). Such a handoff is no longer escalated to the owner; the person
+  is told by the route's message to look again. It is written right after the wake. The handoff then waits
+  for the person to look the shipment up again: no follow-up, no escalation, superseded when a
+  later lookup finishes. Every other disposition is still written only by the agent's channel;
+  the database refuses anything else from the monitor.
 - One stopped number per repair trial (half of the 3 trial numbers); the rest are finished by
   later repairs or superseded by the next lookup.
 - A result of an older run never reaches the user through the job itself: the job stays

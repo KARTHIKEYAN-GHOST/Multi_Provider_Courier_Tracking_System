@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 to 7")
+H1("20. Deterministic Automation Framework: Phases 0 to 8")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1170,6 +1170,10 @@ courier transport switch all|<courier> on|off
 courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N --days N [--terms-confirmed]
 courier transport promote|ban|reject|reset <courier> <stage> <step>
 """)
+
+H2("Phase 8: the manifest decides retries; a lookup only a person can settle waits for them")
+B("A failed lookup is retried only when the task manifest lists its kind of failure and allows another attempt (at most 5). A worker's refused login is no longer retried; lookups the Engine stops because the courier refused their login still go on without an optional login.",
+  "A stopped lookup the agent may only look at (an answer whose result is unknown) now waits for the person to look the shipment up again. The agent is woken once; there are no follow-ups and the owner is not told. A later lookup that finishes closes it. Details: docs/task-manifest.md and docs/agent-handoffs.md.")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")
