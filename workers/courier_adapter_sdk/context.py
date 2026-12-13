@@ -20,7 +20,9 @@ from .credentials import CredentialDenied, CredentialResolver, Secret
 from .evidence import CLEANUP_RESULTS, NetworkJournal
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
+from .journal_v2 import JournalV2
 from .saved_logins import LoginStore, SavedLogin, login_digest
+from .transport import Ambiguous, Attempt, Plan, Step, run_step
 
 if TYPE_CHECKING:
     from .browser import Page
@@ -169,6 +171,10 @@ class JobContext:
     #: DAF Phase 3 (M7): where the job's requests went, sanitised (evidence.py); sent with a
     #: failure only.
     _network_journal: NetworkJournal = field(default_factory=NetworkJournal, repr=False)
+    #: DAF Phase 7 (M14): the values-free journal v2 of every request and answer (journal_v2.py),
+    #: sent with every result for the miner; and (M15) what each transport step did.
+    _journal_v2: JournalV2 = field(default_factory=JournalV2, repr=False)
+    _transport_attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     #: DAF Phase 3 (M6): the adapter's sign-out (``Adapter.logout``, bound by the worker), run
     #: at most once per job, also on shutdown; not when the courier session is kept for a
     #: person's answer (``_keep_session``). ``_cleanup_result`` is how the cleanup ended.
@@ -346,6 +352,25 @@ class JobContext:
         def answered(response: Any) -> None:
             with contextlib.suppress(Exception):
                 self._network_journal.note(response.request.method, response.url, int(response.status))
+            with contextlib.suppress(Exception):
+                request = response.request
+                body = request.post_data_buffer if request.method != "GET" else None
+                headers = getattr(request, "headers", None) or {}
+                rid = self._journal_v2.request(
+                    request.method,
+                    request.url,
+                    content_type=headers.get("content-type", ""),
+                    body=body,
+                    initiator={
+                        "document": "document",
+                        "xhr": "xhr",
+                        "fetch": "fetch",
+                        "script": "script",
+                    }.get(getattr(request, "resource_type", ""), "other"),
+                )
+                self._journal_v2.response(
+                    rid, int(response.status), content_type=(response.headers or {}).get("content-type", "")
+                )
 
         def failed(request: Any) -> None:
             with contextlib.suppress(Exception):
@@ -382,6 +407,13 @@ class JobContext:
         status = response.status_code
         self.last_status = status
         self._network_journal.note(request.method, str(request.url), status)
+        try:
+            body: bytes | None = request.content if request.method != "GET" else None
+        except httpx.RequestNotRead:
+            body = None
+        request.extensions["daf_req_id"] = self._journal_v2.request(
+            request.method, str(request.url), content_type=request.headers.get("content-type", ""), body=body
+        )
         moved = status in (404, 410)
         location = response.headers.get("location", "")
         target = ""
@@ -406,8 +438,100 @@ class JobContext:
     def http(self, **options: Any) -> httpx.AsyncClient:
         """An HTTP client for this job. It is closed when the job ends, however it ends."""
         client = new_client(observe=self._observe, **options)
+        client.event_hooks.setdefault("response", []).append(self._journal_answer)
         self._stack.push_async_callback(client.aclose)
         return client
+
+    async def _journal_answer(self, response: httpx.Response) -> None:
+        """Journal v2: the answer's JSON keys and hidden inputs, fingerprinted (never values).
+        Only a JSON or HTML answer is read (it is read anyway); never fails the lookup."""
+        try:
+            kind = response.headers.get("content-type", "").lower()
+            body: bytes | None = None
+            length = response.headers.get("content-length", "")
+            # Only a body of a declared, small size is read here (it is read anyway); a chunked
+            # or large one is left to the adapter (its keys are then not journalled).
+            if ("json" in kind or "html" in kind) and length.isdigit() and int(length) <= 1_000_000:
+                body = await response.aread()
+            self._journal_v2.response(
+                response.request.extensions.get("daf_req_id"),
+                response.status_code,
+                content_type=kind,
+                body=body,
+                download="attachment" in response.headers.get("content-disposition", "").lower(),
+            )
+        except Exception:
+            return
+
+    async def step[R](self, stage: str, step: str, implementations: Step[R]) -> R:
+        """DAF Phase 7 (M15): runs one step of the lookup on the transport the Engine chose
+        (the browser unless the owner approved a cheaper rung for it, see transport.py), and
+        reports what it did with the result."""
+        plan = Plan.browser(stage, step)
+        ask = getattr(self._resolver, "transport_plan", None)
+        if ask is not None and implementations.candidate is not None:
+            try:
+                answer = await ask(self.job_id, self.attempt, stage, step)
+                if isinstance(answer, dict):
+                    plan = Plan(
+                        stage,
+                        step,
+                        mode=answer.get("mode", "browser"),
+                        transport=answer.get("transport", "browser"),
+                        endpoint_id=answer.get("endpointId"),
+                        budget_id=answer.get("budgetId"),
+                        read_only=bool(answer.get("readOnly", True)),
+                        sequence_neutral=bool(answer.get("sequenceNeutral", False)),
+                    )
+            except Exception as error:  # no plan: the browser, as always
+                self.log.warning("transport_plan_unavailable", error_type=type(error).__name__)
+        self._journal_v2.stage, self._journal_v2.step = stage, step
+        try:
+            result, attempt = await run_step(plan, implementations)
+        except Ambiguous as failed:
+            # A stop condition or an unsafe failure is reported too: the Engine trips the
+            # switch or demotes the step on it.
+            if failed.attempt is not None:
+                self._note_attempt(failed.attempt)
+            raise
+        finally:
+            self._journal_v2.stage, self._journal_v2.step = "lookup", "main"
+        self._note_attempt(attempt)
+        return result
+
+    def _telemetry(self) -> dict[str, Any]:
+        """The journal v2, run parameters and transport attempts for the result, each line
+        checked against the contract on its own: a line that does not fit is dropped, so the
+        telemetry can never fail the lookup. The journal is kept under 64 KB."""
+        from .contracts.result import JournalLine, TransportAttempt
+
+        def fits(model: Any, item: Any) -> bool:
+            try:
+                model.model_validate(item)
+            except Exception:
+                return False
+            return True
+
+        lines: list[dict[str, Any]] = []
+        size = 0
+        for line in reversed(self._journal_v2.lines()):
+            if not fits(JournalLine, line):
+                continue
+            size += len(json.dumps(line))
+            if size > 64_000:
+                break
+            lines.append(line)
+        lines.reverse()
+        attempts = [a for a in self._transport_attempts if fits(TransportAttempt, a)]
+        return {
+            "journal": lines or None,
+            "run_params": self._journal_v2.run_params() or None,
+            "transport": attempts or None,
+        }
+
+    def _note_attempt(self, attempt: Attempt) -> None:
+        self._transport_attempts.append(attempt.wire())
+        del self._transport_attempts[:-5]
 
     async def enter[T](self, resource: AbstractAsyncContextManager[T]) -> T:
         """Enter an async context manager; it is exited when the job ends."""

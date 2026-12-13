@@ -1,0 +1,263 @@
+"""Network journal v2 (DAF Phase 7, M14; spec 13 §5): one line per request and per answer of a
+lookup, without a single value.
+
+A request line names its fields (query, form or JSON body), each with the value's per-run
+fingerprint (``value_fp.RunKey``: comparable inside this run only, unlinkable across runs) and
+its shape (kind and length, never the value). An answer line names the JSON keys and hidden form
+inputs it carried, fingerprinted the same way, so the miner can tell which later parameter came
+from which earlier answer (parameter provenance, spec 14 §4.2). Addresses are templates: host,
+and the path with value-like parts replaced (``{n}`` for numbers, ``{x}`` for other values); no
+query, fragment, header or cookie value. Deny-listed fields (logins, codes, names, account
+shapes) are ``h:REDACTED``.
+
+Sent with every result (``metrics.journal``, at most ``MAX_LINES``), with the run's own
+parameters fingerprinted by the same key (``metrics.run_params``). Recording never fails a
+lookup.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from .value_fp import RunKey
+
+MAX_LINES = 100
+MAX_FIELDS = 60
+_INITIATORS = frozenset({"http", "xhr", "fetch", "document", "form", "nav", "script"})
+_NAME = re.compile(r"^[A-Za-z0-9_.\[\]:-]{1,64}$")
+_HIDDEN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
+_ATTR = re.compile(r"""\b(name|value|type)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+
+
+def shape(value: str) -> str:
+    """The value's kind and length: ``s:<kind>:<length>``."""
+    if value == "":
+        return "s:empty:0"
+    if value.isdigit():
+        kind = "digits"
+    elif value.isalpha():
+        kind = "alpha"
+    elif value.isalnum():
+        kind = "alnum"
+    else:
+        kind = "mixed"
+    return f"s:{kind}:{min(len(value), 9999)}"
+
+
+#: Second-level labels under which a registered domain has three labels (example.co.in).
+_SECOND_LEVEL = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "nic", "res", "ind", "gen", "firm"})
+
+
+#: A path part with a dot is kept only as a file name with a known extension.
+_FILE = re.compile(r"[a-z0-9_-]+\.(html?|php|aspx?|jsp|json|xml|pdf|js|css|png|jpe?g|gif|svg|txt|csv|do|cgi)")
+
+
+def _holds(text: str, values: frozenset[str]) -> bool:
+    """Whether ``text`` holds one of the run's own values (of 4 characters or more)."""
+    lowered = text.lower()
+    return any(len(v) >= 4 and v.lower() in lowered for v in values)
+
+
+def _part(part: str, values: frozenset[str] = frozenset()) -> str:
+    if part.isdigit():
+        return "{n}"
+    if (
+        len(part) > 24
+        or any(c.isdigit() for c in part)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]*", part)
+        # A dot only in a file name (index.html); a name like john.smith is a value.
+        or ("." in part and not _FILE.fullmatch(part))
+        # Six capitals or more look like a code or a name, not a path word.
+        or re.search(r"[A-Z]{6}", part)
+        or _holds(part, values)
+    ):
+        return "{x}"
+    return part
+
+
+def registered_domain(host: str) -> str:
+    """The host's registered domain, by a short rule (portal.example.co.in -> example.co.in)."""
+    labels = host.lower().split(".")
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def template(url: str, values: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+    """``(host, path template)`` of an http(s) address, or None."""
+    try:
+        parts = urlsplit(str(url))
+        host = (parts.hostname or "").lower()
+    except (ValueError, TypeError):
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return None
+    path = "/".join(_part(p, values) for p in parts.path.split("/"))[:200] or "/"
+    return host, path
+
+
+def _name(name: str, values: frozenset[str] = frozenset()) -> str | None:
+    """A field's name as recorded, or None when it may be a value itself (a long digit run, or
+    the run's own number in it)."""
+    name = str(name)[:64]
+    if not _NAME.match(name) or re.search(r"\d{6}", name) or _holds(name, values):
+        return None
+    return name
+
+
+def _scalar(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+class JournalV2:
+    """One lookup's v2 journal. ``own_hosts`` are the courier's own domains: a request to another
+    is third party (its fields are not recorded). Without them, the domain of the run's first
+    request is the courier's."""
+
+    def __init__(self, key: RunKey | None = None, own_hosts: tuple[str, ...] = ()) -> None:
+        self._key = key or RunKey()
+        self._own = tuple(h.lower() for h in own_hosts)
+        self._lines: list[dict[str, Any]] = []
+        self._seq = 0
+        self._params: dict[str, str] = {}
+        #: The run parameters' values (in memory for the run only; see ``param``).
+        self._param_values: set[str] = set()
+        #: The step running now (``JobContext.step``): its requests are attributed to it.
+        self.stage, self.step = "lookup", "main"
+
+    # ------------------------------------------------------------------ helpers
+
+    def _fp(self, field: str, value: str) -> str:
+        try:
+            return self._key.fingerprint(field, value, run_parameter=value in self._param_values)
+        except RuntimeError:
+            return "h:REDACTED"
+
+    def _third_party(self, host: str) -> bool:
+        if not self._own:
+            self._own = (registered_domain(host),)
+        return not any(host == own or host.endswith("." + own) for own in self._own)
+
+    def _add(self, line: dict[str, Any]) -> None:
+        self._lines.append(line)
+        del self._lines[:-MAX_LINES]
+
+    def _fields(self, pairs: list[tuple[str, str, str]]) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        values = frozenset(self._param_values)
+        for where, name, value in pairs[:MAX_FIELDS]:
+            safe = _name(name, values)
+            if safe is None:
+                continue
+            out.append({"name": safe, "in": where, "fp": self._fp(name, value), "shape": shape(value)})
+        return out
+
+    # ------------------------------------------------------------------ recording
+
+    def param(self, name: str, value: str) -> None:
+        """A run parameter (the tracking number), fingerprinted by the run's key."""
+        safe = _name(name)
+        if safe is not None and value:
+            self._param_values.add(str(value))
+            self._params[safe] = self._fp(safe, str(value))
+
+    def request(
+        self, method: str, url: str, *, content_type: str = "", body: bytes | None = None,
+        initiator: str = "http",
+    ) -> int | None:  # fmt: skip
+        """Notes a request; returns its id (for the answer), or None if not an http(s) one."""
+        try:
+            where = template(url, frozenset(self._param_values))
+            if where is None:
+                return None
+            host, path = where
+            self._seq += 1
+            third = self._third_party(host)
+            pairs: list[tuple[str, str, str]] = []
+            if not third:
+                pairs += [("query", k, v) for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+                kind = content_type.split(";")[0].strip().lower()
+                if body and "x-www-form-urlencoded" in kind:
+                    pairs += [
+                        ("body", k, v)
+                        for k, v in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+                    ]
+                elif body and "json" in kind:
+                    data = json.loads(body.decode("utf-8", "replace"))
+                    if isinstance(data, dict):
+                        pairs += [
+                            ("json", str(k), s) for k, v in data.items() if (s := _scalar(v)) is not None
+                        ]
+            fields = self._fields(pairs)
+            names = sorted({f["name"] for f in fields})
+            self._add({
+                "v": 2, "seq": self._seq, "phase": "request", "req_id": self._seq,
+                "stage": self.stage, "step": self.step,
+                "method": str(method).upper()[:10], "origin": host, "path_template": path,
+                "initiator": initiator if initiator in _INITIATORS else "other",
+                "third_party": third,
+                "content_type": re.sub(r"[^a-z0-9.+/-]", "", content_type.split(";")[0].lower())[:80] or None,
+                "fields": fields,
+                "shape_digest": "fn:" + hashlib.sha256("\n".join(names).encode()).hexdigest()[:8],
+            })  # fmt: skip
+            return self._seq
+        except Exception:  # never fails a lookup
+            return None
+
+    def response(
+        self, req_id: int | None, status: int | None, *, content_type: str = "", body: bytes | None = None,
+        download: bool = False,
+    ) -> None:  # fmt: skip
+        """Notes the answer to request ``req_id``: JSON keys and hidden inputs, fingerprinted."""
+        if req_id is None:
+            return
+        try:
+            kind = content_type.split(";")[0].strip().lower()
+            keys: list[tuple[str, str, str]] = []
+            request = next(
+                (x for x in self._lines if x.get("req_id") == req_id and x["phase"] == "request"), None
+            )
+            if body and request is not None and not request["third_party"]:
+                text = body[:1_000_000].decode("utf-8", "replace")
+                if "json" in kind:
+                    data = json.loads(text)
+                    if isinstance(data, dict):
+                        keys += [
+                            ("json", str(k), s) for k, v in data.items() if (s := _scalar(v)) is not None
+                        ]
+                elif "html" in kind:
+                    for tag in _HIDDEN.findall(text):
+                        attrs = {
+                            m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+                            for m in _ATTR.finditer(tag)
+                        }
+                        if attrs.get("type", "").lower() == "hidden" and attrs.get("name"):
+                            keys.append(("hidden", attrs["name"], attrs.get("value", "")))
+            self._seq += 1
+            self._add({
+                "v": 2, "seq": self._seq, "phase": "response", "req_id": req_id,
+                "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
+                "content_type": re.sub(r"[^a-z0-9.+/-]", "", kind)[:80] or None,
+                "download": bool(download),
+                "fields": [{k: v for k, v in f.items() if k != "shape"} for f in self._fields(keys)],
+            })  # fmt: skip
+        except Exception:
+            return
+
+    def lines(self) -> list[dict[str, Any]]:
+        return list(self._lines)
+
+    def run_params(self) -> dict[str, str]:
+        return dict(self._params)
+
+    def close(self) -> None:
+        self._param_values.clear()
+        self._key.close()

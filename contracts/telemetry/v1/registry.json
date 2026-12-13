@@ -214,6 +214,21 @@
         "passed": {"kind": "integer", "min": 0},
         "approvedBy": {"kind": "name"}
       }
+    },
+    "transport.attempt": {
+      "writers": ["broker"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "task": {"kind": "name"},
+        "stageName": {"kind": "name"},
+        "stepName": {"kind": "name"},
+        "transport": {"kind": "enum", "values": "transports"},
+        "mode": {"kind": "enum", "values": ["browser", "keepalive_browser", "shadow", "primary", "tap_compare", "fallback"]},
+        "outcome": {"kind": "enum", "values": ["ok", "equal", "mismatch", "failed", "skipped"]},
+        "decision": {"kind": "enum", "values": ["none", "counted", "promotable", "promoted", "demoted", "tripped"]},
+        "durMs": {"kind": "integer", "min": 0}
+      }
     }
   }
 }

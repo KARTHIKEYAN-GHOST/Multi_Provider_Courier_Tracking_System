@@ -53,8 +53,11 @@ class RunKey:
     def __init__(self) -> None:
         self._run_fp_key: bytearray | None = bytearray(secrets.token_bytes(32))
 
-    def fingerprint(self, field: str, value: str) -> str:
-        if denied(field, value):
+    def fingerprint(self, field: str, value: str, *, run_parameter: bool = False) -> str:
+        """``run_parameter``: the value is the run's own declared input (the tracking number),
+        fingerprinted whatever its shape (a long number is the account shape otherwise); a
+        deny-listed field name still wins."""
+        if denied(field, "" if run_parameter else value):
             return REDACTED
         if self._run_fp_key is None:
             raise RuntimeError("the run ended: its fingerprint key is gone")

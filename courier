@@ -133,6 +133,16 @@ courier: track parcels with the courier tracking system.
   courier explorations                                            (platform admins)
       The agent's requests to explore more paths; undecided ones are refused at their TTL.
   courier explore <id> approve P-1,P-2 | refuse                   (platform admins)
+  courier transport [<courier>]                                   (platform admins)
+      The transport ladder: the probing switch, each step's state, the endpoint catalogue
+      (names and classes of parameters only, never a value).
+  courier transport switch all|<courier> on|off                   (platform admins)
+      Probing on (also clears a tripped switch) or off. It starts off.
+  courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N
+                           --days N [--terms-confirmed]           (platform admins)
+      Gate T1: the probe budget for a candidate step (L2 = direct, needs the terms confirmed).
+  courier transport promote|ban|reject|reset <courier> <stage> <step>  (platform admins)
+      Gate T2 (promote a promotable step), or stop a step, or start it again as a candidate.
   courier handoffs                                                (platform admins)
       Lookups stopped for the agent: open, waiting, finished or told to the owner.
   courier login <courier> [--expires 2027-01-31]                (an organization's admin)
@@ -956,6 +966,79 @@ class Cli:
             self.dump(answer)
             return
         out(f"{key}: {clean(str(answer.get('state', '')))}")
+
+    # ------------------------------------------------------------------ DAF Phase 7 (M15)
+
+    def transport(self, args: list[str]) -> None:
+        word = r"[a-z][a-z0-9_]{0,49}"
+        commands = ("switch", "budget", "promote", "ban", "reject", "reset")
+        if len(args) <= 1 and all(re.fullmatch(word, a) and a not in commands for a in args):
+            query = f"?task={args[0]}" if args else ""
+            answer = self.api.ok("GET", f"/v1/transport{query}")
+            if self.as_json:
+                self.dump(answer)
+                return
+            for row in answer.get("switch") or []:
+                tripped = f" (tripped: {clean(str(row.get('tripped')))})" if row.get("tripped") else ""
+                state = "on" if row.get("probing") else "off"
+                out(f"probing {clean(str(row.get('scope', '')))}: {state}{tripped}")
+            if not answer.get("switch"):
+                out("probing: off (nobody turned it on)")
+            for st in answer.get("steps") or []:
+                name = " ".join(clean(str(st.get(k, ""))) for k in ("task", "stage"))
+                name = f"{name}.{clean(str(st.get('step', '')))}"
+                counts = f"shadow {st.get('shadowEqual', 0)}/10, primary {st.get('primaryRuns', 0)}/10"
+                where = f"{clean(str(st.get('state', '')))} {clean(str(st.get('transport', '')))}"
+                out(f"{name}: {where} ({counts})")
+            for ep in answer.get("endpoints") or []:
+                blocked = f" ({clean(str(ep.get('blockedBy')))})" if ep.get("blockedBy") else ""
+                out(f"  {clean(str(ep.get('endpointId', '')))} {clean(str(ep.get('method', '')))} "
+                    f"{clean(str(ep.get('origin', '')))}{clean(str(ep.get('pathTemplate', '')))}: "
+                    f"{clean(str(ep.get('status', '')))}{blocked}, "
+                    f"{ep.get('stableRuns', 0)} stable runs")  # fmt: skip
+            return
+        if args[:1] == ["switch"]:
+            scope_ok = len(args) == 3 and (args[1] == "all" or re.fullmatch(word, args[1]))
+            if not scope_ok or args[2] not in ("on", "off"):
+                usage("courier transport switch all|<courier> on|off")
+            self.api.ok("POST", "/v1/transport/switch", {"scope": args[1], "probing": args[2] == "on"})
+            out(f"probing {args[1]}: {args[2]}")
+            return
+        if args[:1] == ["budget"]:
+            flags = {"--level": True, "--total": True, "--per-day": True, "--days": True,
+                     "--terms-confirmed": False}  # fmt: skip
+            positional, options = split_many(args[1:], flags)
+            numbers = [str(options.get(k, "")) for k in ("--total", "--per-day", "--days")]
+            if (
+                len(positional) != 3
+                or not all(re.fullmatch(word, p) for p in positional)
+                or options.get("--level") not in ("L1", "L2")
+                or not all(re.fullmatch(r"[0-9]{1,3}", n) for n in numbers)
+            ):
+                usage("courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N "
+                      "--days N [--terms-confirmed]")  # fmt: skip
+            key, stage, step = positional
+            body = {"level": options["--level"], "total": int(numbers[0]), "perDay": int(numbers[1]),
+                    "days": int(numbers[2]), "termsConfirmed": "--terms-confirmed" in options}  # fmt: skip
+            answer = self.api.ok("POST", f"/v1/tasks/{key}/transport/{stage}/{step}/budget", body)
+            if self.as_json:
+                self.dump(answer)
+                return
+            out(f"budget {clean(str(answer.get('budget', '')))}: {stage}.{step} is approved to shadow")
+            return
+        if len(args) == 4 and args[0] in ("promote", "ban", "reject", "reset") and all(
+            re.fullmatch(word, a) for a in args[1:]
+        ):
+            action, key, stage, step = args
+            path = f"/v1/tasks/{key}/transport/{stage}/{step}/decide"
+            answer = self.api.ok("POST", path, {"action": action})
+            if self.as_json:
+                self.dump(answer)
+                return
+            out(f"{key} {stage}.{step}: {clean(str(answer.get('state', '')))}")
+            return
+        usage("courier transport [<courier>] | switch | budget "
+              "| promote|ban|reject|reset <courier> <stage> <step>")  # fmt: skip
 
     def supervised_run(self, args: list[str]) -> None:
         flags = {"--agent-actions": True, "--type": True, "--override": False, "--no-logout": False,
@@ -2524,6 +2607,7 @@ COMMANDS = {
     "supervised-run": "supervised_run",
     "explorations": "explorations",
     "explore": "explore",
+    "transport": "transport",
     "disable-user": "disable_user",
     "api-keys": "api_keys",
 }

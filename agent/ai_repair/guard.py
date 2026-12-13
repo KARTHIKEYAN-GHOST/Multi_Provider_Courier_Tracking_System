@@ -202,6 +202,11 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # DAF Phase 7: the journal v2 and the transport steps (an adapter that wrote them could
+    # forge the miner's evidence or a probe's report).
+    {"_add", "_bytes", "_fp", "_holds", "_journal_answer", "_journal_v2", "_key", "_lines", "_ms",
+     "_name", "_note_attempt", "_own", "_param_values", "_part", "_precheck", "_scalar", "_seq",
+     "_telemetry", "_third_party", "_transport_attempts", "_variant"} |
     # Review_1 part 3: the browser (its Playwright page, browser and driver lead out of the
     # fence: Playwright's own requests are sent by its driver, outside bubblewrap) and the
     # hiding of shipment details.

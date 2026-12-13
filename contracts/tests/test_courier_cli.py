@@ -2605,3 +2605,57 @@ def test_a_wrong_lifecycle_command_sends_nothing(argv: list[str], engine: Any) -
     fake = engine(lambda m, p, b: (200, {}, {}))
     assert cli.main(argv, env(fake)) == 2
     assert fake.requests == []
+
+
+def test_the_transport_commands_send_what_the_engine_expects(engine: Any, capsys: Any) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if method == "GET":
+            return 200, {"switch": [], "steps": [{"task": "acme", "stage": "lookup", "step": "search",
+                         "state": "shadowing", "transport": "hybrid:inpage", "shadowEqual": 3, "primaryRuns": 0}],
+                         "endpoints": [{"endpointId": "ep_0a0b0c0d", "method": "GET", "origin": "portal.test",
+                         "pathTemplate": "/track", "status": "candidate", "stableRuns": 5}]}, {}  # fmt: skip
+        if path.endswith("/budget"):
+            return 201, {"budget": REQUEST_ID, "state": "approved_shadow"}, {}
+        return 200, {"state": "primary_with_fallback"}, {}
+
+    fake = engine(route)
+    assert cli.main(["transport", "acme"], env(fake)) == 0
+    shown = capsys.readouterr().out
+    assert "probing: off" in shown
+    assert "acme lookup.search: shadowing hybrid:inpage (shadow 3/10, primary 0/10)" in shown
+    assert cli.main(["transport", "switch", "all", "on"], env(fake)) == 0
+    budget = ["transport", "budget", "acme", "lookup", "search", "--level", "L2", "--total", "20",
+              "--per-day", "5", "--days", "7", "--terms-confirmed"]  # fmt: skip
+    assert cli.main(budget, env(fake)) == 0
+    assert cli.main(["transport", "promote", "acme", "lookup", "search"], env(fake)) == 0
+    sent = [(r["method"], r["path"], r["body"]) for r in fake.requests]
+    assert sent == [
+        ("GET", "/v1/transport?task=acme", None),
+        ("POST", "/v1/transport/switch", {"scope": "all", "probing": True}),
+        ("POST", "/v1/tasks/acme/transport/lookup/search/budget",
+         {"level": "L2", "total": 20, "perDay": 5, "days": 7, "termsConfirmed": True}),  # fmt: skip
+        ("POST", "/v1/tasks/acme/transport/lookup/search/decide", {"action": "promote"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["transport", "Bad Key"],
+        ["transport", "a", "b"],
+        ["transport", "switch", "all"],
+        ["transport", "switch", "all", "maybe"],
+        ["transport", "switch", "../x", "on"],
+        ["transport", "budget", "acme", "lookup", "search", "--level", "L3", "--total", "1", "--per-day", "1",
+         "--days", "1"],  # fmt: skip
+        ["transport", "budget", "acme", "lookup", "--level", "L1", "--total", "1", "--per-day", "1", "--days", "1"],
+        ["transport", "budget", "acme", "lookup", "search", "--level", "L1", "--total", "²", "--per-day", "1",
+         "--days", "1"],  # fmt: skip
+        ["transport", "promote", "acme", "lookup"],
+        ["transport", "launch", "acme", "lookup", "search"],
+    ],
+)
+def test_a_wrong_transport_command_sends_nothing(argv: list[str], engine: Any) -> None:
+    fake = engine(lambda m, p, b: (200, {}, {}))
+    assert cli.main(argv, env(fake)) == 2
+    assert fake.requests == []

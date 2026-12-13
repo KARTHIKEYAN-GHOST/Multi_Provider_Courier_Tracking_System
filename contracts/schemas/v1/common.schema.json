@@ -161,6 +161,83 @@
               "status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 }
             }
           }
+        },
+        "journal": {
+          "description": "DAF Phase 7 (M14): the network journal v2. Field names, shapes and per-run value fingerprints only; never a value, header or cookie.",
+          "type": ["array", "null"],
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": ["v", "seq", "phase", "req_id"],
+            "additionalProperties": false,
+            "properties": {
+              "v": { "const": 2 },
+              "seq": { "type": "integer", "minimum": 1 },
+              "phase": { "enum": ["request", "response"] },
+              "req_id": { "type": "integer", "minimum": 1 },
+              "stage": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+              "step": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+              "method": { "type": "string", "pattern": "^[A-Z]{1,10}$" },
+              "origin": { "type": "string", "pattern": "^[a-z0-9.-]{1,253}$" },
+              "path_template": { "type": "string", "pattern": "^/[A-Za-z0-9_.{}/-]{0,199}$" },
+              "initiator": { "enum": ["http", "xhr", "fetch", "document", "form", "nav", "script", "other"] },
+              "third_party": { "type": "boolean" },
+              "content_type": { "type": "string", "pattern": "^[a-z0-9.+/-]{1,80}$" },
+              "fields": {
+                "type": "array",
+                "maxItems": 60,
+                "items": {
+                  "type": "object",
+                  "required": ["name", "in", "fp"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": { "type": "string", "pattern": "^[A-Za-z0-9_.\\[\\]:-]{1,64}$" },
+                    "in": { "enum": ["query", "body", "json", "hidden"] },
+                    "fp": { "type": "string", "pattern": "^h:([0-9a-f]{8}|REDACTED)$" },
+                    "shape": { "type": "string", "pattern": "^s:[a-z]{1,8}:[0-9]{1,4}$" }
+                  }
+                }
+              },
+              "shape_digest": { "type": "string", "pattern": "^fn:[0-9a-f]{8}$" },
+              "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+              "download": { "type": "boolean" }
+            }
+          }
+        },
+        "run_params": {
+          "description": "DAF Phase 7 (M14): the run's parameters, fingerprinted by the run's key.",
+          "type": ["object", "null"],
+          "maxProperties": 10,
+          "propertyNames": { "type": "string", "pattern": "^[A-Za-z0-9_.\\[\\]:-]{1,64}$" },
+          "additionalProperties": { "type": "string", "pattern": "^h:([0-9a-f]{8}|REDACTED)$" }
+        },
+        "transport": {
+          "description": "DAF Phase 7 (M15): what each transport step did. Values-free.",
+          "type": ["array", "null"],
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": ["stage", "step", "transport", "mode"],
+            "additionalProperties": false,
+            "properties": {
+              "stage": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+              "step": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$" },
+              "transport": { "enum": ["browser", "hybrid:tap", "hybrid:inpage", "direct"] },
+              "mode": { "enum": ["browser", "keepalive_browser", "shadow", "primary", "tap_compare", "fallback"] },
+              "endpoint_id": { "type": "string", "pattern": "^ep_[0-9a-f]{8}$" },
+              "budget_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
+              "precheck_ok": { "type": "boolean" },
+              "sent": { "type": "boolean" },
+              "dur_ms": { "type": "integer", "minimum": 0 },
+              "equivalence": { "enum": ["byte", "events", "text", "tap"] },
+              "equal": { "type": "boolean" },
+              "session_after": { "enum": ["alive", "expired", "unknown"] },
+              "outcome": { "enum": ["ok", "equal", "mismatch", "failed", "skipped"] },
+              "fallback_reason": { "enum": ["precheck", "invalid", "timeout"] },
+              "stop": { "enum": ["login_page", "error_page", "unexpected_status", "session_check_failed", "new_anti_automation", "security_notice"] },
+              "variant": { "type": "string", "pattern": "^[a-z_]{1,20}$" }
+            }
+          }
         }
       }
     }

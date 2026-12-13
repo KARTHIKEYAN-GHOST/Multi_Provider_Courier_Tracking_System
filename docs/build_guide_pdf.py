@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 to 6")
+H1("20. Deterministic Automation Framework: Phases 0 to 7")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1156,6 +1156,19 @@ courier lifecycle <courier> [propose|charter|skip_exploration|offline_passed|pro
 courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout]
 courier explorations
 courier explore <id> approve P-1,P-2 | refuse
+""")
+H2("Phase 7: cheaper ways to do a step (the transport ladder)")
+P("Details: docs/transport-ladder.md.")
+B("Every lookup now records which requests it made, and the names and shapes of what it sent and received. Values are never kept: each one becomes a fingerprint that means something only inside that one lookup. Logins, codes and names are not even fingerprinted.",
+  "A background job turns these records into a catalogue of the courier's endpoints, with no traffic and no AI tokens. It works out where each value came from: the tracking number, or an earlier answer. A step whose requests are fully explained for 5 lookups in a row becomes a candidate for a cheaper way than the browser.",
+  "Nothing changes on its own. A person turns probing on, and the owner gives a probe budget. The cheaper way then runs next to the browser, and its result is compared and thrown away. After 10 equal results over two kinds of answer, the owner may sign off. After that, every 10th lookup still uses the browser.",
+  "Any doubt goes back to the browser: a different result, a fallback, or a change in the requests. A login page, an error page or a security notice turns probing off for that courier; only a person turns it on again.",
+  "The courier task's lookup takes human input, so today every courier step stays on the browser. The ladder takes effect only where a task's manifest allows it.")
+C("""
+courier transport [<courier>]
+courier transport switch all|<courier> on|off
+courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N --days N [--terms-confirmed]
+courier transport promote|ban|reject|reset <courier> <stage> <step>
 """)
 
 H1("21. Current state, open points and what comes next")

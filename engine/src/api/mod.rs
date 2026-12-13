@@ -15,6 +15,7 @@ pub mod providers;
 pub mod rate_limit;
 pub mod status_mappings;
 pub mod tracking_requests;
+pub mod transport;
 pub mod webhooks;
 
 use std::time::{Duration, Instant};
@@ -156,6 +157,16 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/{key}/supervised-runs", post(lifecycle::supervised))
         .route("/explorations", get(lifecycle::explorations))
         .route("/explorations/{id}/decide", post(lifecycle::decide))
+        .route("/transport", get(transport::view))
+        .route("/transport/switch", post(transport::switch))
+        .route(
+            "/tasks/{key}/transport/{stage}/{step}/budget",
+            post(transport::budget),
+        )
+        .route(
+            "/tasks/{key}/transport/{stage}/{step}/decide",
+            post(transport::decide),
+        )
         .route(
             "/kill-switch/{scope}",
             put(kill_switch::set).delete(kill_switch::clear),
