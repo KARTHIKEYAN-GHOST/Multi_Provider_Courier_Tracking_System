@@ -34,6 +34,7 @@ import structlog
 from .. import guard, psl
 from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
+from ..recording import DRIVER_ACTIONS, LIVE_ACTIONS, Recorder, RecordingRefused, url_template
 from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
 from .browser import PAGE_LINES, Browser, BrowserUnavailable, window
@@ -258,6 +259,10 @@ _ASK_KINDS = ("otp", "captcha", "login")
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 DESCRIPTION = """\
+Every open_page/click/type/select/look/http needs "why" (and may give "expect": [...],
+"irreversible": true); type only {{...}} references or the task's numbers.
+procedure    {"section": "Steps", "text": "..."} your procedure, as you go (fixed sections)
+note         {"text": "..."}                     a note for the recording (never a value)
 open_page    {"url": "..."}                      open an approved address in the browser
 click        {"selector": "<CSS selector>"}       click a button or link on the open page
 type         {"selector": "...", "text": "..."}   fill an input of the open page
@@ -700,8 +705,16 @@ class Toolbox:
         on_data: Callable[[str, str, str], None] | None = None,
         advice: Callable[[], list[str]] | None = None,
         public: Sequence[str] = (),
+        recorder: Recorder | None = None,
+        synthesis: bool = False,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: DAF Phase 6 (M13): the recording driver of this run (every browser action is
+        #: recorded before and after it is done), and whether this is a script-writer's session
+        #: without live access (§5.1: no browser, no network, no person).
+        self.recorder = recorder
+        self._synthesis = synthesis
+        self._requests_seen = 0
         #: The task's own public text (the key, the adapter's paths, the courier's name, hosts,
         #: domain and tracking address), lowercase: a piece of a secret found in it is not
         #: hidden piece by piece (2026-12-10: the password "Portal-..." turned the key
@@ -849,12 +862,31 @@ class Toolbox:
         if handler is None:
             raise BadAction(f'there is no action "{action.name}"')
         self._step_left = _MAX_STEP_UNTRUSTED
+        if self._synthesis and action.name in LIVE_ACTIONS:
+            return (
+                "Refused: this session writes the script from the recording only; it has no "
+                "browser, network or person (the courier is reached again only by the replay "
+                "and the supervised runs)",
+                False,
+            )
+        seq: int | None = None
+        if self.recorder is not None and action.name in DRIVER_ACTIONS:
+            try:
+                seq = self._record_intent(action)
+            except RecordingRefused as error:
+                return self.hide(f"Refused: {error}"), False
         try:
             result = handler(action)
         except (NetRefused, BrowserUnavailable) as error:
+            self._record_effect(seq, "refused")
             return self.hide(f"Refused: {error}"), False
         except BadAction as error:
+            self._record_effect(seq, "error")
             raise BadAction(self.hide(str(error))) from None
+        except Exception:
+            self._record_effect(seq, "error")
+            raise
+        self._record_effect(seq, "error" if result.startswith("The browser reports") else "ok")
         if action.name == "finish":
             return self.hide(result), result == ""
         if action.name == "login_refused" and self.login_refused is not None:
@@ -864,6 +896,102 @@ class Toolbox:
         if action.name == "no_online_tracking" and self.no_tracking is not None:
             return "", True
         return self.hide(result), False
+
+    # ------------------------------------------------------------------ the recording
+
+    def deny_values(self) -> list[str]:
+        """What a recording must never hold: the login, every answer, captured values, the
+        task's numbers and the invented one."""
+        values = [*self._login.values(), *(v for _, v in self._answered), *self._answers.values(),
+                  *(v for v, _ in self._captured.values()), *self._known_numbers, *self._personal,
+                  *self.numbers, *self._sent]  # fmt: skip
+        if self._probe:
+            values.append(self._probe)
+        if self._link:
+            values.append(self._link)
+        return [v for v in values if isinstance(v, str) and len(v) >= 4]
+
+    def _record_intent(self, action: Action) -> int:
+        recorder = self.recorder
+        assert recorder is not None
+        recorder.deny = self.deny_values()
+        # Numbers the task gave, found or sent: typed by reference (param:tracking_number).
+        recorder.numbers = [*self._known_numbers, *([self._probe] if self._probe else []), *self.numbers,
+                            *self._sent]  # fmt: skip
+        recorder.answer_instance = len(self._answered)
+        args = action.args
+        why = args.get("why")
+        expect = args.get("expect")
+        if isinstance(expect, str):
+            expect = [expect]
+        target = args.get("selector") if action.name in ("click", "type", "select") else None
+        if action.name in ("open_page", "http") and isinstance(args.get("url"), str):
+            # The address as written (placeholders, never what they stand for), values masked.
+            target = url_template(args["url"])
+        typed = args.get("text", "") if action.name == "type" else None
+        if self._browser is not None and self._browser_open():
+            self._requests_seen = len(self._browser.page_requests())
+        submits = None
+        if action.name in ("http", "open_page"):
+            found = re.search(r"\{\{answer\.([A-Za-z0-9_]{1,40})\}\}", json.dumps(args))
+            submits = found.group(1) if found else None
+        return recorder.intent(
+            action.name,
+            why=why if isinstance(why, str) else "",
+            expect=[str(e) for e in expect] if isinstance(expect, list) else (),
+            target=target if isinstance(target, str) else None,
+            typed=typed if isinstance(typed, str) else None,
+            irreversible=args.get("irreversible") is True,
+            submits_answer=submits,
+        )
+
+    def stopped_short(self) -> bool:
+        """The agent stopped for a login, a host, no online tracking or a refused login."""
+        return any(
+            v is not None for v in (self.needs_login, self.needs_host, self.no_tracking, self.login_refused)
+        )
+
+    def _browser_open(self) -> bool:
+        try:
+            self._browser.address() if self._browser is not None else None
+        except NetRefused:
+            return False
+        return self._browser is not None
+
+    def _record_effect(self, seq: int | None, outcome: str) -> None:
+        recorder = self.recorder
+        if recorder is None or seq is None:
+            return
+        html = url = None
+        requests: list[tuple[str, str, int | None]] = []
+        if self._browser is not None and self._browser_open():
+            try:
+                html, url = self._browser.content(), self._browser.address()
+                seen = self._browser.page_requests()
+                requests = [(r.method, r.url, r.status) for r in seen[self._requests_seen :]]
+                self._requests_seen = len(seen)
+            except Exception:  # a page that cannot be read now is recorded without one
+                html = url = None
+        with contextlib.suppress(RecordingRefused):
+            recorder.effect(seq, outcome=outcome, html=html, url=url, requests=requests)
+
+    def _do_procedure(self, action: Action) -> str:
+        if self.recorder is None:
+            return "Nothing is recorded in this task."
+        try:
+            self.recorder.write_procedure(action.text("section", limit=60), action.text("text", limit=4000))
+        except RecordingRefused as error:
+            raise BadAction(str(error)) from None
+        return "Added to the procedure."
+
+    def _do_note(self, action: Action) -> str:
+        if self.recorder is None:
+            return "Nothing is recorded in this task."
+        try:
+            self.recorder.note(action.text("text", limit=500))
+        except RecordingRefused as error:
+            raise BadAction(str(error)) from None
+        return "Noted."
 
     # ------------------------------------------------------------------ the login
 

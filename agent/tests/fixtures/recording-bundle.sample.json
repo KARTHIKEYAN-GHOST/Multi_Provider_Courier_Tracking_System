@@ -1,0 +1,122 @@
+{
+  "_comment": "Sanitised sample of a recording bundle (12 §3.3). One object per bundle file; JSONL files are shown as arrays of lines. Values are placeholders or shapes; no real identifiers, hosts, URLs or secrets. Counts are illustrative.",
+  "bundle.json": {
+    "schemaVersion": 1,
+    "recId": "rec_<ulid>",
+    "taskId": "portal-statement",
+    "purpose": "first_run",
+    "lifecyclePhase": "recording",
+    "runId": "<runId>",
+    "requestType": "statement",
+    "paramsShape": {"from": "date", "to": "date", "deliveryMode": "enum"},
+    "outcome": "success",
+    "attempt": 1,
+    "approvedBy": "principal:owner",
+    "explorationRequestId": null,
+    "handoffKey": null,
+    "driverVersion": "1.0.0",
+    "sanitiser": {"version": "1", "denyListHits": 0, "blockedLines": 0},
+    "env": {"envDigest": "sha256:<12>", "browserVersion": "<version>", "runtimeVersion": "<version>", "platformVersion": "<version>"},
+    "counts": {"actions": 41, "agentActions": 33, "programActions": 6, "humanActions": 2, "observations": 44, "networkEvents": 1300, "workflowRequests": 18, "humanInputs": 1, "irreversible": 5},
+    "g1": {
+      "passed": true,
+      "criteria": [
+        {"name": "clean_success_per_request_type", "pass": true},
+        {"name": "every_action_has_why_and_expect", "pass": true},
+        {"name": "irreversible_intent_before_effect", "pass": true},
+        {"name": "observation_at_every_page_change", "pass": true},
+        {"name": "network_v2_covers_run", "pass": true},
+        {"name": "procedure_lint", "pass": true},
+        {"name": "sanitiser_zero_hits", "pass": true},
+        {"name": "usage_from_host", "pass": true}
+      ]
+    },
+    "files": [
+      {"name": "actions.jsonl", "sha256": "sha256:<12>", "bytes": 38211},
+      {"name": "network.jsonl", "sha256": "sha256:<12>", "bytes": 402115},
+      {"name": "procedure.md", "sha256": "sha256:<12>", "bytes": 4120},
+      {"name": "timings.json", "sha256": "sha256:<12>", "bytes": 2210},
+      {"name": "path-inventory.delta.json", "sha256": "sha256:<12>", "bytes": 1302}
+    ],
+    "retention": {"screenshotsExpireAt": "<ISO-8601>", "observationsExpireAt": "<ISO-8601>", "vault": "disabled"}
+  },
+  "actions.jsonl": [
+    {"v": 1, "seq": 16, "phase": "intent", "at": "<ISO-8601>", "monoMs": 31870, "actor": "program", "stageGuess": "submit_otp", "kind": "submit",
+     "target": {"role": "button", "accessibleName": "<ui-text>", "frame": ["main"], "selectors": ["role=button[name='<ui-text>']"], "structureDigest": "sd_<8>"},
+     "valueRef": "human:otp", "why": "Program-owned OTP submit after the bound reply was consumed; the agent never sees the value.",
+     "expect": ["authenticated_home"], "irreversible": true, "guard": {"counter": "otp", "brokerActionId": "ba_<ulid>"}, "preObs": 20, "burstId": "b_3"},
+    {"v": 1, "seq": 16, "phase": "effect", "at": "<ISO-8601>", "monoMs": 33010, "outcome": "ok", "durMs": 1140, "postObs": 21, "pageKeyAfter": "home",
+     "networkSeq": [590, 611], "evidence": {"matched": ["authenticated_home"], "structureDigest": "sd_<8>"}},
+    {"v": 1, "seq": 17, "phase": "intent", "at": "<ISO-8601>", "monoMs": 35020, "actor": "agent", "stageGuess": "open_statement", "kind": "click",
+     "target": {"role": "link", "accessibleName": "<ui-text>", "frame": ["main"], "selectors": ["role=link[name='<ui-text>']", "css:#menu a:nth-of-type(3)"], "structureDigest": "sd_<8>"},
+     "valueRef": null, "why": "Home has no direct export; this menu entry is the only route to the account list seen so far.",
+     "expect": ["statement_filter_visible"], "irreversible": false, "guard": {"counter": null, "brokerActionId": null}, "preObs": 21, "burstId": null,
+     "tokens": {"in": 2140, "out": 96}},
+    {"v": 1, "seq": 17, "phase": "effect", "at": "<ISO-8601>", "monoMs": 35532, "outcome": "ok", "durMs": 512, "postObs": 22, "pageKeyAfter": "statement_filter",
+     "networkSeq": [612, 640], "evidence": {"matched": ["statement_filter_visible"], "structureDigest": "sd_<8>"}},
+    {"v": 1, "seq": 23, "phase": "intent", "at": "<ISO-8601>", "monoMs": 41210, "actor": "agent", "stageGuess": "export_files", "kind": "download",
+     "target": {"role": "button", "accessibleName": "<ui-text>", "frame": ["main"], "selectors": ["role=button[name='<ui-text>']"], "structureDigest": "sd_<8>"},
+     "valueRef": "const:xls", "why": "Results show the exact requested dates; export XLS first because it is smaller and validates the period.",
+     "expect": ["download_complete"], "irreversible": true, "guard": {"counter": "export:xls", "brokerActionId": "ba_<ulid>"}, "preObs": 27, "burstId": null},
+    {"v": 1, "seq": 23, "phase": "effect", "at": "<ISO-8601>", "monoMs": 41890, "outcome": "ok", "durMs": 680, "postObs": 28, "pageKeyAfter": "results",
+     "networkSeq": [702, 704], "download": {"name": "<file>.xls", "bytes": 41234, "sha256": "sha256:<12>"},
+     "evidence": {"matched": ["download_complete"], "structureDigest": "sd_<8>"}},
+    {"v": 1, "seq": 30, "phase": "note", "at": "<ISO-8601>", "monoMs": 44100, "actor": "agent", "kind": "note",
+     "why": "A zero-transaction day would show an explicit no-results page here; not seen in this run, listed as hypothesised."}
+  ],
+  "observations/22.json": {
+    "obs": 22, "at": "<ISO-8601>", "urlTemplate": "<PORTAL>/<app>/<controller>", "pageKey": "statement_filter", "structureDigest": "sd_<8>",
+    "skeleton": [{"tag": "form", "name": "<form-name>", "controls": [
+      {"role": "textbox", "name": "<label>", "type": "date", "value": "<blank>"},
+      {"role": "textbox", "name": "<label>", "type": "date", "value": "<blank>"},
+      {"role": "button", "name": "<label>"},
+      {"tag": "input", "type": "hidden", "name": "<field-name>", "value": "<omitted>"}]}],
+    "frames": [{"name": "main"}],
+    "uiVocabulary": ["<allow-listed labels>"],
+    "textShape": {"numbers": 14, "dates": 2, "maskedRuns": 31},
+    "signatures": {"matched": ["statement_filter_visible"], "unmatched": []}
+  },
+  "network.jsonl": [
+    {"v": 2, "seq": 702, "monoMs": 41230, "stage": "export_files", "step": "export_xls", "actionSeq": 23, "phase": "request", "reqId": 702,
+     "method": "POST", "originAlias": "<PORTAL>", "pathTemplate": "/<app>/<controller>", "resourceType": "document", "initiator": "form", "frame": "main",
+     "isThirdParty": false, "reqHeaderNames": ["content-type", "origin", "referer"], "reqContentType": "application/x-www-form-urlencoded", "reqBytes": 1830,
+     "body": {"fieldNames": ["<sorted names only>"], "fieldCount": 23, "shapeDigest": "fn:<8>", "valueFp": {"<fieldName>": "h:<8>", "<otpLikeField>": "h:REDACTED"}},
+     "cookieNames": ["<names only>"], "redirectCount": 0},
+    {"v": 2, "seq": 703, "monoMs": 41327, "phase": "response", "reqId": 702, "status": 200, "durMs": 97, "fromCache": false,
+     "respContentType": "application/vnd.ms-excel", "respBytes": 41234, "contentDisposition": {"present": true, "ext": "xls"},
+     "setCookieNames": [], "bodyShape": {"kind": "binary"}, "isDownload": true}
+  ],
+  "timings.json": {
+    "humanWaitMs": 31200,
+    "systemMs": 27200,
+    "stages": {"prepare_login": 8400, "await_challenge": 31200, "submit_login": 1900, "submit_otp": 1400, "open_statement": 3100, "submit_search": 2600, "export_files": 3900, "validate_statement": 700, "logout": 1300, "deliver": 3800},
+    "agentThinkMs": 14100,
+    "slowestAction": {"seq": 19, "durMs": 2300, "kind": "wait_for"}
+  },
+  "human-inputs.jsonl": [
+    {"v": 1, "inputKind": "captcha_plus_otp", "cardSentAt": "<ISO-8601>", "cardReceiptAt": "<ISO-8601>", "receivedAt": "<ISO-8601>", "consumedAt": "<ISO-8601>",
+     "ageAtSubmitMs": 6200, "source": "reply", "suggestionCount": 3, "suggestionAcceptedRank": 1, "corrected": false, "outcome": "accepted", "principal": "principal:owner"}
+  ],
+  "path-inventory.delta.json": {
+    "observed": [{"pathId": "P-001", "title": "Native export, transactions in range", "kind": "happy", "evidence": {"actionsSeq": [1, 41]}}],
+    "hypothesised": [
+      {"pathId": "P-003", "title": "No transactions in range", "branchesFrom": {"stage": "submit_search", "signature": "explicit_no_results"}, "basis": "agent note seq 30"},
+      {"pathId": "P-004", "title": "Balance view renders late", "branchesFrom": {"stage": "capture_balance", "signature": null}, "basis": "spinner seen for 2.3 s"}
+    ]
+  },
+  "shadow-recognition.json": {"scriptDigest": null, "observations": 44, "recognised": null, "note": "First run: no script exists yet; filled on later recorded runs."},
+  "agent-session.json": {
+    "agentSessionRef": "as_<ulid>", "purpose": "recording", "model": "<model>", "runtime": "<agent-runtime>", "thinking": "medium",
+    "startedAt": "<ISO-8601>", "endedAt": "<ISO-8601>", "turns": 38, "toolCalls": {"observe": 12, "click": 14, "type": 3, "wait_for": 6, "download": 2, "ask_human": 1, "note": 4},
+    "brokerActions": 6, "tokens": {"in": 182000, "out": 9400, "cacheRead": 141000, "cacheWrite": 22000},
+    "costEstimate": null, "priceTableVersion": null, "outcome": "delivered", "usageSource": "host_accounting"
+  },
+  "procedure.md (excerpt)": [
+    "# portal-statement procedure (recording rec_<ulid>)",
+    "## Steps",
+    "6. Home page -> click the statements menu entry -> filter form with two date fields appears -> not irreversible -> actions 17",
+    "8. Results page with the exact requested dates -> export XLS -> a download of an Excel container -> irreversible (export:xls) -> actions 23",
+    "## Things I did NOT try, and why",
+    "- A range longer than one year: not requested; would add a search to the provider's activity log. Listed for the owner as exploration."
+  ]
+}

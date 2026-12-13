@@ -3,7 +3,7 @@
   "version": 1,
   "missingReasons": ["not_supported_by_host", "collector_failed", "not_applicable", "pre_schema"],
   "writers": ["controller", "input-hook", "monitor", "recovery", "broker", "collector", "recorder", "miner", "preflight", "retention"],
-  "lifecyclePhases": ["proposed", "recording", "exploring", "synthesising", "offline_replay", "supervised", "production", "degraded", "retired"],
+  "lifecyclePhases": ["proposed", "recording", "exploring", "synthesising", "offline_replay", "supervised", "production", "degraded", "blocked", "retired"],
   "transports": ["browser", "hybrid:tap", "hybrid:inpage", "direct"],
   "tasks": {
     "courier-tracking": {
@@ -200,6 +200,19 @@
         "runs": {"kind": "integer", "min": 0},
         "events": {"kind": "integer", "min": 0},
         "summaries": {"kind": "integer", "min": 0}
+      }
+    },
+    "lifecycle.changed": {
+      "writers": ["broker"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "task": {"kind": "name"},
+        "from": {"kind": "enum", "values": "lifecyclePhases", "nullable": true},
+        "to": {"kind": "enum", "values": "lifecyclePhases"},
+        "gate": {"kind": "enum", "values": ["G0", "G1", "G2", "G3", "G4", "G5", "G6"], "nullable": true},
+        "passed": {"kind": "integer", "min": 0},
+        "approvedBy": {"kind": "name"}
       }
     }
   }

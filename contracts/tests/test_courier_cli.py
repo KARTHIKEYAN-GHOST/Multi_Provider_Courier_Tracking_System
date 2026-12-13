@@ -2549,3 +2549,59 @@ def test_a_courier_that_shows_everything_asks_nothing_more(
     monkeypatch.setattr("builtins.input", no_question)
     assert cli.main(["track", "Sky King", "990012345"], env(fake)) == 0
     assert "more details" not in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- DAF Phase 6: lifecycle
+
+
+def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys: Any) -> None:
+    def route(method: str, path: str, body: Any) -> Reply:
+        if path == "/v1/tasks/acme/lifecycle" and method == "GET":
+            return 200, {"state": "supervised", "riskClass": "B", "events": [
+                {"from": "offline_replay", "to": "supervised", "gate": "G3", "approvedBy": "program"}],
+                "paths": [{"pathId": "P-1", "state": "observed"}]}, {}  # fmt: skip
+        if path == "/v1/explorations/" + REQUEST_ID + "/decide":
+            return 200, {"state": "approved"}, {}
+        return 200, {"state": "production"}, {}
+
+    fake = engine(route)
+    assert cli.main(["lifecycle", "acme"], env(fake)) == 0
+    assert "acme: supervised" in capsys.readouterr().out
+    assert cli.main(["lifecycle", "acme", "propose", "--risk", "C"], env(fake)) == 0
+    assert cli.main(["lifecycle", "acme", "charter", "--ref", "charter.json"], env(fake)) == 0
+    assert cli.main(["lifecycle", "acme", "accept_fix", "--repair", REQUEST_ID], env(fake)) == 0
+    assert cli.main(["supervised-run", "acme", REQUEST_ID, "--agent-actions", "2", "--no-logout"], env(fake)) == 0
+    assert cli.main(["explore", REQUEST_ID, "approve", "P-1,P-2"], env(fake)) == 0
+    assert cli.main(["explore", REQUEST_ID, "refuse"], env(fake)) == 0
+    sent = [(r["method"], r["path"], r["body"]) for r in fake.requests]
+    assert sent[1:] == [
+        ("POST", "/v1/tasks/acme/lifecycle", {"riskClass": "C"}),
+        ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "charter", "ref": "charter.json"}),
+        ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "accept_fix", "repairId": REQUEST_ID}),
+        ("POST", "/v1/tasks/acme/supervised-runs", {"jobId": REQUEST_ID, "agentActions": 2, "humanOverride": False,
+                                                    "logoutVerified": False, "accepted": True}),  # fmt: skip
+        ("POST", f"/v1/explorations/{REQUEST_ID}/decide", {"approve": ["P-1", "P-2"]}),
+        ("POST", f"/v1/explorations/{REQUEST_ID}/decide", {"approve": []}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["lifecycle"],
+        ["lifecycle", "Bad Key"],
+        ["lifecycle", "acme", "charter", "extra"],
+        ["supervised-run", "acme", "not-a-job"],
+        ["supervised-run", "acme", REQUEST_ID, "--agent-actions", "x"],
+        ["explore", REQUEST_ID, "approve"],
+        ["explore", REQUEST_ID, "approve", ","],
+        ["supervised-run", "a/b", REQUEST_ID],
+        ["supervised-run", "acme", REQUEST_ID, "--agent-actions", "\u00b2"],
+        ["explore", REQUEST_ID, "maybe"],
+        ["explorations", "x"],
+    ],
+)
+def test_a_wrong_lifecycle_command_sends_nothing(argv: list[str], engine: Any) -> None:
+    fake = engine(lambda m, p, b: (200, {}, {}))
+    assert cli.main(argv, env(fake)) == 2
+    assert fake.requests == []

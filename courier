@@ -114,6 +114,25 @@ courier: track parcels with the courier tracking system.
       Clear the kill switch; held lookups start again.
   courier paused                                                  (platform admins)
       What the kill switch stops now, and why.
+  courier hold <job-id> [--minutes N]                             (platform admins)
+      Keep that lookup's result unshown until you release it (default 10, at most 30 min).
+  courier holds                                                   (platform admins)
+      The holds, open ones first.
+  courier release <job-id> continue|abort                         (platform admins)
+      Show the held result (continue) or drop it (abort); prints the real outcome.
+  courier lifecycle <courier>                                     (platform admins)
+      The courier task's lifecycle: state, gates passed, recordings, paths, explorations.
+  courier lifecycle <courier> propose [--risk A|B|C]              (platform admins)
+  courier lifecycle <courier> <step> [--ref TEXT] [--repair ID]   (platform admins)
+      Steps: charter (G0, --ref), skip_exploration (G2), offline_passed (G3, --ref),
+      promote (G4), degrade (G5, --ref), rerecord, unblock, retire, accept_fix (G6, --repair).
+      A gate that is not passed prints its criteria and changes nothing.
+  courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout]
+                         [--rejected] [--type NAME]               (platform admins)
+      Record one supervised run, the evidence promotion (G4) counts.
+  courier explorations                                            (platform admins)
+      The agent's requests to explore more paths; undecided ones are refused at their TTL.
+  courier explore <id> approve P-1,P-2 | refuse                   (platform admins)
   courier handoffs                                                (platform admins)
       Lookups stopped for the agent: open, waiting, finished or told to the owner.
   courier login <courier> [--expires 2027-01-31]                (an organization's admin)
@@ -840,11 +859,161 @@ class Cli:
         if self.as_json:
             self.dump(answer)
             return
-        items = answer.get("items") or [] if isinstance(answer, dict) else []
+        items = (answer.get("items") or []) if isinstance(answer, dict) else []
         if not items:
             out("nothing is paused")
         for item in items:
             out(f"{clean(item.get('scope', ''))}: {clean(item.get('reason', ''))} (since {clean(item.get('set_at', ''))})")
+
+    def hold(self, args: list[str]) -> None:
+        """DAF Phase 5: hold one job's result before it is shown."""
+        job, options = split_options(args, {"--minutes": True})
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", job):
+            usage("courier hold <job-id> [--minutes N]")
+        body: dict[str, Any] = {}
+        if "--minutes" in options:
+            if not re.fullmatch(r"[0-9]{1,4}", str(options["--minutes"])):
+                usage("--minutes: a whole number")
+            body["minutes"] = int(options["--minutes"])
+        answer = self.api.ok("POST", f"/v1/jobs/{job}/hold", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        minutes = int(answer.get("hold_ms", 0)) // 60000 if isinstance(answer, dict) else 0
+        out(f"a hold is armed at before_delivery; its result waits up to {minutes} min for `courier release`")
+
+    def holds(self, args: list[str]) -> None:
+        if args:
+            usage("courier holds")
+        answer = self.api.ok("GET", "/v1/holds")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = (answer.get("items") or []) if isinstance(answer, dict) else []
+        if not items:
+            out("no hold")
+        for item in items:
+            line = f"{clean(str(item.get('job_id', '')))}: {clean(item.get('state', ''))}"
+            if item.get("deadline_at"):
+                line += f" until {clean(str(item.get('deadline_at')))}"
+            out(line)
+
+    def release(self, args: list[str]) -> None:
+        if len(args) != 2 or args[1] not in ("continue", "abort") or not re.fullmatch(r"[0-9a-fA-F-]{36}", args[0]):
+            usage("courier release <job-id> continue|abort")
+        job, action = args
+        listed = self.api.ok("GET", "/v1/holds")
+        items = (listed.get("items") or []) if isinstance(listed, dict) else []
+        nonce = next(
+            (i.get("nonce") for i in items if str(i.get("job_id", "")).lower() == job.lower() and i.get("nonce")),
+            None,
+        )
+        if not nonce:
+            raise Failure("no result of this job is held (`courier holds` lists them)", 1)
+        answer = self.api.ok("POST", f"/v1/jobs/{job}/handback", {"nonce": nonce, "action": action})
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"{clean(str(answer.get('action', '')))}: the job is now {clean(str(answer.get('final_state', '')))}")
+
+    # ------------------------------------------------------------------ DAF Phase 6 (M13)
+
+    def lifecycle(self, args: list[str]) -> None:
+        positional, options = split_many(args, {"--risk": True, "--ref": True, "--repair": True})
+        if not positional or not re.fullmatch(r"[a-z][a-z0-9_]{0,49}", positional[0]) or len(positional) > 2:
+            usage("courier lifecycle <courier> [propose|<step>] [--risk A|B|C] [--ref TEXT] [--repair ID]")
+        key = positional[0]
+        if len(positional) == 1:
+            if options:
+                usage("courier lifecycle <courier>")
+            answer = self.api.ok("GET", f"/v1/tasks/{key}/lifecycle")
+            if self.as_json:
+                self.dump(answer)
+                return
+            risk = clean(str(answer.get("riskClass", "")))
+            out(f"{key}: {clean(str(answer.get('state', '')))} (risk class {risk})")
+            for event in (answer.get("events") or [])[:10]:
+                gate = f" {clean(str(event.get('gate')))}" if event.get("gate") else ""
+                out(f"  {clean(str(event.get('from') or '-'))} -> {clean(str(event.get('to', '')))}{gate}"
+                    f" by {clean(str(event.get('approvedBy', '')))}")  # fmt: skip
+            for path in answer.get("paths") or []:
+                out(f"  path {clean(str(path.get('pathId', '')))}: {clean(str(path.get('state', '')))}")
+            return
+        step = positional[1]
+        if step == "propose":
+            body: dict[str, Any] = {}
+            if "--risk" in options:
+                body["riskClass"] = str(options["--risk"])
+            answer = self.api.ok("POST", f"/v1/tasks/{key}/lifecycle", body)
+        else:
+            body = {"step": step}
+            if "--ref" in options:
+                body["ref"] = str(options["--ref"])
+            if "--repair" in options:
+                body["repairId"] = str(options["--repair"])
+            answer = self.api.ok("POST", f"/v1/tasks/{key}/lifecycle/step", body)
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"{key}: {clean(str(answer.get('state', '')))}")
+
+    def supervised_run(self, args: list[str]) -> None:
+        flags = {"--agent-actions": True, "--type": True, "--override": False, "--no-logout": False,
+                 "--rejected": False}  # fmt: skip
+        positional, options = split_many(args, flags)
+        if (
+            len(positional) != 2
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,49}", positional[0])
+            or not re.fullmatch(r"[0-9a-fA-F-]{36}", positional[1])
+        ):
+            usage("courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout] "
+                  "[--rejected] [--type NAME]")  # fmt: skip
+        actions = str(options.get("--agent-actions", "0"))
+        if not re.fullmatch(r"[0-9]{1,5}", actions):
+            usage("--agent-actions: a whole number")
+        body: dict[str, Any] = {
+            "jobId": positional[1],
+            "agentActions": int(actions),
+            "humanOverride": "--override" in options,
+            "logoutVerified": "--no-logout" not in options,
+            "accepted": "--rejected" not in options,
+        }
+        if "--type" in options:
+            body["requestType"] = str(options["--type"])
+        self.api.ok("POST", f"/v1/tasks/{positional[0]}/supervised-runs", body)
+        out("recorded")
+
+    def explorations(self, args: list[str]) -> None:
+        if args:
+            usage("courier explorations")
+        answer = self.api.ok("GET", "/v1/explorations")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = (answer.get("items") or []) if isinstance(answer, dict) else []
+        if not items:
+            out("no exploration was asked for")
+        for item in items:
+            name = f"{clean(str(item.get('id', '')))} {clean(str(item.get('task', '')))}"
+            out(f"{name}: {clean(str(item.get('state', '')))} (decide by {clean(str(item.get('decideBy', '')))})")
+            for path in item.get("items") or []:
+                out(f"  {clean(str(path.get('pathId', '')))}: {clean(str(path.get('question', '')))}")
+
+    def explore(self, args: list[str]) -> None:
+        if (
+            len(args) not in (2, 3)
+            or not re.fullmatch(r"[0-9a-fA-F-]{36}", args[0])
+            or (args[1:] != ["refuse"] and (args[1] != "approve" or len(args) != 3))
+        ):
+            usage("courier explore <id> approve P-1,P-2 | refuse")
+        approve = [p for p in args[2].split(",") if p] if args[1] == "approve" else []
+        if args[1] == "approve" and not approve:
+            usage("courier explore <id> approve P-1,P-2 | refuse")
+        answer = self.api.ok("POST", f"/v1/explorations/{args[0]}/decide", {"approve": approve})
+        if self.as_json:
+            self.dump(answer)
+            return
+        out(f"the exploration is {clean(str(answer.get('state', '')))}")
 
     def handoffs(self, args: list[str]) -> None:
         if args:
@@ -853,7 +1022,7 @@ class Cli:
         if self.as_json:
             self.dump(answer)
             return
-        items = answer.get("items") or [] if isinstance(answer, dict) else []
+        items = (answer.get("items") or []) if isinstance(answer, dict) else []
         if not items:
             out("no lookup was handed to the agent")
         for item in items:
@@ -2228,6 +2397,14 @@ def when_day(given: str) -> str:
 
 def split_options(args: list[str], known: dict[str, bool]) -> tuple[str, dict[str, Any]]:
     """One positional and the options of `known` (True: takes a value)."""
+    positional, options = split_many(args, known)
+    if len(positional) != 1:
+        usage("give one courier (its code or name)")
+    return positional[0], options
+
+
+def split_many(args: list[str], known: dict[str, bool]) -> tuple[list[str], dict[str, Any]]:
+    """The positionals and the options of `known` (True: takes a value)."""
     positional: list[str] = []
     options: dict[str, Any] = {}
     rest = list(args)
@@ -2244,9 +2421,7 @@ def split_options(args: list[str], known: dict[str, bool]) -> tuple[str, dict[st
             usage(f"unknown option {arg}")
         else:
             positional.append(arg)
-    if len(positional) != 1:
-        usage("give one courier (its code or name)")
-    return positional[0], options
+    return positional, options
 
 
 def confirm(options: dict[str, Any], question: str) -> None:
@@ -2342,6 +2517,13 @@ COMMANDS = {
     "unpause": "unpause",
     "paused": "paused",
     "handoffs": "handoffs",
+    "hold": "hold",
+    "holds": "holds",
+    "release": "release",
+    "lifecycle": "lifecycle",
+    "supervised-run": "supervised_run",
+    "explorations": "explorations",
+    "explore": "explore",
     "disable-user": "disable_user",
     "api-keys": "api_keys",
 }

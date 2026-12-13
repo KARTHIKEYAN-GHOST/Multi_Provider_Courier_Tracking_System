@@ -26,8 +26,11 @@ pub async fn reap_expired(
     // SKIP LOCKED: rows another reaper (or a handler) is working on are left to them.
     let expired = sqlx::query_as::<_, (Uuid, i32, ExecutionStatus)>(
         "SELECT id, attempt, status FROM tracking_jobs
-         WHERE (status = 'QUEUED' AND queue_deadline_at < clock_timestamp())
-            OR (status = 'PROCESSING' AND execution_deadline_at < clock_timestamp())
+         WHERE ((status = 'QUEUED' AND queue_deadline_at < clock_timestamp())
+                OR (status = 'PROCESSING' AND execution_deadline_at < clock_timestamp()))
+           -- A held result waits for the operator, not for a worker (DAF Phase 5).
+           AND NOT EXISTS (SELECT 1 FROM daf_holds h
+                            WHERE h.job_id = tracking_jobs.id AND h.state = 'held')
          ORDER BY id
          LIMIT $1
          FOR UPDATE SKIP LOCKED",

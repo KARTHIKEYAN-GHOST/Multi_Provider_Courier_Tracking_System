@@ -411,6 +411,26 @@ class EngineClient:
         if response.status_code != 204:
             raise EngineUnavailable(f"the Engine did not take the task's usage: {_error(response)}")
 
+    def recording(self, task: Task, bundle: dict[str, Any]) -> dict[str, Any] | None:
+        """DAF Phase 6 (M13): the G1 summary of a recorded run (never a value; the bundle stays
+        on this machine). The Engine decides G1 again from the criteria. None: the courier has no
+        lifecycle, or the claim ended."""
+        counts = {k: v for k, v in (bundle.get("counts") or {}).items() if isinstance(v, int) and v >= 0}
+        body: dict[str, Any] = {
+            "recId": bundle["recId"],
+            "purpose": bundle["purpose"],
+            "outcome": bundle["outcome"],
+            "criteria": [{"name": c["name"], "pass": bool(c["pass"])} for c in bundle["g1"]["criteria"]],
+            "counts": counts,
+        }
+        response = self._post(f"/internal/v1/repairs/{task.id}/recording", body, claim_token=task.claim_token)
+        if response.status_code == 204:
+            return None
+        if response.status_code != 200:
+            raise EngineUnavailable(f"the Engine did not take the recording: {_error(response)}")
+        answer = response.json()
+        return answer if isinstance(answer, dict) else None
+
     def published(self, task: Task, commit_sha: str, summary: str, *, proven: bool = False) -> None:
         # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's
         # page or the sandbox (bug fixes 4c2b).

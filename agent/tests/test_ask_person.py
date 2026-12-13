@@ -14,6 +14,7 @@ from ai_repair.agent import BadAction, Net, Toolbox, parse_action
 from ai_repair.agent.tools import MAX_QUESTIONS, QUESTION_POLL_S, QUESTION_WAIT_S
 from ai_repair.engine import EngineClient, EngineUnavailable, Question, QuestionRefused, Task, TaskQuestions
 from ai_repair.leaks import Leaks
+from ai_repair.recording import DRIVER_ACTIONS
 
 CODE = "735190"
 PASSWORD = "typed-pa55word-xyz"
@@ -23,6 +24,9 @@ TASK = Task(id="t1", kind="new_provider", adapter_key="acme", adapter_version=No
 
 
 def act(name: str, /, **arguments: object) -> str:
+    if name in DRIVER_ACTIONS:
+        # A recorded run (DAF Phase 6): every browser action says why.
+        arguments = {"why": "a scripted step of this test", **arguments}
     return json.dumps({"action": name, **arguments})
 
 

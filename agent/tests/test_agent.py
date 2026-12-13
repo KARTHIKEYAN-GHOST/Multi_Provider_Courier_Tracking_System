@@ -28,6 +28,7 @@ from ai_repair.engine import Task
 from ai_repair.guard import ADAPTERS, TESTS
 from ai_repair.leaks import Leaks
 from ai_repair.llm import ModelError
+from ai_repair.recording import DRIVER_ACTIONS
 from ai_repair.sandbox import Bubblewrap
 from ai_repair.service import Repairer
 
@@ -56,6 +57,9 @@ def patch_resolution(names: dict[str, str]) -> Iterator[None]:
 
 
 def act(name: str, /, **arguments: object) -> str:
+    if name in DRIVER_ACTIONS:
+        # A recorded run (DAF Phase 6): every browser action says why.
+        arguments = {"why": "a scripted step of this test", **arguments}
     return json.dumps({"action": name, **arguments})
 
 

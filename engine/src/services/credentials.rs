@@ -1029,6 +1029,8 @@ async fn close_lookups_with(
            JOIN shipments s ON s.provider_id = c.provider_id
            JOIN tracking_jobs j ON j.shipment_id = s.id
           WHERE c.id = $1 AND c.held_at IS NULL AND j.status IN ('QUEUED', 'PROCESSING')
+            -- Not a job whose result the operator holds (DAF Phase 5).
+            AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = j.id AND h.state = 'held')
             AND s.access_scope = COALESCE('org:' || c.organization_id::text, 'public')
           ORDER BY j.id
           FOR UPDATE OF j SKIP LOCKED",

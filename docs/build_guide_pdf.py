@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 to 4")
+H1("20. Deterministic Automation Framework: Phases 0 to 6")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1132,6 +1132,30 @@ B("A lookup the program could not finish (a parsing error or a changed page, say
   "A repair that fails leaves the lookup unresolved, with the action a person must take; the owner is told.")
 C("""
 courier handoffs        # platform admins: open, finished, told to the owner
+""")
+
+H2("Phase 5: holding a result for the operator, and keeping the agent apart")
+P("Details: docs/holds-and-isolation.md.")
+B("A platform admin can hold one lookup's result before anyone sees it. The hold belongs to that lookup only. When the courier's answer arrives it is kept aside, and the admin then shows it (continue) or drops it (abort). If nobody decides within the time given (10 minutes unless set, 30 at most), it is dropped.",
+  "A dropped result is never shown and wakes no one. Asking again later gives the decision already made; nothing is shown twice.",
+  "The AI agent runs as its own user, on a network that reaches only the Engine and the demo site, with none of the Engine's secrets. Tests prove its token cannot hold, release, pause, read lookups or fetch a courier login.")
+C("""
+courier hold <job-id> [--minutes N]
+courier holds
+courier release <job-id> continue|abort
+""")
+H2("Phase 6: how a courier task is born (recorded onboarding)")
+P("Details: docs/recorded-onboarding.md.")
+B("Every browser step the agent takes is recorded by the tool that takes it, before and after: why it was taken, what was expected, the page's shape (never its values), and the page's requests with their values masked. A step without a reason is refused; a typed value can only be a reference to a login, an answer or the task's own number; a step that cannot be undone is done at most once.",
+  "The agent writes its procedure as it goes, under fixed headings. A recording that still holds any login, answer or number is not kept at all.",
+  "Each recording is checked against eight rules (G1). The Engine checks them again and moves the courier task through its stages: proposed, recording, synthesising, exploring, offline replay, supervised, production (and degraded, blocked, retired).",
+  "Only the owner (a platform admin) signs the charter, approves explorations and promotes. An exploration nobody approves in time is refused, and an approved one has an action budget. Promotion needs 3 clean supervised runs in a row (5 for risk class C). A repair's fix is accepted only after its recovery added the path it took.",
+  "Every change is kept in an append-only history, the audit log and a lifecycle.changed telemetry event. A courier without a lifecycle works exactly as before.")
+C("""
+courier lifecycle <courier> [propose|charter|skip_exploration|offline_passed|promote|...]
+courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout]
+courier explorations
+courier explore <id> approve P-1,P-2 | refuse
 """)
 
 H1("21. Current state, open points and what comes next")
