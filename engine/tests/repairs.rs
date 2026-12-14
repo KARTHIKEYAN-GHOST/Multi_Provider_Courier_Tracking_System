@@ -223,6 +223,7 @@ async fn a_published_repair_is_not_reopened_by_workers_still_running_the_old_ver
 
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -334,6 +335,7 @@ async fn a_repair_whose_pull_request_is_closed_unmerged_fails_and_pauses_before_
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -576,6 +578,7 @@ async fn a_fix_that_is_not_running_a_day_after_its_merge_is_repaired_again(pool:
     let task = repairs::claim(&pool).await.unwrap().unwrap();
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "reads the new layout".into(),
     };
@@ -686,6 +689,7 @@ async fn an_admin_can_fail_a_task_that_will_not_end_by_itself(pool: PgPool) {
     assert_eq!(reason, "failed by an administrator: the service is gone");
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "late".into(),
     };
@@ -724,6 +728,7 @@ async fn an_admin_can_fail_a_task_that_will_not_end_by_itself(pool: PgPool) {
     assert_eq!(task.id, id);
     let published = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
         summary: "new adapter".into(),
     };
@@ -1146,6 +1151,7 @@ async fn a_provider_under_repair_starts_no_lookup_until_the_repair_has_ended(poo
     let task = repairs::claim(&pool).await.unwrap().expect("the open task");
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123abc".into(),
         summary: "reads the new layout".into(),
     };
@@ -2041,6 +2047,7 @@ async fn a_task_handed_out_three_times_without_a_result_fails(pool: PgPool) {
     // An earlier claim's late result is not taken.
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "0123abc".into(),
         summary: "late".into(),
     };

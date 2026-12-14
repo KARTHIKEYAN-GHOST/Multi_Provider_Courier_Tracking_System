@@ -1078,7 +1078,7 @@ B("Kinds of number: \"319823622 (LRN)\", \"LRN 319823622\" or \"AWB ...\" say th
   "Privacy of the more: what a details lookup finds is kept on its requester's own request, never in the history every user of the number shares; such a lookup never gets the service's stored login, saves no sign-in, and is limited to five an hour per user and number.",
   "Picture checks: drawn at their own width and kept in the temporary folder to open; a requester gets new pictures until three wrong answers at a courier within an hour (ten for everyone), then the staff answer.",
   "courier track starts a new courier without asking; make down also stops the AI service and the demo workers; Demo Freight on the demo site behaves like Delhivery for testing.")
-H1("20. Deterministic Automation Framework: Phases 0 to 7")
+H1("20. Deterministic Automation Framework: Phases 0 to 8")
 P("From 2026-12-10 the system becomes the Deterministic Automation Framework (DAF v3). Phase 0 renamed the component folders: engine, workers, agent and contracts. Phase 1 adds telemetry: what happened in every lookup, kept as checked records, without a tracking number, an answer or a secret in any of them. Details: docs/telemetry.md.")
 H2("What is recorded")
 B("Every lookup is a run. Database triggers write its events in the same transaction as each change of the job: the run starting and ending, each stage (queue, lookup, waiting for a person, waiting to retry) with its time, every failure with its category, and each challenge being asked, answered, refused, used or closed.",
@@ -1170,6 +1170,25 @@ courier transport switch all|<courier> on|off
 courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N --days N [--terms-confirmed]
 courier transport promote|ban|reject|reset <courier> <stage> <step>
 """)
+
+H2("Phase 8: the manifest decides retries; a lookup only a person can settle waits for them")
+B("A failed lookup is retried only when the task manifest lists its kind of failure and allows another attempt (at most 5). A worker's refused login is no longer retried; lookups the Engine stops because the courier refused their login still go on without an optional login.",
+  "A stopped lookup the agent may only look at (an answer whose result is unknown) now waits for the person to look the shipment up again. The agent is woken once; there are no follow-ups and the owner is not told. A later lookup that finishes closes it. Details: docs/task-manifest.md and docs/agent-handoffs.md.")
+
+H2("Whole-system test and spec fixes (after Phase 8)")
+B("Every suite was run and the code was checked against every chapter of the specification. The places where it did something the specification forbids were fixed: a retry that ran out goes to the agent (to look only); run summaries show when the agent has a run; events carry the courier's real lifecycle phase; open exceptions keep their runs and network traces; probe levels follow the specification (L1 tap, L2 in-page, L4 direct); a failed precheck demotes a step; a hold decision after its deadline ends as a timeout; a person's answer older than one hour is never submitted; gate G4 checks the lookup's own records; a recorded run submits the login once and fails G1 on a page it could not clean.",
+  "The JSON library of the Engine was upgraded (serde_json 1.0.157) for three published advisories.")
+
+H2("DAF Phase 9: the agent is woken and the operator is told")
+B("A stopped lookup the agent may fix now starts a repair of its courier at once (under the same daily limits as a repair from failure samples, never for a paused courier). The repair task carries each open handoff's wake text: what stopped and the steps the agent may take, in order.",
+  "The operator is told by an alert (needs_attention) and, when one is set, the platform's webhook (operator.attention): a handoff escalated after its follow-ups, the same code of a courier three times within 14 days (escalated at once), a lookup only a person can settle, a held result that ran out, a transport stop condition, and input rejected again and again (which also wakes the agent). Identifiers and a reason word only.",
+  "The kill switch stops a running lookup when it next wants a person's answer: the run ends disabled (class DISABLED) and clearing the switch does not revive it.",
+  "A new lookup's reply says when an earlier run of the same shipment still needs attention (earlier_runs).")
+
+H2("DAF Phase 10: the fix brief and the repair record")
+B("Every handoff carries a fix brief, built by the monitor at zero tokens: how often the failure was seen, the courier's earlier repairs, the last good run, where the run diverged, endpoints and versions that changed, and which evidence exists. The agent reads it first and may ask more through bounded, logged queries about its own courier only.",
+  "A published repair writes a repair record once: its root cause (category, statement, confidence, why unproven), the handoffs it answers, the script digests before and after, regression tests and whether the failure was fixed. Fail before, pass after is proven on real data: the fix read, live, a number the old adapter failed on. The first lookup with no agent after the merge is recorded as its live proof.",
+  "A happy lookup is checked end to end to make no model call, no repair and no handoff.")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")

@@ -31,7 +31,7 @@ class ErrorClass(StrEnum):
     """Error classes a worker may report.
 
     ``DELIVERY_LIMIT_EXCEEDED``, ``QUEUE_WAIT_EXCEEDED``, ``WORKER_LOST``,
-    ``INTERVENTION_EXPIRED``, ``CHALLENGE_LIMIT_EXCEEDED`` and ``AMBIGUOUS_LOOKUP`` are
+    ``INTERVENTION_EXPIRED``, ``CHALLENGE_LIMIT_EXCEEDED``, ``AMBIGUOUS_LOOKUP`` and ``DISABLED`` are
     deliberately absent: only the Engine assigns them.
     """
 

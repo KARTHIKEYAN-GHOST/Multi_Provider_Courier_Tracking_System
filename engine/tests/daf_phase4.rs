@@ -385,9 +385,10 @@ async fn a_lookup_whose_answer_may_have_been_used_is_not_finished(pool: PgPool) 
             .unwrap(),
         Finished::Unknown
     );
+    // It waits for a person (DAF Phase 8): the monitor's disposition, nothing else.
     assert_eq!(
         events_of(&pool, job_id).await,
-        ["enqueued", "wake_requested"]
+        ["enqueued", "wake_requested", "disposition:waiting_user"]
     );
 }
 

@@ -90,6 +90,8 @@ pub fn recorded_states() -> std::collections::BTreeSet<super::graph::State> {
         State::Held("before_delivery".into()),
         State::HeldAborted,
         State::HeldTimeout,
+        // DAF Phase 9 (09 §13): the kill switch stopped the run while it ran.
+        State::Disabled,
     ]
     .into_iter()
     .collect()

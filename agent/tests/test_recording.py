@@ -267,3 +267,34 @@ def test_escaped_values_identifiers_and_empty_text(tmp_path: Path) -> None:
 
 def test_recordings_are_kept_beside_the_work_dir_never_in_it(tmp_path: Path) -> None:
     assert recording.recordings_dir(tmp_path / "work") == tmp_path / "work-recordings"
+
+
+def test_a_page_the_sanitiser_refused_fails_g1(tmp_path: Path) -> None:
+    # 12 §3.3-3.4: a page change with no observation (the page was refused) and a deny-list hit
+    # never pass G1, though the action itself is recorded.
+    rec = recorder(tmp_path)
+    seq = rec.intent("open_page", why="the tracking page", expect=["track_form"], target="https://a.example/")
+    rec.effect(seq, outcome="ok", html=f"<button>{SECRET}</button>", url="https://a.example/")
+    assert rec.actions[-1]["observationBlocked"] is True
+    full_procedure(rec)
+    bundle = rec.close(outcome="success", usage={"steps": 1})
+    assert not bundle["g1"]["passed"]
+    criteria = {c["name"]: c["pass"] for c in bundle["g1"]["criteria"]}
+    assert criteria["observation_at_every_page_change"] is False
+    assert criteria["sanitiser_zero_hits"] is False
+
+
+def test_the_login_is_submitted_at_most_once(tmp_path: Path) -> None:
+    # 12 §3.2 guardrail 2: the click after typing the login is its submit, irreversible, once.
+    rec = recorder(tmp_path)
+    for _ in range(2):
+        seq = rec.intent("type", why="the stored login", target="#pw", typed="{{login.password}}")
+        rec.effect(seq, outcome="ok")
+        if rec._counters:
+            with pytest.raises(RecordingRefused, match="at most once"):
+                rec.intent("click", why="sign in", target="#signin")
+            return
+        seq = rec.intent("click", why="sign in", target="#signin")
+        assert rec.actions[-1]["irreversible"] is True
+        rec.effect(seq, outcome="ok")
+    raise AssertionError("the second sign-in was not refused")

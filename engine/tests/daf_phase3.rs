@@ -343,8 +343,52 @@ async fn no_answer_is_handed_to_the_courier_while_paused(pool: PgPool) {
         0,
         "nothing journalled: the courier never saw the answer"
     );
+    // 09 §13: the run the switch stopped ends `disabled`; clearing the switch revives nothing.
+    let (state, class): (String, String) =
+        sqlx::query_as("SELECT run_state, last_error_class::text FROM tracking_jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), class.as_str()), ("disabled", "DISABLED"));
     assert_eq!(unpause(&pool, &key, "all").await.status, 204);
-    assert_eq!(fetch(&pool, job_id, &id, Some(resumed)).await, Ok(()));
+    assert_eq!(
+        fetch(&pool, job_id, &id, Some(resumed)).await,
+        Err("attempt_not_in_flight")
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_answer_older_than_its_max_age_is_never_handed_out(pool: PgPool) {
+    // 04 §2.2, 05 L5: the age is checked right before the answer is used (maxAgeMs, 1 h).
+    let (key, job_id, execution) = running_job(&pool).await;
+    handle(&pool, &challenge(job_id, execution)).await;
+    let id = open_challenge(&pool, &key).await;
+    answer(&pool, &key, &id).await;
+    let resumed = Uuid::now_v7();
+    handle(&pool, &started(job_id, resumed)).await;
+    sqlx::query("UPDATE human_interventions SET answered_at = now() - interval '61 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&pool, job_id, &id, Some(resumed)).await,
+        Err("answer_too_old")
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM daf_submission_journal").await,
+        0,
+        "nothing journalled: the courier never saw the answer"
+    );
+    // The lookup ends as an expired answer; the person looks again.
+    assert_eq!(
+        text(
+            &pool,
+            "SELECT status::text || ' ' || last_error_class::text FROM tracking_jobs"
+        )
+        .await,
+        "FAILED INTERVENTION_EXPIRED"
+    );
 }
 
 // ----------------------------------------------------------------------------- webhooks

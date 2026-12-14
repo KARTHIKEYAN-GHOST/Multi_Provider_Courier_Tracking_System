@@ -289,6 +289,35 @@ def as_text(body: Any, limit: int = 30_000) -> str:
 #: The error classes a failure the Engine stores for a repair can have: a worker's
 #: (contracts/schemas/v1/common.schema.json, ``workerErrorClass``) and the Engine's own
 #: NOT_FOUND for a shipment the courier no longer knows. Anything else is shown as UNKNOWN.
+#: The codes a handoff may carry: the worker's classes and the Engine's own.
+HANDOFF_CODES = frozenset(
+    {
+        "NETWORK_TIMEOUT",
+        "NETWORK_CONNECT",
+        "HTTP_5XX",
+        "RATE_LIMITED",
+        "BLOCKED",
+        "AUTH_INVALID",
+        "AUTH_EXPIRED",
+        "PARSE_ERROR",
+        "SCHEMA_DRIFT",
+        "ADAPTER_TIMEOUT",
+        "INTERNAL",
+        "UNKNOWN",
+        "SESSION_LOST",
+        "DELIVERY_LIMIT_EXCEEDED",
+        "QUEUE_WAIT_EXCEEDED",
+        "WORKER_LOST",
+        "INTERVENTION_EXPIRED",
+        "CHALLENGE_LIMIT_EXCEEDED",
+        "AMBIGUOUS_LOOKUP",
+        "DELIVERY_UNCERTAIN",
+        "INPUT_REJECTED",
+        "INPUT_ACK_UNCONFIRMED",
+        "INPUT_CHALLENGE_UNAVAILABLE",
+    }
+)
+
 ERROR_CLASSES = frozenset(
     {"NETWORK_TIMEOUT", "NETWORK_CONNECT", "HTTP_5XX", "RATE_LIMITED", "BLOCKED", "AUTH_INVALID",
      "AUTH_EXPIRED", "PARSE_ERROR", "SCHEMA_DRIFT", "ADAPTER_TIMEOUT", "INTERNAL", "UNKNOWN",
@@ -307,8 +336,12 @@ def repair(
     signals: list[tuple[str, str, str]] | None = None,
     versions: dict[str, str] | None = None,
     running_version: str | None = None,
+    handoffs: list[tuple[str, str, str]] | None = None,
 ) -> str:
-    """``failures``: (kept page's local name, error class, error message, scrubbed answer).
+    """``handoffs`` (DAF Phase 9, 10): (code, the Engine's wake text, its fix brief as JSON) of
+    each lookup that stopped and waits for this repair, oldest first.
+
+    ``failures``: (kept page's local name, error class, error message, scrubbed answer).
     ``signals`` (Phase 6): (error class, signal, error message) of failures without an answer
     to show: a timeout, a sign-in that kept ending. ``versions``: the adapter version each kept
     page failed with, by local name; one older than ``running_version`` is said to be so
@@ -332,6 +365,25 @@ def repair(
     ]
     if context:
         parts.append("For reference only (you cannot change these):\n\n" + _files(context))
+    if handoffs:
+        parts.append(
+            f"{len(handoffs)} stopped lookup(s) wait for this repair (the Engine's handoffs). For each, "
+            "in this order:\n\n"
+            + "\n\n".join(
+                f"Handoff {i} ({code if code in HANDOFF_CODES else 'UNKNOWN'}):\n{wake}"
+                + ("\n" + _block("its fix brief (the Engine's records)", brief[:4000]) if brief else "")
+                for i, (code, wake, brief) in enumerate(handoffs, 1)
+            )
+            + "\n\nRead each fix brief first. The query action reads more of the Engine's records "
+            'about this courier: {"action": "query", "preset": "<name>", ...arguments}, presets '
+            "brief (handoff), similar (code, stage), last-good (stage), baseline (stage), diff and "
+            "env-diff (run, against), net (run, step), endpoint (id), path (id), repairs (stage), "
+            'run (run). When you finish, add "root_cause": {"category": selector_drift|timing|'
+            "external_render|classification|env|config|platform_drift|logic|validation|delivery|"
+            'unknown, "statement": one sentence without numbers or names, "confidence": '
+            'proven|probable|unproven, and only when unproven "unproven_because": '
+            "no_dom_snapshot|no_network_detail|not_reproducible|external|no_time}."
+        )
     for name, error_class, message, answer in failures:
         # Outside the untrusted block: only a name the Engine and the SDK use (bug fixes 9, L41).
         error_class = error_class if error_class in ERROR_CLASSES else "UNKNOWN"

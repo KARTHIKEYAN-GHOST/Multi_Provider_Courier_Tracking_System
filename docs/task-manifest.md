@@ -14,11 +14,14 @@ Phase 2 builds three milestones of the Deterministic Automation Framework spec:
 describes a task. It has one request type, `track`, which takes the path `queue → lookup`.
 
 - **`queue`**: the job waits for a worker. It may be retried, for the retryable classes. The
-  manifest's `maxAttempts` (5) is the spec's ceiling. For now the Engine still decides from the
-  provider's own `max_attempts` (3 or 4) and from each failure's `retryable` flag; making the
-  manifest drive the retry decision is left to a later phase. One example of the gap: a login the
-  courier refuses mid-lookup closes the attempt as a retryable `AUTH_INVALID`, which the
-  manifest's `retryOn` does not list.
+  manifest decides (since DAF Phase 8, `close_attempt::manifest_retry`): a failure is retried
+  only when its class is one `retryOn` lists, the failure itself says it is retryable, and the
+  attempt is below both the courier's `max_attempts` and the manifest's `maxAttempts` (5). A
+  worker's `AUTH_INVALID` is therefore never retried. One exception: lookups the Engine closes
+  because the courier refused the login they would use (bug fixes 4c1) keep their own rule (they
+  go on without an optional login, with the try given back), since they never ran. The
+  backoff is still the courier's own (`retry_base_ms`, doubling, capped at `retry_max_ms`), not
+  `backoffMs`.
 - **`lookup`**: the worker looks the shipment up. A one-time code, CAPTCHA or login may stop
   it; the person's answer is the one irreversible step (`submit_answer`). Its idempotency key is
   `{runId}:challenge:{challengeId}`.

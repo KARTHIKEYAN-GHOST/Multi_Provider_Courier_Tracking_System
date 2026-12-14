@@ -36,6 +36,13 @@ pub async fn purge_runs(pool: &PgPool, days: i32, batch: i64) -> Result<Purged, 
                        OR EXISTS (SELECT 1 FROM telemetry_index i
                                    WHERE i.kind = 'privacy' AND i.record_key = 'summary:' || r.run_id)))
                  OR (r.ended_at IS NULL AND r.started_at < now() - make_interval(days => $1 * 2)))
+            -- An exception still open keeps its run (13 §9): a handoff not delivered or
+            -- superseded, up to twice the age.
+            AND NOT EXISTS (
+                SELECT 1 FROM daf_handoff_state s
+                 WHERE s.job_id = r.run_id AND NOT s.superseded
+                   AND s.disposition IS DISTINCT FROM 'delivered'
+                   AND coalesce(r.ended_at, r.started_at) >= now() - make_interval(days => $1 * 2))
             AND NOT EXISTS (
                 SELECT 1 FROM telemetry_events e
                   JOIN repair_tasks t ON t.status IN ('pending', 'running')
@@ -92,6 +99,19 @@ pub async fn purge_runs(pool: &PgPool, days: i32, batch: i64) -> Result<Purged, 
 /// Deletes up to `batch` events outside any run (environment snapshots, queries, privacy
 /// notices, earlier retention records) older than `days` days. A privacy notice goes only once
 /// it is indexed: its index line stays. Returns how many were deleted. `days <= 0`: keeps all.
+/// The index-tier event types that have no index line of their own (13 §9: kept
+/// indefinitely). The others of the tier (environment snapshots, privacy notices) live on in
+/// their index lines; `retention.deleted` is the record of a purge.
+fn index_tier() -> Vec<String> {
+    const NO_INDEX_LINE: &[&str] = &["transport.attempt", "lifecycle.changed"];
+    super::registry::registry()
+        .events
+        .iter()
+        .filter(|(name, spec)| spec.tier == "index" && NO_INDEX_LINE.contains(&name.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 pub async fn purge_system(pool: &PgPool, days: i32, batch: i64) -> Result<u64, sqlx::Error> {
     if days <= 0 {
         return Ok(0);
@@ -104,6 +124,8 @@ pub async fn purge_system(pool: &PgPool, days: i32, batch: i64) -> Result<u64, s
         "DELETE FROM telemetry_events WHERE id IN (
              SELECT e.id FROM telemetry_events e
               WHERE e.run_id IS NULL AND e.at < now() - make_interval(days => $1)
+                -- Index-tier events without an index line are kept indefinitely (13 §9).
+                AND e.type <> ALL ($3)
                 AND (e.type NOT IN ('privacy.redaction_blocked', 'privacy.field_dropped')
                      OR EXISTS (SELECT 1 FROM telemetry_index i
                                  WHERE i.kind = 'privacy' AND i.record_key = e.id::text))
@@ -113,6 +135,7 @@ pub async fn purge_system(pool: &PgPool, days: i32, batch: i64) -> Result<u64, s
     )
     .bind(days)
     .bind(batch)
+    .bind(index_tier())
     .execute(&mut *tx)
     .await?
     .rows_affected();

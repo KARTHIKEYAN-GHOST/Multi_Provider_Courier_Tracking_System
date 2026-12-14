@@ -1099,6 +1099,15 @@ struct StoredAnswer {
 /// M3) and a second request is refused, so a redelivered `job.resume` cannot submit the
 /// answer twice.
 /// Every request is audited (never with the answer).
+/// The most age (ms) a person's answer may have when it is used: the smallest `maxAgeMs` of
+/// the task's human inputs (one hour without a manifest).
+fn max_answer_age_ms() -> f64 {
+    crate::task::courier::load()
+        .ok()
+        .and_then(|m| m.human_inputs.0.values().map(|h| h.max_age_ms).min())
+        .unwrap_or(3_600_000) as f64
+}
+
 pub async fn resolve_response(
     pool: &PgPool,
     master: &MasterKey,
@@ -1156,6 +1165,20 @@ pub async fn resolve_response(
         if stored.status != "answered" {
             break 'decide Err("no_answer_stored");
         }
+        // 04 §2.2, 05 L5: the answer's age is checked right before it is used. One older than
+        // the manifest's maxAgeMs (a backlog held the resume back) is not handed out.
+        let stale: Option<bool> = sqlx::query_scalar(
+            "SELECT answered_at < clock_timestamp() - $2 * interval '1 millisecond'
+               FROM human_interventions WHERE id = $1",
+        )
+        .bind(request.intervention_id)
+        .bind(max_answer_age_ms())
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        if stale == Some(true) {
+            break 'decide Err("answer_too_old");
+        }
         let (Ok(key_nonce), Ok(nonce)) = (key_nonce.try_into(), nonce.try_into()) else {
             break 'decide Err("decryption_failed");
         };
@@ -1174,6 +1197,26 @@ pub async fn resolve_response(
             }
         }
     };
+    // A stale answer ends the lookup as an expired answer (the person is told to try again);
+    // nothing was handed out, so nothing may have been submitted.
+    if matches!(decision, Err("answer_too_old")) {
+        let closure = Closure::Failed {
+            class: ErrorClass::InterventionExpired,
+            message: "the answer was too old to use when the lookup went on; look the shipment up again",
+            retryable: false,
+            retry_after_ms: None,
+            closed_by: ClosedBy::Engine,
+            execution_id: None,
+        };
+        close_attempt(
+            &mut conn,
+            request.job_id,
+            request.attempt,
+            &closure,
+            RetryPolicy::default(),
+        )
+        .await?;
+    }
     // DAF Phase 3 (M6): the kill switch is checked before the irreversible stage. The answer
     // is not handed out (nor journalled) while it stops the job's courier.
     if decision.is_ok() {
@@ -1190,6 +1233,26 @@ pub async fn resolve_response(
         if code.is_some() {
             decision = Err("kill_switch");
         }
+    }
+    // 09 §13: a run the kill switch stops while it runs ends `disabled` (the Engine closes it;
+    // the worker's own failure for the refused answer then finds the attempt closed).
+    if matches!(decision, Err("kill_switch")) {
+        let closure = Closure::Failed {
+            class: ErrorClass::Disabled,
+            message: "the operator paused the courier while the lookup ran",
+            retryable: false,
+            retry_after_ms: None,
+            closed_by: ClosedBy::Engine,
+            execution_id: None,
+        };
+        close_attempt(
+            &mut conn,
+            request.job_id,
+            request.attempt,
+            &closure,
+            RetryPolicy::default(),
+        )
+        .await?;
     }
     // The submission journal's intent (DAF M3): an answer is handed out once. A second
     // request (a redelivered `job.resume`, a copy of the worker) is refused; the courier

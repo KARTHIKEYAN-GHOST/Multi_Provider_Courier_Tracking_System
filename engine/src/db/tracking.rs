@@ -521,6 +521,7 @@ macro_rules! request_select {
                 EXISTS (SELECT 1 FROM adapters ra JOIN repair_tasks rt ON rt.adapter_key = ra.key
                          WHERE ra.provider_id = p.id AND rt.kind = 'repair'
                            AND ((rt.status IN ('pending', 'running')
+                                 AND NOT rt.request ? 'handoff_job'
                                  AND rt.created_at > clock_timestamp() - interval '6 hours')
                              OR (rt.status = 'published'
                                  AND (rt.merged_at IS NULL

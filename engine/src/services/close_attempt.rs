@@ -93,7 +93,7 @@ pub struct Closed {
 // concurrent writer, so the decision is always made on committed data.
 macro_rules! will_retry {
     () => {
-        "(NOT $3 AND $7 AND j.attempt < j.max_attempts AND (NOT $8 OR j.dead_letter_count + 1 <= $9))"
+        "(NOT $3 AND $7 AND j.attempt < LEAST(j.max_attempts, $12) AND (NOT $8 OR j.dead_letter_count + 1 <= $9))"
     };
 }
 
@@ -204,6 +204,17 @@ pub async fn close_attempt(
         // No retry once a person's answer was used in the job.
         (class, message, retryable && !journal.any_intent)
     };
+    // DAF Phase 8: the task manifest decides too (09 §3.5): its class must be one the queue
+    // stage's `retryOn` lists, and never past its `maxAttempts`. Not for a lookup the Engine
+    // closed because the courier refused the login it would use (bug fixes 4c1): that lookup
+    // never ran with the login, it goes on without it where the login is optional, and the try
+    // given back for it must count (the cap would take it away again).
+    let (listed, manifest_max) = if closed_by == ClosedBy::Engine {
+        (true, i32::MAX)
+    } else {
+        manifest_retry(class)
+    };
+    let retryable = retryable && listed;
     let is_dead_letter = closed_by == ClosedBy::DeadLetter;
     // ±20 % jitter, so jobs that failed together do not all retry at the same instant.
     let jitter = 0.8 + 0.4 * rand::random::<f64>();
@@ -255,6 +266,7 @@ pub async fn close_attempt(
     .bind(policy.max_dead_letter_retries)
     .bind(jitter)
     .bind(retry_after_ms)
+    .bind(manifest_max)
     .fetch_optional(&mut *conn)
     .await?;
 
@@ -279,6 +291,26 @@ pub async fn close_attempt(
         .await?;
     }
     Ok(closed)
+}
+
+/// The queue stage's retry block of the task manifest: whether `class` is one it retries, and
+/// its most attempts. Without one (the Engine refuses to start on a manifest that does not
+/// load), nothing is retried.
+pub fn manifest_retry(class: Option<ErrorClass>) -> (bool, i32) {
+    let Some(retry) = crate::task::courier::load()
+        .ok()
+        .and_then(|m| m.stages.get("queue"))
+        .and_then(|s| s.retry.as_ref())
+    else {
+        return (false, 1);
+    };
+    let listed = class
+        .map(class_code)
+        .is_some_and(|code| retry.retry_on.contains(&code));
+    (
+        listed,
+        i32::try_from(retry.max_attempts).unwrap_or(i32::MAX),
+    )
 }
 
 /// The code of an error class, as the manifest and the database spell it.

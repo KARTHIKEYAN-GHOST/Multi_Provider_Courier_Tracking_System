@@ -108,7 +108,8 @@
       { "code": "SCHEMA_DRIFT", "adapter": "adapterErrors", "stages": ["lookup"] },
       { "code": "INTERVENTION_EXPIRED", "adapter": "engineClassifier", "stages": ["lookup"] },
       { "code": "CHALLENGE_LIMIT_EXCEEDED", "adapter": "engineClassifier", "stages": ["lookup"] },
-      { "code": "AMBIGUOUS_LOOKUP", "adapter": "engineClassifier", "stages": ["lookup"] }
+      { "code": "AMBIGUOUS_LOOKUP", "adapter": "engineClassifier", "stages": ["lookup"] },
+      { "code": "DISABLED", "adapter": "engineClassifier", "stages": ["lookup"] }
     ],
     "routes": {
       "HUMAN_CANCEL":            { "disposition": "message_only", "wake": "never", "terminal": true },
@@ -153,7 +154,9 @@
       "PARSE_ERROR":             { "class": "PROGRAM_DEFECT", "reason": "parsing", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
       "SCHEMA_DRIFT":            { "class": "PROGRAM_DEFECT", "reason": "changed_ui", "disposition": "agent", "wake": "always", "allowedAgentActions": ["inspect", "finish", "propose_change"] },
       "INTERVENTION_EXPIRED":    { "class": "INPUT_TIMEOUT", "reason": "no_answer", "disposition": "message_only", "wake": "never", "terminal": true },
-      "CHALLENGE_LIMIT_EXCEEDED": { "class": "EXTERNAL_REJECTION", "reason": "{kind}_rejected", "disposition": "message_only", "wake": "never", "terminal": true }
+      "CHALLENGE_LIMIT_EXCEEDED": { "class": "EXTERNAL_REJECTION", "reason": "{kind}_rejected", "disposition": "message_only", "wake": "if_bound_and_repeating", "terminal": true },
+      "DISABLED":                { "class": "HUMAN_CANCEL", "reason": "kill_switch", "disposition": "message_only", "wake": "never", "terminal": true,
+                                   "userMessage": "The operator paused this courier, so the lookup stopped. Refresh it once the courier is back." }
     },
     "escalation": { "repeatThreshold": 3, "windowDays": 14, "to": "owner" }
   },
@@ -177,6 +180,6 @@
     "usageSource": "host_accounting",
     "priceTableRef": "contracts/telemetry/v1/price-table.json",
     "retention": { "runRecordsDays": 400 },
-    "queryPresets": ["run", "similar", "last-good", "baseline", "diff", "env-diff"]
+    "queryPresets": ["run", "similar", "last-good", "baseline", "diff", "env-diff", "brief", "net", "endpoint", "path", "repairs"]
   }
 }

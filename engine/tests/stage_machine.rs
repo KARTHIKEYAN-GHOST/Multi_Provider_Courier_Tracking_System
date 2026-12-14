@@ -423,7 +423,7 @@ async fn a_new_challenge_completes_the_answer_and_the_lookup_is_not_retried(pool
         job(&pool).await,
         (
             "FAILED".into(),
-            "ended_external:NETWORK_TIMEOUT".into(),
+            "agent_review_required".into(),
             "NETWORK_TIMEOUT".into()
         )
     );
@@ -533,7 +533,7 @@ async fn an_answer_during_a_repair_ends_a_lookup_that_already_used_one(pool: PgP
         job(&pool).await,
         (
             "FAILED".into(),
-            "ended_external:INTERNAL".into(),
+            "agent_review_required".into(),
             "INTERNAL".into()
         )
     );

@@ -341,6 +341,8 @@ class Recorder:
     _started: float = 0.0
     #: Observations and network lines the sanitiser refused to keep (fail closed).
     blocked: int = 0
+    #: The login was typed: the next click submits it (at most once a recording).
+    _armed_login: bool = False
 
     def __post_init__(self) -> None:
         if not self.rec_id:
@@ -384,12 +386,19 @@ class Recorder:
         if kind == "type" and ref and ref.startswith("{{answer."):
             # Typing a person's answer arms its submit: the next click is irreversible.
             self._armed_answer = ref.removeprefix("{{answer.").split("}}")[0]
+        if kind == "type" and ref and ref.startswith("{{login."):
+            # Typing the login arms its submit too (12 §3.2 guardrail 2: one login a recording;
+            # a second could lock the account).
+            self._armed_login = True
         if submits_answer is not None:
             # An answer sent by a request or an address is its submit too.
             irreversible, counter = True, counter or f"answer:{submits_answer}#{self.answer_instance}"
         elif kind == "click" and self._armed_answer is not None:
             irreversible, counter = True, counter or f"answer:{self._armed_answer}#{self.answer_instance}"
             self._armed_answer = None
+        elif kind == "click" and self._armed_login:
+            irreversible, counter = True, counter or "login"
+            self._armed_login = False
         if irreversible:
             counter = (
                 counter or f"{kind}:{' '.join((target or '').lower().replace(chr(39), chr(34)).split())[:80]}"
@@ -439,12 +448,15 @@ class Recorder:
             self._counters.discard(self._open.counter)
         self._open = None
         before = self.observations[self._obs]["pageKey"]
+        page_blocked = False
         if html is not None and url is not None:
             try:
                 observation = sanitise_page(self._obs + 1, html, url, self.deny)
             except RecordingRefused:
-                # Fails closed: the page is not kept (the action still has its effect line).
+                # Fails closed: the page is not kept (the action still has its effect line,
+                # marked, so gate G1 sees the page change it has no observation of).
                 self.blocked += 1
+                page_blocked = True
             else:
                 self._obs += 1
                 self.observations[self._obs] = observation
@@ -466,6 +478,7 @@ class Recorder:
             "postObs": self._obs, "pageKeyAfter": after["pageKey"],
             "pageChanged": after["pageKey"] != before,
             "networkSeq": [first, self._net_seq] if self._net_seq >= first else [],
+            **({"observationBlocked": True} if page_blocked else {}),
             "evidence": {"structureDigest": after["structureDigest"]},
         })  # fmt: skip
 
@@ -538,7 +551,12 @@ class Recorder:
             "purpose": self.purpose,
             "outcome": outcome,
             "driverVersion": DRIVER_VERSION,
-            "sanitiser": {"version": SANITISER_VERSION, "denyListHits": 0, "blockedLines": self.blocked},
+            # Every page or line the sanitiser refused is a deny-list hit (G1 needs none).
+            "sanitiser": {
+                "version": SANITISER_VERSION,
+                "denyListHits": self.blocked,
+                "blockedLines": self.blocked,
+            },
             "counts": counts,
         }
         return files
@@ -640,7 +658,11 @@ def lint_bundle(files: Mapping[str, Any]) -> dict[str, Any]:
     ordered = all(
         seq in intents and actions.index(intents[seq]) < actions.index(effects[seq]) for seq in effects
     ) and all(seq in effects for seq, a in intents.items() if a.get("irreversible"))
-    page_changes = all(has_obs(e.get("postObs")) for e in effects.values() if e.get("pageChanged", True))
+    page_changes = all(
+        has_obs(e.get("postObs")) and not e.get("observationBlocked")
+        for e in effects.values()
+        if e.get("pageChanged", True) or e.get("observationBlocked")
+    )
     lines = [line for line in files.get("network.jsonl") or [] if isinstance(line, dict)]
     requests = {line.get("seq") for line in lines if line.get("actionSeq") is not None}
     network = len(lines) == len(files.get("network.jsonl") or []) and all(

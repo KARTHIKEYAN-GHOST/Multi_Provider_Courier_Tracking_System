@@ -37,12 +37,18 @@ REPORT_WAITS_S = (0.0, 2.0, 10.0)
 
 
 def _report_published(
-    engine: EngineClient, task: Task, commit_sha: str, summary: str, *, proven: bool = False
+    engine: EngineClient,
+    task: Task,
+    commit_sha: str,
+    summary: str,
+    *,
+    proven: bool = False,
+    record: dict[str, Any] | None = None,
 ) -> None:
     for wait in REPORT_WAITS_S:
         time.sleep(wait)
         try:
-            engine.published(task, commit_sha, summary, proven=proven)
+            engine.published(task, commit_sha, summary, proven=proven, record=record)
             return
         except EngineUnavailable as error:
             log.warning("published_not_reported", task=task.id, reason=str(error))
@@ -194,7 +200,9 @@ def run_once(
     else:
         _report_usage(engine, repairer, task)
         if done.pushed:
-            _report_published(engine, task, done.commit_sha, done.summary, proven=done.proven)
+            _report_published(
+                engine, task, done.commit_sha, done.summary, proven=done.proven, record=done.record
+            )
         else:
             engine.failed(task, "dry run: checked and committed locally, not pushed", dry_run=True)
     return True

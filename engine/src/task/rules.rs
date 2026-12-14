@@ -941,9 +941,9 @@ fn rule3_retry_scope(c: &mut Checker) {
                     format!("stages.{s}.retry"),
                     "an irreversible stage cannot be retried",
                 );
-            } else if first.is_some_and(|f| i > f) {
+            } else if first.is_some_and(|f| i >= f) {
                 let f = &rt.path[first.unwrap_or_default()];
-                c.fault(3, format!("stages.{s}.retry"), format!("follows `{f}` on request type `{name}`, which acts irreversibly or takes a person's input; retries are allowed only before"));
+                c.fault(3, format!("stages.{s}.retry"), format!("is or follows `{f}` on request type `{name}`, which acts irreversibly or takes a person's input; retries are allowed only before"));
             }
         }
     }

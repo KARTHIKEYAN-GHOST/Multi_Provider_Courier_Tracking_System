@@ -288,7 +288,9 @@ macro_rules! dispatch_target_select {
                 c.id AS credential_id, c.refused_at IS NOT NULL AS credential_refused,
                 EXISTS (SELECT 1 FROM repair_tasks t
                         WHERE t.adapter_key = a.key AND t.kind = 'repair'
-                          AND ((t.status IN ('pending', 'running')
+                          -- A repair the monitor opened for one stopped lookup (DAF
+                          -- Phase 9) holds nobody until it proposes a fix.
+                          AND ((t.status IN ('pending', 'running') AND NOT t.request ? 'handoff_job'
                                 AND t.created_at > clock_timestamp() - interval '6 hours')
                             OR (t.status = 'published'
                                 AND (t.merged_at IS NULL

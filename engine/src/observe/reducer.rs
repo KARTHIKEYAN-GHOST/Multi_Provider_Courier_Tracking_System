@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::registry::canonical_line;
 
 pub const REDUCER: &str = "engine-reduce";
-pub const REDUCER_VERSION: &str = "1.0.0";
+pub const REDUCER_VERSION: &str = "1.1.0";
 
 fn get<'a>(event: &'a Value, key: &str) -> &'a Value {
     event.get(key).unwrap_or(&Value::Null)
@@ -55,7 +55,30 @@ pub fn order(events: &mut [Value]) {
 }
 
 /// The summary of one run, as canonical bytes. `events` are the run's events in any order.
-pub fn reduce(mut events: Vec<Value>) -> String {
+pub fn reduce(events: Vec<Value>) -> String {
+    reduce_as(events, REDUCER_VERSION)
+}
+
+/// Whether a failed run with `code` went to the agent: its route (or, for an `AMBIGUOUS_`
+/// code without one, the `AMBIGUOUS_*` route) is the agent's, or an `auto_retry` that ran out
+/// (09 §8: downgraded to the agent). The monitor hands every such run over.
+fn went_to_agent(code: &str) -> bool {
+    use crate::task::manifest::Disposition;
+    let Ok(manifest) = crate::task::courier::load() else {
+        return false;
+    };
+    let routes = &manifest.exceptions.routes;
+    let route = routes.get(code).or_else(|| {
+        code.starts_with("AMBIGUOUS_")
+            .then(|| routes.get(crate::task::rules::AMBIGUOUS_ANY))
+            .flatten()
+    });
+    route.is_some_and(|r| matches!(r.disposition, Disposition::Agent | Disposition::AutoRetry))
+}
+
+/// The summary as reducer `version` wrote it: "1.0.0" never marked a run as the agent's
+/// (`telemetry verify` re-derives each stored summary with its own version).
+pub fn reduce_as(mut events: Vec<Value>, version: &str) -> String {
     order(&mut events);
     let started = events.iter().find(|e| get(e, "type") == "run.started");
     let ended = events.iter().rev().find(|e| get(e, "type") == "run.ended");
@@ -143,6 +166,21 @@ pub fn reduce(mut events: Vec<Value>) -> String {
             None => missing("not_applicable"),
         };
 
+    let handoff_keys: Vec<String> = match (ended, version) {
+        (_, "1.0.0") | (None, _) => vec![],
+        (Some(end), _) => {
+            // A run without a code is UNKNOWN, as the monitor reads it.
+            let code = data(end, "code").as_str().unwrap_or("UNKNOWN");
+            if data(end, "finalState") == "failed" && went_to_agent(code) {
+                let attempt = data(end, "attempts").as_i64().unwrap_or(1);
+                let run = envelope("runId");
+                vec![format!("{}:{attempt}:lookup", run.as_str().unwrap_or(""))]
+            } else {
+                vec![]
+            }
+        }
+    };
+    let touched = !handoff_keys.is_empty();
     let fields: Vec<(&str, Value)> = vec![
         ("v", json!(1)),
         ("taskId", json!(envelope("taskId"))),
@@ -166,10 +204,11 @@ pub fn reduce(mut events: Vec<Value>) -> String {
         ("code", json!(from_end("code"))),
         ("attempts", json!(from_end("attempts"))),
         ("challenges", json!(from_end("challenges"))),
-        // No agent acts inside a run yet: sessions are tied to runs from Phase 4.
-        ("agentTouched", json!(false)),
+        // A run that ended for the agent is handed over (DAF Phase 4): its handoff key. The
+        // agent's sessions are repairs of the courier, indexed on their own (agent-sessions).
+        ("agentTouched", json!(touched)),
         ("agentSessions", json!([])),
-        ("handoffKeys", json!([])),
+        ("handoffKeys", json!(handoff_keys)),
         (
             "tokens",
             json!({"in": 0, "out": 0, "cacheRead": 0, "cacheWrite": 0}),
@@ -191,7 +230,7 @@ pub fn reduce(mut events: Vec<Value>) -> String {
         ),
         (
             "derivedBy",
-            json!({"reducer": REDUCER, "version": REDUCER_VERSION, "at": ended_at.clone()}),
+            json!({"reducer": REDUCER, "version": version, "at": ended_at.clone()}),
         ),
     ];
     let mut summary = Value::Object(

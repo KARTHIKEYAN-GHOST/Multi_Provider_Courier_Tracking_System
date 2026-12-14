@@ -366,18 +366,39 @@ async fn a_mock_portal_step_is_promoted_to_hybrid_and_demoted_by_drift(pool: PgP
     )
     .await;
     assert_eq!(reply.status, 403);
+    // 14 §5: L4 (direct) needs the terms confirmed too; L2 is the in-page shadow.
     let reply = owner_post(
         &pool,
         &key,
         BUDGET,
-        json!({"level": "L1", "total": 30, "perDay": 20, "days": 7}),
+        json!({"level": "L4", "total": 30, "perDay": 20, "days": 7}),
+    )
+    .await;
+    assert_eq!(reply.body["error"]["code"], "terms_not_confirmed");
+    let reply = owner_post(
+        &pool,
+        &key,
+        BUDGET,
+        json!({"level": "L3", "total": 30, "perDay": 20, "days": 7, "termsConfirmed": true}),
+    )
+    .await;
+    assert_eq!(
+        reply.status, 422,
+        "L3 is a promotion, not a budget: {:?}",
+        reply.body
+    );
+    let reply = owner_post(
+        &pool,
+        &key,
+        BUDGET,
+        json!({"level": "L2", "total": 30, "perDay": 20, "days": 7, "termsConfirmed": true}),
     )
     .await;
     assert_eq!(reply.status, 201, "{:?}", reply.body);
     assert_eq!(step_state(&pool).await, "approved_shadow");
 
-    // Shadowing: 10 equal probes over two kinds of result → promotable. L1 caps the rung at
-    // hybrid, though the manifest allows direct.
+    // Shadowing: 10 equal probes over two kinds of result → promotable. L2 caps the rung at
+    // hybrid:inpage, though the manifest allows direct.
     for run in 10..20 {
         let r = lookup(&pool, &key, &worker, run, true, false, faithful(run)).await;
         let plan = r.plan.unwrap();

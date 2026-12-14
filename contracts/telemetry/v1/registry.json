@@ -14,7 +14,7 @@
     "NETWORK_TIMEOUT", "NETWORK_CONNECT", "HTTP_5XX", "RATE_LIMITED", "BLOCKED", "AUTH_INVALID",
     "AUTH_EXPIRED", "PARSE_ERROR", "SCHEMA_DRIFT", "ADAPTER_TIMEOUT", "INTERNAL", "UNKNOWN",
     "SESSION_LOST", "DELIVERY_LIMIT_EXCEEDED", "QUEUE_WAIT_EXCEEDED", "WORKER_LOST",
-    "INTERVENTION_EXPIRED", "CHALLENGE_LIMIT_EXCEEDED", "AMBIGUOUS_LOOKUP"
+    "INTERVENTION_EXPIRED", "CHALLENGE_LIMIT_EXCEEDED", "AMBIGUOUS_LOOKUP", "DISABLED"
   ],
   "maxLineBytes": 4095,
   "kindPatterns": {
@@ -183,7 +183,7 @@
       "tier": "run_records",
       "run": false,
       "data": {
-        "preset": {"kind": "enum", "values": ["run", "similar", "last-good", "baseline", "diff", "env-diff"]},
+        "preset": {"kind": "enum", "values": ["run", "similar", "last-good", "baseline", "diff", "env-diff", "brief", "net", "endpoint", "path", "repairs"]},
         "args": {"kind": "refmap"},
         "rows": {"kind": "integer", "min": 0},
         "truncated": {"kind": "boolean"},

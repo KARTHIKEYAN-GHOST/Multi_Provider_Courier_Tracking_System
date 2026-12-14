@@ -33,6 +33,28 @@ def test_a_delivered_shipment(stack: Stack, user: User) -> None:
     assert (log["disposition"], log["worker_id"]) == ("accepted", "e2e-worker")
 
 
+def test_a_happy_lookup_makes_no_model_call_and_no_handoff(stack: Stack, user: User) -> None:
+    """DAF 08 (M0b exit): the mock happy path makes zero model calls: no AI task, no tokens
+    counted, nothing handed to the agent, and its run summary says the agent never touched it."""
+    view = user.wait_for(user.submit(number("OK")), timeout_s=10)
+    job_id = view["latest_job"]["id"]
+    # Scoped to this lookup: other tests' failures start repairs of the same courier.
+    (counts,) = stack.query(
+        "SELECT (SELECT count(*) FROM audit_log WHERE job_id = %s AND action LIKE 'repair.%%') AS repairs,"
+        " (SELECT count(*) FROM repair_tasks WHERE request->>'handoff_job' = %s) AS tasks,"
+        " (SELECT count(*) FROM daf_handoffs WHERE job_id = %s) AS handoffs,"
+        " (SELECT count(*) FROM telemetry_events WHERE run_id = %s AND type LIKE 'agent.%%') AS agent",
+        job_id,
+        job_id,
+        job_id,
+        job_id,
+    )
+    assert counts == {"repairs": 0, "tasks": 0, "handoffs": 0, "agent": 0}
+    summary = stack.query("SELECT summary FROM run_summaries WHERE run_id = %s", job_id)
+    if summary:  # written by the reducer at the run's end
+        assert json.loads(summary[0]["summary"])["agentTouched"] is False
+
+
 def test_a_shipment_in_transit(user: User) -> None:
     view = user.wait_for(user.submit(number("TRANSIT")))
     assert (view["latest_job"]["status"], view["shipment_status"]) == ("COMPLETED", "IN_TRANSIT")

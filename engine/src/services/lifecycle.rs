@@ -554,6 +554,33 @@ pub async fn record_supervised(
         }
         None => return Ok(Err(LifecycleError::NotFound("job"))),
     }
+    // 12 §7.3: what the job's own records show counts, not only what the admin typed. The
+    // logout is verified only when the accepted execution reported it; an agent's part (a
+    // handoff of the run) counts as agent actions.
+    let (logged_out, handoffs): (bool, i64) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM tracking_jobs j
+                          JOIN job_attempts a ON a.job_id = j.id AND a.attempt = j.attempt
+                          JOIN adapter_execution_logs l ON l.execution_id = a.accepted_execution_id
+                         WHERE j.id = $1 AND l.metrics->>'cleanup' = 'logout_verified'),
+                (SELECT count(*) FROM daf_handoffs h WHERE h.job_id = $1 AND h.event = 'enqueued')
+                + (SELECT count(*) FROM tracking_jobs j
+                    WHERE j.id = $1 AND j.run_state = 'agent_review_required')",
+    )
+    .bind(run.job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if run.logout_verified && !logged_out {
+        return Ok(Err(LifecycleError::Invalid(
+            "logoutVerified",
+            "the lookup's result does not report a verified logout".into(),
+        )));
+    }
+    if run.agent_actions == 0 && handoffs > 0 {
+        return Ok(Err(LifecycleError::Invalid(
+            "agentActions",
+            "the lookup was handed to the agent".into(),
+        )));
+    }
     let inserted = sqlx::query(
         "INSERT INTO daf_supervised_runs (job_id, task_key, request_type, agent_actions,
                                           human_override, logout_verified, accepted, recorded_by)

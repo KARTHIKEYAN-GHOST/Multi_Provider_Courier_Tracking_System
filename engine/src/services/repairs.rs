@@ -479,6 +479,8 @@ pub struct ClaimedTask {
     /// The most tokens this task may use (Review_1 part 3b): what is left of the day's caps
     /// that apply to it. None: no cap.
     pub token_budget: Option<i64>,
+    /// The courier's open handoffs with their wake texts (DAF Phase 9, 03 §2.3).
+    pub handoffs: Vec<super::handoffs::Brief>,
 }
 
 /// id, claim_token, kind, adapter_key, adapter_version, attempts, request, token_budget
@@ -685,6 +687,11 @@ pub async fn claim_within(
         }
         add_failed_numbers(&mut trial_numbers, &samples);
     }
+    let handoffs = if kind == "repair" {
+        super::handoffs::open_briefs(&mut tx, &adapter_key, 20).await?
+    } else {
+        Vec::new()
+    };
     audit(
         &mut tx,
         Audit {
@@ -709,6 +716,7 @@ pub async fn claim_within(
         samples,
         trial_numbers,
         token_budget,
+        handoffs,
     }))
 }
 
@@ -813,6 +821,11 @@ pub enum Finish {
         /// kept private, say) proves nothing (review of Phase 9).
         #[serde(default)]
         proven: bool,
+        /// DAF Phase 10 (13 record 9): the repair record the service writes for a repair:
+        /// `rootCause`, `failBeforePassAfter`, `regressionTests`, `scriptDigestBefore/After`,
+        /// `suiteResult`. Checked here; what does not pass is recorded as unproven.
+        #[serde(default)]
+        record: Option<Value>,
     },
     Failed {
         reason: String,
@@ -1047,6 +1060,141 @@ pub const LOGIN_MISSING_BUILD_FAILURE: &str = "the courier needs a login and non
      must store its login, and the adapter is built by itself";
 
 /// Closes a running task. Returns false when there is no such running task, or when it is
+/// Lints a root-cause statement for identifiers (13 record 9): a word with three or more
+/// digits (a consignment or order number), an address or a link is replaced. At most 200
+/// characters.
+fn lint_statement(text: &str) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| {
+            let digits = w.bytes().filter(u8::is_ascii_digit).count();
+            if digits >= 3 || w.contains('@') || w.contains("://") || w.starts_with("www.") {
+                "[id]".to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    let mut out = words.join(" ");
+    if out.chars().count() > 200 {
+        out = out.chars().take(199).collect::<String>() + "…";
+    }
+    out
+}
+
+/// Writes the repair record of published repair `id` (03 §9.3, 13 record 9). The handoffs it
+/// answers are the courier's open ones and those this repair delivered.
+async fn write_record(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    adapter_key: &str,
+    commit_sha: &str,
+    record: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    let empty = json!({});
+    let record = record.filter(|r| r.is_object()).unwrap_or(&empty);
+    let digest_ok = |v: &Value| {
+        v.as_str()
+            .filter(|d| {
+                d.len() == 71
+                    && d.starts_with("sha256:")
+                    && d[7..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .map(str::to_string)
+    };
+    let fbpa = record["failBeforePassAfter"].as_bool().unwrap_or(false);
+    let mut root = record["rootCause"].clone();
+    if let Some(statement) = root.get("statement").and_then(Value::as_str) {
+        root["statement"] = json!(lint_statement(statement));
+    }
+    if let Some(refs) = root.get("evidenceRefs").and_then(Value::as_array) {
+        let refs: Vec<Value> = refs
+            .iter()
+            .filter_map(Value::as_str)
+            // Names of evidence only (`failure_sample`, `brief`, `net:<step>`).
+            .filter(|r| {
+                (1..=60).contains(&r.len())
+                    && r.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_:.-".contains(&b)
+                    })
+                    && r.bytes().filter(u8::is_ascii_digit).count() < 3
+            })
+            .take(20)
+            .map(|r| json!(r))
+            .collect();
+        root["evidenceRefs"] = json!(refs);
+    }
+    let valid: bool = sqlx::query_scalar("SELECT COALESCE(daf_root_cause_ok($1), false)")
+        .bind(&root)
+        .fetch_one(&mut *conn)
+        .await?;
+    // "Proven" needs the failure reproduced and fixed (12 G6).
+    if !valid || (root["confidence"] == "proven" && !fbpa) {
+        if valid {
+            root["confidence"] = json!("probable");
+        } else {
+            tracing::warn!(task_id = %id, "the repair came without a valid root cause");
+            root = json!({ "category": "unknown", "statement": "No root cause was given.",
+                           "confidence": "unproven", "unprovenBecause": "no_time" });
+        }
+    }
+    let tests: Vec<String> = record["regressionTests"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|t| t.len() <= 200 && t.starts_with("workers/tests/") && !t.contains(".."))
+                .take(20)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let suite = record["suiteResult"]
+        .as_str()
+        .filter(|s| ["pass", "fail", "not_run"].contains(s))
+        .unwrap_or("not_run");
+    let sha = commit_sha.to_ascii_lowercase();
+    let sha_ok = (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha_ok {
+        tracing::warn!(task_id = %id, "no repair record: the commit is not a commit id");
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO daf_repair_records
+             (repair_id, adapter_key, handoff_keys, fingerprint, root_cause, commit_sha,
+              script_digest_before, script_digest_after, regression_tests,
+              fail_before_pass_after, suite_result, prevention_status)
+         SELECT $1, $2, COALESCE(array_agg(s.handoff_key ORDER BY s.enqueued_at), '{}'),
+                (array_agg(h.brief->>'fingerprint' ORDER BY s.enqueued_at)
+                   FILTER (WHERE h.brief->>'fingerprint' ~ '^sha256:[0-9a-f]{12,64}$'))[1],
+                $3, $4, $5, $6, $7, $8, $9, CASE WHEN $8 THEN 'V' ELSE 'N' END
+           FROM daf_handoff_state s
+           JOIN tracking_jobs j ON j.id = s.job_id JOIN adapters a ON a.id = j.adapter_id
+           LEFT JOIN daf_handoffs h ON h.handoff_key = s.handoff_key AND h.event = 'enqueued'
+          WHERE a.key = $2 AND NOT s.superseded
+            -- Open, or delivered by this repair (while it ran).
+            AND (s.disposition IS NULL
+                 OR EXISTS (SELECT 1 FROM daf_handoffs d JOIN repair_tasks t ON t.id = $1
+                             WHERE d.handoff_key = s.handoff_key AND d.event = 'disposition'
+                               AND d.disposition = 'delivered' AND d.at >= t.claimed_at))
+         ON CONFLICT (repair_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(adapter_key)
+    .bind(&root)
+    .bind(&sha)
+    .bind(digest_ok(&record["scriptDigestBefore"]))
+    .bind(digest_ok(&record["scriptDigestAfter"]))
+    .bind(&tests)
+    .bind(fbpa)
+    .bind(suite)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// held by another claim than `claim_token` (bug fixes 2, item 9).
 pub async fn finish(
     pool: &PgPool,
@@ -1123,6 +1271,15 @@ pub async fn finish(
     let Some((adapter_key, kind)) = task else {
         return Ok(false);
     };
+    if let (
+        Finish::Published {
+            commit_sha, record, ..
+        },
+        "repair",
+    ) = (outcome, kind.as_str())
+    {
+        write_record(&mut tx, id, &adapter_key, commit_sha, record.as_ref()).await?;
+    }
     // DAF Phase 4 (M8): a repair that failed for good leaves its stopped lookups unfinished:
     // they are `unresolved`, and the monitor tells the owner. Not for a try that only met an
     // unreachable internet, nor a dry run: those are tried again.

@@ -129,8 +129,13 @@ Anything but the browser needs all of these:
 A probe also needs the owner's live budget, at most one probe per run, and the per-day limit.
 Plans for one job are taken one at a time, under the job's row lock. A probe handed out stays
 counted against the budget, whatever the worker reports.
-`L1` allows the hybrid rungs. `direct` needs `L2`, given only with the courier's terms
-confirmed. `neverDirect` caps a step at `hybrid:inpage`.
+The budget's level caps the probe (spec 14 §5): `L1` is the zero-traffic `hybrid:tap`
+comparison, `L2` the `hybrid:inpage` shadow (one request per probed run) and `L4` `direct`.
+`L2` and `L4` are given only with the courier's terms confirmed. A shadow probe whose precheck
+fails sends nothing and demotes the step (14 §6.1); the real path failing first does not. A
+mined journal is emptied, except while its run's exception is open (the network trace stays
+with the agent's evidence, 13 §9); then once the handoff closes, or after 30 days. (`L3`, in-page as the primary,
+is gate T2's promotion, not a probe budget.) `neverDirect` caps a step at `hybrid:inpage`.
 
 **The step contract (worker).** `transport.py` `run_step`, used as `JobContext.step(stage, step, Step(...))`:
 

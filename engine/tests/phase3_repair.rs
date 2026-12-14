@@ -72,6 +72,7 @@ async fn merged(pool: &PgPool, key: &str) -> Uuid {
     let task = repairs::claim(pool).await.unwrap().unwrap();
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: SHA.into(),
         summary: "reads the new layout".into(),
     };
