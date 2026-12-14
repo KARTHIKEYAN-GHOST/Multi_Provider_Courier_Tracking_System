@@ -30,7 +30,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::credentials::{Audit, audit};
-use crate::task::manifest::Wake;
+use crate::task::manifest::{Disposition, Wake};
 use crate::timestamp::Timestamp;
 
 /// The version of the wake text ([`wake_text`]).
@@ -122,9 +122,26 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
                 .then(|| routes.get(crate::task::rules::AMBIGUOUS_ANY))
                 .flatten()
         });
-        let Some(route) = route.filter(|r| r.wake == Some(Wake::Always)) else {
-            continue;
+        let Some(route) = route else { continue };
+        // 09 §8: an `auto_retry` code that may not be retried any more is downgraded to the
+        // agent, to inspect only: many of these closures are the Engine's own (a courier
+        // switched off, the kill switch, a missing login) and nothing the agent can fix, so it
+        // is woken once and the handoff waits for a person (no follow-ups, no escalation).
+        let downgraded;
+        let route = if route.disposition == Disposition::AutoRetry {
+            downgraded = crate::task::manifest::Route {
+                disposition: Disposition::Agent,
+                wake: Some(Wake::Always),
+                allowed_agent_actions: vec!["inspect".to_string()],
+                ..route.clone()
+            };
+            &downgraded
+        } else {
+            route
         };
+        if route.wake != Some(Wake::Always) {
+            continue;
+        }
         let handoff = key(job_id, attempt);
         let inserted = sqlx::query(
             "INSERT INTO daf_handoffs

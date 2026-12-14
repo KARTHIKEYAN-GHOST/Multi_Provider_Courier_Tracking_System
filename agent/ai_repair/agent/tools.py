@@ -2258,6 +2258,9 @@ class Toolbox:
                 "the work cannot be done without it."
             )
         names = self._take(question, answer)
+        if names and self.recorder is not None:
+            # The recording's human-inputs.jsonl: the kind and when, never the answer.
+            self.recorder.asked(str(question.get("kind") or "answer"))
         if not names:
             return f"The answer could not be used{note}. Go on without it."
         shown = ", ".join(f"{{{{answer.{name}}}}}" for name in names)

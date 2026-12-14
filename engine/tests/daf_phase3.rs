@@ -347,6 +347,39 @@ async fn no_answer_is_handed_to_the_courier_while_paused(pool: PgPool) {
     assert_eq!(fetch(&pool, job_id, &id, Some(resumed)).await, Ok(()));
 }
 
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn an_answer_older_than_its_max_age_is_never_handed_out(pool: PgPool) {
+    // 04 §2.2, 05 L5: the age is checked right before the answer is used (maxAgeMs, 1 h).
+    let (key, job_id, execution) = running_job(&pool).await;
+    handle(&pool, &challenge(job_id, execution)).await;
+    let id = open_challenge(&pool, &key).await;
+    answer(&pool, &key, &id).await;
+    let resumed = Uuid::now_v7();
+    handle(&pool, &started(job_id, resumed)).await;
+    sqlx::query("UPDATE human_interventions SET answered_at = now() - interval '61 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&pool, job_id, &id, Some(resumed)).await,
+        Err("answer_too_old")
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM daf_submission_journal").await,
+        0,
+        "nothing journalled: the courier never saw the answer"
+    );
+    // The lookup ends as an expired answer; the person looks again.
+    assert_eq!(
+        text(
+            &pool,
+            "SELECT status::text || ' ' || last_error_class::text FROM tracking_jobs"
+        )
+        .await,
+        "FAILED INTERVENTION_EXPIRED"
+    );
+}
+
 // ----------------------------------------------------------------------------- webhooks
 
 struct Recorder {

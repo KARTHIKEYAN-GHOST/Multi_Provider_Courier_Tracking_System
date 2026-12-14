@@ -138,9 +138,10 @@ courier: track parcels with the courier tracking system.
       (names and classes of parameters only, never a value).
   courier transport switch all|<courier> on|off                   (platform admins)
       Probing on (also clears a tripped switch) or off. It starts off.
-  courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N
+  courier transport budget <courier> <stage> <step> --level L1|L2|L4 --total N --per-day N
                            --days N [--terms-confirmed]           (platform admins)
-      Gate T1: the probe budget for a candidate step (L2 = direct, needs the terms confirmed).
+      Gate T1: the probe budget for a candidate step (L1 = tap comparison, L2 = in-page shadow,
+      L4 = direct; L2 and L4 need the terms confirmed).
   courier transport promote|ban|reject|reset <courier> <stage> <step>  (platform admins)
       Gate T2 (promote a promotable step), or stop a step, or start it again as a candidate.
   courier handoffs                                                (platform admins)
@@ -1012,10 +1013,10 @@ class Cli:
             if (
                 len(positional) != 3
                 or not all(re.fullmatch(word, p) for p in positional)
-                or options.get("--level") not in ("L1", "L2")
+                or options.get("--level") not in ("L1", "L2", "L4")
                 or not all(re.fullmatch(r"[0-9]{1,3}", n) for n in numbers)
             ):
-                usage("courier transport budget <courier> <stage> <step> --level L1|L2 --total N --per-day N "
+                usage("courier transport budget <courier> <stage> <step> --level L1|L2|L4 --total N --per-day N "
                       "--days N [--terms-confirmed]")  # fmt: skip
             key, stage, step = positional
             body = {"level": options["--level"], "total": int(numbers[0]), "perDay": int(numbers[1]),

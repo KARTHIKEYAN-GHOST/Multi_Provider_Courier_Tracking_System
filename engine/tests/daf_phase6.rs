@@ -159,7 +159,7 @@ async fn completed_job(pool: &PgPool, key: &str, number: &str) -> Uuid {
         "raw_response": {"content_type": "application/json", "body": {}},
         "events": [{"raw_status": "PKG_DELIVERED", "raw_description": "Delivered",
                     "occurred_at": "2026-11-24T09:45:00Z"}],
-        "metrics": {"duration_ms": 200}})
+        "metrics": {"duration_ms": 200, "cleanup": "logout_verified"}})
     .as_object()
     .unwrap()
     {
@@ -662,6 +662,47 @@ async fn g4_counts_only_the_latest_clean_runs_and_checks_the_job(pool: PgPool) {
     let open = Uuid::parse_str(open.body["latest_job"]["id"].as_str().unwrap()).unwrap();
     assert_eq!(supervised(&pool, &key, open, 0).await.status, 422);
     assert_eq!(supervised(&pool, &key, Uuid::now_v7(), 0).await.status, 404);
+    // 12 §7.3: the job's own records count. A result without a verified logout, or a lookup
+    // handed to the agent, is not recorded as clean.
+    sqlx::query(
+        "UPDATE adapter_execution_logs SET metrics = '{\"cleanup\": \"resource_closed\"}' WHERE job_id = $1",
+    )
+    .bind(jobs[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = supervised(&pool, &key, jobs[0], 0).await;
+    assert_eq!(refused.status, 422);
+    assert_eq!(
+        refused.body["error"]["details"]["field"], "logoutVerified",
+        "{:?}",
+        refused.body
+    );
+    sqlx::query(
+        "UPDATE adapter_execution_logs SET metrics = '{\"cleanup\": \"logout_verified\"}' WHERE job_id = $1",
+    )
+    .bind(jobs[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO daf_handoffs (id, job_id, handoff_key, event, written_by, code, wake_version, capabilities)
+         VALUES (gen_random_uuid(), $1, 'x:1:lookup', 'enqueued', 'monitor', 'PARSE_ERROR', 1, ARRAY['inspect'])",
+    )
+    .bind(jobs[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = supervised(&pool, &key, jobs[0], 0).await;
+    assert_eq!(
+        refused.body["error"]["details"]["field"], "agentActions",
+        "{:?}",
+        refused.body
+    );
+    sqlx::raw_sql("ALTER TABLE daf_handoffs DISABLE TRIGGER USER; DELETE FROM daf_handoffs; ALTER TABLE daf_handoffs ENABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
     // Three clean, then one where the agent acted: the latest is not clean, so G4 refuses.
     for job in &jobs[..3] {
         assert_eq!(supervised(&pool, &key, *job, 0).await.status, 201);

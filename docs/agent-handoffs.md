@@ -47,6 +47,9 @@ The monitor runs every 5 s inside the Engine (`services::handoffs::run_monitor`)
   for the person to look the shipment up again: no follow-up, no escalation, superseded when a
   later lookup finishes. Every other disposition is still written only by the agent's channel;
   the database refuses anything else from the monitor.
+- A code routed `auto_retry` that may not be retried any more (09 §8) is handed over too, to
+  inspect only (then `waiting_user`): many such closures are the Engine's own and nothing the
+  agent can fix.
 - One stopped number per repair trial (half of the 3 trial numbers); the rest are finished by
   later repairs or superseded by the next lookup.
 - A result of an older run never reaches the user through the job itself: the job stays

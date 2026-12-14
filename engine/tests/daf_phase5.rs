@@ -519,3 +519,19 @@ async fn a_continued_result_that_cannot_be_applied_ends_the_job_unshown(pool: Pg
     );
     assert_eq!(delivered(&pool).await, 0);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_decision_after_the_deadline_is_not_applied(pool: PgPool) {
+    // 03 §6.3: before the sweeper's next pass, a continue past the deadline ends the hold as
+    // the sweeper would; nothing is shown.
+    let (admin_key, job_id, nonce) = held(&pool).await;
+    sqlx::query("UPDATE daf_holds SET deadline_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let late = decide(&pool, &admin_key, job_id, &nonce, "continue").await;
+    assert_eq!(late.body["action"], "timeout", "{:?}", late.body);
+    assert_eq!(late.body["final_state"], "held_timeout");
+    assert_eq!(delivered(&pool).await, 0);
+    assert_eq!(holds::sweep(&pool, POLICY).await.unwrap().timed_out, 0);
+}

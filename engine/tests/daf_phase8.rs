@@ -307,3 +307,93 @@ async fn a_lookup_closed_for_a_refused_login_keeps_its_given_back_try(pool: PgPo
     );
     assert_eq!(status(&pool, job).await, "RETRYING");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_retry_code_that_ran_out_goes_to_the_agent(pool: PgPool) {
+    // 09 §8: auto_retry only while the retry is allowed, otherwise downgraded to the agent.
+    let (_, key) = user(&pool, "owner@example.com").await;
+    // A program defect (INTERNAL, class PROGRAM_DEFECT) the worker says is not retryable.
+    let (defect, execution) = running_job(&pool, &key, "DUMMY-OK-1").await;
+    assert_eq!(
+        handle(&pool, &failure(defect, execution, "INTERNAL", false)).await,
+        Handled::Processed
+    );
+    // A network timeout (class EXTERNAL_ERROR) on its last attempt.
+    let (network, execution) = running_job(&pool, &key, "DUMMY-OK-2").await;
+    sqlx::query("ALTER TABLE tracking_jobs DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tracking_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(network)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tracking_jobs ENABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle(&pool, &failure(network, execution, "NETWORK_TIMEOUT", true)).await,
+        Handled::Processed
+    );
+    sqlx::query("DELETE FROM repair_tasks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for job in [defect, network] {
+        assert_eq!(
+            text(
+                &pool,
+                &format!("SELECT run_state FROM tracking_jobs WHERE id = '{job}'")
+            )
+            .await,
+            "agent_review_required"
+        );
+    }
+    handoffs::monitor_once(&pool, 300).await.unwrap();
+    let caps = |job: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Vec<String>>(
+                "SELECT capabilities FROM daf_handoffs WHERE job_id = $1 AND event = 'enqueued'",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Inspect only, both: woken once, then waiting for a person, never escalated (many such
+    // closures are the Engine's own: a courier switched off, the kill switch).
+    for job in [defect, network] {
+        assert_eq!(caps(job).await, ["inspect"]);
+        assert_eq!(
+            events_of(&pool, job).await,
+            ["enqueued", "wake_requested", "disposition:waiting_user"]
+        );
+    }
+
+    // Its run summary says the agent has it (reducer 1.1.0), and re-derives byte for byte.
+    assert!(
+        courier_engine::observe::monitor::summarize(&pool, defect)
+            .await
+            .unwrap()
+    );
+    let summary: String = sqlx::query_scalar("SELECT summary FROM run_summaries WHERE run_id = $1")
+        .bind(defect)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(summary["agentTouched"], true);
+    assert_eq!(
+        summary["handoffKeys"],
+        json!([format!("{defect}:1:lookup")])
+    );
+    assert_eq!(summary["derivedBy"]["version"], "1.1.0");
+    let report = courier_engine::observe::verify::verify(&pool)
+        .await
+        .unwrap();
+    assert!(report.summary_mismatches.is_empty(), "{report:?}");
+}

@@ -1570,6 +1570,12 @@ async fn a_retry_never_signs_in_with_a_login_the_courier_refused_meanwhile(pool:
 async fn a_retry_for_a_switched_off_courier_is_closed_and_one_under_repair_waits(pool: PgPool) {
     let off = retrying_job(&pool, "DUMMY-FAIL-1").await;
     let held = retrying_job(&pool, "DUMMY-FAIL-2").await;
+    // Not due while the courier is off (its short backoff could run out on a slow machine).
+    sqlx::query("UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() + interval '1 hour' WHERE id = $1")
+        .bind(held)
+        .execute(&pool)
+        .await
+        .unwrap();
     exec(
         &pool,
         "UPDATE providers SET enabled = false WHERE code = 'dummy'",
@@ -1589,6 +1595,11 @@ async fn a_retry_for_a_switched_off_courier_is_closed_and_one_under_repair_waits
     .await;
 
     exec(&pool, "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version) VALUES (gen_random_uuid(), 'repair', 'dummy', '0.1.0')").await;
+    sqlx::query("UPDATE tracking_jobs SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(held)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(run_due_retries(&pool).await, 0);
     let state = job(&pool, held).await;
     assert_eq!((state.status.as_str(), state.attempt), ("RETRYING", 1));

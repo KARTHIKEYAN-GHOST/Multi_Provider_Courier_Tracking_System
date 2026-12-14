@@ -1175,6 +1175,10 @@ H2("Phase 8: the manifest decides retries; a lookup only a person can settle wai
 B("A failed lookup is retried only when the task manifest lists its kind of failure and allows another attempt (at most 5). A worker's refused login is no longer retried; lookups the Engine stops because the courier refused their login still go on without an optional login.",
   "A stopped lookup the agent may only look at (an answer whose result is unknown) now waits for the person to look the shipment up again. The agent is woken once; there are no follow-ups and the owner is not told. A later lookup that finishes closes it. Details: docs/task-manifest.md and docs/agent-handoffs.md.")
 
+H2("Whole-system test and spec fixes (after Phase 8)")
+B("Every suite was run and the code was checked against every chapter of the specification. The places where it did something the specification forbids were fixed: a retry that ran out goes to the agent (to look only); run summaries show when the agent has a run; events carry the courier's real lifecycle phase; open exceptions keep their runs and network traces; probe levels follow the specification (L1 tap, L2 in-page, L4 direct); a failed precheck demotes a step; a hold decision after its deadline ends as a timeout; a person's answer older than one hour is never submitted; gate G4 checks the lookup's own records; a recorded run submits the login once and fails G1 on a page it could not clean.",
+  "The JSON library of the Engine was upgraded (serde_json 1.0.157) for three published advisories.")
+
 H1("21. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",

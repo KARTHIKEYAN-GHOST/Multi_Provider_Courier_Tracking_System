@@ -373,6 +373,35 @@ pub async fn decide(
     if state != "held" {
         return Ok(Err(HoldError::NotHeld));
     }
+    // 03 §6.3: a decision counts only before the deadline. One that comes later (before the
+    // sweeper's next pass) ends the hold as the sweeper would: nothing is delivered.
+    let past: bool = sqlx::query_scalar(
+        "SELECT deadline_at <= clock_timestamp() FROM daf_holds WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if past {
+        end_undelivered(&mut tx, job_id, "timeout", None, None).await?;
+        audit(
+            &mut tx,
+            Audit {
+                actor_type: "admin",
+                actor_id: Some(actor.to_string()),
+                action: "hold.timeout",
+                job_id: Some(job_id),
+                details: Some(json!({ "late_decision": action })),
+                ..Audit::default()
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Ok(Outcome {
+            action: "timeout".into(),
+            ended: true,
+            final_state: run_state(pool, job_id).await?,
+        }));
+    }
     match action {
         Action::Continue => {
             sqlx::query(

@@ -70,6 +70,15 @@ pub fn structural(s: &str) -> bool {
         // A person named by their id (`approvedBy`): a random id can hold nine digits in a row
         // (about one in twenty), which dropped every line that person approved.
         || s.strip_prefix("principal:").is_some_and(is_uuid)
+        // A handoff key (`<run id>:<attempt>:lookup`, a run summary's handoffKeys).
+        || s.strip_suffix(":lookup")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .is_some_and(|(run, attempt)| {
+                is_uuid(run)
+                    && !attempt.is_empty()
+                    && attempt.len() <= 4
+                    && attempt.bytes().all(|b| b.is_ascii_digit())
+            })
 }
 
 /// Scans every key and string of a JSON value, but [`structural`] ids; returns the rule and
@@ -216,6 +225,20 @@ mod tests {
         assert!(scan_value(&json!({"approvedBy": owner}), "data").is_none());
         // Only an id: anything else after the prefix is scanned as before.
         assert!(scan_value(&json!({"approvedBy": "principal:123456789"}), "data").is_some());
+    }
+
+    #[test]
+    fn a_handoff_key_is_never_read_as_a_number() {
+        let key = "01a26d67-8007-730f-9834-852012345678:2:lookup";
+        assert!(scan_value(&json!({"handoffKeys": [key]}), "data").is_none());
+        assert!(scan_value(&json!({"k": "123456789:2:lookup"}), "data").is_some());
+        assert!(
+            scan_value(
+                &json!({"k": "01a26d67-8007-730f-9834-852012345678:123456789:lookup"}),
+                "data"
+            )
+            .is_some()
+        );
     }
 
     #[test]

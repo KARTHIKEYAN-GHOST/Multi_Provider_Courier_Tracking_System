@@ -22,6 +22,9 @@ refuses a hand-written state); `held → held_aborted | held_timeout` needs the 
 `nothing_delivered` (the result was never applied). Every step is audited (`hold.armed`,
 `hold.started`, `hold.decided`, `hold.timeout`).
 
+A decision that comes after the deadline (before the sweeper's next pass) is not applied: the
+hold ends as `held_timeout`, exactly as the sweeper would end it, and the reply says `timeout`.
+
 Not built: inject points (the courier task has no one-run override to inject; the manifest
 parser and rules support them), and a probe for holds with a live session (no such hold point).
 

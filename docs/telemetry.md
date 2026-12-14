@@ -36,6 +36,10 @@ A hit drops the whole line, and a `privacy.redaction_blocked` event records whic
 
 The monitor runs inside `serve`, every 5 s. It reduces each run that ended at least 30 s ago (so a late challenge event from a bulk close is in before it) to `run-summary.json`. That summary is canonical bytes and can be re-derived exactly from the run's events. The monitor also appends one line per run, environment, privacy notice and agent session to the indexes. Index lines are kept for good.
 
+Since reducer 1.1.0 a run that ended for the agent (its code's route is the agent's, or an `auto_retry` that ran out, 09 §8) has `agentTouched: true` and its `handoffKeys` (`<run>:<attempt>:lookup`). The agent's sessions are repairs of the courier: their tokens are in the agent-sessions index, not in the run's `tokens`. `telemetry verify` re-derives each summary with the reducer version that wrote it.
+
+Every event's `lifecyclePhase` is its courier's lifecycle state (`daf_task_lifecycle`, Phase 6); a courier that was never onboarded through the lifecycle is `production`.
+
 ## Commands
 
 ```
@@ -65,6 +69,8 @@ Money is never stored: costs come from `contracts/telemetry/price-table.json` at
 - **The index line stays:** cross-run counts still include the deleted run.
 - **Runs under repair are kept:** a run whose courier has a repair pending or running is kept, because a fix may need it.
 - **Only summarized runs go:** a run that has not been summarized yet is never deleted.
+- **Open exceptions are kept:** a run with a handoff that was neither delivered nor superseded is kept, up to twice the retention age.
+- **Index-tier events without an index line stay:** `transport.attempt` and `lifecycle.changed` are never deleted (the other index-tier events live on in their index lines).
 
 Each batch that retention deletes leaves a `retention.deleted` event.
 

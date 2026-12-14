@@ -66,7 +66,25 @@ The result's `metrics.cleanup` says how the cleanup ended:
 
 An adapter that keeps a saved sign-in for later lookups returns None: signing out would end it.
 
+Known limit: `complete` needs the receipt (an accepted result of the attempt), not the cleanup
+evidence the spec also names (09 §3.2). The cleanup is recorded when the worker reports it, and
+gate G4 reads it; it is not required, so that results of workers built before Phase 3 are
+still accepted.
+
 ## 4. The exception taxonomy (M7; 02 §6)
+
+Where the courier task's routes differ from the spec's defaults (02 §6), on purpose:
+`ENV_FAULT`, `CONFIG_FAULT`, `CONTROLLER_START_FAILED` and `CONTROLLER_EXITED` go to a person
+(the operator: a broken machine or set-up is not something the agent can repair), and the
+codes of a lost or crashed worker are retried first (`auto_retry`). A code routed `auto_retry`
+whose retry is not allowed any more (no attempts left, or a person's answer was used) is
+downgraded to the agent (09 §8): the run stops for review, to inspect only (many such
+closures are the Engine's own: a courier switched off, the kill switch, a missing login), so
+the agent is woken once and the handoff waits for a person, with no escalation.
+
+A person's answer older than the human input's `maxAgeMs` when the lookup goes on with it is
+not handed to the worker: the lookup ends as `INTERVENTION_EXPIRED` (the person looks again),
+and nothing was submitted.
 
 Every route in `task.json` names its class of the closed taxonomy. A code of the taxonomy is its
 own class; any other code names one in `class` (rule 7 checks this). The route's `reason` tells

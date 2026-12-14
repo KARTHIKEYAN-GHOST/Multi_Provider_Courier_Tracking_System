@@ -401,6 +401,19 @@ pub fn allowed(
 /// Mines up to `limit` journals not mined yet; returns how many. Each in its own transaction.
 pub async fn mine(pool: &PgPool, manifest: &Manifest, limit: i64) -> Result<u64, sqlx::Error> {
     let mut done = 0;
+    // The traces kept for an open exception: emptied once it closed, or after 30 days.
+    sqlx::query(
+        "UPDATE daf_run_journals r SET lines = '[]'::jsonb
+          WHERE r.mined_at IS NOT NULL AND r.lines <> '[]'::jsonb
+            AND (r.mined_at < now() - interval '30 days'
+                 OR NOT EXISTS (SELECT 1 FROM tracking_jobs j
+                                 WHERE j.id = r.job_id AND j.run_state = 'agent_review_required')
+                 OR EXISTS (SELECT 1 FROM daf_handoff_state h
+                             WHERE h.job_id = r.job_id
+                               AND (h.superseded OR h.disposition = 'delivered')))",
+    )
+    .execute(pool)
+    .await?;
     for _ in 0..limit {
         let mut tx = pool.begin().await?;
         let row = sqlx::query(
@@ -426,9 +439,16 @@ pub async fn mine(pool: &PgPool, manifest: &Manifest, limit: i64) -> Result<u64,
             tracing::warn!(error = %error, job = %job_id, "a journal could not be mined; it is dropped");
             tx = pool.begin().await?;
         }
-        // Mined once; the lines are emptied (fingerprints are of no use after the run).
+        // Mined once; the lines are emptied (fingerprints are of no use after the run),
+        // except while the run's exception is open (13 §9: the network trace stays with the
+        // agent's evidence; names and shapes only). Retention empties those later.
         sqlx::query(
-            "UPDATE daf_run_journals SET mined_at = now(), lines = '[]'::jsonb, run_params = '{}'::jsonb
+            "UPDATE daf_run_journals SET mined_at = now(),
+                    lines = CASE WHEN open THEN lines ELSE '[]'::jsonb END,
+                    run_params = '{}'::jsonb
+               FROM (SELECT EXISTS (SELECT 1 FROM tracking_jobs j
+                                     WHERE j.id = $1 AND j.run_state = 'agent_review_required')
+                            AS open) o
               WHERE job_id = $1 AND attempt = $2",
         )
         .bind(job_id)
@@ -919,12 +939,14 @@ async fn decide(
     let Some((budget_id, level)) = budget else {
         return Ok(Plan::browser("no_budget"));
     };
-    // L1 allows the hybrid rungs; direct needs L2 (with the terms confirmed).
-    let transport = if rung == TransportKind::Direct && level != "L2" {
-        TransportKind::HybridInpage.as_str().to_string()
-    } else {
-        base.transport.clone()
+    // The budget's level caps the probe (14 §5): L1 the zero-traffic tap comparison, L2 the
+    // in-page shadow, L4 direct (L2 and L4 only with the terms confirmed).
+    let cap = match level.as_str() {
+        "L4" => TransportKind::Direct,
+        "L2" => TransportKind::HybridInpage,
+        _ => TransportKind::HybridTap,
     };
+    let transport = rung.min(cap).as_str().to_string();
     Ok(Plan {
         mode: "shadow",
         transport,
@@ -1050,8 +1072,13 @@ async fn decide_attempt(
     let sent = a.get("sent").and_then(Value::as_bool).unwrap_or(false);
     if planned == "shadow" {
         if !sent {
-            // Nothing was sent (precheck, or the real path failed first). The probe stays
-            // counted: the budget counts the probes handed out, not what a worker claims.
+            // Nothing was sent. The probe stays counted: the budget counts the probes handed
+            // out, not what a worker claims. A failed precheck demotes the step (14 §6.1: the
+            // template or a parameter no longer resolves); the real path failing first does not.
+            if a.get("precheck_ok").and_then(Value::as_bool) == Some(false) {
+                demote(conn, task_key, stage, step, "precheck").await?;
+                return Ok("demoted");
+            }
             return Ok("none");
         }
         if outcome != "equal" {
@@ -1258,9 +1285,9 @@ pub async fn approve_budget(
     step: &str,
     budget: Budget,
 ) -> Result<Result<Uuid, OwnerError>, sqlx::Error> {
-    if !matches!(budget.level.as_str(), "L1" | "L2") {
+    if !matches!(budget.level.as_str(), "L1" | "L2" | "L4") {
         return Ok(Err(OwnerError::Invalid(
-            "level is L1 (hybrid) or L2 (direct)",
+            "level is L1 (hybrid:tap), L2 (hybrid:inpage) or L4 (direct)",
         )));
     }
     if !(1..=100).contains(&budget.total)
@@ -1271,7 +1298,7 @@ pub async fn approve_budget(
             "total 1-100, perDay 1-20, days 1-30",
         )));
     }
-    if budget.level == "L2" && !budget.terms_confirmed {
+    if budget.level != "L1" && !budget.terms_confirmed {
         return Ok(Err(OwnerError::TermsNotConfirmed));
     }
     let mut tx = pool.begin().await?;

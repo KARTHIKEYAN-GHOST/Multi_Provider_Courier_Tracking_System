@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::monitor::run_events;
 use super::privacy;
-use super::reducer::{index_line, reduce, summary_digest};
+use super::reducer::{index_line, reduce_as, summary_digest};
 use super::registry::{canonical_line, registry};
 
 /// At most this many examples of each kind of problem are listed (all are counted).
@@ -137,7 +137,12 @@ pub async fn verify(pool: &PgPool) -> anyhow::Result<Report> {
         let mut conn = pool.acquire().await?;
         for (run_id, stored, digest, line) in rows {
             report.summaries_checked += 1;
-            let fresh = reduce(run_events(&mut conn, run_id).await?);
+            // Each summary with the reducer version that wrote it.
+            let version = serde_json::from_str::<serde_json::Value>(&stored)
+                .ok()
+                .and_then(|v| v["derivedBy"]["version"].as_str().map(str::to_string))
+                .unwrap_or_else(|| super::reducer::REDUCER_VERSION.to_string());
+            let fresh = reduce_as(run_events(&mut conn, run_id).await?, &version);
             if fresh != stored || summary_digest(&stored) != digest {
                 if report.summary_mismatches.len() < EXAMPLES {
                     report.summary_mismatches.push(run_id);
