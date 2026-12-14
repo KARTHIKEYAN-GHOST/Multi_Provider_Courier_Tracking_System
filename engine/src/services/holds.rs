@@ -252,6 +252,10 @@ async fn end_undelivered(
     .bind(actor)
     .execute(&mut *conn)
     .await?;
+    if state == "timeout" {
+        // 09 §3.3 (DAF Phase 9): a hold that ran out undelivered is told to the operator.
+        super::handoffs::attention(conn, "hold_timeout", job_id, json!({})).await?;
+    }
     let message = why.unwrap_or(if state == "aborted" {
         "the operator stopped the lookup before its result was shown"
     } else {

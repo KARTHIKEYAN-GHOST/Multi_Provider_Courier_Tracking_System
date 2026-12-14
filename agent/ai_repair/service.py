@@ -29,7 +29,7 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -366,6 +366,17 @@ class Published:
     #: events and the made-up one was "not found" (Phase 9). Only then may the Engine mark it
     #: proven; a build that published without trying a requester's number proves nothing.
     proven: bool = False
+    #: DAF Phase 10 (13 record 9): a repair's record: root cause, fail-before/pass-after,
+    #: regression tests, script digests. None for a new courier.
+    record: dict[str, Any] | None = None
+
+
+def _script_digest(files: dict[str, str]) -> str:
+    """The adapter's script digest: its files, by path, in order."""
+    h = hashlib.sha256()
+    for path in sorted(files):
+        h.update(path.encode() + b"\0" + files[path].encode() + b"\0")
+    return "sha256:" + h.hexdigest()
 
 
 def _adapter_files(ws: Workspace, key: str) -> dict[str, str]:
@@ -454,6 +465,11 @@ class Repairer:
         self._settings, self._model, self._sandbox = settings, model, sandbox
         #: Asks people on the agent's behalf (``ask_person``); none: the agent cannot ask.
         self._engine = engine
+        #: DAF Phase 10: the agent's root cause, whether the fix read a number the old adapter
+        #: failed on, and the adapter's script digest before the repair (13 record 9).
+        self._root_cause: dict[str, str] | None = None
+        self._fail_fixed = False
+        self._before_digest: str | None = None
         self._task: Task | None = None
         self._proven = False
         #: The work as it was when its trial last passed in this task (2026-12-10): the same
@@ -982,6 +998,8 @@ class Repairer:
             )
             log.info("trial_run", adapter=key, ok=report.ok, result=report.note()[:300])
             if report.ok:
+                # 12 G6 on real data: the fixed adapter read a number the old one failed on.
+                self._fail_fixed = any(expect == "failed" and events > 0 for expect, events in report.found)
                 self._finish_lookups(report)
             if report.ok and ask_method:
                 return self._check_credential_claim(trial, ws, key, tried, tools, report)
@@ -1006,6 +1024,7 @@ class Repairer:
             advice=lambda: list(self._agent_notes),
             public=[*hosts, *(f"{host}:{port}" for host, port in origins or set()), *(public or ()),
                     *([domain] if domain else [])],
+            querier=self._querier(),
             recorder=Recorder(
                 recordings_dir(settings.ai_repair_work_dir), key,
                 purpose="first_run" if not before else "recovery",
@@ -1059,6 +1078,7 @@ class Repairer:
                 raise failed from None
         finally:
             self._used = agent.used
+            self._root_cause = tools.root_cause
             self._built_method = tools.method
             self._built_kinds = list(tools.credential_kinds)
             # The task's real end: a run that passed a trial once and then gave up, or stopped
@@ -1376,11 +1396,46 @@ class Repairer:
 
     # ------------------------------------------------------------------ the two kinds of task
 
+    def _querier(self) -> Callable[[str, dict[str, Any]], dict[str, Any]] | None:
+        """A repair's read-only query capability (DAF Phase 10); None for any other task."""
+        task, engine = self._task, self._engine
+        if task is None or engine is None or task.kind != "repair":
+            return None
+        return lambda preset, args: engine.query(task, preset, args)
+
+    def _repair_record(self, ws: Workspace, task: Task, paths: list[str]) -> dict[str, Any]:
+        """The repair record the Engine writes (03 §9.3, 13 record 9). A cause the agent did not
+        give is unknown and unproven; "proven" needs the failure fixed on real data."""
+        key = task.adapter_key
+        cause = dict(self._root_cause or {})
+        if not cause:
+            cause = {"category": "unknown", "statement": "The agent gave no root cause.",
+                     "confidence": "unproven", "unprovenBecause": "no_time"}  # fmt: skip
+        if cause.get("confidence") == "proven" and not self._fail_fixed:
+            cause["confidence"] = "probable"
+        after = _adapter_files(ws, key)
+        record: dict[str, Any] = {
+            "rootCause": cause,
+            "failBeforePassAfter": self._fail_fixed,
+            "regressionTests": sorted({p for p in paths if p.startswith("workers/tests/")})[:20],
+            "scriptDigestAfter": _script_digest(
+                {p: t for p, t in after.items() if p.startswith(f"{ADAPTERS}/{key}/")}
+            ),
+            # Published only after the checks and the trial passed.
+            "suiteResult": "pass",
+        }
+        if self._before_digest:
+            record["scriptDigestBefore"] = self._before_digest
+        return record
+
     def _repair(
         self, ws: Workspace, task: Task, login: dict[str, str] | None = None
     ) -> tuple[str, list[str], str]:
         key = task.adapter_key
         before = _adapter_files(ws, key)
+        self._before_digest = _script_digest(
+            {p: t for p, t in before.items() if p.startswith(f"{ADAPTERS}/{key}/")}
+        )
         if f"{ADAPTERS}/{key}/adapter.py" not in before:
             raise TaskFailed(f"the repository has no adapter '{key}'")
         if not task.samples:
@@ -1443,6 +1498,7 @@ class Repairer:
         message = prompts.repair(
             key, before, context, failures, hosts, domain=domain, signals=signals,
             versions=versions, running_version=task.adapter_version,
+            handoffs=[(h.code, h.wake, json.dumps(h.brief) if h.brief else "") for h in task.handoffs],
         )  # fmt: skip
         cases = [
             Case(n.tracking_number, n.expect, n.events, number_type=n.number_type) for n in task.trial_numbers
@@ -1706,6 +1762,9 @@ class Repairer:
         self._first_sent = set()
         self._early_sent = set()
         self._finished_sent = set()
+        self._root_cause = None
+        self._fail_fixed = False
+        self._before_digest = None
         requested_hosts = task.request.get("hosts") if task.kind == "new_provider" else None
         self.courier_hosts = (
             [str(h) for h in requested_hosts if isinstance(h, str)][:5]
@@ -1769,16 +1828,20 @@ class Repairer:
             log.info("work_accepted", task=task.id, adapter=task.adapter_key, files=len(set(paths)))
             stage = "commit"
             sha = ws.commit(sorted(set(paths)), message, branch=branch, title=title, body=body)
+            record = self._repair_record(ws, task, paths) if task.kind == "repair" else None
             if settings.ai_repair_dry_run:
                 log.info("dry_run_not_pushed", task=task.id, commit=sha[:12], paths=paths)
-                return Published(sha, summary, sorted(set(paths)), pushed=False, proven=self._proven)
+                return Published(
+                    sha, summary, sorted(set(paths)), pushed=False, proven=self._proven, record=record
+                )
             stage = "push and pull request"
             url = self._propose(ws, task)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
             summary = f"{summary}\n\nPull request: {url}"
             return Published(
-                sha, summary, sorted(set(paths)), pushed=True, pull_request=url, proven=self._proven
-            )
+                sha, summary, sorted(set(paths)), pushed=True, pull_request=url, proven=self._proven,
+                record=record,
+            )  # fmt: skip
         except GitError as error:
             # Said in the log (2026-12-09: a build that passed and opened no pull request left
             # no trace of why): the stage and the error's text, which never holds the token.

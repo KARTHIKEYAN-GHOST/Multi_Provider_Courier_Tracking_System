@@ -380,7 +380,37 @@ pub async fn create(
     // A13: a recognised format whose check digit is wrong is a warning, never a refusal: the
     // courier is the authority on its numbers.
     let warnings = check_digit_warnings(&row.tracking_number);
+    let request_id = row.id;
     let mut answer = json!(TrackingRequestView::for_caller(row, caller.is_admin()));
+    // 03 §2.2 rule 6 (DAF Phase 9): a new lookup never drops an open handoff; the reply says
+    // that an earlier run of this shipment still needs attention.
+    let earlier: i64 = sqlx::query_scalar(
+        // Only runs started while the caller was already waiting on the shipment (never
+        // another user's), and only those the monitor handed over and nothing settled.
+        "SELECT count(*) FROM tracking_jobs j
+           JOIN tracking_requests r ON r.shipment_id = j.shipment_id
+           JOIN daf_handoff_state s ON s.job_id = j.id
+          WHERE r.id = $1 AND j.run_state = 'agent_review_required'
+            AND NOT s.superseded AND NOT s.escalated
+            AND s.disposition IS DISTINCT FROM 'delivered'
+            AND EXISTS (SELECT 1 FROM tracking_requests mine
+                         WHERE mine.shipment_id = j.shipment_id AND mine.user_id = $2
+                           AND mine.created_at <= j.created_at)",
+    )
+    .bind(request_id)
+    .bind(caller.user_id)
+    .fetch_one(&state.pool)
+    .await?;
+    if earlier > 0 {
+        answer["earlier_runs"] = json!({
+            "open": earlier,
+            "message": if earlier == 1 {
+                "One earlier run still needs attention.".to_string()
+            } else {
+                format!("{earlier} earlier runs still need attention.")
+            },
+        });
+    }
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }

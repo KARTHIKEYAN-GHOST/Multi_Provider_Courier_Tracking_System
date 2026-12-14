@@ -1,8 +1,8 @@
 //! Query presets (DAF v3 13 §8): bounded, read-only answers built from the telemetry tables,
 //! for the agent during a fix (through the broker from Phase 5) and for people. There is no free
 //! SQL: each preset takes checked arguments, returns at most `MAX_ROWS` rows in at most
-//! `MAX_BYTES` of JSON, and is logged as an `agent.query` event. Presets whose records do not
-//! exist yet (brief, net, endpoint, path, repairs) come with their phases.
+//! `MAX_BYTES` of JSON, and is logged as an `agent.query` event. DAF Phase 10 adds brief, net,
+//! endpoint, path and repairs; the agent reaches them through the Engine's internal API.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -36,6 +36,16 @@ pub enum Preset {
     Diff { run: Uuid, against: Uuid },
     /// Two runs' script, task and environment versions, field by field.
     EnvDiff { run: Uuid, against: Uuid },
+    /// The fix brief of a handoff (03 §9.2).
+    Brief { handoff: String },
+    /// The network journal lines of one step of a run (journal v2: names and shapes).
+    Net { run: Uuid, step: String },
+    /// One endpoint and its last `history` runs.
+    Endpoint { id: String, history: u32 },
+    /// A path inventory entry, in every task that has it.
+    Path { id: String },
+    /// Past repairs of a stage: root causes, prevention, recurrence.
+    Repairs { stage: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +67,11 @@ impl Preset {
             Preset::Baseline { .. } => "baseline",
             Preset::Diff { .. } => "diff",
             Preset::EnvDiff { .. } => "env-diff",
+            Preset::Brief { .. } => "brief",
+            Preset::Net { .. } => "net",
+            Preset::Endpoint { .. } => "endpoint",
+            Preset::Path { .. } => "path",
+            Preset::Repairs { .. } => "repairs",
         }
     }
 
@@ -108,6 +123,24 @@ impl Preset {
             Preset::Diff { run, against } | Preset::EnvDiff { run, against } if run == against => {
                 return bad("--run and --against must be two runs".into());
             }
+            Preset::Brief { handoff } if !is_handoff_key(handoff) => {
+                return bad("--handoff must look like <run id>:<attempt>:lookup".into());
+            }
+            Preset::Net { step, .. } if !is_name(step) => {
+                return bad("--step must be a step name".into());
+            }
+            Preset::Endpoint { id, .. } if !is_endpoint_id(id) => {
+                return bad("--id must look like ep_<8 hex>".into());
+            }
+            Preset::Endpoint { history, .. } if !(1..=200).contains(history) => {
+                return bad("--history must be 1 to 200".into());
+            }
+            Preset::Path { id } if !is_path_id(id) => {
+                return bad("--id must look like P-<name>".into());
+            }
+            Preset::Repairs { stage } if !stage_ok(stage) => {
+                return bad("--stage is not a stage of any task".into());
+            }
             _ => {}
         }
         Ok(())
@@ -147,6 +180,17 @@ impl Preset {
                 put("run", run.to_string());
                 put("against", against.to_string());
             }
+            Preset::Brief { handoff } => put("handoff", handoff.clone()),
+            Preset::Net { run, step } => {
+                put("run", run.to_string());
+                put("step", step.clone());
+            }
+            Preset::Endpoint { id, history } => {
+                put("id", id.clone());
+                put("history", history.to_string());
+            }
+            Preset::Path { id } => put("id", id.clone()),
+            Preset::Repairs { stage } => put("stage", stage.clone()),
         }
         Value::Object(map)
     }
@@ -155,6 +199,16 @@ impl Preset {
 /// Runs a preset and logs it as `agent.query`. The answer: `{"preset", "rows", "truncated"}`
 /// (diff and env-diff add `"runs"`).
 pub async fn run(pool: &PgPool, preset: &Preset) -> Result<Value, QueryError> {
+    run_for(pool, preset, None).await
+}
+
+/// `run`, limited to one courier's records when `courier` is given (the agent's queries,
+/// DAF Phase 10): its runs, endpoints, paths and repairs only.
+pub async fn run_for(
+    pool: &PgPool,
+    preset: &Preset,
+    courier: Option<&str>,
+) -> Result<Value, QueryError> {
     preset.check()?;
     let started = Instant::now();
     let mut answer = match preset {
@@ -171,13 +225,19 @@ pub async fn run(pool: &PgPool, preset: &Preset) -> Result<Value, QueryError> {
                 code.as_deref(),
                 stage.as_deref(),
                 *days,
+                courier,
             )
             .await?
         }
-        Preset::LastGood { stage } => last_good(pool, stage).await?,
-        Preset::Baseline { stage, last } => baseline(pool, stage, *last).await?,
+        Preset::LastGood { stage } => last_good(pool, stage, courier).await?,
+        Preset::Baseline { stage, last } => baseline(pool, stage, *last, courier).await?,
         Preset::Diff { run, against } => diff(pool, *run, *against).await?,
         Preset::EnvDiff { run, against } => env_diff(pool, *run, *against).await?,
+        Preset::Brief { handoff } => brief(pool, handoff).await?,
+        Preset::Net { run, step } => net(pool, *run, step).await?,
+        Preset::Endpoint { id, history } => endpoint(pool, id, *history).await?,
+        Preset::Path { id } => path(pool, id, courier).await?,
+        Preset::Repairs { stage } => repairs(pool, stage, courier).await?,
     };
     let truncated = bound(&mut answer);
     answer["preset"] = json!(preset.name());
@@ -254,6 +314,7 @@ async fn similar(
     code: Option<&str>,
     stage: Option<&str>,
     days: u32,
+    courier: Option<&str>,
 ) -> Result<Value, QueryError> {
     let events: Vec<Value> = sqlx::query_scalar(
         "SELECT event FROM telemetry_events
@@ -262,6 +323,10 @@ async fn similar(
             AND ( ($1::text IS NOT NULL AND event->'data'->>'fingerprint' = $1)
                OR ($2::text IS NOT NULL AND event->'data'->>'code' = $2
                    AND ($3::text IS NULL OR event->'data'->>'stage' = $3)) )
+            AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM tracking_jobs sj
+                                               JOIN adapters sa ON sa.id = sj.adapter_id
+                                              WHERE sj.id = telemetry_events.run_id
+                                                AND sa.key = $6))
           ORDER BY at DESC, id DESC
           LIMIT $5",
     )
@@ -270,6 +335,7 @@ async fn similar(
     .bind(stage)
     .bind(days as i32)
     .bind(MAX_ROWS as i64 + 1)
+    .bind(courier)
     .fetch_all(pool)
     .await?;
     let rows: Vec<Value> = events
@@ -286,13 +352,18 @@ async fn similar(
     Ok(json!({ "rows": rows }))
 }
 
-async fn last_good(pool: &PgPool, stage: &str) -> Result<Value, QueryError> {
+async fn last_good(pool: &PgPool, stage: &str, courier: Option<&str>) -> Result<Value, QueryError> {
     let event: Option<Value> = sqlx::query_scalar(
         "SELECT event FROM telemetry_events
           WHERE type = 'stage.ended' AND event->>'stage' = $1 AND event->'data'->>'outcome' = 'ok'
+            AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM tracking_jobs sj
+                                               JOIN adapters sa ON sa.id = sj.adapter_id
+                                              WHERE sj.id = telemetry_events.run_id
+                                                AND sa.key = $2))
           ORDER BY at DESC, id DESC LIMIT 1",
     )
     .bind(stage)
+    .bind(courier)
     .fetch_optional(pool)
     .await?;
     let rows: Vec<Value> = event
@@ -320,14 +391,24 @@ fn digest_key(value: &Value) -> String {
         .map_or_else(|| "missing".to_string(), str::to_string)
 }
 
-async fn baseline(pool: &PgPool, stage: &str, last: u32) -> Result<Value, QueryError> {
+async fn baseline(
+    pool: &PgPool,
+    stage: &str,
+    last: u32,
+    courier: Option<&str>,
+) -> Result<Value, QueryError> {
     let events: Vec<Value> = sqlx::query_scalar(
         "SELECT event FROM telemetry_events
           WHERE type = 'stage.ended' AND event->>'stage' = $1 AND event->'data'->>'outcome' = 'ok'
+            AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM tracking_jobs sj
+                                               JOIN adapters sa ON sa.id = sj.adapter_id
+                                              WHERE sj.id = telemetry_events.run_id
+                                                AND sa.key = $3))
           ORDER BY at DESC, id DESC LIMIT $2",
     )
     .bind(stage)
     .bind(last as i64)
+    .bind(courier)
     .fetch_all(pool)
     .await?;
     let mut by_script: BTreeMap<String, Vec<(i64, Value)>> = BTreeMap::new();
@@ -460,6 +541,136 @@ async fn env_diff(pool: &PgPool, run: Uuid, against: Uuid) -> Result<Value, Quer
         let (x, y) = (&env_a[field], &env_b[field]);
         rows.push(json!({"field": field, "run": x, "against": y, "same": x == y}));
     }
+    Ok(json!({ "rows": rows }))
+}
+
+fn is_handoff_key(key: &str) -> bool {
+    let mut parts = key.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(run), Some(attempt), Some("lookup"), None)
+            if Uuid::parse_str(run).is_ok()
+                && (1..=4).contains(&attempt.len())
+                && attempt.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+fn is_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_endpoint_id(id: &str) -> bool {
+    id.len() == 11
+        && id.starts_with("ep_")
+        && id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_path_id(id: &str) -> bool {
+    id.starts_with("P-")
+        && (3..=66).contains(&id.len())
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn brief(pool: &PgPool, handoff: &str) -> Result<Value, QueryError> {
+    let brief: Option<Option<Value>> = sqlx::query_scalar(
+        "SELECT brief FROM daf_handoffs WHERE handoff_key = $1 AND event = 'enqueued'",
+    )
+    .bind(handoff)
+    .fetch_optional(pool)
+    .await?;
+    let rows: Vec<Value> = brief.flatten().into_iter().collect();
+    Ok(json!({ "rows": rows }))
+}
+
+async fn net(pool: &PgPool, run: Uuid, step: &str) -> Result<Value, QueryError> {
+    let lines: Vec<Value> = sqlx::query_scalar(
+        "SELECT l FROM daf_run_journals j, jsonb_array_elements(j.lines) WITH ORDINALITY AS x(l, n)
+          WHERE j.job_id = $1 AND l->>'step' = $2
+          ORDER BY j.attempt, n LIMIT $3",
+    )
+    .bind(run)
+    .bind(step)
+    .bind(MAX_ROWS as i64 + 1)
+    .fetch_all(pool)
+    .await?;
+    if lines.is_empty() {
+        // A journal's lines are emptied once mined (and kept only while its run waits for the
+        // agent): the endpoints it showed stay in `endpoint`.
+        return Ok(json!({ "rows": lines,
+            "note": "no journal lines kept for this step (mined); see the endpoint preset" }));
+    }
+    Ok(json!({ "rows": lines }))
+}
+
+async fn endpoint(pool: &PgPool, id: &str, history: u32) -> Result<Value, QueryError> {
+    let descriptor: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('endpointId', endpoint_id, 'task', task_key, 'stage', stage,
+                    'step', step, 'method', method, 'pathTemplate', path_template,
+                    'status', status, 'maxTransport', max_transport, 'runsSeen', runs_seen,
+                    'firstSeen', first_seen, 'lastSeen', last_seen)
+           FROM daf_endpoints WHERE endpoint_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('runId', job_id, 'calls', calls, 'statuses', statuses,
+                    'templateDigest', template_digest, 'explained', explained, 'at', at)
+           FROM daf_endpoint_runs WHERE endpoint_id = $1 ORDER BY id DESC LIMIT $2",
+    )
+    .bind(id)
+    .bind(history.min(MAX_ROWS as u32 + 1) as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(json!({ "endpoint": descriptor, "rows": rows }))
+}
+
+async fn path(pool: &PgPool, id: &str, courier: Option<&str>) -> Result<Value, QueryError> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('task', task_key, 'pathId', path_id, 'state', state,
+                    'origin', origin, 'recording', rec_id, 'repairId', repair_id,
+                    'updatedAt', updated_at)
+           FROM daf_path_inventory WHERE path_id = $1 AND ($3::text IS NULL OR task_key = $3)
+          ORDER BY task_key LIMIT $2",
+    )
+    .bind(id)
+    .bind(MAX_ROWS as i64 + 1)
+    .bind(courier)
+    .fetch_all(pool)
+    .await?;
+    Ok(json!({ "rows": rows }))
+}
+
+async fn repairs(pool: &PgPool, stage: &str, courier: Option<&str>) -> Result<Value, QueryError> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('repairId', r.repair_id, 'adapter', r.adapter_key,
+                    'fingerprint', r.fingerprint, 'rootCause', r.root_cause,
+                    'failBeforePassAfter', r.fail_before_pass_after,
+                    'preventionStatus', r.prevention_status,
+                    'activatedAt', t.merged_at, 'firstLiveProofRunId', r.first_live_proof_run_id,
+                    -- Recurrence after the fix: the same fingerprint raised since.
+                    'recurredSince', (SELECT count(*) FROM telemetry_events e
+                                       WHERE e.type = 'exception.raised'
+                                         AND r.fingerprint IS NOT NULL
+                                         AND e.event->'data'->>'fingerprint' = r.fingerprint
+                                         AND t.merged_at IS NOT NULL AND e.at > t.merged_at))
+           FROM daf_repair_records r LEFT JOIN repair_tasks t ON t.id = r.repair_id
+          WHERE r.stage = $1 AND ($3::text IS NULL OR r.adapter_key = $3)
+          ORDER BY r.created_at DESC LIMIT $2",
+    )
+    .bind(stage)
+    .bind(MAX_ROWS as i64 + 1)
+    .bind(courier)
+    .fetch_all(pool)
+    .await?;
     Ok(json!({ "rows": rows }))
 }
 

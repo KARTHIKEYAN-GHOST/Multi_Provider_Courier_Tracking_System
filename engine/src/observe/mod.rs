@@ -3,6 +3,7 @@
 //! registry in `contracts/telemetry/v1`, reduced to a summary per run and queried through
 //! bounded presets. `crate::telemetry` is the process log (tracing) and is a different thing.
 
+pub mod brief;
 pub mod env;
 pub mod monitor;
 pub mod privacy;

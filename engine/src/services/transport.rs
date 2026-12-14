@@ -1211,7 +1211,7 @@ async fn trip(
     .execute(&mut *conn)
     .await?;
     audit(
-        conn,
+        &mut *conn,
         Audit {
             actor_type: "engine",
             action: "transport.switch_tripped",
@@ -1220,7 +1220,15 @@ async fn trip(
             ..Audit::default()
         },
     )
-    .await
+    .await?;
+    // 06 §5 (DAF Phase 9): the owner is told that a stop condition stopped probing.
+    sqlx::query("SELECT daf_attention('transport_stopped', NULL, $1, $2)")
+        .bind(json!({"task": task_key, "stage": stage, "step": step, "stop": stop}))
+        // Short: an alert key is at most 200 characters (the names go in the details).
+        .bind(Uuid::now_v7().to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------- owner gates

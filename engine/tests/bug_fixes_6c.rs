@@ -406,6 +406,7 @@ async fn published(pool: &PgPool) -> Uuid {
     assert_eq!(claimed.id, task);
     let done = Finish::Published {
         proven: false,
+        record: None,
         commit_sha: "a".repeat(40),
         summary: "reads the new layout".into(),
     };

@@ -534,4 +534,13 @@ async fn a_decision_after_the_deadline_is_not_applied(pool: PgPool) {
     assert_eq!(late.body["final_state"], "held_timeout");
     assert_eq!(delivered(&pool).await, 0);
     assert_eq!(holds::sweep(&pool, POLICY).await.unwrap().timed_out, 0);
+    // DAF Phase 9: the operator is told, once.
+    let told: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM alerts
+          WHERE kind = 'needs_attention' AND details->>'reason' = 'hold_timeout'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
 }

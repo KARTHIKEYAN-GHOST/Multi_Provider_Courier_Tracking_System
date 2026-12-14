@@ -54,3 +54,33 @@ The monitor runs every 5 s inside the Engine (`services::handoffs::run_monitor`)
   later repairs or superseded by the next lookup.
 - A result of an older run never reaches the user through the job itself: the job stays
   `FAILED`; the shipment shows the events.
+
+## Waking the agent and telling the operator (DAF Phase 9)
+
+- **The agent starts at once.** A woken handoff whose actions include `finish` or
+  `propose_change` opens a repair of its courier (audit `repair.requested`, actor `engine`) when
+  the job left a failure sample, no repair of the courier is alive or failed lately, the day's
+  repair limit is not reached and the courier is not paused. Without a sample of its own the
+  courier's newest sample of the last 14 days is used. Otherwise the follow-ups and the
+  escalation tell the owner as before. Such a repair holds none of the courier's other lookups
+  while it is pending or running (one stopped lookup does not pause a courier); once it
+  proposes a fix it holds them like any repair until the fix is merged and verified.
+- **The wake text reaches the agent.** A claimed repair carries `handoffs`: each open handoff's
+  key, code, allowed actions and wake text, oldest first (at most 20). The repair prompt lists
+  them in order. No number and no courier wording.
+- **The operator is told.** Alert kind `needs_attention` with `details.reason`, and the platform
+  webhook event `operator.attention` (sent only when a platform webhook is set; identifiers and
+  the reason word only):
+  `handoff_escalated` (after two follow-ups), `handoff_recurring` (the same code of a courier
+  `repeatThreshold` times within `windowDays`, task.json `exceptions.escalation`: told once per
+  courier, code and window; the handoffs are still woken for the agent), `person_needed` (a `person` route, once per job), `hold_timeout`, `transport_stopped`
+  (a probe stop condition tripped the switch) and `input_repeating`.
+- **Repeated rejected input.** A route that wakes `if_bound_and_repeating` (input rejected,
+  stale, a challenge limit) wakes the agent when one courier ends three lookups with the same
+  code within a day; at most once a day per courier and code, to inspect and propose a change.
+- **The kill switch mid-run.** A run that wants a person's answer while its courier is paused ends
+  `disabled` (class `DISABLED`, route `message_only`); clearing the switch does not revive it.
+- **A new lookup names open handoffs.** The reply to `POST /v1/tracking-requests` carries
+  `earlier_runs: {open, message}` when an earlier run of the shipment, started while the
+  caller was already waiting on it, was handed over and still waits in `agent_review_required`
+  (03 §2.2 rule 6). Never another user's run.

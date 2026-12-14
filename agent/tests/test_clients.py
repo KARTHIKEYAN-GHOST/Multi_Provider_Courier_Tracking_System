@@ -389,7 +389,9 @@ def test_a_published_task_is_reported_again_when_the_engine_does_not_answer(
         def login(self, task: Task) -> None:
             return None
 
-        def published(self, task: Task, sha: str, summary: str, *, proven: bool = False) -> None:
+        def published(
+            self, task: Task, sha: str, summary: str, *, proven: bool = False, record: object = None
+        ) -> None:
             self.tries += 1
             if self.tries < 3:
                 raise EngineUnavailable("the Engine answered HTTP 502")

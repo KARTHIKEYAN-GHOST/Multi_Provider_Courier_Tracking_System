@@ -1234,6 +1234,26 @@ pub async fn resolve_response(
             decision = Err("kill_switch");
         }
     }
+    // 09 §13: a run the kill switch stops while it runs ends `disabled` (the Engine closes it;
+    // the worker's own failure for the refused answer then finds the attempt closed).
+    if matches!(decision, Err("kill_switch")) {
+        let closure = Closure::Failed {
+            class: ErrorClass::Disabled,
+            message: "the operator paused the courier while the lookup ran",
+            retryable: false,
+            retry_after_ms: None,
+            closed_by: ClosedBy::Engine,
+            execution_id: None,
+        };
+        close_attempt(
+            &mut conn,
+            request.job_id,
+            request.attempt,
+            &closure,
+            RetryPolicy::default(),
+        )
+        .await?;
+    }
     // The submission journal's intent (DAF M3): an answer is handed out once. A second
     // request (a redelivered `job.resume`, a copy of the worker) is refused; the courier
     // may have seen the answer already, so it is never submitted again.

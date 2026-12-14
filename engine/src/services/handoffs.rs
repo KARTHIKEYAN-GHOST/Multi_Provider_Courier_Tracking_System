@@ -91,6 +91,14 @@ pub struct Pass {
     pub superseded: usize,
     /// Handoffs the agent may only inspect, now waiting for a person (DAF Phase 8).
     pub waiting_user: usize,
+    /// Repairs opened to wake the agent for a handoff (DAF Phase 9).
+    pub repairs: usize,
+    /// Lookups only a person can settle, told to the operator (DAF Phase 9).
+    pub persons: usize,
+    /// Repairs whose first lookup with no agent after the merge was recorded (DAF Phase 10).
+    pub live_proofs: usize,
+    /// Codes that keep coming back, told to the owner (once per courier, code and window).
+    pub recurring: usize,
 }
 
 /// One pass of the monitor. `followup_after_s`: [`FOLLOWUP_AFTER_S`] in production.
@@ -115,6 +123,58 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
     .bind(BATCH)
     .fetch_all(&mut *tx)
     .await?;
+    // 04 §2.3 (DAF Phase 9): input rejected again and again (a route that wakes
+    // `if_bound_and_repeating`) is the agent's too, once a day per courier and code: three
+    // such stops of one courier within a day point at the adapter, not at the people.
+    let repeating_codes: Vec<String> = manifest
+        .exceptions
+        .routes
+        .iter()
+        .filter(|(_, r)| r.wake == Some(Wake::IfBoundAndRepeating))
+        .map(|(code, _)| code.clone())
+        .collect();
+    let repeating: Vec<(Uuid, i32, String)> = sqlx::query_as(
+        "SELECT j.id, j.attempt, j.last_error_class::text FROM tracking_jobs j
+          WHERE j.last_error_class::text = ANY ($1)
+            AND j.run_state = 'ended_external:' || j.last_error_class::text
+            AND j.completed_at > clock_timestamp() - interval '1 day'
+            AND (SELECT count(*) FROM tracking_jobs o
+                  WHERE o.adapter_id = j.adapter_id AND o.last_error_class = j.last_error_class
+                    AND o.completed_at > clock_timestamp() - interval '1 day') >= 3
+            AND NOT EXISTS (SELECT 1 FROM daf_handoffs h JOIN tracking_jobs o ON o.id = h.job_id
+                             WHERE h.event = 'enqueued' AND o.adapter_id = j.adapter_id
+                               AND h.code = j.last_error_class::text
+                               AND h.at > clock_timestamp() - interval '1 day')
+          ORDER BY j.completed_at DESC, j.id LIMIT 1
+          FOR UPDATE OF j SKIP LOCKED",
+    )
+    .bind(&repeating_codes)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (job_id, attempt, code) in repeating {
+        let brief = crate::observe::brief::build(&mut tx, job_id, &code).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO daf_handoffs
+                 (id, job_id, handoff_key, event, written_by, code, wake_version, capabilities,
+                  brief)
+             VALUES ($1, $2, $3, 'enqueued', 'monitor', $4, $5, ARRAY['inspect', 'propose_change'],
+                     $6)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(job_id)
+        .bind(key(job_id, attempt))
+        .bind(&code)
+        .bind(WAKE_VERSION)
+        .bind(&brief)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted > 0 {
+            pass.enqueued += 1;
+            attention(&mut tx, "input_repeating", job_id, json!({ "code": code })).await?;
+        }
+    }
     for (job_id, attempt, code) in stopped {
         let routes = &manifest.exceptions.routes;
         let route = routes.get(&code).or_else(|| {
@@ -143,10 +203,13 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
             continue;
         }
         let handoff = key(job_id, attempt);
+        // 03 §9.2: the fix brief comes first, built here at zero tokens.
+        let brief = crate::observe::brief::build(&mut tx, job_id, &code).await?;
         let inserted = sqlx::query(
             "INSERT INTO daf_handoffs
-                 (id, job_id, handoff_key, event, written_by, code, wake_version, capabilities)
-             VALUES ($1, $2, $3, 'enqueued', 'monitor', $4, $5, $6)
+                 (id, job_id, handoff_key, event, written_by, code, wake_version, capabilities,
+                  brief)
+             VALUES ($1, $2, $3, 'enqueued', 'monitor', $4, $5, $6, $7)
              ON CONFLICT DO NOTHING",
         )
         .bind(Uuid::now_v7())
@@ -155,10 +218,57 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
         .bind(&code)
         .bind(WAKE_VERSION)
         .bind(&route.allowed_agent_actions)
+        .bind(&brief)
         .execute(&mut *tx)
         .await?
         .rows_affected();
         pass.enqueued += inserted as usize;
+        // 09 §8, 03 §2.5: the same code of one courier `repeatThreshold` times within
+        // `windowDays` goes to the owner at once (it keeps coming back).
+        if inserted > 0
+            && let Some(window) = recurring(&mut tx, manifest, job_id, &code).await?
+        {
+            // Told to the owner once per courier, code and window (review of Phase 9: one
+            // alert per handoff flooded the owner); the agent is still woken for each.
+            let told = sqlx::query_scalar::<_, bool>(
+                "WITH k AS (SELECT a.key || ':' || $2 || ':' || $3::text AS key
+                              FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id
+                             WHERE j.id = $1)
+                 SELECT NOT EXISTS (SELECT 1 FROM alerts, k
+                                     WHERE dedupe_key = 'needs_attention:handoff_recurring:' || k.key)
+                   FROM k",
+            )
+            .bind(job_id)
+            .bind(&code)
+            .bind(window)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+            if told {
+                sqlx::query(
+                    "SELECT daf_attention('handoff_recurring', daf_job_provider($1),
+                                          jsonb_build_object('job_id', $1, 'code', $2::text),
+                                          a.key || ':' || $2 || ':' || $3::text)
+                       FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id WHERE j.id = $1",
+                )
+                .bind(job_id)
+                .bind(&code)
+                .bind(window)
+                .execute(&mut *tx)
+                .await?;
+                audit(
+                    &mut tx,
+                    Audit {
+                        action: "handoff.recurring",
+                        job_id: Some(job_id),
+                        details: Some(json!({ "handoff": handoff, "code": code, "to": "owner" })),
+                        ..Audit::default()
+                    },
+                )
+                .await?;
+                pass.recurring += 1;
+            }
+        }
     }
     // The wake is its own event, also for a handoff whose wake was not written before.
     let woken = sqlx::query(
@@ -205,7 +315,8 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
            JOIN shipments sh ON sh.id = j.shipment_id
           WHERE NOT s.escalated AND NOT s.superseded
             AND s.disposition IS DISTINCT FROM 'delivered'
-            AND (j.run_state IS DISTINCT FROM 'agent_review_required'
+            AND ((j.run_state IS DISTINCT FROM 'agent_review_required'
+                  AND j.run_state NOT LIKE 'ended\\_external:%')
                  OR sh.archived_at IS NOT NULL
                  OR EXISTS (SELECT 1 FROM tracking_jobs n
                              WHERE n.shipment_id = j.shipment_id AND n.created_at > j.created_at
@@ -264,35 +375,227 @@ pub async fn monitor_once(pool: &PgPool, followup_after_s: i64) -> Result<Pass, 
             }
             _ => true,
         };
-        if escalate {
-            let inserted = sqlx::query(
-                "INSERT INTO daf_handoffs (id, job_id, handoff_key, event, written_by)
-                 VALUES ($1, $2, $3, 'escalated', 'monitor') ON CONFLICT DO NOTHING",
-            )
-            .bind(Uuid::now_v7())
-            .bind(job_id)
-            .bind(&handoff)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if inserted > 0 {
-                pass.escalated += 1;
-                tracing::error!(handoff = %handoff, "agent handoff escalated to the owner");
-                audit(
-                    &mut tx,
-                    Audit {
-                        action: "handoff.escalated",
-                        job_id: Some(job_id),
-                        details: Some(json!({ "handoff": handoff, "to": "owner" })),
-                        ..Audit::default()
-                    },
-                )
-                .await?;
-            }
+        if escalate && escalate_to_owner(&mut tx, job_id, &handoff, "handoff_escalated").await? {
+            pass.escalated += 1;
         }
     }
+
+    // DAF Phase 9: the agent is started for a woken handoff it may act on (03 §2.3: "request
+    // an immediate wake"): a repair of the courier, unless one is alive or the day's limits
+    // say no (then the follow-ups and the escalation tell the owner).
+    let wake: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT ON (a.key) s.job_id
+           FROM daf_handoff_state s JOIN tracking_jobs j ON j.id = s.job_id
+           JOIN adapters a ON a.id = j.adapter_id
+          WHERE s.last_wake_at IS NOT NULL AND s.disposition IS NULL
+            AND NOT s.escalated AND NOT s.superseded
+            AND ('finish' = ANY (s.capabilities) OR 'propose_change' = ANY (s.capabilities))
+            AND NOT EXISTS (SELECT 1 FROM repair_tasks t
+                             WHERE t.adapter_key = a.key AND t.status IN ('pending', 'running'))
+          ORDER BY a.key, s.enqueued_at
+          LIMIT $1",
+    )
+    .bind(BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    for job_id in wake {
+        if open_repair(&mut tx, job_id).await? {
+            pass.repairs += 1;
+        }
+    }
+
+    // A lookup only a person can settle (a `person` route) tells the operator, once.
+    pass.persons = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM (
+             SELECT daf_attention('person_needed', daf_job_provider(j.id),
+                                  jsonb_build_object('job_id', j.id, 'code', j.last_error_class),
+                                  j.id::text)
+               FROM tracking_jobs j
+               JOIN daf_routes r ON r.task_id = 'courier-tracking'
+                                AND r.code = j.last_error_class::text AND r.disposition = 'person'
+              WHERE j.status = 'FAILED'
+                AND j.completed_at > clock_timestamp() - $1 * interval '1 hour'
+                AND NOT EXISTS (SELECT 1 FROM alerts a
+                                 WHERE a.dedupe_key = 'needs_attention:person_needed:' || j.id::text)
+              ORDER BY j.completed_at LIMIT $2) x",
+    )
+    .bind(ENQUEUE_WITHIN_HOURS)
+    .bind(BATCH)
+    .fetch_one(&mut *tx)
+    .await? as usize;
+
+    // 03 §9.4, 13 record 9: the first lookup of the courier that completed with no agent
+    // after the fix was merged is its live proof (written once).
+    pass.live_proofs = sqlx::query(
+        "UPDATE daf_repair_records r SET first_live_proof_run_id = p.job_id
+           FROM (SELECT r2.repair_id,
+                        (SELECT j.id FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id
+                          WHERE a.key = r2.adapter_key AND j.status = 'COMPLETED'
+                            AND j.outcome = 'SUCCESS' AND j.completed_at > t.merged_at
+                            AND NOT EXISTS (SELECT 1 FROM daf_handoffs h WHERE h.job_id = j.id)
+                          ORDER BY j.completed_at, j.id LIMIT 1) AS job_id
+                   FROM daf_repair_records r2 JOIN repair_tasks t ON t.id = r2.repair_id
+                  WHERE r2.first_live_proof_run_id IS NULL AND t.merged_at IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id
+                                 WHERE a.key = r2.adapter_key AND j.status = 'COMPLETED'
+                                   AND j.outcome = 'SUCCESS' AND j.completed_at > t.merged_at)
+                  ORDER BY r2.created_at
+                  LIMIT $1) p
+          WHERE r.repair_id = p.repair_id AND p.job_id IS NOT NULL",
+    )
+    .bind(BATCH)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as usize;
     tx.commit().await?;
     Ok(pass)
+}
+
+/// Tells the operator `reason` about job `job_id` (an alert and the platform's webhook).
+pub(crate) async fn attention(
+    conn: &mut PgConnection,
+    reason: &str,
+    job_id: Uuid,
+    details: Value,
+) -> Result<(), sqlx::Error> {
+    let mut details = details;
+    details["job_id"] = json!(job_id);
+    sqlx::query("SELECT daf_attention($1, daf_job_provider($2), $3, $4)")
+        .bind(reason)
+        .bind(job_id)
+        .bind(details)
+        .bind(format!("{job_id}:{}", Uuid::now_v7()))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Escalates handoff `handoff` to the owner: its `escalated` event, an audit line and the
+/// operator's attention. False when it was escalated already.
+async fn escalate_to_owner(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    handoff: &str,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO daf_handoffs (id, job_id, handoff_key, event, written_by)
+         VALUES ($1, $2, $3, 'escalated', 'monitor') ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(job_id)
+    .bind(handoff)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(false);
+    }
+    tracing::error!(handoff = %handoff, reason, "agent handoff escalated to the owner");
+    audit(
+        &mut *conn,
+        Audit {
+            action: "handoff.escalated",
+            job_id: Some(job_id),
+            details: Some(json!({ "handoff": handoff, "to": "owner", "reason": reason })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    attention(conn, reason, job_id, json!({ "handoff": handoff })).await?;
+    Ok(true)
+}
+
+/// When `code` of the job's courier came back `repeatThreshold` times (this one included)
+/// within `windowDays` (task.json `exceptions.escalation`): the number of the window it falls
+/// in (days since the epoch divided by the window), so that it is told once per window.
+async fn recurring(
+    conn: &mut PgConnection,
+    manifest: &crate::task::manifest::Manifest,
+    job_id: Uuid,
+    code: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let Some(escalation) = manifest.exceptions.escalation.as_ref() else {
+        return Ok(None);
+    };
+    let threshold = escalation["repeatThreshold"].as_i64().unwrap_or(3).max(1);
+    let days = escalation["windowDays"]
+        .as_i64()
+        .unwrap_or(14)
+        .clamp(1, 365);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM daf_handoffs h JOIN tracking_jobs o ON o.id = h.job_id
+          WHERE h.event = 'enqueued' AND h.code = $2
+            AND o.adapter_id = (SELECT adapter_id FROM tracking_jobs WHERE id = $1)
+            AND h.at > clock_timestamp() - make_interval(days => $3)",
+    )
+    .bind(job_id)
+    .bind(code)
+    .bind(days as i32)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count < threshold {
+        return Ok(None);
+    }
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(Some(now / 86_400 / days))
+}
+
+/// Opens a repair of the courier of job `job_id` for its handoff, under the limits the
+/// failure-sample path keeps (`repairs`): none alive, none failed lately, at most the day's
+/// number, no fix of this version in review; never for a paused courier. True when opened.
+async fn open_repair(conn: &mut PgConnection, job_id: Uuid) -> Result<bool, sqlx::Error> {
+    use super::repairs::{MAX_REPAIRS_PER_DAY, RETRY_AFTER_HOURS, WINDOW_HOURS};
+    let opened: Option<(Uuid, String)> = sqlx::query_as(
+        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, request)
+         SELECT $1, 'repair', f.adapter_key, f.adapter_version,
+                jsonb_build_object('handoff_job', $2::text)
+           -- The job's own sample, else the courier's newest within two weeks (input that is
+           -- rejected again and again leaves none of its own; review of Phase 9).
+           FROM (SELECT f.adapter_key, f.adapter_version FROM adapter_failure_samples f
+                  WHERE f.job_id = $2
+                     OR (f.adapter_key = (SELECT a.key FROM tracking_jobs j
+                                            JOIN adapters a ON a.id = j.adapter_id WHERE j.id = $2)
+                         AND f.created_at > now() - interval '14 days')
+                  ORDER BY (f.job_id = $2) DESC, f.created_at DESC, f.id DESC LIMIT 1) f
+          WHERE daf_paused((SELECT p.code FROM providers p WHERE p.id = daf_job_provider($2))) IS NULL
+            AND NOT EXISTS (SELECT 1 FROM repair_tasks t WHERE t.adapter_key = f.adapter_key AND (
+                    t.status IN ('pending', 'running')
+                 OR (t.status = 'published' AND t.adapter_version = f.adapter_version
+                     AND (t.merged_at IS NULL
+                          OR t.merged_at > now() - make_interval(hours => $3)))
+                 OR (t.status = 'failed' AND t.kind = 'repair'
+                     AND t.finished_at > now() - make_interval(hours => $4))))
+            AND (SELECT count(*) FROM repair_tasks t
+                  WHERE t.adapter_key = f.adapter_key AND t.kind = 'repair'
+                    AND t.created_at > now() - interval '24 hours') < $5
+         ON CONFLICT DO NOTHING
+         RETURNING id, adapter_key",
+    )
+    .bind(Uuid::now_v7())
+    .bind(job_id)
+    .bind(WINDOW_HOURS)
+    .bind(RETRY_AFTER_HOURS)
+    .bind(MAX_REPAIRS_PER_DAY)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((task_id, adapter_key)) = opened else {
+        return Ok(false);
+    };
+    audit(
+        &mut *conn,
+        Audit {
+            actor_type: "engine",
+            action: "repair.requested",
+            allowed: true,
+            job_id: Some(job_id),
+            details: Some(json!({ "task_id": task_id, "adapter_key": adapter_key,
+                                  "kind": "repair", "for": "handoff" })),
+            ..Audit::default()
+        },
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Runs the monitor every `every` until shutdown.
@@ -524,6 +827,59 @@ pub(crate) async fn finishable_numbers(
     .bind(limit)
     .fetch_all(conn)
     .await
+}
+
+/// A handoff handed to the agent with a repair task (DAF Phase 9, 03 §2.3): what stopped, what
+/// it may do, and the wake text (steps in order). No number, no courier wording.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Brief {
+    pub key: String,
+    pub code: String,
+    pub capabilities: Vec<String>,
+    pub followups: i32,
+    pub wake: String,
+    /// The fix brief the monitor attached (03 §9.2).
+    pub brief: Value,
+}
+
+/// key, code, capabilities, follow-ups, fix brief
+type BriefRow = (String, Option<String>, Vec<String>, i32, Option<Value>);
+
+/// The open handoffs of `adapter_key` the agent should read, oldest first.
+pub(crate) async fn open_briefs(
+    conn: &mut PgConnection,
+    adapter_key: &str,
+    limit: i64,
+) -> Result<Vec<Brief>, sqlx::Error> {
+    let rows: Vec<BriefRow> = sqlx::query_as(
+        "SELECT s.handoff_key, s.code, COALESCE(s.capabilities, '{}'), COALESCE(s.followups, 0),
+                (SELECT h.brief FROM daf_handoffs h
+                  WHERE h.handoff_key = s.handoff_key AND h.event = 'enqueued')
+           FROM daf_handoff_state s
+           JOIN tracking_jobs j ON j.id = s.job_id
+           JOIN adapters a ON a.id = j.adapter_id
+          WHERE a.key = $1 AND s.last_wake_at IS NOT NULL
+            AND NOT s.escalated AND NOT s.superseded AND s.disposition IS NULL
+          ORDER BY s.enqueued_at LIMIT $2",
+    )
+    .bind(adapter_key)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, code, capabilities, followups, brief)| {
+            let code = code.unwrap_or_else(|| "UNKNOWN".into());
+            Brief {
+                wake: wake_text(&code, &capabilities),
+                key,
+                code,
+                capabilities,
+                followups,
+                brief: brief.unwrap_or(Value::Null),
+            }
+        })
+        .collect())
 }
 
 /// The repair of `adapter_key` failed: the agent could not finish its open handoffs that wait

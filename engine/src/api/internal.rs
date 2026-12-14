@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
             post(finished_lookups),
         )
         .route("/internal/v1/repairs/{id}/usage", post(repair_usage))
+        .route("/internal/v1/repairs/{id}/query", post(repair_query))
         .route("/internal/v1/status-mappings/wanted", post(mappings_wanted))
         .route(
             "/internal/v1/status-mappings/proposals",
@@ -479,6 +480,159 @@ async fn finished_lookups(
             Err(ApiError::validation("results", problem))
         }
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBody {
+    preset: String,
+    #[serde(default)]
+    args: serde_json::Map<String, serde_json::Value>,
+}
+
+/// POST /internal/v1/repairs/{id}/query
+/// DAF Phase 10 (03 §9.2, 13 §8): the agent's read-only `query` capability. A preset the task
+/// manifest lists, with checked arguments, about the claim's own courier only; bounded JSON,
+/// logged as `agent.query`. 404: no running repair for this claim, or a subject of another
+/// courier; 422: a preset or argument the contract refuses.
+async fn repair_query(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<QueryBody>,
+) -> Result<Response, ApiError> {
+    use crate::observe::query::{self, Preset, QueryError};
+    let token = claim_token(&headers)?;
+    let adapter: Option<String> = sqlx::query_scalar(
+        "SELECT adapter_key FROM repair_tasks
+          WHERE id = $1 AND kind = 'repair' AND status = 'running' AND claim_token = $2",
+    )
+    .bind(id)
+    .bind(token)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(adapter) = adapter else {
+        return Err(ApiError::NotFound("running repair"));
+    };
+    let listed = crate::task::courier::load()
+        .map(|m| {
+            m.telemetry
+                .as_ref()
+                .is_some_and(|t| t.query_presets.iter().any(|p| p == &body.preset))
+        })
+        .unwrap_or(false);
+    if !listed {
+        return Err(ApiError::validation("preset", "not a preset of this task"));
+    }
+    let text = |k: &str| {
+        body.args
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let number = |k: &str, default: u32| {
+        body.args
+            .get(k)
+            .and_then(|v| v.as_u64())
+            .map_or(default, |n| n.min(10_000) as u32)
+    };
+    let run = |k: &str| -> Result<Uuid, ApiError> {
+        text(k)
+            .and_then(|v| Uuid::parse_str(&v).ok())
+            .ok_or_else(|| ApiError::validation(k, "a run id"))
+    };
+    let needed = |k: &str| text(k).ok_or_else(|| ApiError::validation(k, "required"));
+    let preset = match body.preset.as_str() {
+        "run" => Preset::Run { run: run("run")? },
+        "similar" => Preset::Similar {
+            fingerprint: text("fingerprint"),
+            code: text("code"),
+            stage: text("stage"),
+            days: number("days", 60),
+        },
+        "last-good" => Preset::LastGood {
+            stage: needed("stage")?,
+        },
+        "baseline" => Preset::Baseline {
+            stage: needed("stage")?,
+            last: number("last", 30),
+        },
+        "diff" => Preset::Diff {
+            run: run("run")?,
+            against: run("against")?,
+        },
+        "env-diff" => Preset::EnvDiff {
+            run: run("run")?,
+            against: run("against")?,
+        },
+        "brief" => Preset::Brief {
+            handoff: needed("handoff")?,
+        },
+        "net" => Preset::Net {
+            run: run("run")?,
+            step: needed("step")?,
+        },
+        "endpoint" => Preset::Endpoint {
+            id: needed("id")?,
+            history: number("history", 30),
+        },
+        "path" => Preset::Path { id: needed("id")? },
+        "repairs" => Preset::Repairs {
+            stage: needed("stage")?,
+        },
+        _ => return Err(ApiError::validation("preset", "not a preset of this task")),
+    };
+    preset
+        .check()
+        .map_err(|e| ApiError::validation("args", e.to_string()))?;
+    // The subject must be the claim's own courier's.
+    let runs: Vec<Uuid> = match &preset {
+        Preset::Run { run } | Preset::Net { run, .. } => vec![*run],
+        Preset::Diff { run, against } | Preset::EnvDiff { run, against } => vec![*run, *against],
+        Preset::Brief { handoff } => handoff
+            .split(':')
+            .next()
+            .and_then(|r| Uuid::parse_str(r).ok())
+            .into_iter()
+            .collect(),
+        _ => vec![],
+    };
+    let foreign: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM unnest($1::uuid[]) r(id)
+                         WHERE NOT EXISTS (SELECT 1 FROM tracking_jobs j
+                                             JOIN adapters a ON a.id = j.adapter_id
+                                            WHERE j.id = r.id AND a.key = $2))
+             OR ($3::text IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM daf_endpoints
+                                  WHERE endpoint_id = $3 AND task_key = $2))
+             OR ($4::text IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM daf_path_inventory
+                                  WHERE path_id = $4 AND task_key = $2))",
+    )
+    .bind(&runs)
+    .bind(&adapter)
+    .bind(match &preset {
+        Preset::Endpoint { id, .. } => Some(id.clone()),
+        _ => None,
+    })
+    .bind(match &preset {
+        Preset::Path { id } => Some(id.clone()),
+        _ => None,
+    })
+    .fetch_one(&state.pool)
+    .await?;
+    if foreign {
+        return Err(ApiError::NotFound("subject of this courier"));
+    }
+    let answer = match query::run_for(&state.pool, &preset, Some(&adapter)).await {
+        Ok(answer) => answer,
+        Err(QueryError::BadArgument(problem)) => {
+            return Err(ApiError::validation("args", problem));
+        }
+        Err(QueryError::Database(e)) => return Err(e.into()),
+        Err(QueryError::Log(e)) => return Err(ApiError::Internal(anyhow::Error::new(e))),
+    };
+    Ok(Json(answer).into_response())
 }
 
 // ------------------------------------------------------------------ DAF Phase 6 (M13)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -61,6 +62,19 @@ class TrialNumber:
 
 
 @dataclass(frozen=True)
+class Handoff:
+    """An open handoff the agent is woken for (DAF Phase 9, 03 §2.3). Engine words only."""
+
+    key: str
+    code: str
+    capabilities: tuple[str, ...]
+    wake: str
+    #: The fix brief the Engine's monitor attached (DAF Phase 10): identifiers, codes,
+    #: digests and counts; the agent reads it first.
+    brief: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     kind: str  # "repair", "new_provider" or "discover" (find a courier's site, Phase 1)
@@ -76,6 +90,8 @@ class Task:
     #: The most tokens the task may use: what is left of the day's caps (Review_1 part 3b).
     #: None: no cap.
     token_budget: int | None = None
+    #: The courier's open handoffs (DAF Phase 9): what stopped and the wake text of each.
+    handoffs: list[Handoff] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -105,6 +121,27 @@ class AwaitingReview:
     #: "repair" or "new_provider" ("" from an Engine that does not say): a new courier's
     #: closed pull request is rebuilt once from its review (Phase 9, 0b).
     kind: str = ""
+
+
+_CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_CAPABILITIES = frozenset({"inspect", "finish", "propose_change", "reconcile"})
+
+
+def _handoffs(raw: Any) -> list[Handoff]:
+    """The Engine's handoff briefs; anything malformed is left out (at most 20)."""
+    out: list[Handoff] = []
+    for h in raw if isinstance(raw, list) else []:
+        if not isinstance(h, dict) or not _CODE.match(str(h.get("code", ""))):
+            continue
+        caps = tuple(c for c in h.get("capabilities") or [] if c in _CAPABILITIES)
+        raw_brief = h.get("brief")
+        brief: dict[str, Any] = raw_brief if isinstance(raw_brief, dict) else {}
+        if len(json.dumps(brief)) > 8000:
+            brief = {}
+        out.append(
+            Handoff(str(h.get("key", ""))[:80], str(h["code"]), caps, str(h.get("wake", ""))[:2000], brief)
+        )
+    return out[:20]
 
 
 def _budget(value: Any) -> int | None:
@@ -239,6 +276,7 @@ class EngineClient:
             request=dict(data.get("request") or {}),
             samples=samples,
             token_budget=_budget(data.get("token_budget")),
+            handoffs=_handoffs(data.get("handoffs")),
             trial_numbers=[
                 TrialNumber(
                     tracking_number=str(n["tracking_number"]),
@@ -431,7 +469,15 @@ class EngineClient:
         answer = response.json()
         return answer if isinstance(answer, dict) else None
 
-    def published(self, task: Task, commit_sha: str, summary: str, *, proven: bool = False) -> None:
+    def published(
+        self,
+        task: Task,
+        commit_sha: str,
+        summary: str,
+        *,
+        proven: bool = False,
+        record: dict[str, Any] | None = None,
+    ) -> None:
         # The Engine refuses a NUL (PostgreSQL stores none); the text may come from a courier's
         # page or the sandbox (bug fixes 4c2b).
         body: dict[str, Any] = {
@@ -444,7 +490,28 @@ class EngineClient:
             # only this marks it proven (sent only when true, as an older Engine knows no such
             # field).
             body["proven"] = True
+        if record is not None:
+            # DAF Phase 10: the repair record (13 record 9).
+            body["record"] = record
         self._finish(task, body)
+
+    def query(self, task: Task, preset: str, args: dict[str, Any]) -> dict[str, Any]:
+        """DAF Phase 10 (03 §9.2): one read-only query preset about this courier. A refusal is
+        returned as ``{"error": ...}`` for the agent to read; never raises for one."""
+        try:
+            response = self._post(
+                f"/internal/v1/repairs/{task.id}/query",
+                {"preset": preset, "args": args},
+                claim_token=task.claim_token,
+            )
+        except EngineUnavailable:
+            return {"error": "the Engine could not be reached"}
+        if response.status_code == 200:
+            answer = response.json()
+            return answer if isinstance(answer, dict) else {"error": "not an object"}
+        if response.status_code in (404, 422):
+            return {"error": _error(response)[:300]}
+        return {"error": f"HTTP {response.status_code}"}
 
     def failed(
         self,

@@ -306,11 +306,14 @@ ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": 
                                                   note below); waits up to 15 minutes for the answer
 finish       {"summary": "<one sentence>", "method": "api|scrape|browser",
               "credential": "none|optional|required", "credential_kinds": ["api_key"],
-              "keep_passed": true}
+              "keep_passed": true, "root_cause": {...}}
                                                   hand the work in; it is accepted when run_checks passes.
                                                   method and credential are optional (the code and the
                                                   trial show them); keep_passed: hand in the version
-                                                  whose trial passed earlier, as it was
+                                                  whose trial passed earlier, as it was. root_cause: a
+                                                  repair only (its prompt says how)
+query        {"preset": "brief", "handoff": "<key>"}
+                                                  a repair only: the Engine's records (its prompt says how)
 needs_login  {"kinds": ["api_key"], "why": "<one sentence>"}
                                                   stop: the courier answers only with a login, and none is
                                                   stored; kinds: api_key, token, username, password,
@@ -679,6 +682,16 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return scheme, (parts.hostname or "").lower(), port
 
 
+#: 13 record 9: what a root cause may be, and why it may be unproven.
+ROOT_CAUSE_CATEGORIES = frozenset(
+    {"selector_drift", "timing", "external_render", "classification", "env", "config",
+     "platform_drift", "logic", "validation", "delivery", "unknown"}
+)  # fmt: skip
+UNPROVEN_BECAUSE = frozenset(
+    {"no_dom_snapshot", "no_network_detail", "not_reproducible", "external", "no_time"}
+)
+
+
 class Toolbox:
     def __init__(
         self,
@@ -707,6 +720,7 @@ class Toolbox:
         public: Sequence[str] = (),
         recorder: Recorder | None = None,
         synthesis: bool = False,
+        querier: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
         #: DAF Phase 6 (M13): the recording driver of this run (every browser action is
@@ -714,6 +728,10 @@ class Toolbox:
         #: without live access (§5.1: no browser, no network, no person).
         self.recorder = recorder
         self._synthesis = synthesis
+        #: DAF Phase 10 (03 §9.2): the read-only query capability of a repair, and the root
+        #: cause the agent gave when it finished (13 record 9).
+        self._querier = querier
+        self.root_cause: dict[str, str] | None = None
         self._requests_seen = 0
         #: The task's own public text (the key, the adapter's paths, the courier's name, hosts,
         #: domain and tracking address), lowercase: a piece of a secret found in it is not
@@ -2634,6 +2652,41 @@ class Toolbox:
         self._note_shown(hidden)
         return self._untrusted("a page approved for reading", f"HTTP {response.status_code}\n\n{text}")
 
+    def _root_cause(self, raw: Any) -> dict[str, str] | None:
+        """The agent's root cause (13 record 9), checked; None when it gave none or a malformed
+        one. The statement is hidden like everything the agent writes and cut to 200 chars."""
+        if not isinstance(raw, dict):
+            return None
+        category, confidence = raw.get("category"), raw.get("confidence")
+        because = raw.get("unproven_because")
+        statement = raw.get("statement")
+        if category not in ROOT_CAUSE_CATEGORIES or confidence not in ("proven", "probable", "unproven"):
+            return None
+        if not isinstance(statement, str) or not statement.strip():
+            return None
+        said = " ".join(self.hide(statement).split())[:200]
+        if self._files.leaks.find(said) is not None:
+            said = "[withheld]"
+        cause = {"category": category, "statement": said, "confidence": confidence}
+        if confidence == "unproven":
+            cause["unprovenBecause"] = because if because in UNPROVEN_BECAUSE else "no_time"
+        return cause
+
+    def _do_query(self, action: Action) -> str:
+        """DAF Phase 10 (03 §9.2, 13 §8): one bounded, logged read of the Engine's records about
+        this courier. Engine data, shown as untrusted (endpoint paths come from the courier)."""
+        if self._querier is None:
+            return "Refused: query is available in a repair only."
+        preset = action.text("preset", default="", limit=20)
+        args = {
+            str(k)[:20]: v
+            for k, v in list(action.args.items())[:8]
+            if k not in ("preset", "why") and isinstance(v, (str, int)) and not isinstance(v, bool)
+        }
+        answer = self._querier(preset, args)
+        text = json.dumps(answer, ensure_ascii=False)[:_MAX_DOC_CHARS]
+        return self._untrusted(f"the Engine's records ({preset})", text)
+
     def _do_finish(self, action: Action) -> str:
         """Hands the work in. How the adapter tracks the courier is read from its code (a
         browser adapter is "browser"), what it said otherwise taken as given; whether the
@@ -2674,6 +2727,7 @@ class Toolbox:
             )  # fmt: skip
             return "Not finished, the checks do not pass yet:\n" + problem
         self.summary = summary.strip()[:300] or "no summary given"
+        self.root_cause = self._root_cause(action.args.get("root_cause"))
         self.method = method if self._ask_method else None
         if self._ask_method:
             self.credential = credential if credential in _CREDENTIAL_MODES else None

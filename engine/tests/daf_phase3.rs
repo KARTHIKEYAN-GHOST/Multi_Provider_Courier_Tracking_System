@@ -343,8 +343,19 @@ async fn no_answer_is_handed_to_the_courier_while_paused(pool: PgPool) {
         0,
         "nothing journalled: the courier never saw the answer"
     );
+    // 09 §13: the run the switch stopped ends `disabled`; clearing the switch revives nothing.
+    let (state, class): (String, String) =
+        sqlx::query_as("SELECT run_state, last_error_class::text FROM tracking_jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), class.as_str()), ("disabled", "DISABLED"));
     assert_eq!(unpause(&pool, &key, "all").await.status, 204);
-    assert_eq!(fetch(&pool, job_id, &id, Some(resumed)).await, Ok(()));
+    assert_eq!(
+        fetch(&pool, job_id, &id, Some(resumed)).await,
+        Err("attempt_not_in_flight")
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

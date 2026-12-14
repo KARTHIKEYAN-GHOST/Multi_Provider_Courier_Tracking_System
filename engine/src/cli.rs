@@ -476,6 +476,35 @@ enum QueryCommand {
         #[arg(long)]
         against: uuid::Uuid,
     },
+    /// The fix brief of a handoff
+    Brief {
+        #[arg(long)]
+        handoff: String,
+    },
+    /// The network journal lines of one step of a run
+    Net {
+        #[arg(long)]
+        run: uuid::Uuid,
+        #[arg(long)]
+        step: String,
+    },
+    /// One endpoint and its recent runs
+    Endpoint {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = 30)]
+        history: u32,
+    },
+    /// A path inventory entry
+    Path {
+        #[arg(long)]
+        id: String,
+    },
+    /// Past repairs of a stage, their root causes and recurrence
+    Repairs {
+        #[arg(long)]
+        stage: String,
+    },
 }
 
 impl From<QueryCommand> for crate::observe::query::Preset {
@@ -498,6 +527,11 @@ impl From<QueryCommand> for crate::observe::query::Preset {
             QueryCommand::Baseline { stage, last } => Preset::Baseline { stage, last },
             QueryCommand::Diff { run, against } => Preset::Diff { run, against },
             QueryCommand::EnvDiff { run, against } => Preset::EnvDiff { run, against },
+            QueryCommand::Brief { handoff } => Preset::Brief { handoff },
+            QueryCommand::Net { run, step } => Preset::Net { run, step },
+            QueryCommand::Endpoint { id, history } => Preset::Endpoint { id, history },
+            QueryCommand::Path { id } => Preset::Path { id },
+            QueryCommand::Repairs { stage } => Preset::Repairs { stage },
         }
     }
 }

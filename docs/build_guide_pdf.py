@@ -1179,6 +1179,17 @@ H2("Whole-system test and spec fixes (after Phase 8)")
 B("Every suite was run and the code was checked against every chapter of the specification. The places where it did something the specification forbids were fixed: a retry that ran out goes to the agent (to look only); run summaries show when the agent has a run; events carry the courier's real lifecycle phase; open exceptions keep their runs and network traces; probe levels follow the specification (L1 tap, L2 in-page, L4 direct); a failed precheck demotes a step; a hold decision after its deadline ends as a timeout; a person's answer older than one hour is never submitted; gate G4 checks the lookup's own records; a recorded run submits the login once and fails G1 on a page it could not clean.",
   "The JSON library of the Engine was upgraded (serde_json 1.0.157) for three published advisories.")
 
+H2("DAF Phase 9: the agent is woken and the operator is told")
+B("A stopped lookup the agent may fix now starts a repair of its courier at once (under the same daily limits as a repair from failure samples, never for a paused courier). The repair task carries each open handoff's wake text: what stopped and the steps the agent may take, in order.",
+  "The operator is told by an alert (needs_attention) and, when one is set, the platform's webhook (operator.attention): a handoff escalated after its follow-ups, the same code of a courier three times within 14 days (escalated at once), a lookup only a person can settle, a held result that ran out, a transport stop condition, and input rejected again and again (which also wakes the agent). Identifiers and a reason word only.",
+  "The kill switch stops a running lookup when it next wants a person's answer: the run ends disabled (class DISABLED) and clearing the switch does not revive it.",
+  "A new lookup's reply says when an earlier run of the same shipment still needs attention (earlier_runs).")
+
+H2("DAF Phase 10: the fix brief and the repair record")
+B("Every handoff carries a fix brief, built by the monitor at zero tokens: how often the failure was seen, the courier's earlier repairs, the last good run, where the run diverged, endpoints and versions that changed, and which evidence exists. The agent reads it first and may ask more through bounded, logged queries about its own courier only.",
+  "A published repair writes a repair record once: its root cause (category, statement, confidence, why unproven), the handoffs it answers, the script digests before and after, regression tests and whether the failure was fixed. Fail before, pass after is proven on real data: the fix read, live, a number the old adapter failed on. The first lookup with no agent after the merge is recorded as its live proof.",
+  "A happy lookup is checked end to end to make no model call, no repair and no handoff.")
+
 H1("21. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",

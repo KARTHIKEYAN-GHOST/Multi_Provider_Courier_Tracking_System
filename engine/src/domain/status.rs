@@ -97,6 +97,8 @@ pub enum ErrorClass {
     /// A person's answer was handed to a worker and no reply of the courier to it was ever
     /// seen (DAF 09 §3.4): it may have been submitted, so the lookup is not retried.
     AmbiguousLookup,
+    /// The kill switch stopped the run while it ran (DAF 09 §13): it ends `disabled`.
+    Disabled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -153,7 +155,7 @@ impl JobOutcome {
 }
 
 impl ErrorClass {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NetworkTimeout,
         Self::NetworkConnect,
         Self::Http5xx,
@@ -173,6 +175,7 @@ impl ErrorClass {
         Self::InterventionExpired,
         Self::ChallengeLimitExceeded,
         Self::AmbiguousLookup,
+        Self::Disabled,
     ];
 
     /// Classes only the Engine may assign. They are absent from the message schema, so a
@@ -186,6 +189,7 @@ impl ErrorClass {
                 | Self::InterventionExpired
                 | Self::ChallengeLimitExceeded
                 | Self::AmbiguousLookup
+                | Self::Disabled
         )
     }
 }
@@ -316,6 +320,7 @@ mod tests {
                 InterventionExpired => 16,
                 ChallengeLimitExceeded => 17,
                 AmbiguousLookup => 18,
+                Disabled => 19,
             }
         }
         fn trigger(t: JobTrigger) -> usize {
@@ -342,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_six_error_classes_are_engine_assigned() {
+    fn exactly_seven_error_classes_are_engine_assigned() {
         let engine_only: Vec<_> = ErrorClass::ALL
             .into_iter()
             .filter(|c| c.is_engine_assigned())
@@ -355,7 +360,8 @@ mod tests {
                 ErrorClass::WorkerLost,
                 ErrorClass::InterventionExpired,
                 ErrorClass::ChallengeLimitExceeded,
-                ErrorClass::AmbiguousLookup
+                ErrorClass::AmbiguousLookup,
+                ErrorClass::Disabled
             ]
         );
     }
