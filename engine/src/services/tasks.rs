@@ -183,13 +183,15 @@ struct TaskRow {
     definition: sqlx::types::Json<Definition>,
     needs_login: bool,
     credential_kinds: Vec<String>,
+    /// What its site asked a person for at a sign-in, by name (DAF Phase 18).
+    login_fields: Option<Value>,
     breaker_until: Option<Timestamp>,
 }
 
 macro_rules! task_select {
     () => {
         "SELECT p.id, p.code, p.task_definition AS definition, p.requires_credential AS needs_login,
-                p.credential_kinds,
+                p.credential_kinds, p.login_fields,
                 CASE WHEN p.breaker_until > clock_timestamp() THEN p.breaker_until END
                     AS breaker_until
            FROM providers p
@@ -207,6 +209,8 @@ fn describe(row: &TaskRow) -> Value {
         "version": definition.version,
         "needs_login": row.needs_login,
         "credential_kinds": row.credential_kinds,
+        // A login an organization's admin may store, so that no run has to ask for it.
+        "login_fields": row.login_fields.as_ref().filter(|_| !row.needs_login),
         "requests": definition.requests.iter().map(|(name, request)| json!({
             "request": name,
             "title": request.title,
@@ -329,8 +333,16 @@ pub enum TaskError {
         "the site refused the stored login (wrong or changed password): an organization's admin must store a new one (login {code}), then run the task again"
     )]
     LoginRefused { code: String },
+    #[error(
+        "the stored login cannot be read any more (the system's encryption key was changed): an organization's admin must store it again (login {code}), then run the task again"
+    )]
+    LoginUnreadable { code: String },
     #[error("this task is being repaired; try again later")]
     UnderRepair,
+    #[error(
+        "the program that does this task was changed or restarted and did not pass its own checks, so it takes no work now; it tries again by itself every few minutes, and the administrators see why: try again later"
+    )]
+    NotChecked,
     #[error("the site this task uses could not be reached; it is tried again from {} UTC", until.minute())]
     Unreachable { until: Timestamp },
     #[error("{MAX_ACTIVE_RUNS} of your runs of this task are under way; wait until one has ended")]
@@ -552,6 +564,20 @@ pub(crate) async fn start_on(
         return Err(TaskError::LoginRefused { code: task.code });
     }
     if target.blocked_reason().is_some() {
+        // A login is there, but the Engine cannot decrypt it (DAF Phase 18).
+        let unreadable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM provider_credentials
+                             WHERE provider_id = $1 AND organization_id IS NOT DISTINCT FROM $2
+                               AND revoked_at IS NULL AND held_at IS NULL
+                               AND unreadable_at IS NOT NULL)",
+        )
+        .bind(target.provider_id)
+        .bind(db::providers::scope_organization(&scope))
+        .fetch_one(&mut *tx)
+        .await?;
+        if unreadable {
+            return Err(TaskError::LoginUnreadable { code: task.code });
+        }
         return Err(TaskError::NeedsLogin {
             code: task.code,
             kinds: target.credential_kinds,
@@ -559,6 +585,9 @@ pub(crate) async fn start_on(
     }
     if target.under_repair {
         return Err(TaskError::UnderRepair);
+    }
+    if super::preflight::failing(tx, task.provider_id).await? {
+        return Err(TaskError::NotChecked);
     }
     if let Some(until) = task.breaker_until {
         return Err(TaskError::Unreachable { until });

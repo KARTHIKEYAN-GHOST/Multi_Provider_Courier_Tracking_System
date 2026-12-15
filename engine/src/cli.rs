@@ -22,7 +22,7 @@ use crate::{
         close_attempt::RetryPolicy,
         credentials::{self, PgSecretStore},
         crypto::MasterKey,
-        mappings, retention, worker_tokens,
+        mappings, retention, secrets, worker_tokens,
     },
     state::AppState,
     telemetry,
@@ -206,6 +206,9 @@ enum AdminCommand {
     },
     /// List stored credentials (never their secrets)
     ListCredentials,
+    /// Whether everything encrypted can be read with the master key, and whether anything still
+    /// needs the previous one; fails while either is so. Changes nothing, shows no value
+    CheckSecrets,
     /// Create a token that lets a worker of one adapter resolve credentials (shown once)
     CreateWorkerToken {
         #[arg(long)]
@@ -547,6 +550,17 @@ fn secret_store(config: &Config) -> anyhow::Result<Option<PgSecretStore>> {
     };
     let master = MasterKey::from_hex(hex_key, config.credential_key_version)
         .context("CREDENTIAL_MASTER_KEY is not usable")?;
+    // While the key is being changed (DAF Phase 18): what the old one encrypted is still read.
+    let master = match config
+        .credential_master_key_previous
+        .as_deref()
+        .filter(|k| !k.is_empty())
+    {
+        Some(previous) => master
+            .with_previous(previous)
+            .context("CREDENTIAL_MASTER_KEY_PREVIOUS is not usable")?,
+        None => master,
+    };
     Ok(Some(PgSecretStore::new(master)))
 }
 
@@ -713,8 +727,15 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         .engine_internal_addr
         .clone()
         .filter(|a| !a.is_empty());
+    let store = secret_store(&config)?;
+    // DAF Phase 18: everything encrypted is opened once before anything needs it.
+    let master = store.as_ref().map(|s| s.master().clone());
+    if let Err(error) = secrets::care(&pool, master.as_ref()).await {
+        tracing::error!(%error, "the stored secrets could not be checked");
+    }
+    background.spawn(secrets::run_loop(pool.clone(), master, shutdown.clone()));
     let mut state = AppState::new(pool, config.clone()).with_broker(health);
-    if let Some(store) = secret_store(&config)? {
+    if let Some(store) = store {
         state = state.with_secrets(store);
     }
     // "A challenge waits", to the organizations' webhooks and the platform's (Review_1 part 2).
@@ -1020,6 +1041,10 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
             for c in credentials::list_credentials(pool).await? {
                 let state = match (c.revoked_at, c.refused_at) {
                     (Some(at), _) => format!("revoked {}", at.date()),
+                    (None, _) if c.unreadable => {
+                        "UNREADABLE with this master key (store it again, or put the key back)"
+                            .to_string()
+                    }
                     (None, Some(at)) => {
                         format!("REFUSED by the courier {} (store a new login)", at.minute())
                     }
@@ -1038,6 +1063,31 @@ async fn admin(pool: &PgPool, config: &Config, command: AdminCommand) -> anyhow:
                     state
                 );
             }
+        }
+        AdminCommand::CheckSecrets => {
+            let store = secret_store(config)?;
+            let found = secrets::check(pool, store.as_ref().map(|s| s.master())).await?;
+            for t in &found {
+                println!(
+                    "{:<40} {:>6} stored  {:>6} with the previous key  {:>6} unreadable",
+                    t.kind, t.stored, t.previous_key, t.unreadable
+                );
+                for of in &t.unreadable_of {
+                    println!("    unreadable: {}", shown(of));
+                }
+            }
+            if found.iter().any(|t| t.unreadable > 0) {
+                bail!(
+                    "not everything can be read with the master key that is set: put the right key \
+                     back, or store what is named above again (or take it back)"
+                );
+            }
+            if found.iter().any(|t| t.previous_key > 0) {
+                bail!(
+                    "the previous master key is still needed (a running Engine moves the rest within the hour)"
+                );
+            }
+            println!("everything can be read, and nothing needs a previous master key");
         }
         AdminCommand::CreateWorkerToken { adapter, name } => {
             let Some(token) = worker_tokens::issue(pool, &adapter, name.as_deref()).await? else {

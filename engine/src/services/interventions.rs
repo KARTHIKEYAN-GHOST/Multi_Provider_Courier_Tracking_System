@@ -57,12 +57,12 @@ pub const MAX_WRONG_CODES_AT_A_COURIER: i64 = 10;
 const WIPE: &str = "wrapped_key = NULL, key_nonce = NULL, ciphertext = NULL, nonce = NULL, \
      key_version = NULL, image = NULL, image_content_type = NULL";
 
-fn binding(intervention_id: Uuid, job_id: Uuid) -> Vec<u8> {
+pub(crate) fn binding(intervention_id: Uuid, job_id: Uuid) -> Vec<u8> {
     format!("intervention:{intervention_id}:job:{job_id}").into_bytes()
 }
 
 /// What an answer to a question of the AI build is bound to: it opens for that task only.
-fn build_binding(intervention_id: Uuid, task_id: Uuid) -> Vec<u8> {
+pub(crate) fn build_binding(intervention_id: Uuid, task_id: Uuid) -> Vec<u8> {
     format!("intervention:{intervention_id}:repair:{task_id}").into_bytes()
 }
 
@@ -260,8 +260,9 @@ pub(crate) async fn on_intervention_required(
     // across jobs the wrong answers at the courier are capped per requester and for everyone
     // (security reviews, 2026-12-10); past a cap the platform admins answer instead, and the
     // request says so.
-    // A run of a task that has no stored login (DAF Phase 13) uses nobody's account but the
-    // person's own: every question is theirs, a sign-in too, and nothing of others is at risk.
+    // A run of a task that asks for its sign-in (DAF Phase 13) uses the person's own account, or
+    // the login their own organization stored (DAF Phase 18), never the platform's: every
+    // question is theirs, a sign-in too.
     let (is_run, own_run): (bool, bool) = sqlx::query_as(
         "SELECT s.inputs IS NOT NULL, s.inputs IS NOT NULL AND NOT p.requires_credential
            FROM tracking_jobs j
@@ -356,13 +357,75 @@ pub(crate) async fn on_intervention_required(
     .bind(p.session_ref)
     .bind(p.execution_id)
     .bind(expires_at)
-    .bind(fields)
+    .bind(&fields)
     .bind(organization)
     .bind(requester)
     .execute(&mut *conn)
     .await?;
+    if is_run && p.kind == "login" {
+        remember_login_fields(conn, p.job_id, fields.as_ref()).await?;
+    }
     set_disposition(conn, p.execution_id, "suspended").await?;
     Ok(Handled::Processed)
+}
+
+/// `credentials::validate_secret` takes as many.
+const MAX_LOGIN_FIELDS: usize = 20;
+
+/// What a general task's site wants at a sign-in (DAF Phase 18): the values' names, so that an
+/// organization's admin can store them once and later runs need not ask. Never a label or the
+/// prompt: the adapter wrote those for one person's run.
+async fn remember_login_fields(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    fields: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    let names: Vec<Value> = fields
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|f| json!({ "name": f["name"], "secret": f["secret"] != json!(false) }))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let known: Option<(Uuid, Option<Value>)> = sqlx::query_as(
+        "SELECT p.id, p.login_fields
+           FROM tracking_jobs j
+           JOIN shipments s ON s.id = j.shipment_id
+           JOIN providers p ON p.id = s.provider_id
+          WHERE j.id = $1 AND p.kind = 'task' AND NOT p.requires_credential",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((provider_id, known)) = known else {
+        return Ok(());
+    };
+    // A sign-in on two pages asks twice: what an earlier question named stays known.
+    let before = known.as_ref().and_then(Value::as_array);
+    let mut all: Vec<Value> = before
+        .into_iter()
+        .flatten()
+        .filter(|old| !names.iter().any(|new| new["name"] == old["name"]))
+        .cloned()
+        .collect();
+    all.extend(names);
+    // As many values as a stored login may have; the oldest go first.
+    let surplus = all.len().saturating_sub(MAX_LOGIN_FIELDS);
+    all.drain(..surplus);
+    let same = before.is_some_and(|before| {
+        before.len() == all.len() && all.iter().all(|field| before.contains(field))
+    });
+    if same {
+        return Ok(());
+    }
+    sqlx::query("UPDATE providers SET login_fields = $2 WHERE id = $1")
+        .bind(provider_id)
+        .bind(Value::Array(all))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 async fn set_disposition(

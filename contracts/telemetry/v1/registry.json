@@ -161,6 +161,33 @@
         "osRelease": {"kind": "name", "missingOk": true}
       }
     },
+    "preflight.done": {
+      "writers": ["preflight"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "task": {"kind": "name"},
+        "environment": {"kind": "digest"},
+        "mode": {"kind": "enum", "values": ["fast", "full"]},
+        "durMs": {"kind": "integer", "min": 0},
+        "suitesRun": {"kind": "integer", "min": 0},
+        "passed": {"kind": "boolean"},
+        "trigger": {"kind": "enum", "values": ["unchanged", "changed", "logins_changed", "old", "failed"]},
+        "attestationAgeMs": {"kind": "integer", "min": 0, "nullable": true}
+      }
+    },
+    "canary.done": {
+      "writers": ["preflight"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "task": {"kind": "name"},
+        "environment": {"kind": "digest"},
+        "result": {"kind": "enum", "values": ["as_expected", "changed", "unreachable", "blocked"]},
+        "durMs": {"kind": "integer", "min": 0},
+        "structureDigest": {"kind": "digest", "nullable": true}
+      }
+    },
     "privacy.redaction_blocked": {
       "writers": ["controller", "input-hook", "monitor", "recovery", "broker", "collector", "recorder", "miner", "preflight", "retention"],
       "tier": "index",

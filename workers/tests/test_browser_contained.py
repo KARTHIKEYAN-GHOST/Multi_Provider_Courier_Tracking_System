@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import pytest
 
+from courier_adapter_sdk.base import Adapter, TrackingResult, TrackRequest
 from courier_adapter_sdk.browser import BrowserUnavailable, ContainedBrowser, headless_shell
 from courier_adapter_sdk.context import JobContext
 from courier_adapter_sdk.contracts import new_id
@@ -295,3 +296,62 @@ async def test_a_step_is_compared_in_the_page_and_its_request_is_explained() -> 
         finally:
             await ctx._close(5)
             await browser.close()
+
+
+@needs_browser
+async def test_the_full_checks_pass_with_the_real_browser_and_ask_no_site() -> None:
+    """DAF Phase 17."""
+    from courier_adapter_sdk import preflight
+
+    class Looker(Adapter):
+        key = "looker"
+        version = "1.0.0"
+        uses_browser = True
+        start_page_has = ("#made", "#absent")
+
+        async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+            raise AssertionError("no work here")
+
+    page = b"<p id=x></p><script>document.getElementById('x').innerHTML = '<b id=made>1</b>'</script>"
+    async with Site(page) as running:
+        Looker.start_page = f"http://127.0.0.1:{running.port}/start"
+        browser = ContainedBrowser(Fence({("127.0.0.1", running.port)}))
+        try:
+            done = await preflight.check(Looker(), "full", browser)
+            assert [(s.name, s.result, s.detail) for s in done.suites if s.result != "passed"] == []
+            assert "browser" in {s.name for s in done.suites}
+            assert running.heads == []
+            # What a script draws is seen, what is not there is named, and one page was asked for.
+            seen = await preflight.look(Looker(), browser)
+            assert seen is not None
+            assert (seen.result, seen.missing) == ("changed", ("#absent",))
+            assert len([h for h in running.heads if h.startswith("GET /start ")]) == 1
+        finally:
+            await browser.close()
+
+
+@needs_browser
+async def test_a_browser_that_does_not_close_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DAF Phase 17: each step of the stop has its own time, then the driver is killed."""
+    from courier_adapter_sdk import browser as module
+
+    monkeypatch.setattr(module, "STOP_STEP_S", 0.2)
+
+    async def never() -> None:
+        await asyncio.sleep(60)
+
+    browser = ContainedBrowser(Fence(set()))
+    await browser.new_page(20)
+    work, driver = browser._work, cast(Any, browser)._playwright
+    assert work is not None
+    assert browser_namespaces()
+    monkeypatch.setattr(browser._browser, "close", never)
+    monkeypatch.setattr(driver, "stop", never)
+    async with asyncio.timeout(5):
+        await browser.close()
+    assert not work.exists()
+    for _ in range(100):
+        if not browser_namespaces():
+            break
+        await asyncio.sleep(0.05)
+    assert browser_namespaces() == set()

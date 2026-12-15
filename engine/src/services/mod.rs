@@ -20,6 +20,9 @@ macro_rules! repair_logins {
            JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
                                        AND c.refused_at IS NULL AND (c.held_at IS NULL OR ", $held_too, ")
           WHERE t.id = $1
+            -- A general task the AI built asks its user to sign in; a login its
+            -- organization stored is for its runs, not for the repair (DAF Phase 18).
+            AND (p.kind <> 'task' OR p.requires_credential)
             AND (c.organization_id IS NULL
                  OR (t.kind = 'new_provider' AND c.organization_id = p.added_by_organization)
                  OR (t.kind = 'repair' AND ('org:' || c.organization_id::text) IN (
@@ -88,12 +91,14 @@ pub mod mappings;
 pub mod onboarding;
 pub mod people;
 pub mod polling;
+pub mod preflight;
 pub mod psl;
 pub mod reaper;
 pub mod repairs;
 pub mod retention;
 pub mod retry_scheduler;
 pub mod schedules;
+pub mod secrets;
 pub mod spend;
 pub mod task_requests;
 pub mod tasks;

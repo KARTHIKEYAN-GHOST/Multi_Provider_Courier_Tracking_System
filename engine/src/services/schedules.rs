@@ -534,7 +534,13 @@ pub async fn fire_one(pool: &PgPool, settings: &Settings) -> Result<bool, sqlx::
                     Some("The run before it was still under way, so no other was started.".into());
             }
             Err(problem) => {
-                refused = s.refused + 1;
+                // A worker that does not pass its checks comes back without the person doing
+                // anything: the schedule goes on.
+                refused = if problem == TaskError::NotChecked.to_string() {
+                    s.refused
+                } else {
+                    s.refused + 1
+                };
                 let said: String = problem.chars().take(250).collect();
                 if refused >= MAX_REFUSED {
                     pause = Some(format!("Refused {refused} times: {said}"));

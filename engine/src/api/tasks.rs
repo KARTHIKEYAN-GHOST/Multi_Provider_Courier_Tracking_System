@@ -65,7 +65,9 @@ impl From<TaskError> for ApiError {
                 conflict("task_needs_login", json!({ "credential_kinds": kinds }))
             }
             TaskError::LoginRefused { .. } => conflict("login_refused", Value::Null),
+            TaskError::LoginUnreadable { .. } => conflict("login_unreadable", Value::Null),
             TaskError::UnderRepair => conflict("under_repair", Value::Null),
+            TaskError::NotChecked => conflict("task_not_checked", Value::Null),
             TaskError::Unreachable { until } => {
                 conflict("site_unreachable", json!({ "retry_at": until }))
             }

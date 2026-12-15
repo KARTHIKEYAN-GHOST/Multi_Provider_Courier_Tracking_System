@@ -202,6 +202,15 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # DAF Phase 17: the worker's checks of itself.
+    {"_about_this_worker", "_after_preflight", "_checked_once", "_environment", "_files_digest", "_finds",
+     "_packages_digest", "_preflight", "_run_suite", "_start_page_of", "_suite_browser", "_suite_fence",
+     "_suite_messages", "_suite_program", "_tell_engine", "_wanted", "_NEVER", "_browser_version",
+     "_kill_browser", "_parent_of", "_own_browser", "_plain", "_read_page", "_structure_of"} |
+    # DAF Phase 18: the stored login a worker gives when a task asks for a sign-in.
+    {"_adapter_has_login", "_again_while_away", "_as_saved", "_fetch_login", "_login_given",
+     "_person_signed_in", "_resolver_refused", "_stored_answer", "_with_stored_login",
+     "_SIGN_IN_ROOM", "_sign_in_so_far"} |
     # DAF Phase 13: general tasks and the claim that keeps one from being begun twice.
     {"_finish", "_given", "_hand_over"} |  # DAF Phase 15: the files of a run
     # DAF Phase 16: the page's answers (Playwright's own objects) and the journal's evidence.

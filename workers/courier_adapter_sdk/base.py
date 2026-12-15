@@ -105,6 +105,14 @@ class Adapter(ABC):
     #: The time zone of the times the courier's site shows when they name none (an IANA name).
     timezone: ClassVar[str] = "Asia/Kolkata"
 
+    #: The site's public start page (``https://...``), and CSS selectors of what must be on it for
+    #: the adapter to work (DAF Phase 17). After each change of the program, the packages or the
+    #: browser the worker opens it once, without a login and without filling anything in, and the
+    #: platform's administrators see whether it is still the page this adapter was written for.
+    #: Empty: nothing is looked at.
+    start_page: ClassVar[str] = ""
+    start_page_has: ClassVar[tuple[str, ...]] = ()
+
     async def startup(self) -> None:  # noqa: B027 - optional hook
         """Open process-wide resources (called once before consuming)."""
 

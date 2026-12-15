@@ -918,8 +918,17 @@ async fn an_answer_for_a_courier_switched_off_or_a_refused_login_starts_no_resum
         "{:?}",
         reply.body
     );
-    // Once the courier can go on, the same answer goes through.
-    exec(&pool, "UPDATE provider_credentials SET revoked_at = NULL").await;
+    // Once a login is stored again, the same answer goes through (a revoked one is erased and
+    // cannot come back, DAF Phase 18).
+    courier_engine::services::credentials::set_credential(
+        &pool,
+        &store,
+        "dummy",
+        "t",
+        json!({ "password": "pw2" }).as_object().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(answer(&pool, &key, &id, ANSWER).await.status, 202);
 }
 

@@ -213,6 +213,7 @@ and reviewing the reader, repairs) is not yours to follow. It is one of:
 | `looking_up` | your parcel is being looked up (the system may still be learning the courier; a held login is said to go only to the courier's own website). When the system could not learn the courier yet, it says so and when it tries again by itself; `courier track` then stops waiting and says where the result comes. Times are shown in your computer's local time |
 | `first_result` | the system read your parcel while learning the courier: the status shown; it is checked again by itself |
 | `tracked` | the parcel's status and last update |
+| `lookup_failed` | the lookup did not work and the courier never showed the parcel: the message says why, and when it is tried again by itself; if it is not, `courier track` with the same number looks again |
 | `needs_login` | the courier needs your login (the kinds asked for are shown): `courier track` asks for it; else `courier login-for <id>`. Also while a new courier is first built: the build waits for it (2026-12-09) |
 | `login_refused` | the courier refused the stored login |
 | `needs_person` | the courier asks a person for a one-time code, a picture check or a login ("<courier> asks for a picture check."): `courier track` asks it in place; else `courier answer <id>` when it is yours to answer; a sign-in on the service's own account is the service's staff's ("<courier> asks the service's staff to sign in; the lookup goes on by itself once they do.") — a one-time code or picture check on it is yours to answer. While a new courier is first built, its build asks you the same way (2026-12-09) |
@@ -395,6 +396,8 @@ command line: `admin no-tracking --code X [--reason TEXT]` and `admin retry-prov
 
 ```
 courier login skyking --expires 2027-01-31     # an organization's admin: your organization's login
+courier logins                                 # what is stored, by whom, last used; never a value
+courier login-remove skyking [--yes]           # take your organization's login back; it is erased
 courier disable-user leaver@acme.example --transfer-to colleague@acme.example
 courier api-keys [--email E] [--org NAME]      # prefixes, users, last use; never a key
 courier retire skyking --successor skyqueen    # platform admins: the courier closed its tracking

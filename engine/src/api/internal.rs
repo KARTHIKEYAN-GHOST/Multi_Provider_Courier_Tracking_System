@@ -23,7 +23,7 @@ use crate::{
         credentials::{self, ResolveRequest, Resolved},
         discovery::{self, DiscoveryError, Found},
         interventions::{self, ResponseRequest, ResponseResolved},
-        lifecycle, mapping_proposals,
+        lifecycle, mapping_proposals, preflight,
         repairs::{self, Finish},
         worker_tokens::{self, WorkerIdentity},
     },
@@ -100,7 +100,11 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/internal/v1/credentials/resolve", post(resolve))
+        .route("/internal/v1/credentials/refused", post(login_refused))
         .route("/internal/v1/transport/plan", post(transport_plan))
+        .route("/internal/v1/preflight/open", post(preflight_open))
+        .route("/internal/v1/preflight/done", post(preflight_done))
+        .route("/internal/v1/preflight/look", post(preflight_look))
         .route("/internal/v1/runs/begin", post(begin_run))
         .route("/internal/v1/runs/files/read", post(read_run_file))
         .route(
@@ -192,6 +196,25 @@ async fn resolve(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RefusedBody {
+    job_id: Uuid,
+    attempt: i32,
+}
+
+/// POST /internal/v1/credentials/refused (DAF Phase 18): the site of a general task asked for
+/// the sign-in again after the stored login was given. The login is not tried again.
+async fn login_refused(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<RefusedBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let marked =
+        credentials::refused_by_site(&state.pool, &worker, body.job_id, body.attempt).await?;
+    Ok(Json(json!({ "marked": marked })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlanBody {
     job_id: Uuid,
     attempt: i32,
@@ -234,6 +257,49 @@ async fn transport_plan(
             message: "the job is not this worker's running attempt",
         }),
     }
+}
+
+fn not_taken(error: preflight::PreflightError) -> ApiError {
+    match error {
+        preflight::PreflightError::Invalid(why) => ApiError::validation("body", why),
+        preflight::PreflightError::Database(error) => error.into(),
+    }
+}
+
+/// DAF Phase 17: which checks a worker is to run before it takes work.
+async fn preflight_open(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::Opening>,
+) -> Result<Json<preflight::Opened>, ApiError> {
+    preflight::open(&state.pool, &worker, &body)
+        .await
+        .map(Json)
+        .map_err(not_taken)
+}
+
+/// What ran, and whether that is enough to take work.
+async fn preflight_done(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::Report>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let passed = preflight::done(&state.pool, &worker, &body)
+        .await
+        .map_err(not_taken)?;
+    Ok(Json(json!({ "passed": passed })))
+}
+
+/// What the site's public start page said after a change.
+async fn preflight_look(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::LookReport>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    preflight::look(&state.pool, &worker, &body)
+        .await
+        .map_err(not_taken)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Debug, Deserialize)]

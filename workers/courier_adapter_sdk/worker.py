@@ -38,7 +38,7 @@ import secrets
 import signal
 import time
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -49,9 +49,9 @@ import structlog
 from aio_pika.abc import AbstractIncomingMessage
 from pydantic import ValidationError
 
-from . import botwall, fence
+from . import botwall, fence, preflight
 from .base import Adapter, TrackingResult, TrackRequest
-from .browser import ContainedBrowser
+from .browser import STOP_STEP_S, ContainedBrowser
 from .config import WorkerSettings
 from .context import LEARN_LOGIN_TIMEOUT_S, MAX_EVIDENCE_BYTES, JobContext, cut_to_encoded_bytes
 from .contracts import (
@@ -79,7 +79,12 @@ from .contracts import (
     new_id,
     utc_now,
 )
-from .credentials import CredentialDenied, CredentialResolver, HttpCredentialResolver
+from .credentials import (
+    CredentialDenied,
+    CredentialResolver,
+    CredentialServiceUnavailable,
+    HttpCredentialResolver,
+)
 from .errors import (
     AdapterError,
     AuthExpired,
@@ -97,11 +102,12 @@ from .sessions import (
     BROWSER_STATE_KEY,
     LOGIN_REF_KEY,
     RELOGIN_KEY,
+    SIGN_IN_KEY,
     RedisSessionStore,
     SessionStore,
     SessionStoreUnavailable,
 )
-from .tasks import is_once
+from .tasks import TaskAdapter, is_once
 from .testing import FaultInjection, SimulateCrash, SimulateDuplicateResult, SimulateHang
 from .topology import WorkerRoutes, routes_for
 
@@ -110,6 +116,12 @@ CRASH_EXIT_CODE = 70
 #: A session outlives the challenge's own lifetime by this much, so that an answer given at
 #: the last moment can still be used after the resume message waited in the queue.
 SESSION_MARGIN_S = 900
+#: How long a worker that did not pass its checks waits before the next try; then the last one.
+PREFLIGHT_WAITS_S = (2.0, 10.0, 30.0, 60.0, 300.0)
+#: How often a report the Engine did not take is sent again, and how often a running worker
+#: says that it works, and hears whether its checks are too old (the Engine decides: 7 days).
+REPORT_AGAIN_S = 30.0
+CHECK_AGAIN_S = 300.0
 
 
 @functools.cache
@@ -714,7 +726,10 @@ class Worker:
             try:
                 browser_state = await ctx._browser_state_for_pause()
                 return False, await self._pause(
-                    challenge, ctx.signed_in_ref or ctx.resolved_id, browser_state
+                    challenge,
+                    ctx.signed_in_ref or ctx.resolved_id,
+                    browser_state,
+                    self._sign_in_so_far(ctx),
                 )
             except asyncio.CancelledError:
                 raise
@@ -774,7 +789,11 @@ class Worker:
         call: it is not logged, not stored and not put into any message."""
         if not isinstance(job, JobResume):
             ctx.adapter_started = True
-            return await self._relogin_if_ended(self.adapter.track(request, ctx), request, ctx, retry=True)
+            return await self._with_stored_login(
+                self._relogin_if_ended(self.adapter.track(request, ctx), request, ctx, retry=True),
+                request,
+                ctx,
+            )
         if self.sessions is None:
             raise RuntimeError("this worker has no session store; it cannot resume a lookup")
         if self.resolver is None:
@@ -789,6 +808,11 @@ class Worker:
         # (bug fixes 6b). If the job now names another one (replaced, or none: removed or
         # refused meanwhile), the one to hide is not known. A session saved without a login,
         # or by a worker from before this was recorded, has no entry.
+        sign_in = session.pop(SIGN_IN_KEY, None)
+        if isinstance(sign_in, dict):
+            ctx._login_given = {str(name) for name in sign_in.get("given") or []}
+            ctx._person_signed_in = sign_in.get("person") is True
+            ctx._adapter_has_login = sign_in.get("own") is True
         if LOGIN_REF_KEY in session:
             ctx.signed_in_ref = str(session.pop(LOGIN_REF_KEY))
             if ctx.signed_in_ref != job.credential_ref:
@@ -804,13 +828,102 @@ class Worker:
             # Nor does it leave in evidence, a failure's text or events (a page that echoes
             # the user name, a token): hidden like a stored login.
             ctx._login_hider.add(response)
+            ctx._person_signed_in = isinstance(self.adapter, TaskAdapter)
         # Marked before the provider sees the answer: a copy of this resume that runs after
         # an unreported outcome must not submit it again.
         await self.sessions.mark_answer_used(job.session_ref, self.settings.worker_session_ttl_s)
         ctx.adapter_started = True
-        return await self._relogin_if_ended(
-            self.adapter.resume(request, ctx, session, response), request, ctx, retry=False
+        return await self._with_stored_login(
+            self._relogin_if_ended(
+                self.adapter.resume(request, ctx, session, response), request, ctx, retry=False
+            ),
+            request,
+            ctx,
         )
+
+    async def _with_stored_login(
+        self, call: Awaitable[TrackingResult], request: TrackRequest, ctx: JobContext
+    ) -> TrackingResult:
+        """DAF Phase 18: a general task whose site wants a sign-in (``login_required``) goes on
+        at once with the login its organization stored, as it would with a person's answer; the
+        person is asked when none is stored, when it lacks a value the site wants, or when the
+        site asks for the same value again (the login is refused then, also when a code or a
+        picture check came in between). Once a person signed in, the run stays theirs: the
+        stored login could be another account. Couriers are not
+        touched: their adapters fetch the stored login themselves."""
+        if not isinstance(self.adapter, TaskAdapter) or ctx.credential_ref is None or ctx._person_signed_in:
+            return await call
+        while True:
+            try:
+                return await call
+            except NeedsHuman as pause:
+                answer = await self._stored_answer(pause.challenge, ctx)
+                if answer is None:
+                    raise
+                session = _as_saved(pause.challenge.session)
+            ctx._login_given |= answer.keys()
+            if ctx._browser_contexts:
+                # As after a pause: the next page goes on where this one stopped.
+                ctx._browser_state_in = await ctx._browser_state_for_pause()
+            ctx.log.info("stored_login_given", fields=sorted(answer))
+            call = self._relogin_if_ended(
+                self.adapter.resume(request, ctx, session, answer), request, ctx, retry=False
+            )
+
+    async def _stored_answer(self, challenge: Challenge, ctx: JobContext) -> dict[str, str] | None:
+        """The stored login's values for this question; None when a person must answer it."""
+        if challenge.kind != "login" or not challenge.fields:
+            return None
+        given = ctx._login_given
+        if given & {field.name for field in challenge.fields}:
+            ctx.log.warning("stored_login_refused", action="asking the person")
+            # Still handed out now, so that the question can be shown without it.
+            await ctx.learn_login()
+            try:
+                await _again_while_away(lambda: self._resolver_refused(ctx))
+            except Exception as error:  # the person is asked all the same
+                ctx.log.warning("stored_login_refusal_not_reported", error_type=type(error).__name__)
+            # The person signs in with a login of their own: the session is not this one's.
+            ctx.resolved_id = ctx.signed_in_ref = None
+            ctx._login_given = set()
+            return None
+        if ctx._adapter_has_login:
+            return None  # it signed in with it by itself, and that did not do
+        fetched = ctx.resolved_id is not None
+        try:
+            secret = await _again_while_away(ctx._fetch_login)
+        except AdapterError as error:
+            ctx.log.warning("stored_login_not_available", error_type=type(error).__name__)
+            return None
+        stored = set(secret)
+        answer = {
+            field.name: secret[field.name]
+            for field in challenge.fields
+            if field.name in stored and len(secret[field.name]) <= field.max_length
+        }
+        if not answer or any(f.name not in answer and not f.optional for f in challenge.fields):
+            ctx.log.info("stored_login_does_not_fit", asked=sorted(f.name for f in challenge.fields))
+            if not fetched:
+                ctx.resolved_id = None
+            return None
+        return answer
+
+    def _sign_in_so_far(self, ctx: JobContext) -> dict[str, Any] | None:
+        """What goes on with a paused run of a general task; nothing for a courier's lookup."""
+        if not isinstance(self.adapter, TaskAdapter) or not (
+            ctx._login_given or ctx._person_signed_in or ctx._adapter_has_login
+        ):
+            return None
+        return {
+            "given": sorted(ctx._login_given),
+            "person": ctx._person_signed_in,
+            "own": ctx._adapter_has_login,
+        }
+
+    async def _resolver_refused(self, ctx: JobContext) -> None:
+        tell = getattr(self.resolver, "login_refused", None)
+        if tell is not None:
+            await tell(ctx.job_id, ctx.attempt)
 
     async def _relogin_if_ended(
         self, call: Awaitable[TrackingResult], request: TrackRequest, ctx: JobContext, *, retry: bool
@@ -868,7 +981,11 @@ class Worker:
         return bool(await ask(job.job_id, job.attempt, execution_id))
 
     async def _pause(
-        self, challenge: Challenge, login_ref: str | None, browser_state: dict[str, Any] | None = None
+        self,
+        challenge: Challenge,
+        login_ref: str | None,
+        browser_state: dict[str, Any] | None = None,
+        sign_in: dict[str, Any] | None = None,
     ) -> _Outcome:
         """Saves the adapter's session under a fresh reference. Only then may the Engine be
         told: a challenge whose session was not stored could never be continued. The
@@ -888,6 +1005,11 @@ class Worker:
             session = {k: v for k, v in session.items() if k != BROWSER_STATE_KEY}
             if browser_state:
                 session[BROWSER_STATE_KEY] = browser_state
+        if isinstance(session, dict) and (SIGN_IN_KEY in session or sign_in):
+            # The worker's own too (DAF Phase 18): how the run signed in so far.
+            session = {k: v for k, v in session.items() if k != SIGN_IN_KEY}
+            if sign_in:
+                session[SIGN_IN_KEY] = sign_in
         try:
             await self.sessions.save(session_ref, session, ttl_s)
         except (ValueError, TypeError, RecursionError) as error:
@@ -1129,6 +1251,28 @@ class Worker:
 _MAX_INPUT_PARAMS = 9
 
 
+def _as_saved(session: dict[str, Any]) -> dict[str, Any]:
+    """The session as it would come back from the session store, for an adapter that goes on
+    without a pause (DAF Phase 18): a copy made of plain JSON, without the worker's own entries."""
+    try:
+        saved = json.loads(json.dumps(session))
+    except (ValueError, TypeError, RecursionError) as error:
+        raise SessionNotStorable(
+            f"the adapter's session cannot be saved ({type(error).__name__}: too large or not JSON)"
+        ) from None
+    return {k: v for k, v in saved.items() if k not in (BROWSER_STATE_KEY, LOGIN_REF_KEY, SIGN_IN_KEY)}
+
+
+async def _again_while_away[T](ask: Callable[[], Awaitable[T]]) -> T:
+    """Asks the Engine up to three times while it cannot be reached (it is being restarted)."""
+    for wait_s in (0.5, 2.0):
+        try:
+            return await ask()
+        except CredentialServiceUnavailable:
+            await asyncio.sleep(wait_s)
+    return await ask()
+
+
 def _scalar_inputs(params: dict[str, Any]) -> list[tuple[str, str]]:
     """The texts and numbers a general task was given, by name."""
     task = params.get("task")
@@ -1359,6 +1503,9 @@ class WorkerProcess:
         self._exit_process = exit_process
         #: Set while a session is consuming. Tests wait on it.
         self.consuming = asyncio.Event()
+        #: Who this process is in the Engine's list of checks.
+        self._name = settings.worker_id or f"{adapter.key}-{secrets.token_hex(4)}"
+        self._environment: preflight.Environment | None = None
 
     def stop(self) -> None:
         """Begin a graceful shutdown (also what SIGTERM does)."""
@@ -1367,7 +1514,11 @@ class WorkerProcess:
     async def run(self) -> None:
         """Runs until ``stop()``; reconnects with a capped back-off when the session is lost."""
         await self.adapter.startup()
+        later: asyncio.Task[None] | None = None
         try:
+            look, report = await self._preflight()
+            if not self._stopping.is_set():
+                later = asyncio.create_task(self._after_preflight(look, report))
             delay = 0.5
             while not self._stopping.is_set():
                 began = time.monotonic()
@@ -1382,6 +1533,9 @@ class WorkerProcess:
                 await self._sleep_or_stop(delay)
                 delay = min(delay * 2, 15.0)
         finally:
+            if later is not None:
+                later.cancel()
+                await asyncio.gather(later, return_exceptions=True)
             await self.adapter.shutdown()
             if self.browser is not None:
                 await self.browser.close()
@@ -1390,6 +1544,128 @@ class WorkerProcess:
             if self.sessions is not None:
                 await self.sessions.aclose()
             self.log.info("worker_stopped")
+
+    # -------------------------------------------------------------- preflight (DAF Phase 17)
+
+    async def _tell_engine(self, about: str, body: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Whether the Engine took it (or never will: it is older), and what it said."""
+        if self.resolver is None:
+            return True, {}
+        try:
+            return True, await self.resolver.preflight(about, body) or {}
+        except Exception as error:
+            self.log.warning("preflight_not_reported", about=about, error_type=type(error).__name__)
+            return False, {}
+
+    async def _about_this_worker(self) -> dict[str, Any]:
+        if self._environment is None:
+            self._environment = await asyncio.to_thread(
+                preflight.Environment.of, self.adapter, code_digest(type(self.adapter))
+            )
+        return {"environment": self._environment.wire(), "worker_id": self._name}
+
+    @contextlib.asynccontextmanager
+    async def _own_browser(self) -> AsyncIterator[ContainedBrowser | None]:
+        """A browser apart from the jobs', started only if it is used and closed after: one that
+        hangs is never the one of the next try, and none waits in memory for the first job."""
+        installed = fence.installed()
+        if self.browser is None or installed is None:
+            yield None
+            return
+        browser = ContainedBrowser(installed)
+        try:
+            yield browser
+        finally:
+            await preflight.ended(browser.close(), 3 * STOP_STEP_S)
+
+    async def _checked_once(self) -> tuple[bool, dict[str, Any], dict[str, Any] | None]:
+        """One round: which checks, the checks, the report. Whether they passed, what the Engine
+        said first, and the report if it could not be handed over."""
+        about = await self._about_this_worker()
+        _, said = await self._tell_engine("open", about)
+        mode: preflight.Mode = "fast" if said.get("mode") == "fast" else "full"
+        async with self._own_browser() as browser:
+            done = await preflight.check(self.adapter, mode, browser)
+        report = {**about, "mode": mode, "suites": [s.wire() for s in done.suites]}
+        taken, answer = await self._tell_engine("done", report)
+        # The Engine knows which checks must be there; without it, all that ran must have passed.
+        passed = done.passed and answer.get("passed") is not False
+        log = self.log.info if passed else self.log.error
+        log(
+            "preflight_passed" if passed else "preflight_failed",
+            mode=mode,
+            checks={s.name: s.result for s in done.suites},
+            why=[s.detail for s in done.suites if s.detail],
+        )
+        return passed, said, None if taken else report
+
+    async def _preflight(self) -> tuple[bool, dict[str, Any] | None]:
+        """Returns once this worker may take work: whether the site is to be looked at, and a
+        report still to be handed over. Until then nothing is taken from the queue."""
+        waits = iter(PREFLIGHT_WAITS_S)
+        wait = 0.0
+        said: dict[str, Any] = {}
+        report: dict[str, Any] | None = None
+        while not self._stopping.is_set():
+            checking = asyncio.create_task(self._checked_once())
+            stopping = asyncio.create_task(self._stopping.wait())
+            await asyncio.wait({checking, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            stopping.cancel()
+            if not checking.done():  # asked to stop: the checks are not waited for
+                checking.cancel()
+                await asyncio.gather(checking, return_exceptions=True)
+                break
+            if (error := checking.exception()) is not None:
+                self.log.error("preflight_broken", error_type=type(error).__name__)
+                passed = False
+            else:
+                passed, said, report = checking.result()
+            if passed:
+                return said.get("look") is True, report
+            wait = next(waits, wait)
+            await self._sleep_or_stop(wait)
+        return False, None
+
+    async def _after_preflight(self, look: bool, report: dict[str, Any] | None) -> None:
+        """Beside the work: the report that could not be handed over, the look at the site, and the
+        full checks again when the last ones become old. This worker goes on working whatever they
+        say; the Engine starts no new run of a task whose newest checks failed."""
+        passed, looked = True, False
+        while True:
+            try:
+                while report is not None:
+                    await asyncio.sleep(REPORT_AGAIN_S)
+                    taken, answer = await self._tell_engine("done", report)
+                    if taken:
+                        report = None
+                        if answer.get("passed") is False:  # something changed meanwhile
+                            passed, said, report = await self._checked_once()
+                            look = passed and said.get("look") is True
+                seen = None
+                if look:
+                    looked = True
+                    async with self._own_browser() as browser:
+                        seen = await preflight.look(self.adapter, browser)
+                if seen is not None:
+                    self.log.info("site_looked_at", result=seen.result, missing=list(seen.missing))
+                    about = await self._about_this_worker()
+                    await self._tell_engine("look", {**about, "look": seen.wire()})
+                look = False
+                await asyncio.sleep(CHECK_AGAIN_S)
+                if passed:
+                    about = await self._about_this_worker()
+                    _, said = await self._tell_engine("open", {**about, "working": True})
+                    # "failed" is another copy's word: this one has passed.
+                    if said.get("trigger") not in ("old", "logins_changed"):
+                        # A site that was paused is looked at when it no longer is.
+                        look = said.get("look") is True and not looked
+                        continue
+                passed, said, report = await self._checked_once()
+                look = passed and said.get("look") is True
+            except Exception as error:
+                self.log.warning("preflight_later_failed", error_type=type(error).__name__)
+                look = False
+                await asyncio.sleep(REPORT_AGAIN_S)
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         with contextlib.suppress(TimeoutError):

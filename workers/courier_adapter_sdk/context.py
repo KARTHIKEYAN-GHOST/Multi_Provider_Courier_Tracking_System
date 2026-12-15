@@ -248,6 +248,12 @@ class JobContext:
     #: adapter's code from another (DAF Phase 16; both set by the worker).
     _ends_at: float = field(default=math.inf, repr=False)
     _adapter_code: str | None = field(default=None, repr=False)
+    #: DAF Phase 18, for a general task's sign-in (``login_required``): the adapter fetched the
+    #: stored login itself; the names of its values the worker gave for the adapter; a person
+    #: signed in to this run. The last two go on with a paused run.
+    _adapter_has_login: bool = field(default=False, repr=False)
+    _login_given: set[str] = field(default_factory=set, repr=False)
+    _person_signed_in: bool = field(default=False, repr=False)
     #: DAF Phase 15: the files this run gives back, by their name in the task.
     _given: dict[str, tuple[str, bytes, bool]] = field(default_factory=dict, repr=False)
 
@@ -258,7 +264,7 @@ class JobContext:
 
     async def _resolved_digest(self) -> str | None:
         if self._login_digest is None and self.credential_ref is not None:
-            await self.credentials()
+            await self._fetch_login()
         return self._login_digest
 
     def keep_evidence(self, response: httpx.Response) -> None:
@@ -294,6 +300,10 @@ class JobContext:
         Call it when the secret is needed and keep it in a local variable. Do not log it,
         store it on the adapter, or put it into the result.
         """
+        self._adapter_has_login = True
+        return await self._fetch_login()
+
+    async def _fetch_login(self) -> Secret:
         if self.credential_ref is None:
             raise CredentialDenied("the job carries no credential reference; none is stored for the provider")
         if self._resolver is None:
@@ -326,7 +336,7 @@ class JobContext:
             return
         try:
             async with asyncio.timeout(LEARN_LOGIN_TIMEOUT_S):
-                await self.credentials()
+                await self._fetch_login()
         except Exception as error:
             self.login_unknown(type(error).__name__)
 

@@ -804,6 +804,15 @@ async fn a_failed_build_is_tried_once_more_and_then_the_person_is_told(pool: PgP
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn a_dry_run_is_not_built_a_second_time(pool: PgPool) {
+    let (_, key) = user(&pool, "a@example.com").await;
+    let (id, build) = building(&pool, &key, "wordcount").await;
+    finish(&pool, &build, &failed(json!({ "dry_run": true }))).await;
+    assert_eq!(task_requests::sweep(&pool).await.unwrap(), 0);
+    assert_eq!(view(&pool, &key, &id).await["state"], "failed");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn a_site_that_did_not_answer_costs_no_try_but_does_not_go_on_for_ever(pool: PgPool) {
     let (_, key) = user(&pool, "a@example.com").await;
     let (id, mut build) = building(&pool, &key, "wordcount").await;

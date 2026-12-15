@@ -35,6 +35,7 @@ import glob
 import json
 import os
 import shutil
+import signal
 import tempfile
 from collections import deque
 from collections.abc import Mapping
@@ -477,6 +478,8 @@ def contained_chromium(work: Path) -> Path:
     after = [
         "--ro-bind", str(browsers), str(browsers),
         "--unshare-pid", "--unshare-net", "--proc", "/proc", "--die-with-parent", "--seccomp", "9",
+        # Tells this browser from another one of the machine (``_kill_browser``).
+        "--setenv", "WORKER_BROWSER", str(work),
         "--", str(shell),
     ]  # fmt: skip
     wrapper = work / "chromium"
@@ -493,6 +496,30 @@ def contained_chromium(work: Path) -> Path:
     )
     wrapper.chmod(0o700)
     return wrapper
+
+
+#: How long a browser, and then its driver, may take to end by themselves.
+STOP_STEP_S = 4.0
+
+
+def _kill_browser(work: Path) -> None:
+    """Ends the browser of this work folder, which did not end by itself, and its driver: the
+    bubblewrap that names the folder, and the process that started it when that is ours."""
+    for entry in Path("/proc").iterdir():
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            if not entry.name.isdigit() or str(work).encode() not in (entry / "cmdline").read_bytes().split(
+                b"\0"
+            ):
+                continue
+            driver = _parent_of(int(entry.name))
+            os.kill(int(entry.name), signal.SIGKILL)  # all in it go too (--die-with-parent)
+            if driver > 1 and _parent_of(driver) == os.getpid():
+                os.kill(driver, signal.SIGKILL)
+
+
+def _parent_of(pid: int) -> int:
+    # The name, in brackets, may hold anything; the parent is the second word after it.
+    return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
 
 
 class ContainedBrowser:
@@ -590,10 +617,17 @@ class ContainedBrowser:
         return list(self._refused)
 
     async def _stop(self) -> None:
+        # Each step has its own time: a browser that does not answer must not keep its driver and
+        # its folder alive (DAF Phase 17).
+        stopped = True
         for thing, method in ((self._browser, "close"), (self._playwright, "stop")):
             if thing is not None:
+                stopped = False
                 with contextlib.suppress(Exception):
-                    await getattr(thing, method)()
+                    await asyncio.wait_for(getattr(thing, method)(), STOP_STEP_S)
+                    stopped = True
+        if not stopped and self._work is not None:
+            _kill_browser(self._work)
         if self._work is not None:
             shutil.rmtree(self._work, ignore_errors=True)
         self._playwright = self._browser = self._work = None

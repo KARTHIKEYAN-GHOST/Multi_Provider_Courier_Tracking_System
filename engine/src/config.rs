@@ -69,6 +69,11 @@ pub struct Config {
     /// Master key for stored credentials: 64 hexadecimal characters. A secret.
     #[serde(default)]
     pub credential_master_key: Option<String>,
+    /// The master key before that one, while the key is being changed (DAF Phase 18): what it
+    /// encrypted is still read, and moved to the new key. Its version is the one before
+    /// `credential_key_version`. A secret. Unset: the key is not being changed.
+    #[serde(default)]
+    pub credential_master_key_previous: Option<String>,
     /// The platform's webhook: told when a challenge on the platform's own login waits
     /// (Review_1 part 2). An https address with a public host name. Unset: none.
     #[serde(default)]
@@ -291,6 +296,13 @@ impl std::fmt::Debug for Config {
                 "credential_master_key",
                 &self.credential_master_key.as_ref().map(|_| "[redacted]"),
             )
+            .field(
+                "credential_master_key_previous",
+                &self
+                    .credential_master_key_previous
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
             .field("engine_webhook_url", &self.engine_webhook_url)
             .field(
                 "engine_webhook_secret",
@@ -500,6 +512,7 @@ impl Config {
             engine_internal_addr: None,
             engine_repair_token: None,
             credential_master_key: None,
+            credential_master_key_previous: None,
             engine_webhook_url: None,
             engine_webhook_secret: None,
             engine_public_url: None,
@@ -538,11 +551,13 @@ mod tests {
         config.engine_amqp_url =
             Some("amqp://engine:s3cret-pass@mq.internal:5672/courier".to_string());
         config.credential_master_key = Some("ab".repeat(32));
+        config.credential_master_key_previous = Some("cd".repeat(32));
         let printed = format!("{config:?} {config:#?}");
         assert!(!printed.contains("s3cret-pass"));
         assert!(!printed.contains("postgres://"));
         assert!(!printed.contains("amqp://"));
         assert!(!printed.contains("abab"));
+        assert!(!printed.contains("cdcd"));
         assert!(printed.contains("[redacted]"));
         assert!(printed.contains("engine_http_addr"));
     }

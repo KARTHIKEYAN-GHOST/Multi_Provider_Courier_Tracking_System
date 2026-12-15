@@ -47,7 +47,7 @@ const CLAIM_S: i64 = 60;
 /// Settled deliveries are kept this long, then deleted.
 const KEEP_DAYS: i64 = 7;
 
-fn binding(organization: Uuid) -> Vec<u8> {
+pub(crate) fn binding(organization: Uuid) -> Vec<u8> {
     format!("webhook:{organization}").into_bytes()
 }
 

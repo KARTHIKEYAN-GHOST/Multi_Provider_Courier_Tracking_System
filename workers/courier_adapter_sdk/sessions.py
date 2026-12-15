@@ -52,6 +52,10 @@ LOGIN_REF_KEY = "courier-sdk:login-ref"
 #: (``Adapter.relogin_fields``): ``{RELOGIN_KEY: True}``. Seen by the adapter.
 RELOGIN_KEY = "courier-sdk:relogin"
 _LOGIN_REF_ROOM = 128
+#: How a general task's run signed in so far (DAF Phase 18): the names of the stored login's
+#: values that were given, and whether a person signed in. The worker's own, like LOGIN_REF_KEY.
+SIGN_IN_KEY = "courier-sdk:sign-in"
+_SIGN_IN_ROOM = 2048
 #: Where the worker keeps, in a saved session, the cookies and local storage of the browser of a
 #: lookup that paused for a person (Phase 8.4), so ``resume`` finds the page signed in as it
 #: left it. Put there by the worker only (one an adapter wrote is dropped), taken out before the
@@ -122,8 +126,10 @@ class SessionCipher:
 
     def seal(self, session_ref: str, data: dict[str, Any]) -> bytes:
         plain = json.dumps(data, separators=(",", ":")).encode()
-        room = (_LOGIN_REF_ROOM if LOGIN_REF_KEY in data else 0) + (
-            _BROWSER_STATE_ROOM if BROWSER_STATE_KEY in data else 0
+        room = (
+            (_LOGIN_REF_ROOM if LOGIN_REF_KEY in data else 0)
+            + (_BROWSER_STATE_ROOM if BROWSER_STATE_KEY in data else 0)
+            + (_SIGN_IN_ROOM if SIGN_IN_KEY in data else 0)
         )
         if len(plain) > MAX_SESSION_BYTES + room:
             raise ValueError(f"session of {len(plain)} bytes exceeds the limit of {MAX_SESSION_BYTES}")

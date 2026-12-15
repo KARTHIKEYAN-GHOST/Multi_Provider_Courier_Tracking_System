@@ -2696,3 +2696,33 @@ def test_a_wrong_transport_command_sends_nothing(argv: list[str], engine: Any) -
     fake = engine(lambda m, p, b: (200, {}, {}))
     assert cli.main(argv, env(fake)) == 2
     assert fake.requests == []
+
+
+def test_the_preflight_view_shows_what_is_wrong_and_all_of_one(engine: Any, capsys: Any) -> None:
+    bad = {"task": "book_shop", "state": "failed", "mode": "full", "checkedAt": "2026-12-15T10:00:00Z",
+           "environment": {"adapter_version": "1.0.0", "runtime_version": "3.13.1"},
+           "suites": [{"name": "program", "result": "passed", "dur_ms": 1},
+                      {"name": "browser", "result": "failed", "dur_ms": 9, "detail": "no\x1b[2J bubblewrap"}],
+           "look": {"result": "changed", "missing": ["form#search"]}, "pageDiffers": True}  # fmt: skip
+    quiet = {"task": "acme", "state": "not_reported", "suites": None, "look": None, "environment": None}
+    fake = engine(lambda *_: (200, {"items": [bad, quiet], "maxAgeDays": 7}, {}))
+    assert cli.main(["preflight"], env(fake)) == 0
+    out = capsys.readouterr().out
+    assert "book_shop: FAILED" in out
+    assert "browser: failed (no" in out
+    assert "\x1b" not in out
+    assert "program: passed" not in out
+    assert "not found: form#search" in out
+    assert "acme: nothing reported" in out
+    assert cli.main(["preflight", "book-shop"], env(fake)) == 0
+    out = capsys.readouterr().out
+    assert "program: passed" in out
+    assert "Python 3.13.1" in out
+    assert [r["path"] for r in fake.requests] == ["/v1/preflight", "/v1/preflight?task=book_shop"]
+
+
+def test_a_wrong_preflight_command_sends_nothing(engine: Any) -> None:
+    fake = engine(lambda *_: (200, {}, {}))
+    assert cli.main(["preflight", "a", "b"], env(fake)) == 2
+    assert cli.main(["preflight", "../x"], env(fake)) == 2
+    assert fake.requests == []

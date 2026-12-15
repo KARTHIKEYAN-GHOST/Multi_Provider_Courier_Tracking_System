@@ -185,6 +185,8 @@ services:
       # Empty = no credential store: providers that need a credential stay unavailable.
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-}
       CREDENTIAL_KEY_VERSION: ${CREDENTIAL_KEY_VERSION:-1}
+      # Set only while the master key is being changed (make rotate-master-key).
+      CREDENTIAL_MASTER_KEY_PREVIOUS: ${CREDENTIAL_MASTER_KEY_PREVIOUS:-}
       ENABLE_DUMMY_PROVIDER: ${ENABLE_DUMMY_PROVIDER:-false}
       # Requests a minute per API key, and per address for keys refused; 0 = no limit.
       API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-120}
@@ -407,6 +409,8 @@ services:
       AI_REPAIR_GIT_EMAIL: ${AI_REPAIR_GIT_EMAIL:-courier-ai-repair@users.noreply.github.com}
       # Where a trial run reaches a courier: the address its worker uses (below), else this.
       AI_REPAIR_TRIAL_BASE_URL: ${AI_REPAIR_TRIAL_BASE_URL:-}
+      # (A trial refuses a name on a private network, so a demo courier's repair cannot be tried
+      # here by the name demo-site: for such a test give the demo site's IP address.)
       DEMOSITE_BASE_URL: http://demo-site:8090
       DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}

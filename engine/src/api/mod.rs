@@ -12,6 +12,7 @@ pub mod interventions;
 pub mod kill_switch;
 pub mod lifecycle;
 pub mod people;
+pub mod preflight;
 pub mod providers;
 pub mod rate_limit;
 pub mod recipients;
@@ -50,6 +51,7 @@ pub fn router(state: AppState) -> Router {
     // so a handler cannot accidentally be left unauthenticated.
     let v1 = Router::new()
         .route("/providers", get(providers::list).post(providers::add))
+        .route("/logins", get(providers::list_logins))
         .route(
             "/providers/{code}/login",
             put(providers::set_login).delete(providers::revoke_login),
@@ -196,6 +198,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/{key}/supervised-runs", post(lifecycle::supervised))
         .route("/explorations", get(lifecycle::explorations))
         .route("/explorations/{id}/decide", post(lifecycle::decide))
+        .route("/preflight", get(preflight::view))
         .route("/transport", get(transport::view))
         .route("/transport/switch", post(transport::switch))
         .route(

@@ -32,6 +32,12 @@ pub enum CredentialError {
     /// administrator's terminal (bug fixes 6c).
     #[error("invalid label: {0}")]
     InvalidLabel(&'static str),
+    /// A task that asks each person to sign in must not sign everybody in with one account of
+    /// the platform (review of DAF Phase 18).
+    #[error(
+        "this task asks each person to sign in, so it takes no login for everybody: an organization's admin stores the organization's own"
+    )]
+    OnlyAnOrganizations,
     #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error(transparent)]
@@ -89,7 +95,7 @@ pub struct PgSecretStore {
 }
 
 /// Ties a ciphertext to its row: it cannot be decrypted after being copied to another one.
-fn binding(credential_id: Uuid, provider_id: Uuid) -> Vec<u8> {
+pub(crate) fn binding(credential_id: Uuid, provider_id: Uuid) -> Vec<u8> {
     format!("credential:{credential_id}:provider:{provider_id}").into_bytes()
 }
 
@@ -213,7 +219,7 @@ impl PgSecretStore {
 }
 
 /// Ties the hidden part of a courier's tracking address to its row (Phase 6), like `binding`.
-fn provider_binding(provider_id: Uuid) -> Vec<u8> {
+pub(crate) fn provider_binding(provider_id: Uuid) -> Vec<u8> {
     format!("provider:{provider_id}:tracking_url_rest").into_bytes()
 }
 
@@ -494,6 +500,17 @@ pub(crate) async fn set_credential_in(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(CredentialError::UnknownProvider)?;
+    if organization.is_none() {
+        let asks_each_person: bool = sqlx::query_scalar(
+            "SELECT kind = 'task' AND NOT requires_credential FROM providers WHERE id = $1",
+        )
+        .bind(provider_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if asks_each_person {
+            return Err(CredentialError::OnlyAnOrganizations);
+        }
+    }
     sqlx::query(
         "UPDATE provider_credentials SET revoked_at = now()
           WHERE provider_id = $1 AND revoked_at IS NULL AND held_at IS NULL
@@ -570,9 +587,15 @@ pub(crate) async fn hold_in(
     .fetch_optional(&mut *tx)
     .await?;
     let mut merged = secret.clone();
-    if let Some(id) = earlier
-        && let Some(old) = store.get_held(&mut *tx, id).await?
-    {
+    let old = match earlier {
+        Some(id) => match store.get_held(&mut *tx, id).await {
+            // One that cannot be decrypted any more must not keep a new one out (DAF Phase 18).
+            Err(CredentialError::Crypto(_)) => None,
+            read => read?,
+        },
+        None => None,
+    };
+    if let Some(old) = old {
         let only_link = is_link_only(secret);
         for (name, value) in old {
             if only_link || name == "link_full" {
@@ -1231,12 +1254,98 @@ pub struct CredentialSummary {
     pub refused_at: Option<Timestamp>,
     /// A requester's secret, waiting for the courier's site to be approved (Phase 3).
     pub held: bool,
+    /// It cannot be decrypted with the master key the Engine has (DAF Phase 18).
+    pub unreadable: bool,
+}
+
+/// What a person who may store logins sees of them (DAF Phase 18): never a value.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Login {
+    pub code: String,
+    pub name: String,
+    pub kind: String,
+    pub label: String,
+    /// The organization whose own login it is; none: the platform's.
+    pub organization: Option<String>,
+    /// held, unreadable, refused, expired or in_use.
+    pub state: String,
+    pub stored_at: Timestamp,
+    /// The e-mail address of who stored it; none for the command line.
+    pub stored_by: Option<String>,
+    /// When it was last handed to a worker or to a build.
+    pub last_used_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
+}
+
+/// The logins stored now: of one organization, or (`None`, a platform admin) all of them. A
+/// link a requester gave alone is no login and is left out.
+pub async fn logins(pool: &PgPool, organization: Option<Uuid>) -> Result<Vec<Login>, sqlx::Error> {
+    sqlx::query_as::<_, Login>(
+        "SELECT p.code, p.name, p.kind, c.label, o.name AS organization,
+                CASE WHEN c.held_at IS NOT NULL THEN 'held'
+                     WHEN c.unreadable_at IS NOT NULL THEN 'unreadable'
+                     WHEN c.refused_at IS NOT NULL THEN 'refused'
+                     WHEN c.expires_at <= now() THEN 'expired'
+                     ELSE 'in_use' END AS state,
+                c.created_at AS stored_at,
+                (SELECT u.email FROM audit_log l JOIN users u ON u.id::text = l.actor_id
+                  WHERE l.credential_id = c.id AND l.action IN ('credential.set', 'credential.held')
+                  ORDER BY l.occurred_at LIMIT 1) AS stored_by,
+                (SELECT max(l.occurred_at) FROM audit_log l
+                  WHERE l.credential_id = c.id AND l.outcome = 'allowed'
+                    AND l.action IN ('credential.resolve', 'credential.agent_use')) AS last_used_at,
+                c.expires_at
+           FROM provider_credentials c
+           JOIN providers p ON p.id = c.provider_id
+           LEFT JOIN organizations o ON o.id = c.organization_id
+          WHERE c.revoked_at IS NULL AND NOT c.link_only
+            AND ($1::uuid IS NULL OR c.organization_id = $1)
+          ORDER BY p.name, p.code, o.name NULLS FIRST, state LIMIT 1000",
+    )
+    .bind(organization)
+    .fetch_all(pool)
+    .await
+}
+
+/// A general task's run signed in with the stored login and its site asked for the sign-in
+/// again (DAF Phase 18): the login is marked refused, so that it is not tried a second time,
+/// and the run goes on by asking its user. Only for the job's own worker, on the attempt in
+/// flight that was handed the login. Returns whether a login was marked.
+pub async fn refused_by_site(
+    pool: &PgPool,
+    worker: &WorkerIdentity,
+    job_id: Uuid,
+    attempt: i32,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+                         WHERE j.id = $1 AND j.attempt = $2 AND j.adapter_id = $3
+                           AND j.status IN ('QUEUED', 'PROCESSING') AND s.inputs IS NOT NULL)",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .bind(worker.adapter_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !own {
+        return Ok(false);
+    }
+    let marked = mark_refused(
+        &mut tx,
+        job_id,
+        attempt,
+        "the site asked for the sign-in again after this login was given",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(marked.is_some())
 }
 
 pub async fn list_credentials(pool: &PgPool) -> Result<Vec<CredentialSummary>, sqlx::Error> {
     sqlx::query_as::<_, CredentialSummary>(
         "SELECT c.id, p.code AS provider_code, c.label, c.key_version, c.created_at, c.revoked_at,
-                c.refused_at, c.held_at IS NOT NULL AS held
+                c.refused_at, c.held_at IS NOT NULL AS held, c.unreadable_at IS NOT NULL AS unreadable
          FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
          ORDER BY p.code, c.created_at DESC",
     )
@@ -1360,6 +1469,14 @@ pub async fn resolve(
             Ok(None) => Err("no_credential_in_use"),
             Err(CredentialError::Crypto(error)) => {
                 tracing::error!(%error, credential_id = %active, "stored credential cannot be decrypted");
+                // The next one is told before it starts (DAF Phase 18).
+                sqlx::query(
+                    "UPDATE provider_credentials SET unreadable_at = now()
+                      WHERE id = $1 AND revoked_at IS NULL AND held_at IS NULL",
+                )
+                .bind(active)
+                .execute(&mut *conn)
+                .await?;
                 Err("decryption_failed")
             }
             Err(other) => return Err(other),

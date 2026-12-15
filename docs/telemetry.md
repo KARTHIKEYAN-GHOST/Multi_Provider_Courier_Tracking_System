@@ -108,9 +108,15 @@ length). **Deploy order:** the Engine accepts the journal's new fields from this
 update the Engines before the workers, or an older Engine refuses the newer workers' results.
 
 Not built: `step.intent`/`step.done` (the worker reports transport steps, not every click),
-`preflight.done`/`canary.done` (the M5 phase), `observation.saved` (no page snapshot is kept:
+`observation.saved` (no page snapshot is kept:
 it cannot be cleared of the login and number), webhook deliveries in the `deliveries` ledger,
 and an explicit acceptance by the user.
+
+## A worker's checks (DAF Phase 17)
+
+`preflight.done` is one round of a worker's checks of itself (mode, number of checks, passed, why they ran, the
+age of the last full pass); `canary.done` is its look at the site's public start page (result and a digest of
+the page's fields, never a selector or an address). See [preflight.md](preflight.md).
 
 ## The fix brief and the repair record (DAF Phase 10)
 

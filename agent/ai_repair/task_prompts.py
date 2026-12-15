@@ -196,11 +196,20 @@ instead: a wrong result is worse than an error.
 captcha_required(prompt, session, image=..., content_type=...), and go on in `run_resumed`, whose \
 `response` is a text, or a dict of the fields for a login. `session` is plain JSON and holds what is \
 needed to go on, never the person's answers. Cookies of ctx.http() are kept by you in `session` when \
-they are needed. A wrong answer raises the same question again and says so.
+they are needed. A wrong answer raises the same question again and says so. The organization may have \
+stored its login: the worker then answers login_required itself, by the fields' names, and the same \
+`run_resumed` goes on with it. So always ask for a sign-in with login_required (never as an input, never \
+through ctx.credentials()), name the fields after what they are (username, email, password), and raise \
+login_required again when the site refuses them.
 - What cannot be taken back: call `ctx.point_of_no_return()` right before the first request that changes \
 anything at the site (an order, a booking, a message, a form sent), and do everything that only reads \
 before it: find the thing, check that it can be had. A request approved as one that only reads never \
 calls it and never changes anything.
+- The site's start page: when the page the task begins on is public (no login), name it as class lines \
+`start_page: ClassVar[str] = "https://..."` and `start_page_has: ClassVar[tuple[str, ...]] = \
+("form#search", "input[name=q]")`: at most five CSS selectors of what your code needs on it, only ones \
+you saw in its HTML. After each update the worker opens it once and the administrators see whether it \
+changed. Leave both out when there is no such page or you read only an API.
 - Files: `file = await ctx.read_file(request.inputs["orders"])` gives one the person uploaded: \
 `file.name`, `file.data` (bytes), `file.text()`, `file.rows()` (a csv file as a list of dicts). \
 `ctx.give_file("<request>_<file>", "report.csv", data)` gives one back, data as bytes: \

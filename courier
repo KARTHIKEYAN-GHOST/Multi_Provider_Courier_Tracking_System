@@ -179,6 +179,9 @@ courier: run any task of the automation system. Tracking a parcel is one of them
   courier explorations                                            (platform admins)
       The agent's requests to explore more paths; undecided ones are refused at their TTL.
   courier explore <id> approve P-1,P-2 | refuse                   (platform admins)
+  courier preflight [<courier or task>]                           (platform admins)
+      What each worker checked before it took work: whether it passed, on which versions, and
+      whether the site's start page is still as its program expects.
   courier transport [<courier>]                                   (platform admins)
       The transport ladder: the probing switch, each step's state, the endpoint catalogue
       (names and classes of parameters only, never a value).
@@ -194,7 +197,11 @@ courier: run any task of the automation system. Tracking a parcel is one of them
       Lookups stopped for the agent: open, waiting, finished or told to the owner.
   courier login <courier or task> [--expires 2027-01-31]        (an organization's admin)
       Store your organization's login for a courier or a task (typed hidden); a warning comes 7 days
-      before it expires.
+      before it expires. For a task the AI built: once it has asked somebody to sign in.
+  courier logins                                                (an organization's admin)
+      The stored logins: for what, whose, by whom and when, last used, refused or expiring; never a value.
+  courier login-remove <courier or task> [--yes]                (an organization's admin)
+      Take your organization's login back; its stored value is erased at once.
   courier disable-user <email> [--transfer-to <email>] [--yes]  (an organization's admin)
       Someone left: their keys stop at once; their requests move to the colleague or end.
   courier api-keys [--email E] [--org NAME]                     (admins)
@@ -350,6 +357,52 @@ RUNGS = {
     "hybrid:inpage": ("L2", "ask from inside the page"),
     "direct": ("L4", "ask without a browser"),
 }
+
+
+PREFLIGHT_WORDS = {
+    "passed": "passed",
+    "failed": "FAILED: takes no work until it passes",
+    "partly": "works, but one copy of its worker FAILED its checks",
+    "old": "passed, but the full checks are too old",
+    "not_reported": "nothing reported (its worker is not running, or is an older one)",
+}
+LOOK_WORDS = {
+    "as_expected": "as expected",
+    "changed": "CHANGED: what the program needs is not on it",
+    "unreachable": "could not be reached",
+    "blocked": "refused the program (a protection page)",
+}
+
+
+def one_line(text: Any) -> str:
+    """Server text that must not look like a line of ours."""
+    return " ".join(clean(text).split())
+
+
+def preflight_lines(one: dict[str, Any], *, full: bool) -> list[str]:
+    """One worker's checks; all of them when ``full``, else only what is wrong."""
+    state = str(one.get("state", ""))
+    lines = [f"{one_line(one.get('task', ''))}: {PREFLIGHT_WORDS.get(state, clean(state))}"]
+    if full and one.get("checkedAt"):
+        lines.append(f"  checked {one_line(one['checkedAt'])[:16]} ({one_line(one.get('mode', ''))} checks)")
+        found = one.get("environment") if isinstance(one.get("environment"), dict) else {}
+        versions = [f"{word} {one_line(found[key])}" for word, key in (
+            ("program", "adapter_version"), ("Python", "runtime_version"), ("browser", "browser_version"),
+        ) if found.get(key)]  # fmt: skip
+        lines.append(f"  on: {', '.join(versions)}")
+    for suite in one.get("suites") or []:
+        result = str(suite.get("result", ""))
+        if full or result != "passed":
+            why = f" ({one_line(suite['detail'])})" if suite.get("detail") else ""
+            lines.append(f"  {one_line(suite.get('name', ''))}: {clean(result)}{why}")
+    look = one.get("look") if isinstance(one.get("look"), dict) else None
+    if look and (full or look.get("result") != "as_expected"):
+        seen = str(look.get("result", ""))
+        lines.append(f"  the site's start page: {LOOK_WORDS.get(seen, clean(seen))}")
+        lines += [f"    not found: {one_line(m)}" for m in look.get("missing") or []]
+    if look and full and one.get("pageDiffers"):
+        lines.append("  its forms differ from those seen before the last change")
+    return lines
 
 
 def step_notes(st: dict[str, Any]) -> list[str]:
@@ -907,8 +960,13 @@ class Cli:
         item = self.task_login(given) or self.courier_of(given)
         kinds = [str(k) for k in item.get("credential_kinds") or [] if str(k) in KIND_LABELS]
         login: dict[str, Any] = {}
-        for kind in kinds or ["username", "password"]:
-            label, secret = KIND_LABELS[kind]
+        # What the site of a task the AI built asked for, by the names its adapter gave.
+        fields = [f for f in item.get("login_fields") or [] if isinstance(f, dict) and f.get("name")]
+        asked: list[tuple[str, str, bool]] = [
+            (str(f["name"]), clean(f["name"]).replace("_", " ").capitalize(), f.get("secret") is not False)
+            for f in fields
+        ] or [(kind, *KIND_LABELS[kind]) for kind in kinds or ["username", "password"]]
+        for kind, label, secret in asked:
             value = getpass.getpass(f"{label} (hidden): ") if secret else input(f"{label}: ").strip()
             if value:
                 login[kind] = value
@@ -924,6 +982,57 @@ class Cli:
             return
         expiry = f" (expires {clean(str(options['--expires']))})" if options.get("--expires") else ""
         out(f"{clean(item.get('name', ''))}: login stored encrypted{expiry}.")
+
+    def logins(self, args: list[str]) -> None:
+        """The logins stored now, never a value (DAF Phase 18)."""
+        if args:
+            usage("courier logins")
+        answer = self.api.ok("GET", "/v1/logins")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or []
+        if not items:
+            out("No login is stored. Store one with: courier login <courier or task>")
+        for item in items:
+            whose = item.get("organization") or "the platform"
+            out(f"{clean(item.get('name', ''))} ({clean(item.get('code', ''))}), {clean(whose)}: {login_state(item)}")
+            by = f" by {clean(item['stored_by'])}" if item.get("stored_by") else ""
+            used = f"last used {moment_text(item['last_used_at'])}" if item.get("last_used_at") else "not used yet"
+            until = f", expires {moment_text(item['expires_at'])}" if item.get("expires_at") else ""
+            out(f"  stored {moment_text(item.get('stored_at'))}{by}, {used}{until}")
+
+    def login_remove(self, args: list[str]) -> None:
+        """Takes the organization's login back (a platform admin: the platform's)."""
+        given, options = split_options(args, {"--yes": False})
+        if not given:
+            usage("courier login-remove <courier or task> [--yes]")
+        wanted = given.strip().lower()
+        stored = self.api.ok("GET", "/v1/logins").get("items") or []
+        # A platform admin sees every organization's; only the platform's is theirs to take back.
+        mine = [item for item in stored if item.get("yours")]
+        found = [item for item in mine if item.get("code") in (wanted, wanted.replace("-", "_"))] or [
+            item for item in mine if str(item.get("name", "")).lower() == wanted
+        ]
+        if not found:
+            raise Failure(f"no login for {clean(given)} is yours to remove (courier logins shows what is stored)")
+        used = [item for item in found if item.get("state") != "held"]
+        if not used:
+            raise Failure("that login was never used: it is kept back, and deleted by itself if the site is not confirmed")
+        if len({item.get("code") for item in used}) > 1:
+            codes = ", ".join(sorted(clean(item.get("code", "")) for item in used))
+            raise Failure(f"more than one is named {clean(given)}; give its code: {codes}")
+        item = used[0]
+        name = f"{clean(item.get('name', ''))} ({clean(item.get('code', ''))})"
+        confirm(
+            options,
+            f"Remove the stored login for {name}? What needs it stops until a new one is stored. [y/N] ",
+        )
+        self.api.ok("DELETE", f"/v1/providers/{urllib.parse.quote(str(item['code']), safe='')}/login")
+        if self.as_json:
+            self.dump({"code": item["code"], "removed": True})
+            return
+        out(f"{name}: login removed; its stored value is erased.")
 
     def retire(self, args: list[str]) -> None:
         """A courier closed its tracking (platform admins, Phase 9 A17)."""
@@ -1114,6 +1223,22 @@ class Cli:
         if not isinstance(document, dict):
             raise Failure("the charter is a JSON object of at most 32 KB", 2)
         return document
+
+    # ------------------------------------------------------------------ DAF Phase 17 (M5)
+
+    def preflight(self, args: list[str]) -> None:
+        if len(args) > 1 or not all(re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", a) for a in args):
+            usage("courier preflight [<courier or task>]")
+        query = f"?task={args[0].replace('-', '_')}" if args else ""
+        answer = self.api.ok("GET", f"/v1/preflight{query}")
+        if self.as_json:
+            self.dump(answer)
+            return
+        for one in answer.get("items") or []:
+            for line in preflight_lines(one, full=bool(args)):
+                out(line)
+        if not answer.get("items"):
+            out("no courier or task is in use")
 
     # ------------------------------------------------------------------ DAF Phase 7 (M15)
 
@@ -1441,12 +1566,16 @@ class Cli:
         status, task = self.api.call("GET", f"/v1/tasks/{urllib.parse.quote(given, safe='')}")
         if status >= 400 or not isinstance(task, dict) or task.get("command") or not task.get("task"):
             return None
-        if not task.get("needs_login"):
-            raise Failure(f"{clean(task.get('title', ''))} needs no login")
+        if not task.get("needs_login") and not task.get("login_fields"):
+            raise Failure(
+                f"{clean(task.get('title', ''))} has not asked for a login so far. If its site wants one, "
+                "the first run asks for it; then it can be stored"
+            )
         return {
             "code": task["task"],
             "name": task.get("title", ""),
             "credential_kinds": task.get("credential_kinds"),
+            "login_fields": None if task.get("needs_login") else task.get("login_fields"),
         }
 
     def value_of(self, name: str, text: str, rule: Mapping[str, Any]) -> Any:
@@ -3270,6 +3399,17 @@ VISIBLE_SLOTS = [
 ]
 
 
+def login_state(item: Mapping[str, Any]) -> str:
+    state = str(item.get("state", ""))
+    return {
+        "in_use": "in use",
+        "held": "kept back until the courier's website is confirmed",
+        "refused": "REFUSED by the site; store a new one",
+        "unreadable": "cannot be read any more; store it again",
+        "expired": "past the expiry you gave",
+    }.get(state, clean(state))
+
+
 #: The kinds of login a courier may ask for (the Engine's canonical names): label, and whether
 #: it is typed hidden.
 KIND_LABELS = {
@@ -3354,6 +3494,11 @@ def describe_task(task: Mapping[str, Any]) -> None:
     out(f"  {clean(task.get('description') or '')}")
     if task.get("needs_login"):
         out(f"  Needs a login, stored once: courier login {clean(task.get('task', ''))}")
+    elif task.get("login_fields"):
+        out(
+            "  Its site asks for a sign-in. Each run asks you, unless your organization's admin stores one: "
+            f"courier login {clean(task.get('task', ''))}"
+        )
     for request in task.get("requests") or []:
         undo = "  (cannot be undone)" if request.get("cannot_be_undone") else ""
         out(f"\n{clean(request.get('request', ''))}: {clean(request.get('title', ''))}{undo}")
@@ -3427,6 +3572,8 @@ COMMANDS = {
     "schedules": "schedules",
     "recipients": "recipients",
     "login": "login",
+    "logins": "logins",
+    "login-remove": "login_remove",
     "track": "track",
     "list": "list_requests",
     "show": "show",
@@ -3454,6 +3601,7 @@ COMMANDS = {
     "supervised-run": "supervised_run",
     "explorations": "explorations",
     "explore": "explore",
+    "preflight": "preflight",
     "transport": "transport",
     "disable-user": "disable_user",
     "api-keys": "api_keys",

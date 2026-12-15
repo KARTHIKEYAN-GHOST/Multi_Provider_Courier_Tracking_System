@@ -30,6 +30,7 @@ Nobody is left without an answer:
 | The task does not do that | `unknown_request`, with what it does |
 | Wrong or missing inputs | `validation_failed`, with every problem and what the task needs; a value is never repeated |
 | It needs a login nobody stored, or the site refused the stored one | `task_needs_login`, `login_refused` |
+| The stored login cannot be decrypted any more | `login_unreadable` |
 | Paused by an administrator, the site is down, 20 runs under way | `task_paused`, `site_unreachable`, `too_many_runs` |
 | The adapter finds that it cannot be done | state `not_possible`, with the adapter's reason |
 | The result cannot go where it was asked to go | `cannot_deliver`, with what is missing; nothing is started |
@@ -174,12 +175,24 @@ courier schedules 0193a1b2 --pause        # or --resume, --remove
 - Something that cannot be undone is repeated only after the person confirmed exactly that.
 - At most 20 schedules a person.
 
+## A login for a task the AI built
+
+Its site's sign-in is asked of the person at the first run. From then on an organization's admin can store
+it once (`courier login <task>`): the worker then answers the sign-in itself, and runs at set times do not
+wait for anybody. Everybody of the organization who runs the task uses that login, and its one-time codes are asked of whoever
+runs it. The platform cannot store one login for every organization here. Once a person signed in to a run
+themselves, the stored login is not used in it. If the site asks for the
+same values again, the login counts as refused: it is not tried again, the person is asked as before, and the
+admins are told. A login that lacks a value the site wants is not used. See [secrets.md](secrets.md).
+
 ## Not yet
 
-- A task the AI builds has no stored login: whatever the site needs of the person is asked on each run. Such
-  a task at a set time waits for its person's answer.
+- A one-time code or a picture check is always asked of the person: a run at a set time waits for the answer.
 - A schedule in a task's own manifest is refused when it is loaded: a person sets the times.
 - One run may take 10 minutes of work at most.
 
 A step that only reads can later be done in a cheaper way than by the browser, once the owner approves:
 [transport-ladder.md](transport-ladder.md).
+
+After an update a task's worker first checks itself. While it does not pass, starting the task is refused at
+once with the reason (`task_not_checked`): [preflight.md](preflight.md).

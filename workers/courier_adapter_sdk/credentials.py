@@ -195,6 +195,15 @@ class HttpCredentialResolver:
             raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
         raise CredentialDenied(f"the Engine's internal API answered {response.status_code}")
 
+    async def login_refused(self, job_id: str, attempt: int) -> None:
+        """DAF Phase 18: the site asked for the sign-in again after this job gave it the stored
+        login; the Engine does not hand that login out again."""
+        response = await self._post(
+            "/internal/v1/credentials/refused", {"job_id": job_id, "attempt": attempt}
+        )
+        if response.status_code != 200:
+            raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
+
     async def begin_run(self, job_id: str, attempt: int, execution_id: str) -> bool:
         """DAF Phase 13: whether this execution may begin a run that cannot be taken back. The
         Engine says yes to one execution of a run ever and keeps that in its database. Every
@@ -271,6 +280,18 @@ class HttpCredentialResolver:
         if response.status_code >= 500:
             raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
         raise CredentialDenied("the Engine did not take the file: the job is not this worker's any more")
+
+    async def preflight(self, about: str, body: dict[str, object]) -> dict[str, Any] | None:
+        """DAF Phase 17: ``open`` asks which checks are needed, ``done`` and ``look`` report. None:
+        this Engine is older and does not know them, or never takes this report. Raises while it
+        cannot be reached."""
+        response = await self._post(f"/internal/v1/preflight/{about}", body)
+        if response.status_code in (404, 422):
+            return None
+        if response.status_code != 200:
+            raise CredentialServiceUnavailable(f"the Engine answered {response.status_code}")
+        answer = response.json()
+        return answer if isinstance(answer, dict) else None
 
     async def transport_plan(
         self, job_id: str, attempt: int, stage: str, step: str, code: str | None = None

@@ -998,7 +998,8 @@ pub async fn sweep(pool: &PgPool) -> Result<usize, sqlx::Error> {
         // a build that then fails must not be forgiven for: counted from the approval).
         let (tries, own, last_outside, last_reason): (i64, i64, bool, Option<String>) =
             sqlx::query_as(
-                "SELECT count(*), count(*) FILTER (WHERE NOT outside),
+                // A dry run (a test of the service) did all it ever does: it counts as both tries.
+                "SELECT count(*), count(*) FILTER (WHERE NOT outside) + count(*) FILTER (WHERE dry_run),
                         COALESCE((array_agg(outside AND finished_at > now() - interval '30 minutes'
                                             ORDER BY created_at DESC))[1], false),
                         (array_agg(failure_reason ORDER BY created_at DESC))[1]
