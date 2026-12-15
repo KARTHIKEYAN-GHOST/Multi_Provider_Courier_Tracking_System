@@ -320,6 +320,7 @@ async fn on_result(
         Some(e) => (Some(e.class), Some(e.message.as_str())),
         None => (None, None),
     };
+    let metrics = with_cleanup_evidence(p.metrics.as_ref());
     // Creates the execution row if `job.started` has not been processed, completes it if it
     // has. An execution that already has a result is left exactly as it is.
     let upserted: Option<bool> = sqlx::query_scalar(
@@ -350,7 +351,7 @@ async fn on_result(
     .bind(p.outcome)
     .bind(error_class)
     .bind(error_message)
-    .bind(&p.metrics)
+    .bind(&metrics)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(inserted) = upserted else {
@@ -375,7 +376,7 @@ async fn on_result(
     }
     // DAF Phase 7: the journal v2 for the miner, and what the transport steps did (the
     // execution's first result only: the upsert above refuses a second one).
-    super::transport::store(conn, p.job_id, p.attempt, p.metrics.as_ref()).await?;
+    super::transport::store(conn, p.job_id, p.attempt, Some(&metrics)).await?;
 
     let closure = match (&p.outcome, &p.error) {
         (JobOutcome::Failure, Some(error)) => Closure::Failed {
@@ -1332,4 +1333,21 @@ pub async fn record_manual(
     }
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// DAF Phase 11 (09 §4.3: `complete` only once cleanup evidence is recorded): a result that
+/// does not say how its cleanup ended is stored with `cleanup: unknown`, the honest evidence of
+/// a cleanup nobody saw. Every result therefore carries evidence, and the run's end names it.
+fn with_cleanup_evidence(metrics: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut metrics = match metrics {
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::json!({}),
+    };
+    if metrics
+        .get("cleanup")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        metrics["cleanup"] = serde_json::json!("unknown");
+    }
+    metrics
 }

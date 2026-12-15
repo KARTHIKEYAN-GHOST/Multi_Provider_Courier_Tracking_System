@@ -317,3 +317,24 @@ def test_a_value_hidden_in_a_name_or_a_path_is_not_recorded() -> None:
     text = json.dumps(journal.lines())
     for value in ("JOHNSMITH", "john.smith", "1234567", "AB12345678", "ab12345678"):
         assert value not in text
+
+
+def test_timing_and_sizes_are_counts_and_fit_the_contract() -> None:
+    """DAF Phase 11 (13 §5): the request's size, the answer's time and size; a nonsense time is
+    left out, never sent."""
+    from courier_adapter_sdk.contracts.result import JournalLine
+
+    journal = JournalV2(RunKey())
+    rid = journal.request(
+        "POST", "https://portal.test/track", content_type="application/json", body=b'{"a": 1}'
+    )
+    journal.response(rid, 200, content_type="application/json", dur_ms=12.7, resp_bytes=345)
+    other = journal.request("GET", "https://portal.test/next")
+    journal.response(other, 200, dur_ms=-3, resp_bytes=True)
+    request, answer, _, bad = journal.lines()
+    assert request["req_bytes"] == 1024  # whole KiB only
+    assert (answer["dur_ms"], answer["resp_bytes"]) == (12, 345)
+    assert "dur_ms" not in bad
+    assert "resp_bytes" not in bad
+    for line in journal.lines():
+        JournalLine.model_validate(line)

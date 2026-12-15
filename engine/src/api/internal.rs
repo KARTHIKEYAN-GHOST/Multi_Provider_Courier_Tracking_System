@@ -65,6 +65,10 @@ pub fn router(state: AppState) -> Router {
             post(repair_recording),
         )
         .route(
+            "/internal/v1/repairs/{id}/synthesis",
+            post(repair_synthesis),
+        )
+        .route(
             "/internal/v1/repairs/{id}/explorations",
             post(repair_exploration),
         )
@@ -688,6 +692,45 @@ async fn repair_recording(
     Ok(
         match lifecycle::record_recording(&state.pool, id, token, summary).await? {
             Ok(Some(recorded)) => Json(json!(recorded)).into_response(),
+            Ok(None) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => super::lifecycle::refused(error),
+        },
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SynthesisBody {
+    rec_id: String,
+    steps_total: i32,
+    steps_mapped: i32,
+    actions_total: i32,
+    actions_mapped: i32,
+    #[serde(default)]
+    suspected: Vec<String>,
+}
+
+/// POST /internal/v1/repairs/{id}/synthesis
+/// The counts of the script-writer's coverage map for a recording of this claim (DAF Phase 12).
+/// 204 when the claim is not current or the courier has no lifecycle.
+async fn repair_synthesis(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<SynthesisBody>,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    let summary = lifecycle::SynthesisSummary {
+        rec_id: body.rec_id,
+        steps_total: body.steps_total,
+        steps_mapped: body.steps_mapped,
+        actions_total: body.actions_total,
+        actions_mapped: body.actions_mapped,
+        suspected: body.suspected,
+    };
+    Ok(
+        match lifecycle::record_synthesis(&state.pool, id, token, summary).await? {
+            Ok(Some(passed)) => Json(json!({"passed": passed})).into_response(),
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
             Err(error) => super::lifecycle::refused(error),
         },

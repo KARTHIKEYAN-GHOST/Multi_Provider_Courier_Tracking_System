@@ -67,6 +67,51 @@ The agent asks the same presets during a repair through `POST /internal/v1/repai
 and only about the claim's own courier: a run, handoff, endpoint or path of another courier is
 answered 404, and `repairs` keeps the courier's own rows.
 
+## Records added in DAF Phase 11
+
+- **Cleanup evidence** (09 §4.3: `complete` only with cleanup evidence). Every stored result
+  carries `metrics.cleanup`; a result that gave none is stored as `unknown`, the honest evidence
+  of a cleanup nobody saw. `run.ended` names it (`cleanup`), and from reducer 1.2.0 the run
+  summary and its index line do too (`pre_schema` for a run that ended before).
+- **Exception fields** (record 5): `sessionUsable` (always false: the worker closes every
+  session when its attempt ends), `checkpoint` (`after_irreversible` once a challenge answer of
+  the attempt was submitted to the site) and `lastGoodRunId` (the courier's newest successful
+  run of the last 60 days). `structureDigestChanged` and the new endpoints are on the fix brief.
+  A field added later is `absentOk` in the registry: older events without it stay valid.
+- **Ledgers** (`index/<kind>.jsonl`, written by the monitor once per record, kept for good):
+  `handoffs` (when a handoff closes: delivered, left unresolved, or superseded; times, counts,
+  disposition, repair id), `repairs` (each repair record's labels, never its statement, and a
+  second `<id>:proof` line for its first live proof), `transport`, `lifecycle`, `operator`
+  (record 18: a person's hold, kill-switch, approval, refusal or manual update, read from the
+  audit log, with an `operator.action` event), `deliveries` (record 10: the result stored for a
+  completed run, `delivery.receipt`) and `acceptance` (record 19: a completed run is accepted
+  after 7 days, `implicit_7d`, unless a person asked again for the same shipment within that
+  week, `rejected`). Each source is read over the last 30 days. `telemetry export` writes every
+  kind.
+- **Journal timing and sizes** (§5): request lines carry `req_bytes`, answer lines `dur_ms` and
+  `resp_bytes` when known; browser answers carry `download` from `Content-Disposition`. Each
+  endpoint's run aggregate (record 14) keeps the median and longest time and the median answer
+  size.
+- **Nightly verify** (§2): once a day (UTC), whichever Engine claims the day runs `telemetry
+  verify` and keeps only its counts (`telemetry_verify_runs`); corruption raises a
+  `needs_attention` alert, reason `telemetry_corrupt`.
+- **Budgets the user sees** (09 §2): while a lookup runs, its job view has a `notice` once it
+  retries after `notifyUserAfterAttempt` attempts, or once it has run longer than `slowNoticeMs`.
+  `runMaxMs` and `commandToStartMs` stay conformance checks (the generated table proves every
+  path ends within them); they are not a separate timer.
+
+`checkpoint` is a heuristic: a challenge answer the site accepted or refused was submitted,
+so the attempt passed its irreversible step. Ledger lines are written over the last 2 days of
+each source; a line the deny-list refuses or one longer than 4 KB is stored as a marker
+(`dropped`). Request sizes are rounded up to whole KiB (an exact size could tell a login's
+length). **Deploy order:** the Engine accepts the journal's new fields from this version on;
+update the Engines before the workers, or an older Engine refuses the newer workers' results.
+
+Not built: `step.intent`/`step.done` (the worker reports transport steps, not every click),
+`preflight.done`/`canary.done` (the M5 phase), `observation.saved` (no page snapshot is kept:
+it cannot be cleared of the login and number), webhook deliveries in the `deliveries` ledger,
+and an explicit acceptance by the user.
+
 ## The fix brief and the repair record (DAF Phase 10)
 
 - **Fix brief.** When the monitor hands a lookup over it stores a brief on the `enqueued` event

@@ -55,7 +55,8 @@
         "outcome": {"kind": "enum", "values": ["SUCCESS", "NOT_FOUND", "FAILURE"], "nullable": true},
         "code": {"kind": "enum", "values": "errorCodes", "nullable": true},
         "attempts": {"kind": "integer", "min": 1},
-        "challenges": {"kind": "integer", "min": 0}
+        "challenges": {"kind": "integer", "min": 0},
+        "cleanup": {"kind": "enum", "values": ["logout_verified", "resource_closed", "external_expiry", "unknown"], "missingOk": true, "absentOk": true}
       }
     },
     "stage.started": {
@@ -89,7 +90,10 @@
         "category": {"kind": "enum", "values": ["external", "operator", "program", "platform", "input", "unknown"]},
         "fingerprint": {"kind": "digest"},
         "closedBy": {"kind": "enum", "values": ["result", "dead_letter", "reaper", "engine"]},
-        "route": {"kind": "enum", "values": ["retry", "terminal"]}
+        "route": {"kind": "enum", "values": ["retry", "terminal"]},
+        "sessionUsable": {"kind": "boolean", "absentOk": true},
+        "checkpoint": {"kind": "enum", "values": ["before_irreversible", "after_irreversible"], "absentOk": true},
+        "lastGoodRunId": {"kind": "uuid", "nullable": true, "absentOk": true}
       }
     },
     "input.prompted": {
@@ -228,6 +232,39 @@
         "outcome": {"kind": "enum", "values": ["ok", "equal", "mismatch", "failed", "skipped"]},
         "decision": {"kind": "enum", "values": ["none", "counted", "promotable", "promoted", "demoted", "tripped"]},
         "durMs": {"kind": "integer", "min": 0}
+      }
+    },
+    "operator.action": {
+      "writers": ["monitor"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "action": {"kind": "enum", "values": ["clear", "cancel", "hold_arm", "handback", "inject", "kill_switch", "approve", "refuse", "accept"]},
+        "principal": {"kind": "ref", "prefix": "principal"},
+        "runId": {"kind": "uuid", "nullable": true},
+        "reason": {"kind": "enum", "values": ["hold", "kill_switch_on", "kill_switch_off", "status_mapping", "courier_site", "lifecycle", "repair", "manual_update"], "nullable": true}
+      }
+    },
+    "run.accepted": {
+      "writers": ["monitor"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "runId": {"kind": "uuid"},
+        "basis": {"kind": "enum", "values": ["explicit", "implicit_7d", "rejected"]},
+        "by": {"kind": "ref", "prefix": "principal"}
+      }
+    },
+    "delivery.receipt": {
+      "writers": ["monitor"],
+      "tier": "index",
+      "run": false,
+      "data": {
+        "runId": {"kind": "uuid"},
+        "key": {"kind": "enum", "values": ["store:result"]},
+        "channel": {"kind": "enum", "values": ["api"]},
+        "attempt": {"kind": "integer", "min": 1},
+        "state": {"kind": "enum", "values": ["confirmed", "uncertain", "reconciled_found", "reconciled_missing"]}
       }
     }
   }

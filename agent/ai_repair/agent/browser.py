@@ -28,6 +28,7 @@ import glob
 import os
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -114,6 +115,9 @@ SHOWN_BODY = 2_000
 _READ_KINDS = ("json", "text/plain", "xml", "javascript")
 #: Request headers never kept: this side's cookies and whatever names a login outright.
 _DROPPED_HEADERS = frozenset({"cookie", "authorization", "x-api-key"})
+
+#: How an answer starts when the browser clicked nothing at all.
+NOT_CLICKED = "The browser reports that nothing was clicked"
 
 
 @dataclass
@@ -318,6 +322,17 @@ def read_answer(kind: str, length: str | None, body: Any) -> tuple[str | None, s
     return data.decode("utf-8", "replace")[:MAX_KEPT_BODY], ""
 
 
+@dataclass(frozen=True)
+class Download:
+    """A download the page started: where it is, and what the page's session sends for it
+    (never shown to the model)."""
+
+    url: str
+    name: str
+    cookies: str
+    user_agent: str
+
+
 class Browser:
     def __init__(self, net: Net, *, timeout_s: float = 30.0) -> None:
         self._net, self._timeout_ms = net, int(timeout_s * 1000)
@@ -457,11 +472,18 @@ class Browser:
 
     # ------------------------------------------------------------------ what the agent can do
 
-    def _act(self, what: Any) -> str:
+    def _act(self, what: Any, *, slow_ok: bool = False) -> str:
+        """Does ``what`` and describes the page. ``slow_ok``: a page that loads slowly is shown
+        as far as it came; a click that timed out did not happen as asked, and says so."""
         from playwright.sync_api import Error
 
         try:
             what()
+        except Error as error:
+            first = str(error).splitlines()[0][:300]
+            if not slow_ok or "Timeout" not in first:
+                return f"The browser reports: {first}\n\n{self.describe()}"
+        try:
             self._page.wait_for_load_state("networkidle", timeout=min(self._timeout_ms, 8000))
         except Error as error:
             first = str(error).splitlines()[0][:300]
@@ -472,11 +494,24 @@ class Browser:
     def open(self, url: str) -> str:
         self._net.spend(url)
         page = self._start()
-        return self._act(lambda: page.goto(url, wait_until="domcontentloaded"))
+        return self._act(lambda: page.goto(url, wait_until="domcontentloaded"), slow_ok=True)
+
+    def _cannot_click(self, selector: str) -> str | None:
+        """Why ``selector`` cannot be clicked (not there, hidden, covered), or None. Nothing is
+        clicked: a wrong selector is told apart from a click that may have reached the site."""
+        from playwright.sync_api import Error
+
+        try:
+            self._require_page().click(selector, trial=True)
+        except Error as error:
+            return f"{NOT_CLICKED}: {str(error).splitlines()[0][:300]}"
+        return None
 
     def click(self, selector: str) -> str:
         page = self._require_page()
         self._net.spend(page.url)
+        if (why := self._cannot_click(selector)) is not None:
+            return f"{why}\n\n{self.describe()}"
         return self._act(lambda: page.click(selector))
 
     def type(self, selector: str, text: str) -> str:
@@ -488,6 +523,40 @@ class Browser:
         except Error as error:
             return f"The browser reports: {str(error).splitlines()[0][:300]}"
         return f"typed into {selector}"
+
+    def wait_for(self, selector: str, budget_ms: int) -> str:
+        """Waits until an element is visible, at most ``budget_ms``."""
+        page = self._require_page()
+        from playwright.sync_api import Error
+
+        started = time.monotonic()
+        try:
+            page.locator(selector).first.wait_for(state="visible", timeout=budget_ms)
+        except Error as error:
+            return f"The browser reports: {str(error).splitlines()[0][:300]}"
+        return f"{selector} is there after {int((time.monotonic() - started) * 1000)} ms\n\n{self.describe()}"
+
+    def download(self, selector: str) -> Download | str:
+        """Clicks what starts a download. The browser is never given a place to write a file:
+        it refuses the file and names its address, which the toolbox fetches itself."""
+        page = self._require_page()
+        self._net.spend(page.url)
+        if (why := self._cannot_click(selector)) is not None:
+            return why
+        from playwright.sync_api import Error
+
+        try:
+            with page.expect_download(timeout=min(self._timeout_ms, 15_000)) as started:
+                page.click(selector)
+            found = started.value
+            url, name = str(found.url), str(found.suggested_filename)
+            if urlsplit(url).scheme not in ("http", "https"):
+                return "The browser reports: the page made the file itself; read it from the page instead"
+            cookies = "; ".join(f"{c['name']}={c['value']}" for c in page.context.cookies([url]))
+            agent = str(page.evaluate("() => navigator.userAgent"))
+        except Error as error:
+            return f"The browser reports: {str(error).splitlines()[0][:300]}"
+        return Download(url, name, cookies, agent)
 
     def select(self, selector: str, value: str) -> str:
         page = self._require_page()

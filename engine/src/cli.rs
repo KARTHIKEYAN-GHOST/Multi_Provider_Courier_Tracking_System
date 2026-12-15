@@ -657,6 +657,12 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         crate::observe::monitor::MONITOR_EVERY,
         shutdown.clone(),
     ));
+    // DAF Phase 11 (13 §2): the nightly verify of everything stored.
+    background.spawn(crate::observe::verify::run_nightly(
+        pool.clone(),
+        Duration::from_secs(3600),
+        shutdown.clone(),
+    ));
     // DAF Phase 5: holds that ran out, continued results not applied yet.
     background.spawn(crate::services::holds::run_sweeper(
         pool.clone(),

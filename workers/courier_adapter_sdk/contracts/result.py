@@ -175,6 +175,10 @@ class JournalLine(Contract):
     shape_digest: Annotated[str, Field(pattern=r"^fn:[0-9a-f]{8}$")] | None = None
     status: Annotated[int, Field(ge=100, le=599)] | None = None
     download: bool | None = None
+    #: DAF Phase 11 (13 §5): how long the answer took and how big the request and answer were.
+    dur_ms: Annotated[int, Field(ge=0, le=3_600_000)] | None = None
+    req_bytes: Annotated[int, Field(ge=0)] | None = None
+    resp_bytes: Annotated[int, Field(ge=0)] | None = None
 
 
 class TransportAttempt(Contract):

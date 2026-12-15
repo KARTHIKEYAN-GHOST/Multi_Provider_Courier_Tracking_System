@@ -64,6 +64,10 @@ def test_a_second_irreversible_action_is_refused(tmp_path: Path) -> None:
     rec.effect(seq, outcome="ok")
     with pytest.raises(RecordingRefused, match="at most once"):
         rec.intent("click", why="submit it again", target="#send")
+    # Straight after the refusal the page still holds the code: any click on it may submit it.
+    with pytest.raises(RecordingRefused, match="at most once"):
+        rec.intent("click", why="try once more", target="#other")
+    rec.effect(rec.intent("open_page", why="start over", target="https://a.example/"), outcome="ok")
     # A declared one too.
     rec.intent("click", why="confirm", target="#confirm", irreversible=True)
     rec.effect(rec._seq, outcome="ok")

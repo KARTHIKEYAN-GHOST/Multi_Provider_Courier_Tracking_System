@@ -32,11 +32,12 @@ Bundles stay on this machine (the work dir), never in the repository.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -47,13 +48,12 @@ from urllib.parse import urlsplit
 DRIVER_VERSION = "1.0.0"
 SANITISER_VERSION = "1"
 #: Browser actions the recording driver performs (and records).
-DRIVER_ACTIONS = frozenset({"open_page", "click", "type", "select", "look", "http"})
-#: Actions a script-writer without live access may not take (§5.1): anything that reaches the
-#: courier or a person.
-LIVE_ACTIONS = frozenset(
-    {"open_page", "click", "type", "select", "look", "http", "requests", "page_html", "scripts",
-     "find", "capture", "save_page", "ask_person", "run_checks", "read_doc", "screenshot", "finish"}
-)  # fmt: skip
+DRIVER_ACTIONS = frozenset({"open_page", "click", "type", "select", "look", "http", "wait_for", "download"})
+#: The actions that click: after a typed answer or login, each of them may submit it.
+_SUBMITS = frozenset({"click", "download"})
+#: The only actions a script-writer without live access may take in the toolbox (§5.1): the
+#: adapter's own files. Anything else could reach the courier or a person.
+SYNTHESIS_ACTIONS = frozenset({"list_files", "read_file", "write_file", "edit_file"})
 #: §3.5: the fixed headings of procedure.md, in order.
 PROCEDURE_HEADINGS = (
     "Goal",
@@ -308,8 +308,10 @@ class _Open:
     seq: int
     kind: str
     started: float
-    #: The irreversible counter this action took (given back when it was not done).
-    counter: str | None = None
+    #: The irreversible counters this action took, and what it disarmed (given back when it was
+    #: not done).
+    counters: tuple[str, ...] = ()
+    armed: tuple[str | None, frozenset[str]] = (None, frozenset())
 
 
 @dataclass
@@ -341,8 +343,12 @@ class Recorder:
     _started: float = 0.0
     #: Observations and network lines the sanitiser refused to keep (fail closed).
     blocked: int = 0
-    #: The login was typed: the next click submits it (at most once a recording).
-    _armed_login: bool = False
+    #: The login fields typed and not submitted yet: the next click submits them (each at most
+    #: once a recording; a site may ask for the name and the password on two pages).
+    _armed_login: frozenset[str] = frozenset()
+    #: The burst the next actions belong to (§3.1 ``plan_burst``); None outside one.
+    burst: str | None = None
+    _bursts: int = 0
 
     def __post_init__(self) -> None:
         if not self.rec_id:
@@ -384,29 +390,38 @@ class Recorder:
             _lint_identifiers(str(text), self.deny)
         ref = value_ref(typed, self.numbers) if typed is not None else None
         if kind == "type" and ref and ref.startswith("{{answer."):
-            # Typing a person's answer arms its submit: the next click is irreversible.
+            # Typing a person's answer arms its submit: the next click (a download clicks too)
+            # is irreversible.
             self._armed_answer = ref.removeprefix("{{answer.").split("}}")[0]
         if kind == "type" and ref and ref.startswith("{{login."):
             # Typing the login arms its submit too (12 §3.2 guardrail 2: one login a recording;
             # a second could lock the account).
-            self._armed_login = True
+            self._armed_login |= {ref.removeprefix("{{login.").split("}}")[0]}
+        armed = (self._armed_answer, self._armed_login)
+        keys: list[str] = []
         if submits_answer is not None:
             # An answer sent by a request or an address is its submit too.
-            irreversible, counter = True, counter or f"answer:{submits_answer}#{self.answer_instance}"
-        elif kind == "click" and self._armed_answer is not None:
-            irreversible, counter = True, counter or f"answer:{self._armed_answer}#{self.answer_instance}"
-            self._armed_answer = None
-        elif kind == "click" and self._armed_login:
-            irreversible, counter = True, counter or "login"
-            self._armed_login = False
+            irreversible = True
+            keys = [f"answer:{submits_answer}#{self.answer_instance}"]
+        elif kind in _SUBMITS and (self._armed_answer is not None or self._armed_login):
+            irreversible = True
+            if self._armed_answer is not None:
+                keys.append(f"answer:{self._armed_answer}#{self.answer_instance}")
+            keys += [f"login:{name}" for name in sorted(self._armed_login)]
         if irreversible:
             counter = (
-                counter or f"{kind}:{' '.join((target or '').lower().replace(chr(39), chr(34)).split())[:80]}"
+                counter
+                or "+".join(keys)
+                or f"{kind}:{' '.join((target or '').lower().replace(chr(39), chr(34)).split())[:80]}"
             )
-            if counter in self._counters:
+            keys = keys or [counter]
+            # One new value among them (the password on a second page, the code after a wrong
+            # one) makes it another submit; nothing new makes it a repeated one.
+            if all(key in self._counters for key in keys):
                 raise RecordingRefused(
                     f"an irreversible action ({counter}) happens at most once in a recording; "
-                    "it was done already: stop and say what you saw instead of repeating it"
+                    "it was done already: stop and say what you saw instead of repeating it "
+                    "(to do something else, open its page with open_page)"
                 )
         self._seq += 1
         line: dict[str, Any] = {
@@ -416,17 +431,20 @@ class Recorder:
             "valueRef": ref, "why": why[:_MAX_WHY],
             "expect": [str(e)[:80] for e in expect][:5] or ["page_changes"],
             "irreversible": irreversible, "guard": {"counter": counter if irreversible else None},
-            "preObs": self._obs,
+            "preObs": self._obs, "burstId": self.burst,
         }  # fmt: skip
         try:
             check_clean(json.dumps(line), self.deny, what=f"action {self._seq}")
         except RecordingRefused:
             self._seq -= 1
             raise
-        if irreversible and counter is not None:
-            self._counters.add(counter)
+        taken = tuple(key for key in keys if key not in self._counters) if irreversible else ()
+        self._counters.update(taken)
+        if irreversible and kind in _SUBMITS:
+            # Only now: a refused click leaves the page filled, and the next click is refused too.
+            self._armed_answer, self._armed_login = None, frozenset()
         self.actions.append(line)
-        self._open = _Open(self._seq, kind, self.clock(), counter if irreversible else None)
+        self._open = _Open(self._seq, kind, self.clock(), taken, armed)
         return self._seq
 
     def effect(
@@ -437,15 +455,26 @@ class Recorder:
         html: str | None = None,
         url: str | None = None,
         requests: Iterable[tuple[str, str, int | None]] = (),
+        not_done: bool = True,
+        download: Mapping[str, Any] | None = None,
     ) -> None:
         """Records what the action did: its outcome, the page after (a new observation when the
-        page is open), and the page's new requests tagged with this action."""
+        page is open), and the page's new requests tagged with this action. ``not_done``: an
+        action that did not end ``ok`` surely had no effect; False when that is unclear (a click
+        the browser reported an error for), and an irreversible one then stays used up (§3.2).
+        ``download``: the kind, size and digest of a downloaded file."""
         if self._open is None or self._open.seq != seq:
             raise RecordingRefused("an effect line needs its intent")
         started = self._open.started
-        if self._open.counter is not None and outcome != "ok":
+        if self._open.kind in _SUBMITS and outcome != "ok" and not_done:
+            # Nothing was clicked: what was typed is still there to be submitted.
+            self._armed_answer, self._armed_login = self._open.armed
+        if outcome != "ok" and not_done:
             # Not done (refused, or it failed): the irreversible step may still be taken once.
-            self._counters.discard(self._open.counter)
+            self._counters.difference_update(self._open.counters)
+        elif self._open.kind == "open_page" and outcome == "ok":
+            # Another page: nothing typed is left on it.
+            self._armed_answer, self._armed_login = None, frozenset()
         self._open = None
         before = self.observations[self._obs]["pageKey"]
         page_blocked = False
@@ -479,8 +508,21 @@ class Recorder:
             "pageChanged": after["pageKey"] != before,
             "networkSeq": [first, self._net_seq] if self._net_seq >= first else [],
             **({"observationBlocked": True} if page_blocked else {}),
-            "evidence": {"structureDigest": after["structureDigest"]},
+            "evidence": {
+                "structureDigest": after["structureDigest"],
+                **({"download": dict(download)} if download else {}),
+            },
         })  # fmt: skip
+
+    @contextlib.contextmanager
+    def in_burst(self) -> Iterator[None]:
+        """The actions recorded inside belong to one burst."""
+        self._bursts += 1
+        self.burst = f"b{self._bursts}"
+        try:
+            yield
+        finally:
+            self.burst = None
 
     def note(self, text: str) -> None:
         """A free-text note (§3.1 ``note``): linted for identifiers."""
@@ -503,10 +545,11 @@ class Recorder:
         _lint_identifiers(text, self.deny)
         self.procedure.setdefault(match, []).append(text)
 
-    def asked(self, kind: str) -> None:
-        """A person was asked (``ask_human``): kind and time, never the answer."""
+    def asked(self, kind: str, *, answered: bool = True) -> None:
+        """A person was asked (``ask_human``): kind, time and whether they answered, never the
+        answer."""
         self.human_inputs.append({"v": 1, "at": _now(), "monoMs": self._mono(), "kind": str(kind)[:20],
-                                  "afterAction": self._seq})  # fmt: skip
+                                  "afterAction": self._seq, "answered": answered})  # fmt: skip
 
     # ------------------------------------------------------------------ the bundle
 
@@ -543,6 +586,9 @@ class Recorder:
             "networkEvents": len(self.network),
             "humanInputs": len(self.human_inputs),
             "irreversible": len(self._counters),
+            # The time the actions themselves took (no model, no person): what a supervised
+            # run's stage is compared with at G4 (12 §7.3).
+            "systemMs": sum(a["durMs"] for a in self.actions if a["phase"] == "effect"),
         }
         files["bundle.json"] = {
             "schemaVersion": 1,
@@ -610,6 +656,11 @@ def _lint_identifiers(text: str, deny: Iterable[str]) -> None:
     check_clean(text, deny, what="the text")
     if _EMAIL.search(text) or _LONG_DIGITS.search(text):
         raise RecordingRefused("write names and steps, never an identifier (an e-mail, a number)")
+
+
+def lint_text(text: str) -> None:
+    """Refuses text that identifies instead of naming: an e-mail or a run of 6+ digits."""
+    _lint_identifiers(text, ())
 
 
 def lint_procedure(text: str) -> list[str]:

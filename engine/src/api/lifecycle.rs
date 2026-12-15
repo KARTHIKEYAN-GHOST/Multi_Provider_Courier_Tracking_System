@@ -2,7 +2,7 @@
 //!
 //! - `GET  /v1/tasks/{key}/lifecycle`
 //! - `POST /v1/tasks/{key}/lifecycle` `{"riskClass"?}`: proposed
-//! - `POST /v1/tasks/{key}/lifecycle/step` `{"step", "ref"?, "repairId"?}`
+//! - `POST /v1/tasks/{key}/lifecycle/step` `{"step", "ref"?, "repairId"?, "charter"?, "pathId"?}`
 //! - `POST /v1/tasks/{key}/supervised-runs` `{"jobId", ...}`: G4's evidence
 //! - `GET  /v1/explorations`, `POST /v1/explorations/{id}/decide` `{"approve": [pathId]}`
 //!
@@ -146,6 +146,11 @@ pub struct StepBody {
     reference: Option<String>,
     #[serde(default)]
     repair_id: Option<Uuid>,
+    /// The document signed at G0 (12 §2).
+    #[serde(default)]
+    charter: Option<Value>,
+    #[serde(default)]
+    path_id: Option<String>,
 }
 
 pub async fn step(
@@ -163,13 +168,23 @@ pub async fn step(
     };
     let step = match body.step.as_str() {
         "charter" => Step::Charter {
-            reference: reference()?,
+            charter: body.charter.clone().ok_or_else(|| {
+                ApiError::validation("charter", "the charter document is required for this step")
+            })?,
+            reference: body.reference.clone(),
         },
         "skip_exploration" => Step::SkipExploration,
         "offline_passed" => Step::OfflinePassed {
             reference: reference()?,
         },
         "promote" => Step::Promote,
+        "exit_probation" => Step::ExitProbation,
+        "ban_path" => Step::BanPath {
+            path_id: body
+                .path_id
+                .clone()
+                .ok_or_else(|| ApiError::validation("pathId", "required for ban_path"))?,
+        },
         "degrade" => Step::Degrade {
             reference: reference()?,
         },
@@ -184,8 +199,8 @@ pub async fn step(
         _ => {
             return Err(ApiError::validation(
                 "step",
-                "charter, skip_exploration, offline_passed, promote, degrade, rerecord, \
-                 unblock, retire or accept_fix",
+                "charter, skip_exploration, offline_passed, promote, exit_probation, ban_path, \
+                 degrade, rerecord, unblock, retire or accept_fix",
             ));
         }
     };

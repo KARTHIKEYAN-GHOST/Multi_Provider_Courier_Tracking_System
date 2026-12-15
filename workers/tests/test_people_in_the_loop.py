@@ -430,7 +430,10 @@ async def test_a_changed_password_starts_afresh() -> None:
     assert rig.adapter.loaded == [None, None]  # type: ignore[attr-defined]
 
 
-async def test_without_a_credential_or_a_session_key_nothing_is_kept() -> None:
+async def test_without_a_credential_or_a_session_key_nothing_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WORKER_SESSION_KEY", raising=False)  # a loaded .env sets one
     rig = Rig(KeepsItsLogin())
     store = MemorySessionStore()
     ctx = JobContext("j", 1, "e", 0, "c", rig.worker.log, None, _logins=store, _login_key=b"k" * 32)

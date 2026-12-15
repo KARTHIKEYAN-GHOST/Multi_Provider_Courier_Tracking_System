@@ -1152,7 +1152,7 @@ B("Every browser step the agent takes is recorded by the tool that takes it, bef
   "Only the owner (a platform admin) signs the charter, approves explorations and promotes. An exploration nobody approves in time is refused, and an approved one has an action budget. Promotion needs 3 clean supervised runs in a row (5 for risk class C). A repair's fix is accepted only after its recovery added the path it took.",
   "Every change is kept in an append-only history, the audit log and a lifecycle.changed telemetry event. A courier without a lifecycle works exactly as before.")
 C("""
-courier lifecycle <courier> [propose|charter|skip_exploration|offline_passed|promote|...]
+courier lifecycle <courier> [propose|charter --file F|skip_exploration|offline_passed|promote|...]
 courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout]
 courier explorations
 courier explore <id> approve P-1,P-2 | refuse
@@ -1189,6 +1189,19 @@ H2("DAF Phase 10: the fix brief and the repair record")
 B("Every handoff carries a fix brief, built by the monitor at zero tokens: how often the failure was seen, the courier's earlier repairs, the last good run, where the run diverged, endpoints and versions that changed, and which evidence exists. The agent reads it first and may ask more through bounded, logged queries about its own courier only.",
   "A published repair writes a repair record once: its root cause (category, statement, confidence, why unproven), the handoffs it answers, the script digests before and after, regression tests and whether the failure was fixed. Fail before, pass after is proven on real data: the fix read, live, a number the old adapter failed on. The first lookup with no agent after the merge is recorded as its live proof.",
   "A happy lookup is checked end to end to make no model call, no repair and no handoff.")
+H2("DAF Phase 11: the telemetry records")
+B("Every result carries its cleanup evidence; one that gives none is stored as \"unknown\". A run's end, its summary and its index line name it.",
+  "An exception says whether the run had passed its irreversible step (a submitted challenge answer) and names the courier's last good run.",
+  "The monitor keeps more ledgers, each line written once and kept for good: closed handoffs, repair records and their live proofs, transport attempts, lifecycle changes, a person's operator actions (from the audit log), delivery receipts and acceptances (a completed run is accepted after a week unless the person asked again).",
+  "The network journal records how long each answer took and how big it was; each endpoint keeps its median and longest time.",
+  "Once a day the Engine re-checks all stored telemetry and tells the operator if anything is corrupt.",
+  "A running lookup tells its user when it tries again, and when it takes longer than usual.")
+H2("DAF Phase 12: onboarding gates that read recorded facts")
+B("A task starts only with a complete charter: what it is for, what it may never touch, which actions cannot be undone, where it may go and why automated access is acceptable. The Engine checks every field and keeps the signed charter unchanged.",
+  "After a first build passed its trial, a second agent session, with no browser, network or person, ties the recording to the adapter. A program checks that every step and every recorded action has a function that does it. The proven adapter is never lost to this session.",
+  "Going on to supervised runs needs that map, the merged build and a time baseline. Promotion also needs lookups no slower than twice the recording and no answer submitted twice. Probation ends after 20 lookups, 90% of them with no agent, with a proven fix after every failure that was the program's.",
+  "Every path has a state, from suspected to proven live, and the owner can ban one for good.",
+  "The agent can wait for an element, read a download, and run a short prepared burst for a code that soon expires. All are recorded and guarded like every other action.")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")

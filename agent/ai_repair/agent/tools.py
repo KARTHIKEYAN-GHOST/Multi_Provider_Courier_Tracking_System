@@ -12,6 +12,7 @@ import ast
 import base64
 import binascii
 import contextlib
+import hashlib
 import html
 import html.entities
 import html.parser
@@ -34,10 +35,10 @@ import structlog
 from .. import guard, psl
 from ..engine import EngineUnavailable, Question, QuestionRefused
 from ..guard import TESTS
-from ..recording import DRIVER_ACTIONS, LIVE_ACTIONS, Recorder, RecordingRefused, url_template
+from ..recording import DRIVER_ACTIONS, SYNTHESIS_ACTIONS, Recorder, RecordingRefused, url_template
 from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
-from .browser import PAGE_LINES, Browser, BrowserUnavailable, window
+from .browser import NOT_CLICKED, PAGE_LINES, Browser, BrowserUnavailable, window
 from .net import Net, NetRefused, checked_transport, header_refused
 
 if TYPE_CHECKING:
@@ -257,9 +258,14 @@ QUESTION_POLL_S = 5.0
 MAX_PICTURE_BYTES = 100_000
 _ASK_KINDS = ("otp", "captcha", "login")
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+#: What ``plan_burst`` may do, and how much; ``wait_for``'s longest wait; the largest download.
+BURST_ACTIONS = frozenset({"click", "type", "select", "wait_for"})
+MAX_BURST = 6
+MAX_WAIT_MS = 30_000
+MAX_DOWNLOAD_BYTES = 2_000_000
 
 DESCRIPTION = """\
-Every open_page/click/type/select/look/http needs "why" (and may give "expect": [...],
+Every open_page/click/type/select/look/http/wait_for/download needs "why" (and may give "expect": [...],
 "irreversible": true); type only {{...}} references or the task's numbers.
 procedure    {"section": "Steps", "text": "..."} your procedure, as you go (fixed sections)
 note         {"text": "..."}                     a note for the recording (never a value)
@@ -267,73 +273,77 @@ open_page    {"url": "..."}                      open an approved address in the
 click        {"selector": "<CSS selector>"}       click a button or link on the open page
 type         {"selector": "...", "text": "..."}   fill an input of the open page
 select       {"selector": "...", "value": "..."}  choose an option of a select box
+wait_for     {"selector": "...", "budget_ms": 5000}  wait until it shows
+download     {"selector": "..."}                  click a file's link and read the file
+plan_burst   {"actions": [{"action": "type", ...}, ...]}  2-6 type/click/select/wait_for at once, for a
+              code that soon expires
 look         {}                                   describe the open page again, with new requests
 page_html    {"selector": "...", "offset": 0}     HTML of the open page, 11,000 characters from offset
 find         {"in": "page|http|script:<n>|request:<n>", "text": "...", "around": 120}
-                                                  where a plain text occurs (at most 20 places, each with
-                                                  up to 250 characters around it)
+              where a plain text occurs (at most 20 places, each with
+              up to 250 characters around it)
 scripts      {}                                   the open page's scripts (address or inline size)
 requests     {"n": <number, optional>}            the page's own data requests (method, address, status,
-                                                  request headers, type, start of the answer);
-                                                  with n: that answer, up to 10,000 characters
+              request headers, type, start of the answer);
+              with n: that answer, up to 10,000 characters
 http_part    {"offset": 10000}                    more of the last http answer
 capture      {"name": "k", "from": "http|request:<n>", "json_path": "a.b[0].c"}  or
              {"name": "k", "from": "...", "after": "...", "before": "..."}
-                                                  keep a value the courier gave (a short-lived key) as
-                                                  {{captured.k}}; you never see it again
+              keep a value the courier gave (a short-lived key) as
+              {{captured.k}}; you never see it again
 http         {"method": "GET|POST|PUT", "url": "...", "form": {...} | "json": {...} | "text": "..." |
               "xml": "...", "headers": {...}, "follow": true}
-                                                  one request without the browser (body and headers optional;
-                                                  redirects are followed, at most 3)
+              one request without the browser (body and headers optional;
+              redirects are followed, at most 3)
 save_page    {"name": "result_page", "source": "page|http", "tracking_number": "..."}
-                                                  keep the open page, or the last http answer, on this machine
-                                                  (never committed); give the consignment number you used
+              keep the open page, or the last http answer, on this machine
+              (never committed); give the consignment number you used
 read_local   {"name": "result_page", "offset": 0} read a kept page again (a long one in parts)
 write_fixture {"name": "delivered", "ext": "html|json|txt|xml", "content": "...", "imitates": "<kept page>",
               "tracking_number": "<invented, default TRACKING0001>"}
-                                                  optional, for a test of your own: a fixture with every value
-                                                  invented ("imitates" optional); the only fixtures committed
+              optional, for a test of your own: a fixture with every value
+              invented ("imitates" optional); the only fixtures committed
 list_files   {}                                   the adapter's files, invented fixtures, kept pages
 read_file    {"path": "..."}                      a file under workers/
 write_file   {"path": "...", "content": "..."}    create or replace one of the adapter's files (whole file)
 edit_file    {"path": "...", "old": "...", "new": "..."}
-                                                  change one of the adapter's files: "old" (a part that occurs
-                                                  exactly once) becomes "new"; cheaper than writing it whole
+              change one of the adapter's files: "old" (a part that occurs
+              exactly once) becomes "new"; cheaper than writing it whole
 run_checks   {}                                   the security rules, then the trial run against the courier
 ask_person   {"kind": "otp|captcha|login", "prompt": "...", "fields": [{"name": "...", "label": "...",
               "secret": true}], "selector": "..."}
-                                                  ask a person for what only a person can give (see the
-                                                  note below); waits up to 15 minutes for the answer
+              ask a person for what only a person can give (see the
+              note below); waits up to 15 minutes for the answer
 finish       {"summary": "<one sentence>", "method": "api|scrape|browser",
               "credential": "none|optional|required", "credential_kinds": ["api_key"],
               "keep_passed": true, "root_cause": {...}}
-                                                  hand the work in; it is accepted when run_checks passes.
-                                                  method and credential are optional (the code and the
-                                                  trial show them); keep_passed: hand in the version
-                                                  whose trial passed earlier, as it was. root_cause: a
-                                                  repair only (its prompt says how)
+              hand the work in; it is accepted when run_checks passes.
+              method and credential are optional (the code and the
+              trial show them); keep_passed: hand in the version
+              whose trial passed earlier, as it was. root_cause: a
+              repair only (its prompt says how)
 query        {"preset": "brief", "handoff": "<key>"}
-                                                  a repair only: the Engine's records (its prompt says how)
+              a repair only: the Engine's records (its prompt says how)
 needs_login  {"kinds": ["api_key"], "why": "<one sentence>"}
-                                                  stop: the courier answers only with a login, and none is
-                                                  stored; kinds: api_key, token, username, password,
-                                                  client_id, client_secret, account_code
+              stop: the courier answers only with a login, and none is
+              stored; kinds: api_key, token, username, password,
+              client_id, client_secret, account_code
 needs_host   {"host": "api.other.com", "why": "<one sentence>"}
-                                                  stop: the courier is reached on a host outside its domain;
-                                                  a platform admin decides
+              stop: the courier is reached on a host outside its domain;
+              a platform admin decides
 read_doc     {"url": "https://<read-only host>/..." | "{{link.full}}"}
-                                                  read a page of a host approved for reading (or the user's
-                                                  link) once, as plain text; no login, no headers
+              read a page of a host approved for reading (or the user's
+              link) once, as plain text; no login, no headers
 hide_personal {"values": ["<a name>", "<an address>", "<a phone>"]}
-                                                  real couriers only (see the note): replace each person's
-                                                  details you saw with invented ones in every fixture
+              real couriers only (see the note): replace each person's
+              details you saw with invented ones in every fixture
 login_refused {"evidence": "<what the courier said>"}
-                                                  stop: the courier refuses the stored login itself (only
-                                                  after signing in with it; see the login note)
+              stop: the courier refuses the stored login itself (only
+              after signing in with it; see the login note)
 no_online_tracking {"reason": "<one sentence>"}
-                                                  stop: the courier's own site offers no way to track a
-                                                  consignment online; only for a new courier, only after
-                                                  you looked at its site"""
+              stop: the courier's own site offers no way to track a
+              consignment online; only for a new courier, only after
+              you looked at its site"""
 
 #: How an adapter keeps a sign-in across lookups (Phase 8.3): signing in on every lookup is
 #: slow and, at some couriers, sends the person a new one-time code each time.
@@ -733,6 +743,11 @@ class Toolbox:
         self._querier = querier
         self.root_cause: dict[str, str] | None = None
         self._requests_seen = 0
+        #: The step's browser action was reported as failed by the browser (it may or may not
+        #: have reached the courier), and the file it downloaded.
+        self._browser_failed = False
+        self._not_clicked = False
+        self._downloaded: dict[str, Any] | None = None
         #: The task's own public text (the key, the adapter's paths, the courier's name, hosts,
         #: domain and tracking address), lowercase: a piece of a secret found in it is not
         #: hidden piece by piece (2026-12-10: the password "Portal-..." turned the key
@@ -880,7 +895,8 @@ class Toolbox:
         if handler is None:
             raise BadAction(f'there is no action "{action.name}"')
         self._step_left = _MAX_STEP_UNTRUSTED
-        if self._synthesis and action.name in LIVE_ACTIONS:
+        self._browser_failed, self._not_clicked, self._downloaded = False, False, None
+        if self._synthesis and action.name not in SYNTHESIS_ACTIONS:
             return (
                 "Refused: this session writes the script from the recording only; it has no "
                 "browser, network or person (the courier is reached again only by the replay "
@@ -904,7 +920,10 @@ class Toolbox:
         except Exception:
             self._record_effect(seq, "error")
             raise
-        self._record_effect(seq, "error" if result.startswith("The browser reports") else "ok")
+        failed = self._browser_failed or result.startswith("The browser reports")
+        # What the browser reports as failed may have reached the courier all the same, unless
+        # it clicked nothing.
+        self._record_effect(seq, "error" if failed else "ok", not_done=not failed or self._not_clicked)
         if action.name == "finish":
             return self.hide(result), result == ""
         if action.name == "login_refused" and self.login_refused is not None:
@@ -916,6 +935,11 @@ class Toolbox:
         return self.hide(result), False
 
     # ------------------------------------------------------------------ the recording
+
+    @property
+    def people_asked(self) -> bool:
+        """Whether a person was asked anything in this task (by the agent or its trials)."""
+        return self._asked > 0 or self._trial_asked > 0
 
     def deny_values(self) -> list[str]:
         """What a recording must never hold: the login, every answer, captured values, the
@@ -942,7 +966,8 @@ class Toolbox:
         expect = args.get("expect")
         if isinstance(expect, str):
             expect = [expect]
-        target = args.get("selector") if action.name in ("click", "type", "select") else None
+        by_selector = ("click", "type", "select", "wait_for", "download")
+        target = args.get("selector") if action.name in by_selector else None
         if action.name in ("open_page", "http") and isinstance(args.get("url"), str):
             # The address as written (placeholders, never what they stand for), values masked.
             target = url_template(args["url"])
@@ -976,7 +1001,7 @@ class Toolbox:
             return False
         return self._browser is not None
 
-    def _record_effect(self, seq: int | None, outcome: str) -> None:
+    def _record_effect(self, seq: int | None, outcome: str, *, not_done: bool = True) -> None:
         recorder = self.recorder
         if recorder is None or seq is None:
             return
@@ -991,7 +1016,10 @@ class Toolbox:
             except Exception:  # a page that cannot be read now is recorded without one
                 html = url = None
         with contextlib.suppress(RecordingRefused):
-            recorder.effect(seq, outcome=outcome, html=html, url=url, requests=requests)
+            recorder.effect(
+                seq, outcome=outcome, html=html, url=url, requests=requests, not_done=not_done,
+                download=self._downloaded,
+            )  # fmt: skip
 
     def _do_procedure(self, action: Action) -> str:
         if self.recorder is None:
@@ -1247,6 +1275,9 @@ class Toolbox:
     def _page_shown(self, title: str, described: str) -> str:
         """What the browser described, shown: its page's data (``page_data``, a node per
         line) is the real data of it, with its hidden fields' long values."""
+        if described.startswith("The browser reports"):
+            self._browser_failed = True
+            self._not_clicked = described.startswith(NOT_CLICKED)
         data = getattr(self._browser, "page_text", None)
         if not isinstance(data, str):
             return self._untrusted(title, described, seen="text/plain")
@@ -1559,6 +1590,98 @@ class Toolbox:
         return self._need_browser().select(
             action.text("selector", limit=300), action.text("value", limit=200)
         )
+
+    def _do_wait_for(self, action: Action) -> str:
+        budget = action.args.get("budget_ms", 5000)
+        if type(budget) is not int or not 100 <= budget <= MAX_WAIT_MS:
+            raise BadAction(f'"budget_ms" is 100 to {MAX_WAIT_MS}')
+        return self._page_shown(
+            "the page after waiting",
+            self._need_browser().wait_for(action.text("selector", limit=300), budget),
+        )
+
+    def _do_download(self, action: Action) -> str:
+        """A file the page offers: the browser names its address, and it is fetched here, through
+        the same fence as every request of the agent, up to ``MAX_DOWNLOAD_BYTES``."""
+        found = self._need_browser().download(action.text("selector", limit=300))
+        if isinstance(found, str):
+            self._browser_failed, self._not_clicked = True, found.startswith(NOT_CLICKED)
+            return self._untrusted("the download", found)
+        # The session's cookies go with it only where the browser itself would send them.
+        try:
+            self._net.spend(found.url, secret=self.carries_secret(found.url))
+        except NetRefused as error:
+            # The click was made: what it submitted stays submitted.
+            self._browser_failed = True
+            return f"The download was not fetched: {error}"
+        headers = {"user-agent": found.user_agent, **({"cookie": found.cookies} if found.cookies else {})}
+        body = bytearray()
+        try:
+            with self._http.stream("GET", found.url, headers=headers) as response:
+                kind, status = response.headers.get("content-type", ""), response.status_code
+                if status == 200:
+                    for chunk in response.iter_bytes():
+                        body += chunk
+                        if len(body) > MAX_DOWNLOAD_BYTES:
+                            break
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+            self._browser_failed = True
+            return f"The download failed: {type(error).__name__}"
+        if status != 200 or len(body) > MAX_DOWNLOAD_BYTES:
+            self._browser_failed = True
+            why = f"HTTP {status}" if status != 200 else f"more than {MAX_DOWNLOAD_BYTES} bytes"
+            return f"The download failed: {why}"
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()[:12]
+        ext = Path(found.name).suffix.lower()
+        self._downloaded = {
+            "ext": ext if re.fullmatch(r"\.[a-z]{1,8}", ext) else "",
+            "bytes": len(body),
+            "digest": digest,
+        }
+        about = f"file {found.name[:100]}\ncontent-type: {kind[:100]}\n{len(body)} bytes"
+        try:
+            text = bytes(body).decode("utf-8")
+        except UnicodeDecodeError:
+            return self._untrusted("the download", f"{about}\n(not text: its content is not shown)")
+        self._last_http = (kind, text, found.url)
+        cut = text[:_SHOWN_ANSWER] + ("\n[... cut: use http_part ...]" if len(text) > _SHOWN_ANSWER else "")
+        return self._untrusted("the download", f"{about}\n\n{cut}", seen=kind or "text/plain", data=text)
+
+    def _do_plan_burst(self, action: Action) -> str:
+        """12 §3.2: a few prepared actions with no model call in between, each recorded and
+        guarded as on its own. Nothing is done when one of them is not allowed in a burst."""
+        planned = action.args.get("actions")
+        if not isinstance(planned, list) or not 2 <= len(planned) <= MAX_BURST:
+            raise BadAction(f'"actions" is a list of 2 to {MAX_BURST} actions')
+        why = action.text("why", limit=500)
+        steps: list[Action] = []
+        for item in planned:
+            name = item.get("action") if isinstance(item, dict) else None
+            if name not in BURST_ACTIONS:
+                raise BadAction(f"a burst holds only {', '.join(sorted(BURST_ACTIONS))}")
+            args = {k: v for k, v in item.items() if k != "action"}
+            steps.append(Action(str(name), {"why": why, **args}))
+        report: list[str] = []
+        burst = self.recorder.in_burst() if self.recorder is not None else contextlib.nullcontext()
+        with burst:
+            for n, step in enumerate(steps, 1):
+                try:
+                    result, _ = self.run(step)
+                except BadAction as error:
+                    result, stopped = f"not a usable action: {error}", True
+                else:
+                    stopped = self._browser_failed or result.startswith(("Refused:", "The browser reports"))
+                if stopped or n == len(steps):
+                    # Only the last result is long (the page as it is now).
+                    report.append(f"{n}. {step.name}: {result}")
+                else:
+                    report.append(f"{n}. {step.name}: done")
+                if stopped:
+                    left = len(steps) - n
+                    report.append(f"The burst stopped here; {left} not done.")
+                    break
+        # Each action is recorded already; the burst itself is not one of them.
+        return "\n".join(report)
 
     def _do_look(self, action: Action) -> str:
         return self._page_shown("the page", self._need_browser().describe())
@@ -2271,6 +2394,8 @@ class Toolbox:
         log.info("agent_asked_a_person", kind=question["kind"], question=asked.id)
         answer = self._wait_for(asked)
         if answer is None:
+            if self.recorder is not None:
+                self.recorder.asked(str(question["kind"]), answered=False)
             return (
                 f"Nobody answered in time{note}. Go on without the answer, or finish (or stop) if "
                 "the work cannot be done without it."

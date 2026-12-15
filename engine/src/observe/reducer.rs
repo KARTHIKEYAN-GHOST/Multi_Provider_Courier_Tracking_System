@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::registry::canonical_line;
 
 pub const REDUCER: &str = "engine-reduce";
-pub const REDUCER_VERSION: &str = "1.1.0";
+pub const REDUCER_VERSION: &str = "1.2.0";
 
 fn get<'a>(event: &'a Value, key: &str) -> &'a Value {
     event.get(key).unwrap_or(&Value::Null)
@@ -239,6 +239,15 @@ pub fn reduce_as(mut events: Vec<Value>, version: &str) -> String {
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
     );
+    // 1.2.0 (DAF Phase 11, 13 record 1): the run's cleanup evidence, as its end names it. A run
+    // that ended before its end named it: `pre_schema`.
+    if !matches!(version, "1.0.0" | "1.1.0") {
+        summary["cleanup"] = match ended.map(|e| data(e, "cleanup")) {
+            Some(Value::Null) => missing("pre_schema"),
+            Some(value) => value.clone(),
+            None => missing("not_applicable"),
+        };
+    }
     // Every field holding {"missing": ...} is listed, so gaps are counted, never silent.
     let mut gaps: Vec<Value> = summary
         .as_object()
@@ -257,7 +266,7 @@ pub fn reduce_as(mut events: Vec<Value>, version: &str) -> String {
 pub fn index_line(summary: &str, digest: &str) -> Option<String> {
     let s: Value = serde_json::from_str(summary).ok()?;
     let pick = |key: &str| s.get(key).cloned().unwrap_or(Value::Null);
-    Some(canonical_line(&json!({
+    let mut line = json!({
         "runId": pick("runId"),
         "taskId": pick("taskId"),
         "taskVersion": pick("taskVersion"),
@@ -279,7 +288,12 @@ pub fn index_line(summary: &str, digest: &str) -> Option<String> {
         "summaryComplete": pick("summaryComplete"),
         "missingCount": s.get("missing").and_then(Value::as_array).map_or(0, Vec::len),
         "summaryDigest": digest,
-    })))
+    });
+    // Only summaries of reducer 1.2.0 on have it: earlier lines are rebuilt unchanged.
+    if let Some(cleanup) = s.get("cleanup") {
+        line["cleanup"] = cleanup.clone();
+    }
+    Some(canonical_line(&line))
 }
 
 /// `sha256:<64 hex>` of the summary's bytes.

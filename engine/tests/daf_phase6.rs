@@ -89,7 +89,48 @@ fn recording(rec: &str, purpose: &str, outcome: &str, failing: &[&str]) -> Value
         .map(|name| json!({"name": name, "pass": !failing.contains(name)}))
         .collect();
     json!({"recId": rec, "purpose": purpose, "outcome": outcome, "criteria": criteria,
-           "counts": {"actions": 12, "observations": 9}})
+           "counts": {"actions": 12, "observations": 9, "systemMs": 4000}})
+}
+
+/// The owner's charter of the dummy courier (Phase 12: G0 checks the document).
+fn charter() -> Value {
+    json!({
+        "schemaVersion": 1, "taskId": "dummy", "goal": "Read a shipment's events.",
+        "requestTypes": ["track"], "riskClass": "B", "concurrency": "parallel_safe",
+        "irreversibleActions": [], "neverTouch": [], "humanInputs": [],
+        "dataClasses": {"personal": ["receiver_name"]},
+        "allowedOrigins": ["https://courier.example"], "explorationStance": "ask",
+        "allowDirectTransport": false, "termsConfirmed": {"note": "A public tracking page."},
+        "officialChannelCheck": {"done": true, "result": "none_available"},
+        "credentialsStoredVia": "not_needed",
+    })
+}
+
+/// What G3 needs of a build (Phase 12): its recordings mapped to handlers, and it merged.
+async fn built(pool: &PgPool, repair: (Uuid, &str), recs: &[&str]) {
+    for rec in recs {
+        let reply = call_with_claim(
+            &internal(pool),
+            Method::POST,
+            &format!("/internal/v1/repairs/{}/synthesis", repair.0),
+            Some(REPAIR_TOKEN),
+            Some(repair.1),
+            Some(
+                json!({"recId": rec, "stepsTotal": 5, "stepsMapped": 5, "actionsTotal": 12,
+                       "actionsMapped": 12}),
+            ),
+        )
+        .await;
+        assert_eq!(reply.body["passed"], true, "{:?}", reply.body);
+    }
+    sqlx::query(
+        "UPDATE repair_tasks SET status = 'published', commit_sha = 'abc1234def', merged_at = now(),
+                finished_at = now(), verification = 'passed', verified_at = now() WHERE id = $1",
+    )
+    .bind(repair.0)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn post_recording(pool: &PgPool, repair: (Uuid, &str), body: Value) -> common::Reply {
@@ -216,7 +257,7 @@ async fn a_mock_task_goes_from_proposed_to_production_offline(pool: PgPool) {
     let reply = step(
         &pool,
         &key,
-        json!({"step": "charter", "ref": "charter.json"}),
+        json!({"step": "charter", "ref": "charter.json", "charter": charter()}),
     )
     .await;
     assert_eq!(reply.body["state"], "recording", "{:?}", reply.body);
@@ -310,6 +351,7 @@ async fn a_mock_task_goes_from_proposed_to_production_offline(pool: PgPool) {
         "observed"
     );
 
+    built(&pool, (repair, &token), &["rec_one", "rec_two"]).await;
     // G3, then G4 with fewer than three clean supervised runs: refused, criteria shown.
     let reply = step(
         &pool,
@@ -405,7 +447,7 @@ async fn g1_is_decided_again_and_three_failed_recordings_block_the_task(pool: Pg
     step(
         &pool,
         &key,
-        json!({"step": "charter", "ref": "charter.json"}),
+        json!({"step": "charter", "ref": "charter.json", "charter": charter()}),
     )
     .await;
     let (repair, token) = claim(&pool).await;
@@ -468,7 +510,12 @@ async fn g1_is_decided_again_and_three_failed_recordings_block_the_task(pool: Pg
 
 async fn to_synthesising(pool: &PgPool, key: &str) -> (Uuid, String) {
     propose(pool, key).await;
-    step(pool, key, json!({"step": "charter", "ref": "charter.json"})).await;
+    step(
+        pool,
+        key,
+        json!({"step": "charter", "ref": "charter.json", "charter": charter()}),
+    )
+    .await;
     let (repair, token) = claim(pool).await;
     let reply = post_recording(
         pool,
@@ -639,7 +686,8 @@ async fn a_refused_exploration_and_bad_requests_change_nothing_they_should_not(p
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn g4_counts_only_the_latest_clean_runs_and_checks_the_job(pool: PgPool) {
     let (_, key) = admin(&pool, "owner@example.com").await;
-    to_synthesising(&pool, &key).await;
+    let (repair, token) = to_synthesising(&pool, &key).await;
+    built(&pool, (repair, &token), &["rec_one"]).await;
     step(&pool, &key, json!({"step": "skip_exploration"})).await;
     let reply = step(
         &pool,
@@ -724,7 +772,8 @@ async fn g4_counts_only_the_latest_clean_runs_and_checks_the_job(pool: PgPool) {
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn a_recovery_adds_an_observed_path_before_its_fix_is_accepted(pool: PgPool) {
     let (_, key) = admin(&pool, "owner@example.com").await;
-    to_synthesising(&pool, &key).await;
+    let (repair, token) = to_synthesising(&pool, &key).await;
+    built(&pool, (repair, &token), &["rec_one"]).await;
     step(&pool, &key, json!({"step": "skip_exploration"})).await;
     step(
         &pool,
@@ -826,6 +875,7 @@ async fn a_second_cycle_needs_its_own_evidence_and_refusals_stay(pool: PgPool) {
         .await,
         3
     );
+    built(&pool, (repair, &token), &["rec_one"]).await;
     step(
         &pool,
         &key,
@@ -862,6 +912,7 @@ async fn a_second_cycle_needs_its_own_evidence_and_refusals_stay(pool: PgPool) {
         .await,
         "refused"
     );
+    built(&pool, (repair, &token), &["rec_again"]).await;
     step(&pool, &key, json!({"step": "skip_exploration"})).await;
     let reply = step(
         &pool,

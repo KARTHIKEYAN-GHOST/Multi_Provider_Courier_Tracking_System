@@ -26,8 +26,7 @@ from typing import Any, Protocol
 import structlog
 
 from ..llm import ModelError
-from .actions import BadAction, parse_action
-from .tools import Toolbox
+from .actions import Action, BadAction, parse_action
 
 log = structlog.get_logger()
 
@@ -68,7 +67,20 @@ _FREE_REPEATS = 5
 _FIND_NUDGE = 5
 _FIND_LIMIT = 8
 #: Actions after which a find may give another result: the page or the last answer changed.
-_CHANGES_SOURCES = frozenset({"open_page", "click", "type", "select", "look", "http", "http_part"})
+_CHANGES_SOURCES = frozenset(
+    {
+        "open_page",
+        "click",
+        "type",
+        "select",
+        "look",
+        "http",
+        "http_part",
+        "wait_for",
+        "download",
+        "plan_burst",
+    }
+)
 _UNTRUSTED_OPEN, _UNTRUSTED_CLOSE = "<<<UNTRUSTED DATA:", "<<<END OF UNTRUSTED DATA>>>"
 
 
@@ -234,6 +246,14 @@ def sent_size(system: str, messages: list[dict[str, str]]) -> int:
     return len(system) + sum(len(message["content"]) for message in messages)
 
 
+class Tools(Protocol):
+    """What the loop needs of a session's actions (``Toolbox``, or the script-writer's)."""
+
+    summary: str
+
+    def run(self, action: Action) -> tuple[str, bool]: ...
+
+
 class Agent:
     """``max_steps``: the steps the agent has. ``ceiling``: at most this many when the work is
     still improving at the limit (``improving``, asked once at the limit: true when a trial
@@ -261,7 +281,7 @@ class Agent:
         #: Characters sent at each step (the measure of what a task costs).
         self.sent: list[int] = []
 
-    def run(self, task: str, tools: Toolbox, *, label: str = "", brief: str | None = None) -> str:
+    def run(self, task: str, tools: Tools, *, label: str = "", brief: str | None = None) -> str:
         """Works on the task until ``finish`` is accepted. Returns the summary. ``brief``: the
         task without its long parts, sent after the first steps."""
         messages = [{"role": "user", "content": task}]

@@ -64,6 +64,7 @@ pub mod answers;
 pub mod api_keys;
 pub mod background;
 pub mod breaker;
+pub mod charter;
 pub mod close_attempt;
 pub mod credentials;
 pub mod crypto;

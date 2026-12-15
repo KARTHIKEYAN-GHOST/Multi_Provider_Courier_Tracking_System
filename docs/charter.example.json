@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "taskId": "demosite",
+  "goal": "Read a shipment's tracking events for a number the user gives.",
+  "requestTypes": ["track"],
+  "riskClass": "B",
+  "concurrency": "single_session",
+  "irreversibleActions": ["login_submit", "otp_submit"],
+  "neverTouch": ["payments", "profile", "credential_change"],
+  "humanInputs": ["otp", "captcha"],
+  "dataClasses": {"secret": ["password", "otp"], "personal": ["receiver_name", "address"]},
+  "allowedOrigins": ["https://courier.example"],
+  "explorationStance": "ask",
+  "allowDirectTransport": false,
+  "termsConfirmed": {"note": "Why automated access is acceptable under the courier's terms."},
+  "officialChannelCheck": {"done": true, "result": "none_available", "note": "Asked the courier for an API."},
+  "credentialsStoredVia": "masked_host_helper"
+}

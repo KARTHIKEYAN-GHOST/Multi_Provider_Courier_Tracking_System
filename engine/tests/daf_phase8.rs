@@ -374,7 +374,7 @@ async fn a_retry_code_that_ran_out_goes_to_the_agent(pool: PgPool) {
         );
     }
 
-    // Its run summary says the agent has it (reducer 1.1.0), and re-derives byte for byte.
+    // Its run summary says the agent has it (reducer 1.1.0 on), and re-derives byte for byte.
     assert!(
         courier_engine::observe::monitor::summarize(&pool, defect)
             .await
@@ -391,7 +391,7 @@ async fn a_retry_code_that_ran_out_goes_to_the_agent(pool: PgPool) {
         summary["handoffKeys"],
         json!([format!("{defect}:1:lookup")])
     );
-    assert_eq!(summary["derivedBy"]["version"], "1.1.0");
+    assert_eq!(summary["derivedBy"]["version"], "1.2.0");
     let report = courier_engine::observe::verify::verify(&pool)
         .await
         .unwrap();

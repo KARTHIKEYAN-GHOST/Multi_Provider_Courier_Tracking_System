@@ -464,6 +464,9 @@ pub mod validate {
             "shape_digest",
             "status",
             "download",
+            "dur_ms",
+            "req_bytes",
+            "resp_bytes",
         ];
         if fields.keys().any(|k| !KEYS.contains(&k.as_str())) {
             return fail(path, "a line holds an unknown field");
@@ -533,8 +536,15 @@ pub mod validate {
             || !fields
                 .get("status")
                 .is_none_or(|v| v.as_i64().is_some_and(|n| (100..=599).contains(&n)))
+            // DAF Phase 11 (13 §5): timing and sizes, plain counts.
+            || !fields
+                .get("dur_ms")
+                .is_none_or(|v| v.as_i64().is_some_and(|n| (0..=3_600_000).contains(&n)))
+            || !["req_bytes", "resp_bytes"]
+                .iter()
+                .all(|k| fields.get(*k).is_none_or(|v| v.as_i64().is_some_and(|n| n >= 0)))
         {
-            return fail(path, "initiator, flags or status not valid");
+            return fail(path, "initiator, flags, status, timing or sizes not valid");
         }
         match fields.get("fields") {
             None => Ok(()),
