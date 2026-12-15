@@ -180,6 +180,27 @@ class HttpCredentialResolver:
             raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
         raise CredentialDenied(f"the Engine's internal API answered {response.status_code}")
 
+    async def begin_run(self, job_id: str, attempt: int, execution_id: str) -> bool:
+        """DAF Phase 13: whether this execution may begin a run that cannot be taken back. The
+        Engine says yes to one execution of a run ever and keeps that in its database. Every
+        other answer than a clear one is an error: then it is not begun."""
+        response = await self._post(
+            "/internal/v1/runs/begin",
+            {"job_id": job_id, "attempt": attempt, "execution_id": execution_id},
+        )
+        if response.status_code == 200:
+            try:
+                answer = response.json()
+            except ValueError:
+                answer = None
+            if isinstance(answer, dict) and isinstance(answer.get("begin"), bool):
+                return bool(answer["begin"])
+            raise CredentialServiceUnavailable("the Engine returned an unreadable answer")
+        if response.status_code >= 500:
+            raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
+        reason = "worker token rejected" if response.status_code == 401 else "not permitted for this job"
+        raise CredentialDenied(f"the Engine did not let the run begin: {reason}")
+
     async def transport_plan(self, job_id: str, attempt: int, stage: str, step: str) -> dict[str, Any] | None:
         """DAF Phase 7 (M15): the Engine's transport decision for one step of this job; None
         (the browser) when it has none."""

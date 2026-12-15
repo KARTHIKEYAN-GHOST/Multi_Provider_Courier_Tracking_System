@@ -25,10 +25,13 @@ pub struct Limits {
 }
 
 /// The organization a task's tokens count for (`t` is the task): a new courier's adder's; a
-/// repair's is the platform's (NULL).
+/// repair's is the platform's (NULL); a requested task's, the organization of who asked.
 macro_rules! task_organization {
     () => {
         "(CASE WHEN t.kind = 'repair' THEN NULL
+               WHEN t.task_request_id IS NOT NULL
+               THEN (SELECT u.organization_id FROM task_requests q JOIN users u ON u.id = q.user_id
+                      WHERE q.id = t.task_request_id)
                ELSE (SELECT p.added_by_organization FROM providers p WHERE p.code = t.adapter_key)
           END)"
     };
@@ -101,7 +104,12 @@ pub async fn record_usage(
         task_organization!(),
         ", $4, $5
            FROM repair_tasks t
-          WHERE t.id = $2 AND t.status = 'running' AND t.claim_token = $3
+          WHERE t.id = $2 AND t.claim_token = $3
+            -- Work somebody withdrew was paid for all the same (DAF Phase 14).
+            AND (t.status = 'running'
+                 OR (t.status = 'failed'
+                     AND EXISTS (SELECT 1 FROM task_requests q
+                                  WHERE q.id = t.task_request_id AND q.status = 'cancelled')))
           -- Held until the session is written: the claim cannot end in between (its ending
           -- closes the session, migration 0073), and an ended claim is seen as ended.
           FOR SHARE OF t"
@@ -119,11 +127,15 @@ pub async fn record_usage(
     }
     sqlx::query(
         "INSERT INTO agent_sessions AS s (session_ref, purpose, repair_task_id, model, tokens_in,
-                                          tokens_out, cache_read, cache_write, reports, usage_source)
+                                          tokens_out, cache_read, cache_write, reports, usage_source,
+                                          ended_at, outcome)
          SELECT $1, CASE t.kind WHEN 'repair' THEN 'diagnose_fix'
                                 WHEN 'new_provider' THEN 'recording'
+                                WHEN 'new_task' THEN 'recording'
                                 ELSE 'exploration' END,
-                t.id, $3, $4, $5, $6, $7, 1, 'host_accounting'
+                t.id, $3, $4, $5, $6, $7, 1, 'host_accounting',
+                CASE WHEN t.status <> 'running' THEN now() END,
+                CASE WHEN t.status <> 'running' THEN 'failed' END
            FROM repair_tasks t WHERE t.id = $2
          ON CONFLICT (session_ref) DO UPDATE
             SET tokens_in = s.tokens_in + EXCLUDED.tokens_in,
@@ -135,7 +147,7 @@ pub async fn record_usage(
                 model = coalesce(EXCLUDED.model, s.model),
                 reports = s.reports + 1,
                 updated_at = now()
-          WHERE s.ended_at IS NULL",
+          WHERE s.ended_at IS NULL OR EXCLUDED.ended_at IS NOT NULL",
     )
     .bind(claim_token)
     .bind(task_id)

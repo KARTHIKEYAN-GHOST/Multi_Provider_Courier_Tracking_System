@@ -254,6 +254,10 @@ class Tools(Protocol):
     def run(self, action: Action) -> tuple[str, bool]: ...
 
 
+#: Steps between two questions whether the work is still wanted.
+_GO_ON_EVERY = 5
+
+
 class Agent:
     """``max_steps``: the steps the agent has. ``ceiling``: at most this many when the work is
     still improving at the limit (``improving``, asked once at the limit: true when a trial
@@ -269,6 +273,7 @@ class Agent:
         ceiling: int | None = None,
         improving: Callable[[], bool] | None = None,
         only_lint_left: Callable[[], bool] | None = None,
+        go_on: Callable[[], None] | None = None,
     ) -> None:
         self._model, self._system, self._max_steps = model, system, max_steps
         self._ceiling = max(max_steps, ceiling if ceiling is not None else max_steps)
@@ -276,6 +281,8 @@ class Agent:
         #: Asked once at the limit (2026-12-09): whether the checks last failed only on ruff or
         #: mypy; then ``_LINT_EXTENSION`` steps are added, once, beyond any ceiling.
         self._only_lint_left = only_lint_left or (lambda: False)
+        #: Asked every ``_GO_ON_EVERY`` steps; raises when the work is wanted no more.
+        self._go_on = go_on or (lambda: None)
         self.used = model.name
         self.steps = 0
         #: Characters sent at each step (the measure of what a task costs).
@@ -297,6 +304,8 @@ class Agent:
         while step < limit:
             step += 1
             self.steps = step
+            if step % _GO_ON_EVERY == 0:
+                self._go_on()
             shown = _shortened(messages, brief=brief, step=step)
             self.sent.append(sent_size(self._system, shown))
             try:

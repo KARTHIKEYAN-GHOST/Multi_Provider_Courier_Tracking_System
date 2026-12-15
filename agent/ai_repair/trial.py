@@ -39,7 +39,7 @@ from typing import Any
 
 import httpx
 
-from .agent.net import Net, NetRefused, checked_transport, header_refused
+from .agent.net import ONLY_READING, Net, NetRefused, checked_transport, header_refused
 from .agent.tools import NOBODY_ASKED, untrusted
 from .sandbox import BROWSER_ADDRESS_SPACE_BYTES, Sandbox, browser_roots
 
@@ -832,6 +832,8 @@ class Trial:
             return {"refused": "not reached"}
         if not _TOKEN.match(str(request.get("method", ""))):
             return {"refused": "not reached"}
+        if not net.method_allowed(str(request["method"])):
+            return {"refused": ONLY_READING}
         for name, value in given:
             name, value = str(name), str(value)
             if not _TOKEN.match(name):

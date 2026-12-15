@@ -196,13 +196,29 @@ pub async fn expire_verifications(pool: &PgPool) -> Result<usize, sqlx::Error> {
         };
         tracing::warn!(adapter = %adapter_key, %task_id,
             "the merged fix was never seen working; lookups start again and a person is needed");
-        alert_needs_person(
-            &mut tx,
-            adapter_key,
-            "repair_not_verified",
-            &task_id.to_string(),
+        // A general task has no canary: a fix nobody has run yet is no reason to call a person
+        // (DAF Phase 14).
+        let nobody_ran_it: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM adapters a JOIN providers p ON p.id = a.provider_id
+                             WHERE a.key = $1 AND p.kind = 'task')
+                AND NOT EXISTS (SELECT 1 FROM tracking_jobs j
+                                  JOIN adapters a ON a.id = j.adapter_id
+                                  JOIN repair_tasks t ON t.id = $2
+                                 WHERE a.key = $1 AND j.created_at > t.merged_at)",
         )
+        .bind(adapter_key)
+        .bind(task_id)
+        .fetch_one(&mut *tx)
         .await?;
+        if !nobody_ran_it {
+            alert_needs_person(
+                &mut tx,
+                adapter_key,
+                "repair_not_verified",
+                &task_id.to_string(),
+            )
+            .await?;
+        }
         audit(
             &mut tx,
             Audit {
@@ -283,6 +299,8 @@ async fn send_canary(pool: &PgPool, task: &Waiting) -> Result<bool, sqlx::Error>
            FROM shipments s
            JOIN adapters a ON a.provider_id = s.provider_id AND a.key = $1
           WHERE s.archived_at IS NULL AND s.terminal_at IS NULL
+            -- Never a run of a task: it would be done a second time (DAF Phase 13).
+            AND s.inputs IS NULL
             AND NOT EXISTS (SELECT 1 FROM tracking_jobs j
                              WHERE j.shipment_id = s.id
                                AND j.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'))

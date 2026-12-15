@@ -20,6 +20,7 @@ PERMANENT = {
     errors.AuthExpired: ErrorClass.AUTH_EXPIRED,
     errors.ParseError: ErrorClass.PARSE_ERROR,
     errors.SchemaDrift: ErrorClass.SCHEMA_DRIFT,
+    errors.NotPossible: ErrorClass.NOT_POSSIBLE,
 }
 
 

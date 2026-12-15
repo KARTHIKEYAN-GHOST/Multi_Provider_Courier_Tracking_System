@@ -258,6 +258,31 @@ services:
       redis:
         condition: service_healthy
 
+  # The general task "Demo Desk" (tasks/demo-desk), no courier: tests only.
+  adapter-demo_desk:
+    profiles: ["test"]
+    build: *worker-build
+    image: *worker-image
+    <<: *worker-hardening
+    command: ["-m", "adapters.demo_desk"]
+    restart: unless-stopped   # a crashed worker comes back and RabbitMQ redelivers its jobs
+    stop_grace_period: 40s    # longer than WORKER_SHUTDOWN_GRACE_S, so in-flight jobs can finish
+    env_file:
+      - path: ./worker-accounts/demo_desk.env   # its own accounts (make worker-accounts)
+        required: false   # without it the worker does not start
+      # Its token, to fetch a person's answer (make worker-tokens writes it).
+      - path: ./worker-tokens/demo_desk.env
+        required: false
+    environment:
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_ENGINE_INTERNAL_URL: http://engine:8081
+      LOG_FORMAT: json
+    depends_on:
+      engine:
+        condition: service_healthy   # the Engine declares the queues the worker reads
+      redis:
+        condition: service_healthy
+
   # A small local courier website: the practice target of the scraping adapter. Not a real
   # courier: tests only.
   demo-site:

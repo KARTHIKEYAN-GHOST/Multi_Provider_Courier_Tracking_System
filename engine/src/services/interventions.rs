@@ -229,22 +229,6 @@ pub(crate) async fn on_intervention_required(
     } else {
         "WAITING_FOR_OTP"
     };
-    let expires_at: Timestamp = sqlx::query_scalar(
-        "UPDATE tracking_jobs SET
-             status = $2::text::execution_status,
-             intervention_deadline_at = clock_timestamp() + $3 * interval '1 second',
-             execution_deadline_at = NULL,
-             challenge_count = challenge_count + 1,
-             updated_at = clock_timestamp()
-         WHERE id = $1
-         RETURNING intervention_deadline_at",
-    )
-    .bind(p.job_id)
-    .bind(status)
-    .bind(wait_s)
-    .fetch_one(&mut *conn)
-    .await?;
-
     // Whose login it is: the organization's own (its scope), or the platform's (public). The
     // user whose lookup hit it may answer only a challenge on their own organization's login:
     // the platform's login is answered by platform admins (its codes go to the platform).
@@ -276,7 +260,23 @@ pub(crate) async fn on_intervention_required(
     // across jobs the wrong answers at the courier are capped per requester and for everyone
     // (security reviews, 2026-12-10); past a cap the platform admins answer instead, and the
     // request says so.
+    // A run of a task that has no stored login (DAF Phase 13) uses nobody's account but the
+    // person's own: every question is theirs, a sign-in too, and nothing of others is at risk.
+    let (is_run, own_run): (bool, bool) = sqlx::query_as(
+        "SELECT s.inputs IS NOT NULL, s.inputs IS NOT NULL AND NOT p.requires_credential
+           FROM tracking_jobs j
+           JOIN shipments s ON s.id = j.shipment_id
+           JOIN providers p ON p.id = s.provider_id
+          WHERE j.id = $1",
+    )
+    .bind(p.job_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if own_run {
+        requester = job.initiated_by;
+    }
     if organization.is_none()
+        && !own_run
         && let Some((mine, everyone)) = match p.kind.as_str() {
             "otp" => Some((MAX_REQUESTER_WRONG_CODES, MAX_WRONG_CODES_AT_A_COURIER)),
             "captcha" => Some((
@@ -305,9 +305,39 @@ pub(crate) async fn on_intervention_required(
         .fetch_one(&mut *conn)
         .await?;
         if wrong.0 >= mine || wrong.1 >= everyone {
+            if is_run {
+                // Nobody else answers a run's question: it ends, and its user is told.
+                let closure = Closure::Failed {
+                    class: ErrorClass::ChallengeLimitExceeded,
+                    message: "too many wrong answers were given here in the last hour; try again later",
+                    retryable: false,
+                    retry_after_ms: None,
+                    closed_by: ClosedBy::Result,
+                    execution_id: Some(p.execution_id),
+                };
+                close_attempt(conn, p.job_id, p.attempt, &closure, policy).await?;
+                set_disposition(conn, p.execution_id, "accepted").await?;
+                return Ok(Handled::Processed);
+            }
             requester = None;
         }
     }
+    let expires_at: Timestamp = sqlx::query_scalar(
+        "UPDATE tracking_jobs SET
+             status = $2::text::execution_status,
+             intervention_deadline_at = clock_timestamp() + $3 * interval '1 second',
+             execution_deadline_at = NULL,
+             challenge_count = challenge_count + 1,
+             updated_at = clock_timestamp()
+         WHERE id = $1
+         RETURNING intervention_deadline_at",
+    )
+    .bind(p.job_id)
+    .bind(status)
+    .bind(wait_s)
+    .fetch_one(&mut *conn)
+    .await?;
+
     sqlx::query(
         "INSERT INTO human_interventions
              (id, job_id, attempt, sequence, kind, prompt, image_content_type, image, response_format,
@@ -376,6 +406,8 @@ pub struct InterventionRow {
     pub provider_code: String,
     /// None for a question of the AI build.
     pub tracking_number: Option<String>,
+    /// The question of a general task's run (DAF Phase 13): `request_id` is the run's id.
+    pub is_run: bool,
     /// `lookup` or `build`.
     pub purpose: String,
     /// The caller's own active request the challenge waits on behalf of (2026-12-09: after an
@@ -389,10 +421,27 @@ pub struct InterventionRow {
 /// organization's admin those on the organization's own login; a user those their own lookup
 /// hit on the organization's login (Review_1 part 2), and the questions a first build of a
 /// courier asks them (2026-12-09, `ask`). Inactive users none.
+///
+/// A run of a general task (DAF Phase 13) is its user's alone: the person who asked answers,
+/// and nobody else sees the question. Staff see one only when it is not for that person (a
+/// sign-in of the platform's own account).
 macro_rules! visible_to_caller {
     () => {
         "EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.status = 'active'
+                   AND (i.requester_id IS NULL OR i.requester_id = u.id
+                        OR NOT EXISTS (SELECT 1 FROM tracking_jobs vj
+                                         JOIN shipments vs ON vs.id = vj.shipment_id
+                                        WHERE vj.id = i.job_id AND vs.inputs IS NOT NULL)
+                           -- Nor does anybody else see what a task they asked for, or its
+                           -- repair, asks them while it is built (DAF Phase 14).
+                           AND NOT EXISTS (SELECT 1 FROM repair_tasks vt
+                                            WHERE vt.id = i.repair_task_id
+                                              AND vt.task_request_id IS NOT NULL))
                    AND (u.role = 'admin'
+                        OR (i.requester_id = u.id
+                            AND EXISTS (SELECT 1 FROM tracking_jobs vj
+                                          JOIN shipments vs ON vs.id = vj.shipment_id
+                                         WHERE vj.id = i.job_id AND vs.inputs IS NOT NULL))
                         OR (i.organization_id IS NOT NULL AND i.organization_id = u.organization_id
                             AND (u.role = 'org_admin' OR i.requester_id = u.id))
                         -- A public CAPTCHA or one-time code: the user whose lookup raised it
@@ -415,13 +464,15 @@ macro_rules! intervention_select {
                 i.response_format, i.answer_fields AS fields, i.image IS NOT NULL AS has_image,
                 i.expires_at, i.created_at,
                 COALESCE(p.code, adapter_courier(t.adapter_key)) AS provider_code,
-                s.tracking_number,
+                s.tracking_number, COALESCE(s.inputs IS NOT NULL, false) AS is_run,
                 CASE WHEN i.repair_task_id IS NULL THEN 'lookup' ELSE 'build' END AS purpose,
                 CASE WHEN i.job_id IS NOT NULL THEN
                     (SELECT mr.id FROM tracking_requests mr
                       WHERE mr.shipment_id = j.shipment_id AND mr.user_id = $1
                         AND mr.status = 'active'
                       ORDER BY mr.created_at DESC, mr.id DESC LIMIT 1)
+                -- A task being built or repaired waits for nobody's run (DAF Phase 14).
+                WHEN t.task_request_id IS NOT NULL THEN NULL
                 ELSE
                     (SELECT mr.id FROM tracking_requests mr
                        JOIN shipments ms ON ms.id = mr.shipment_id
@@ -511,6 +562,24 @@ pub async fn waiting_for_request(
     .fetch_one(pool)
     .await?;
     Ok((rows, others))
+}
+
+/// What the AI asks the caller while it works on what they asked for (DAF Phase 14).
+pub async fn waiting_for_task_request(
+    pool: &PgPool,
+    user_id: Uuid,
+    request_id: Uuid,
+) -> Result<Vec<InterventionRow>, sqlx::Error> {
+    sqlx::query_as::<_, InterventionRow>(concat!(
+        intervention_select!(),
+        " AND i.status = 'pending' AND i.expires_at > clock_timestamp()
+          AND t.task_request_id = $2
+          ORDER BY i.created_at, i.id LIMIT 50"
+    ))
+    .bind(user_id)
+    .bind(request_id)
+    .fetch_all(pool)
+    .await
 }
 
 /// One challenge the caller may answer, in any state, with its picture if it has one.
@@ -818,13 +887,9 @@ pub async fn submit(
             // The answer belongs to the adapter being replaced and is not used; the lookup is
             // held for the repair like a retry, instead of expiring with its challenge (bug
             // fixes 4c3: it was lost, and the person had to look the shipment up again).
-            let held = hold_for_repair(&mut tx, job_id, job.attempt).await?;
+            let ended = hold_for_repair(&mut tx, job_id, job.attempt).await?;
             tx.commit().await?;
-            return Err(if held {
-                SubmitError::HeldForRepair
-            } else {
-                SubmitError::Unavailable(ENDED_FOR_REPAIR)
-            });
+            return Err(ended.map_or(SubmitError::HeldForRepair, SubmitError::Unavailable));
         }
         super::retry_scheduler::MayContinue::No(_, reason) => {
             return Err(SubmitError::Unavailable(reason));
@@ -993,10 +1058,23 @@ async fn hold_for_repair(
     conn: &mut PgConnection,
     job_id: Uuid,
     attempt: i32,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<&'static str>, sqlx::Error> {
     const MESSAGE: &str =
         "the courier's adapter is being repaired; the lookup starts again once it is done";
-    if super::journal::state(conn, job_id).await?.any_intent {
+    // A run of a task (DAF Phase 13) is never begun again by the system.
+    let is_run: bool = sqlx::query_scalar(
+        "SELECT s.inputs IS NOT NULL FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+          WHERE j.id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if is_run || super::journal::state(conn, job_id).await?.any_intent {
+        let why = if is_run {
+            RUN_ENDED_FOR_REPAIR
+        } else {
+            ENDED_FOR_REPAIR
+        };
         let ended: Option<(Uuid,)> = sqlx::query_as(
             "UPDATE tracking_jobs SET status = 'FAILED', outcome = 'FAILURE',
                     next_attempt_at = NULL, intervention_deadline_at = NULL,
@@ -1007,7 +1085,7 @@ async fn hold_for_repair(
         )
         .bind(job_id)
         .bind(attempt)
-        .bind(ENDED_FOR_REPAIR)
+        .bind(why)
         .fetch_optional(&mut *conn)
         .await?;
         sqlx::query(
@@ -1017,7 +1095,7 @@ async fn hold_for_repair(
         )
         .bind(job_id)
         .bind(attempt)
-        .bind(ENDED_FOR_REPAIR)
+        .bind(why)
         .execute(&mut *conn)
         .await?;
         close_open(conn, job_id, "closed").await?;
@@ -1026,7 +1104,7 @@ async fn hold_for_repair(
             super::polling::schedule_next_poll_unless_busy(conn, shipment_id).await?;
         }
         tracing::info!(%job_id, attempt, "a challenge was answered during a repair; the lookup used an earlier answer, so it ends");
-        return Ok(false);
+        return Ok(Some(why));
     }
     sqlx::query(
         "UPDATE tracking_jobs SET status = 'RETRYING', max_attempts = max_attempts + 1,
@@ -1053,8 +1131,12 @@ async fn hold_for_repair(
     .await?;
     close_open(conn, job_id, "closed").await?;
     tracing::info!(%job_id, attempt, "a challenge was answered during a repair; the lookup is held for it");
-    Ok(true)
+    Ok(None)
 }
+
+/// The same for a run of a task: it is never begun again by the system.
+const RUN_ENDED_FOR_REPAIR: &str = "this task is being repaired, so the run ended and your answer \
+    was not used. Run it again once the repair is done";
 
 /// Why a lookup answered during a repair ends instead of waiting for it.
 const ENDED_FOR_REPAIR: &str = "the courier's adapter is being repaired, and this lookup already \
@@ -1508,6 +1590,20 @@ async fn build_question_owner(
 ) -> Result<(Option<Uuid>, Option<Uuid>), sqlx::Error> {
     let scope = task.login_scope.as_deref();
     let organization = scope.and_then(db::providers::scope_organization);
+    // A task somebody asked for, and its repair (DAF Phase 14): theirs alone, about their own
+    // account at the site.
+    let asked_by: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT u.id FROM repair_tasks t
+           JOIN task_requests q ON q.id = t.task_request_id
+           JOIN users u ON u.id = q.user_id AND u.status = 'active'
+          WHERE t.id = $1",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((user,)) = asked_by {
+        return Ok((None, Some(user)));
+    }
     if task.kind != "new_provider" || scope == Some("public") {
         return Ok((organization, None));
     }

@@ -20,7 +20,8 @@ there outside the sandbox (``infrastructure/auto-update.sh``).
            Then every commit the AI repair service made may change
            only what the service is allowed to change. That is one adapter's modules, its two
            test files and its fixtures; for a new courier also the three scaffolded files (its
-           queues, its worker service, its migration), exactly as the templates write them.
+           queues, its worker service, its migration), and for a new task its two files in
+           ``tasks/`` in place of the migration, exactly as the templates write them.
            The templates are taken from the commit before (trusted: written by a person, or
            an AI commit that passed this gate and could not change them). A refused commit is
            never merged, so nothing of it reaches this folder.
@@ -63,7 +64,7 @@ from xml.etree import ElementTree
 
 import yaml
 
-from . import psl
+from . import psl, taskspec
 from .github import GitHub, GitHubError, repo_of
 from .guard import (
     ADAPTERS,
@@ -193,6 +194,9 @@ def _templates(repo: Path, commit: str, workdir: Path) -> types.ModuleType:
         bundle.extractall(folder, filter="data")
     package = folder / "agent" / "ai_repair"
     name = f"_templates_{commit[:12]}"
+    for loaded in [m for m in sys.modules if m == name or m.startswith(f"{name}.")]:
+        # Loaded earlier from a folder that is gone by now.
+        del sys.modules[loaded]
     spec = importlib.util.spec_from_file_location(
         name, package / "__init__.py", submodule_search_locations=[str(package)]
     )
@@ -389,6 +393,56 @@ def _check_scaffold(
     raise Refused(f"{COMPOSE}: not what the template writes for '{key}'")
 
 
+def _check_task_scaffold(
+    repo: Path, parent: str, commit: str, key: str, scaffolded: dict[str, Change], workdir: Path
+) -> None:
+    """The four files of a new task (DAF Phase 14) must be exactly what the templates write from
+    the spec its two files say. A task has no migration: nothing here may bring SQL."""
+    files = taskspec.paths(key)
+    if set(scaffolded) != {TOPOLOGY, COMPOSE, *files}:
+        raise Refused("a new task adds its two files, its queues and its worker service, and nothing else")
+    for path in files:
+        if scaffolded[path].status != "A":
+            raise Refused(f"{path}: the task exists already; the AI may not change what it promises")
+    after = {path: _show(repo, commit, path) or "" for path in scaffolded}
+    _, domain = _domain_of(repo, commit, key)
+    try:
+        # The hosts are in neither file; the adapter's are checked by ``_check_hosts``.
+        spec = taskspec.from_files(after[files[0]], after[files[1]], ("www.example.com",))
+    except taskspec.BadSpec as error:
+        raise Refused(f"{files[0]}: {error}") from None
+    if spec.id != key:
+        raise Refused(f"{files[0]}: it is the task '{spec.id}', not '{key}'")
+    templates = _templates(repo, parent, workdir)
+    try:
+        written = importlib.import_module(f"{templates.__package__}.taskspec")
+    except ImportError:
+        raise Refused("the templates before it cannot write a task") from None
+    in_browser = _in_browser(repo, commit, key)
+    try:
+        theirs = written.parse(spec.as_json())
+        wanted = {files[0]: written.task_json(theirs)}
+        services = {m: written.service_json(theirs, m) for m in taskspec.METHODS}
+    except Exception as error:
+        raise Refused(f"the templates refuse the task '{key}': {type(error).__name__}") from None
+    method = next((m for m, text in services.items() if text == after[files[1]]), None)
+    if method is None:
+        raise Refused(f"{files[1]}: not what the template writes for '{key}'")
+    if (method == "browser") != in_browser:
+        raise Refused(
+            f"{files[1]}: records the method '{method}', but the adapter "
+            + ("uses a browser" if in_browser else "uses no browser")
+        )
+    before = {path: _show(repo, parent, path) or "" for path in (TOPOLOGY, COMPOSE)}
+    wanted[TOPOLOGY] = _topology_of(templates, before[TOPOLOGY], key, domain)
+    compose = str(templates._compose(before[COMPOSE], _spec(templates, key, spec.title, "", {})))
+    wanted[COMPOSE] = _on_browser_image(templates, compose, key) if in_browser else compose
+    for path, text in wanted.items():
+        if after[path] != text:
+            raise Refused(f"{path}: not what the template writes for '{key}'")
+    _check_worker_image(after[COMPOSE], key, in_browser)
+
+
 def _check_browser_move(repo: Path, parent: str, commit: str, key: str, workdir: Path) -> None:
     """A repair's change to the Compose file: only its worker moved to the browser image, as
     the templates before it move it, and only when the adapter now uses a browser."""
@@ -494,7 +548,10 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
         if (
             new
             and change.status != "D"
-            and (change.path in (TOPOLOGY, COMPOSE) or change.path.startswith(f"{MIGRATIONS}/"))
+            and (
+                change.path in (TOPOLOGY, COMPOSE, *taskspec.paths(key))
+                or change.path.startswith(f"{MIGRATIONS}/")
+            )
         ):
             scaffolded[change.path] = change
             continue
@@ -509,7 +566,10 @@ def check_commit(repo: Path, commit: str, workdir: Path) -> None:
     if scaffolded or new:
         if not new:
             raise Refused("only a new courier comes with queues, a worker service and a migration")
-        _check_scaffold(repo, parent, commit, key, scaffolded, workdir)
+        if any(path in scaffolded for path in taskspec.paths(key)):
+            _check_task_scaffold(repo, parent, commit, key, scaffolded, workdir)
+        else:
+            _check_scaffold(repo, parent, commit, key, scaffolded, workdir)
     # New courier or repair: the hosts its code names stay within its domain.
     _check_hosts(repo, parent, commit, key)
 

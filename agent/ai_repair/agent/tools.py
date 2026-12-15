@@ -39,7 +39,7 @@ from ..recording import DRIVER_ACTIONS, SYNTHESIS_ACTIONS, Recorder, RecordingRe
 from ..scrub import ADDRESS_PLACEHOLDER, PERSON_PLACEHOLDER, PHONE_PLACEHOLDER, scrub_all
 from .actions import Action, BadAction
 from .browser import NOT_CLICKED, PAGE_LINES, Browser, BrowserUnavailable, window
-from .net import Net, NetRefused, checked_transport, header_refused
+from .net import ONLY_READING, Net, NetRefused, checked_transport, header_refused
 
 if TYPE_CHECKING:
     from ..leaks import Leaks
@@ -731,8 +731,11 @@ class Toolbox:
         recorder: Recorder | None = None,
         synthesis: bool = False,
         querier: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        task_mode: bool = False,
     ) -> None:
         self._files, self._key, self._net, self._verify = files, key, net, verify
+        #: DAF Phase 14: the work is a general task, not a courier.
+        self._task_mode = task_mode
         #: DAF Phase 6 (M13): the recording driver of this run (every browser action is
         #: recorded before and after it is done), and whether this is a script-writer's session
         #: without live access (§5.1: no browser, no network, no person).
@@ -1791,6 +1794,8 @@ class Toolbox:
         method = action.text("method", default="GET", limit=10).upper()
         if method not in ("GET", "POST", "PUT"):
             raise BadAction("the http action supports GET, POST and PUT")
+        if not self._net.method_allowed(method):
+            raise NetRefused(ONLY_READING)
         url = action.text("url")
         follow = action.args.get("follow", True)
         if not isinstance(follow, bool):
@@ -2700,6 +2705,11 @@ class Toolbox:
         for one, and the user is asked for exactly these kinds. Refused (Phase 10, B1) once the
         courier already gave a requester's parcel data without anyone's login: values its own
         page or script sends for every visitor are part of its public request."""
+        if self._task_mode:
+            raise BadAction(
+                "no login is stored for a task: the adapter asks the person for what only they have, with "
+                "login_required(...) and run_resumed"
+            )
         if self._login:
             raise BadAction("a login is stored: if the courier refuses it, use login_refused")
         if self._proven() or self.data_seen_at is not None:
@@ -2726,6 +2736,11 @@ class Toolbox:
         """The courier is reached on a host outside its domain (Phase 6): a platform admin
         decides. Never a host the Engine could not approve, nor one already reachable."""
         host = action.text("host", limit=253).strip().lower()
+        if self._task_mode:
+            raise BadAction(
+                "the person approved these sites and no other. If the task cannot be done without that "
+                "host, say so with no_online_tracking and name it in the reason"
+            )
         action.text("why", default="", limit=500)
         if (
             not psl.public_host(host)

@@ -1,6 +1,6 @@
-# Courier Tracking System
+# Deterministic Automation
 
-A multi-provider courier tracking system: a Rust Engine that owns the database and business logic, Python adapter workers that talk to courier providers, and RabbitMQ between them.
+A system that does tasks for people on web sites and services, the same way every time: a Rust Engine that owns the database and business logic, Python adapter workers that do the work, RabbitMQ between them, and an AI agent that builds and repairs couriers' adapters. Tracking parcels at couriers is one of its tasks, not the whole of it: [docs/general-tasks.md](docs/general-tasks.md) says how any other task is added and run. The AI building and repairing any task's adapter is the next phase.
 
 ## Architecture
 
@@ -24,6 +24,7 @@ More in [docs/architecture.md](docs/architecture.md).
 
 ## Documents
 
+- [docs/general-tasks.md](docs/general-tasks.md) — any task: how one is run, what a user is told when it cannot be done, how one is added
 - [docs/install.md](docs/install.md) — installing a server (`./install.sh`) and how updates arrive
 - [docs/courier-cli.md](docs/courier-cli.md) — the `courier` command-line tool: track a parcel by the courier's name, list requests, answer challenges, approve a courier's website
 - [docs/architecture.md](docs/architecture.md) — system-wide architecture

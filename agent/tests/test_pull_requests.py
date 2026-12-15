@@ -147,6 +147,8 @@ def github_answering(
             return httpx.Response(502, json={"message": "Bad Gateway"})
         if request.method == "DELETE" and "/git/refs/heads/" in path:
             return httpx.Response(204)
+        if request.method == "PATCH" and path.endswith("/pulls/7"):
+            return httpx.Response(200, json={})
         if "/commits/" in path:
             listed = by_commit.get(path.split("/commits/")[1].split("/")[0], [])
             return httpx.Response(200, json=[p for p in listed if p["state"] == "open" or p["merged_at"]])
@@ -281,6 +283,28 @@ def test_a_task_whose_commit_cannot_be_asked_about_does_not_stop_the_others() ->
         AwaitingReview(TASK[:-4] + "0001", "demopost", "unknown"), AwaitingReview(TASK, "demosite", SHA)
     )
     github = github_answering({SHA: [pull("ai-repair/x-1", 7, merged=True)]})
+    assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 1  # type: ignore[arg-type]
+    assert engine.told == [(TASK, "merged", SHA)]
+
+
+def test_the_open_pull_request_of_a_withdrawn_task_is_closed_and_no_other() -> None:
+    # Review of Phase 14: it stayed open, and a merge would have installed the task.
+    for withdrawn in (True, False):
+        task = AwaitingReview(TASK, "wordcount", SHA, None, "new_task", withdrawn)
+        asked: list[str] = []
+        github = github_answering({SHA: [pull("ai-repair/x-1", 7, state="open")]}, asked)
+        assert report_reviewed_pull_requests(Engine(task), github, "main", "ai-repair/") == 0  # type: ignore[arg-type]
+        assert any(line.startswith("PATCH") and line.endswith("/pulls/7") for line in asked) is withdrawn
+
+
+def test_one_that_cannot_be_closed_does_not_stop_the_others() -> None:
+    other = TASK[:-4] + "0001"
+    engine = Engine(
+        AwaitingReview(other, "wordcount", OTHER_SHA, None, "new_task", True),
+        AwaitingReview(TASK, "demosite", SHA),
+    )
+    merged = pull("ai-repair/x-1", 7, merged=True)
+    github = github_answering({OTHER_SHA: [pull("ai-repair/y-1", 8, state="open")], SHA: [merged]})
     assert report_reviewed_pull_requests(engine, github, "main", "ai-repair/") == 1  # type: ignore[arg-type]
     assert engine.told == [(TASK, "merged", SHA)]
 

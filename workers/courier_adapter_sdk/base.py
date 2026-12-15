@@ -66,6 +66,8 @@ class TrackingResult:
     #: The ETA, origin, destination and weight, when the courier shows them (Review_1 part
     #: 3c). Never the recipient.
     shipment: ShipmentDetails | None = None
+    #: A general task's result (``TaskAdapter``, DAF Phase 13); None for a courier's lookup.
+    result: dict[str, Any] | None = None
 
 
 class Adapter(ABC):

@@ -290,7 +290,7 @@ pub async fn lock_shipment_for_request(
         "SELECT s.id AS shipment_id, s.provider_id, s.tracking_number, s.current_status, s.archived_at
          FROM tracking_requests r
          JOIN shipments s ON s.id = r.shipment_id
-         WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active'
+         WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active' AND s.inputs IS NULL
          FOR UPDATE OF s",
     )
     .bind(request_id)
@@ -321,6 +321,9 @@ pub async fn cancel_request_as(
         "UPDATE tracking_requests
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE id = $1 AND status = 'active'
+           -- A run of a task is removed by `services::tasks`, once it has ended.
+           AND NOT EXISTS (SELECT 1 FROM shipments rs
+                           WHERE rs.id = shipment_id AND rs.inputs IS NOT NULL)
            AND (user_id = $2
                 OR ($3::uuid IS NOT NULL
                     AND user_id IN (SELECT id FROM users WHERE organization_id = $3)))",
@@ -677,7 +680,7 @@ pub async fn find_request(
 ) -> Result<Option<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("NULL::text"),
-        " WHERE r.user_id = $1 AND r.status = 'active' AND r.id = $2"
+        " WHERE r.user_id = $1 AND r.status = 'active' AND s.inputs IS NULL AND r.id = $2"
     ))
     .bind(user_id)
     .bind(request_id)
@@ -685,7 +688,8 @@ pub async fn find_request(
     .await
 }
 
-/// Newest first. `before` is the ID of the last item of the previous page.
+/// Newest first. `before` is the ID of the last item of the previous page. Runs of general
+/// tasks (`services::tasks`) are no tracking requests: no read here returns one.
 pub async fn list_requests(
     pool: &PgPool,
     user_id: Uuid,
@@ -694,7 +698,7 @@ pub async fn list_requests(
 ) -> Result<Vec<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("NULL::text"),
-        " WHERE r.user_id = $1 AND r.status = 'active'
+        " WHERE r.user_id = $1 AND r.status = 'active' AND s.inputs IS NULL
             AND ($2::uuid IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3"
     ))
     .bind(user_id)
@@ -714,7 +718,7 @@ pub async fn list_requests_of_organization(
 ) -> Result<Vec<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("u.email"),
-        " WHERE u.organization_id = $1 AND r.status = 'active'
+        " WHERE u.organization_id = $1 AND r.status = 'active' AND s.inputs IS NULL
             AND ($2::uuid IS NULL OR r.id < $2) ORDER BY r.id DESC LIMIT $3"
     ))
     .bind(organization)
@@ -732,7 +736,7 @@ pub async fn find_request_in_organization(
 ) -> Result<Option<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("u.email"),
-        " WHERE u.organization_id = $1 AND r.status = 'active' AND r.id = $2"
+        " WHERE u.organization_id = $1 AND r.status = 'active' AND s.inputs IS NULL AND r.id = $2"
     ))
     .bind(organization)
     .bind(request_id)
@@ -749,7 +753,9 @@ pub async fn shipment_id_for_request_in_organization(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar::<_, Uuid>(
         "SELECT r.shipment_id FROM tracking_requests r JOIN users u ON u.id = r.user_id
-          WHERE r.id = $1 AND u.organization_id = $2 AND r.status = 'active'",
+          WHERE r.id = $1 AND u.organization_id = $2 AND r.status = 'active'
+            AND NOT EXISTS (SELECT 1 FROM shipments rs
+                           WHERE rs.id = r.shipment_id AND rs.inputs IS NOT NULL)",
     )
     .bind(request_id)
     .bind(organization)
@@ -764,7 +770,10 @@ pub async fn shipment_id_for_request(
     request_id: Uuid,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar::<_, Uuid>(
-        "SELECT shipment_id FROM tracking_requests WHERE id = $1 AND user_id = $2 AND status = 'active'",
+        "SELECT r.shipment_id FROM tracking_requests r
+          WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active'
+            AND NOT EXISTS (SELECT 1 FROM shipments rs
+                           WHERE rs.id = r.shipment_id AND rs.inputs IS NOT NULL)",
     )
     .bind(request_id)
     .bind(user_id)
@@ -780,7 +789,7 @@ pub async fn find_request_any(
 ) -> Result<Option<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("u.email"),
-        " WHERE r.status = 'active' AND r.id = $1"
+        " WHERE r.status = 'active' AND s.inputs IS NULL AND r.id = $1"
     ))
     .bind(request_id)
     .fetch_optional(pool)
@@ -795,7 +804,7 @@ pub async fn list_all_requests(
 ) -> Result<Vec<RequestRow>, sqlx::Error> {
     sqlx::query_as::<_, RequestRow>(concat!(
         request_select!("u.email"),
-        " WHERE r.status = 'active'
+        " WHERE r.status = 'active' AND s.inputs IS NULL
             AND ($1::uuid IS NULL OR r.id < $1) ORDER BY r.id DESC LIMIT $2"
     ))
     .bind(before)
@@ -811,7 +820,10 @@ pub async fn shipment_id_for_any_request(
     request_id: Uuid,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar::<_, Uuid>(
-        "SELECT shipment_id FROM tracking_requests WHERE id = $1 AND status = 'active'",
+        "SELECT r.shipment_id FROM tracking_requests r
+          WHERE r.id = $1 AND r.status = 'active'
+            AND NOT EXISTS (SELECT 1 FROM shipments rs
+                           WHERE rs.id = r.shipment_id AND rs.inputs IS NOT NULL)",
     )
     .bind(request_id)
     .fetch_optional(pool)

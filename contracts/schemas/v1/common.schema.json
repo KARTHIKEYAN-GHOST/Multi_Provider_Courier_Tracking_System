@@ -66,7 +66,8 @@
         "ADAPTER_TIMEOUT",
         "INTERNAL",
         "UNKNOWN",
-        "SESSION_LOST"
+        "SESSION_LOST",
+        "NOT_POSSIBLE"
       ]
     },
     "location": {

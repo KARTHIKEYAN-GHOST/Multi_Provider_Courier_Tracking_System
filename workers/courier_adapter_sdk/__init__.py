@@ -12,6 +12,8 @@ from .errors import (
     Blocked,
     NetworkConnectError,
     NetworkTimeout,
+    NothingFound,
+    NotPossible,
     ParseError,
     ProviderServerError,
     RateLimited,
@@ -33,6 +35,7 @@ from .interventions import (
 from .runner import run
 from .saved_logins import SavedLogin
 from .sessions import RELOGIN_KEY
+from .tasks import TaskAdapter, TaskRequest
 
 __all__ = [
     "RELOGIN_KEY",
@@ -49,6 +52,8 @@ __all__ = [
     "NeedsHuman",
     "NetworkConnectError",
     "NetworkTimeout",
+    "NotPossible",
+    "NothingFound",
     "ParseError",
     "ProviderServerError",
     "RateLimited",
@@ -59,6 +64,8 @@ __all__ = [
     "Secret",
     "ShipmentDetails",
     "ShipmentNotFound",
+    "TaskAdapter",
+    "TaskRequest",
     "TrackRequest",
     "TrackingEvent",
     "TrackingResult",

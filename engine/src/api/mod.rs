@@ -14,6 +14,8 @@ pub mod people;
 pub mod providers;
 pub mod rate_limit;
 pub mod status_mappings;
+pub mod task_requests;
+pub mod tasks;
 pub mod tracking_requests;
 pub mod transport;
 pub mod webhooks;
@@ -149,6 +151,22 @@ pub fn router(state: AppState) -> Router {
         .route("/holds", get(holds::list))
         .route("/jobs/{id}/hold", post(holds::arm))
         .route("/jobs/{id}/handback", post(holds::handback))
+        .route("/tasks", get(tasks::list))
+        .route("/tasks/{key}", get(tasks::get_one))
+        .route("/tasks/{key}/runs", post(tasks::start))
+        .route(
+            "/task-requests",
+            get(task_requests::list).post(task_requests::create),
+        )
+        .route(
+            "/task-requests/{id}",
+            get(task_requests::get_one).delete(task_requests::remove),
+        )
+        .route("/task-requests/{id}/approve", post(task_requests::approve))
+        .route("/task-requests/{id}/revise", post(task_requests::revise))
+        .route("/runs", get(tasks::runs))
+        .route("/runs/{id}", get(tasks::run).delete(tasks::remove))
+        .route("/runs/{id}/questions", get(tasks::questions))
         .route(
             "/tasks/{key}/lifecycle",
             get(lifecycle::view).post(lifecycle::propose),

@@ -558,7 +558,10 @@ async fn open_repair(conn: &mut PgConnection, job_id: Uuid) -> Result<bool, sqlx
                                             JOIN adapters a ON a.id = j.adapter_id WHERE j.id = $2)
                          AND f.created_at > now() - interval '14 days')
                   ORDER BY (f.job_id = $2) DESC, f.created_at DESC, f.id DESC LIMIT 1) f
-          WHERE daf_paused((SELECT p.code FROM providers p WHERE p.id = daf_job_provider($2))) IS NULL
+          -- A general task is repaired by `repairs::record_failure` (DAF Phase 14).
+          WHERE NOT EXISTS (SELECT 1 FROM providers tp
+                             WHERE tp.id = daf_job_provider($2) AND tp.kind = 'task')
+            AND daf_paused((SELECT p.code FROM providers p WHERE p.id = daf_job_provider($2))) IS NULL
             AND NOT EXISTS (SELECT 1 FROM repair_tasks t WHERE t.adapter_key = f.adapter_key AND (
                     t.status IN ('pending', 'running')
                  OR (t.status = 'published' AND t.adapter_version = f.adapter_version

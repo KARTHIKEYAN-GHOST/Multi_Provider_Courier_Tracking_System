@@ -97,6 +97,7 @@ from .sessions import (
     SessionStore,
     SessionStoreUnavailable,
 )
+from .tasks import is_once
 from .testing import FaultInjection, SimulateCrash, SimulateDuplicateResult, SimulateHang
 from .topology import WorkerRoutes, routes_for
 
@@ -189,6 +190,17 @@ class SessionNotStorable(AdapterError):
 
     error_class = ErrorClass.INTERNAL
     retryable = False
+
+
+class MayHaveBeenDone(AdapterError):
+    """A run that cannot be taken back (DAF Phase 13) came back to the queue after it was
+    begun: its worker stopped. Nobody can tell how far it got, so it is not begun again."""
+
+    error_class = ErrorClass.UNKNOWN
+    retryable = False
+
+    def __init__(self) -> None:
+        super().__init__("the program that does this task stopped while it ran, and it is not repeated")
 
 
 class _AlreadyReported(Exception):
@@ -337,9 +349,7 @@ class Worker:
         # Engine's queue deadline covers, not part of the execution's own deadline (review of
         # M18: a long wait after job.started let the reaper start the job a second time).
         await self._spaced(job.min_interval_ms)
-        if delivery.delivery_count == 0 and utc_now() > job.expires_at + timedelta(
-            seconds=self.settings.worker_expiry_skew_s
-        ):
+        if self._too_late(job, delivery.delivery_count):
             # Waited past the queue deadline: the Engine closes this attempt itself.
             execution.log.info("job_dropped_expired", expires_at=job.expires_at.isoformat())
             await delivery.ack()
@@ -352,6 +362,7 @@ class Worker:
             correlation_id=execution.envelope.correlation_id,
             log=execution.log,
             credential_ref=job.credential_ref,
+            acts_once=is_once(job.params),
             _resolver=self.resolver,
             _logins=self._logins,
             _login_key=self._login_key,
@@ -365,9 +376,25 @@ class Worker:
             # A lookup for the more behind the customer's own details (2026-12-10): a sign-in
             # it makes is theirs; nothing of it is loaded or kept for other lookups.
             ctx.saved_login.typed_by_a_person()
+        # A general task's inputs too (DAF Phase 13), as many as a result may carry.
+        for name, value in _scalar_inputs(job.params)[:_MAX_INPUT_PARAMS]:
+            ctx._journal_v2.param(name, value)
+        once = is_once(job.params)
         lease: _Lease | None = None
         try:
             refused: _Outcome | None = None
+            if once and not isinstance(job, JobResume):  # a resume has its lease and used answer
+                try:
+                    if not await self._begin_once(job, execution.execution_id):
+                        if execution.delivery_count == 0 and job.attempt == 1:
+                            # A second copy of the message: the first is doing it.
+                            execution.log.info("run_already_begun")
+                            await delivery.ack()
+                            return
+                        refused = _Outcome(Outcome.FAILURE, error=describe(MayHaveBeenDone()))
+                except AdapterError as error:
+                    # Nobody can tell whether it was begun: do not begin it.
+                    refused = _Outcome(Outcome.FAILURE, error=describe(error))
             if isinstance(job, JobResume) and self.sessions is not None:
                 # Only one execution at a time may continue a session (see _take_lease).
                 try:
@@ -580,8 +607,7 @@ class Worker:
         # Queue-wait deadline. A FIRST delivery that arrives after expires_at is dropped: the
         # Engine has closed, or is about to close, this attempt. A redelivery is always
         # executed, because an earlier execution may already have told the Engine it started.
-        deadline = job.expires_at + timedelta(seconds=self.settings.worker_expiry_skew_s)
-        if delivery.delivery_count == 0 and utc_now() > deadline:
+        if self._too_late(job, delivery.delivery_count):
             log.info("job_dropped_expired", expires_at=job.expires_at.isoformat())
             await delivery.ack()
             return None
@@ -590,6 +616,15 @@ class Worker:
         return _Execution(
             envelope, execution_id, delivery.delivery_count, log.bind(execution_id=execution_id)
         )
+
+    def _too_late(self, job: JobTrack, delivery_count: int) -> bool:
+        """Whether the Engine has closed, or is about to close, this attempt: see ``_accept``.
+        A run that cannot be taken back (DAF Phase 13) is not begun after its deadline on any
+        delivery: the user was told it did not run and may have started another."""
+        if is_once(job.params) and not isinstance(job, JobResume):
+            return utc_now() > job.expires_at
+        skew = timedelta(seconds=self.settings.worker_expiry_skew_s)
+        return delivery_count == 0 and utc_now() > job.expires_at + skew
 
     async def _spaced(self, min_interval_ms: int | None) -> None:
         """Waits until ``min_interval_ms`` has passed since this worker last started a call to
@@ -638,6 +673,7 @@ class Worker:
                     ctx.without_login(answer.raw_response),
                     ctx.without_login_in_events(answer.events),
                     ctx.without_login_in_shipment(getattr(answer, "shipment", None)),
+                    ctx.without_login_in_result(getattr(answer, "result", None)),
                 )
             return duplicate, _Outcome(Outcome.SUCCESS, answer=answer)
         except NeedsHuman as pause:
@@ -762,6 +798,11 @@ class Worker:
         try:
             return await call
         except AuthExpired:
+            if is_once(request.params):
+                # It may be half done: neither begun again nor asked about (DAF Phase 13).
+                if ctx.saved_login.used:
+                    await self._forget_saved_login(ctx)
+                raise
             if not ctx.saved_login.used:
                 self._raise_relogin(ctx)
                 raise
@@ -790,6 +831,17 @@ class Worker:
         fields = type(self.adapter).relogin_fields
         if fields:
             raise relogin_required(type(self.adapter).relogin_prompt, fields, {RELOGIN_KEY: True}) from None
+
+    async def _begin_once(self, job: JobTrack, execution_id: str) -> bool:
+        """Takes the right to begin a run that cannot be taken back (DAF Phase 13); False when
+        an execution of this job, of any attempt, took it before. The Engine's database says
+        so: the session store forgets everything when it is restarted."""
+        ask = getattr(self.resolver, "begin_run", None)
+        if ask is None:
+            raise CredentialDenied(
+                "this worker has no token for the Engine's internal API; it cannot begin this run safely"
+            )
+        return bool(await ask(job.job_id, job.attempt, execution_id))
 
     async def _pause(
         self, challenge: Challenge, login_ref: str | None, browser_state: dict[str, Any] | None = None
@@ -956,6 +1008,7 @@ class Worker:
             # letters to be tried again; bug fixes 6b).
             events=outcome.answer.events if outcome.answer else None,
             shipment=outcome.answer.shipment if outcome.answer else None,
+            result=getattr(outcome.answer, "result", None),
             error=outcome.error,
             metrics=Metrics(
                 duration_ms=duration_ms,
@@ -1019,6 +1072,7 @@ class Worker:
                     "raw_response": None,
                     "events": None,
                     "shipment": None,
+                    "result": None,
                     "error": ErrorInfo(
                         error_class=ErrorClass.INTERNAL,
                         message=f"result of {len(body)} bytes exceeds the message size limit",
@@ -1045,6 +1099,19 @@ class Worker:
             error_class=payload.error.error_class.value if payload.error else None,
             duration_ms=duration_ms,
         )
+
+
+#: Beside the number itself; a result carries ten parameters.
+_MAX_INPUT_PARAMS = 9
+
+
+def _scalar_inputs(params: dict[str, Any]) -> list[tuple[str, str]]:
+    """The texts and numbers a general task was given, by name."""
+    task = params.get("task")
+    inputs = task.get("inputs") if isinstance(task, dict) else None
+    if not isinstance(inputs, dict):
+        return []
+    return [(k, str(v)) for k, v in inputs.items() if isinstance(v, str | int | float) and v != ""]
 
 
 def _failed_fields(error: ValidationError) -> str:

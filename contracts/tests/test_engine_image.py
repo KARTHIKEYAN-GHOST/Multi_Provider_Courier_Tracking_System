@@ -44,3 +44,18 @@ def test_every_embedded_file_is_copied_into_the_image():
 def test_embedded_files_exist():
     for f in embedded():
         assert (ROOT / f).is_file(), f
+
+
+def test_a_change_of_anything_in_the_image_publishes_a_new_one() -> None:
+    """DAF Phase 13: publish-images.sh reuses the last image while its listed inputs are the same.
+    A file the image copies but the list lacks (a task, the registry) never reached a server."""
+    script = (ROOT / "infrastructure" / "publish-images.sh").read_text()
+    inputs = re.search(r'\[engine\]="(engine [^"]+)"', script).group(1).split()
+    for source in copied():
+        assert any(source == i or source.startswith(i + "/") for i in inputs), source
+
+
+def test_the_image_holds_every_task() -> None:
+    text = (ROOT / "engine" / "Dockerfile").read_text()
+    place = re.search(r"^COPY tasks (\S+)$", text, re.M).group(1)
+    assert f"ENV ENGINE_TASKS_DIR={place}" in text

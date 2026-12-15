@@ -8,10 +8,12 @@
 
 pub mod conformance;
 pub mod courier;
+pub mod general;
 pub mod graph;
 pub mod load;
 pub mod manifest;
 pub mod rules;
+pub mod schema;
 pub mod strict;
 pub mod taxonomy;
 

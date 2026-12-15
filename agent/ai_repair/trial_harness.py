@@ -19,6 +19,10 @@ person through the service, at most three times per run: ``{"request": {"ask": {
 answered with ``{"answer": ...}`` (or nothing, when nobody answered), and the adapter's
 ``resume`` runs in this same process. The answer lives only in a local variable.
 
+With "task" (DAF Phase 14: {"request": ..., "inputs": {...}, "once": bool}) and "timeout_s", a general
+task's adapter does that one request instead: its outcome is "done" with the result it returned, or
+"last_step" when it reached ``ctx.point_of_no_return()``, where every trial stops.
+
 With "replay", the service answers every request from a page kept on this machine, not from
 the courier (``Trial.replay``), and the stored login is given as placeholders of any field the
 adapter asks for: nothing is sent anywhere, so no field is missing.
@@ -120,6 +124,8 @@ def main() -> int:
 
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
     fields: list[str] = [str(f) for f in config.get("fields", [])]
+    task = config["task"] if isinstance(config.get("task"), dict) else None
+    timeout_s = float(config.get("timeout_s") or LOOKUP_TIMEOUT_S)
     replaying = config.get("replay") is True
     #: The requesters' own numbers, whose results come back (Phase 9, 0b); never in a replay.
     results_for = set() if replaying else {str(n) for n in config.get("results_for", [])}
@@ -257,7 +263,14 @@ def main() -> int:
         # As in a worker: only a stored login's sign-in is kept (none without one).
         return "trial-login" if fields or replaying else None
 
+    class LastStep(BaseException):
+        """The adapter reached what cannot be taken back. No ``except Exception`` of its own
+        catches it: nothing after it runs."""
+
     class TrialContext(JobContext):
+        def point_of_no_return(self) -> None:
+            raise LastStep
+
         def http(self, **options: Any) -> httpx.AsyncClient:
             # Whatever transport the adapter names, its requests go through the service.
             options["transport"] = Forward()
@@ -310,7 +323,12 @@ def main() -> int:
         ``keep``: a requester's own number (Phase 9, 0b): its events and shipment come back as
         the SDK's contract objects, at most ``MAX_RESULT_BYTES``, for the user to see at once."""
         try:
-            result = await asyncio.wait_for(call, LOOKUP_TIMEOUT_S)
+            result = await asyncio.wait_for(call, timeout_s)
+            if task is not None:
+                kept = result.result
+                if len(json.dumps(kept)) > MAX_RESULT_BYTES:
+                    return {"outcome": "error", "class": "ResultTooLarge", "message": ""}, None
+                return {"outcome": "done", "result": kept}, None
             found = {"outcome": "events", "events": len(result.events), "shape": shape(result, code_of)}
             if result.events:
                 # What identifies these events, as a digest (2026-12-09): a made-up number given
@@ -339,6 +357,8 @@ def main() -> int:
                 else:
                     found["result_too_large"] = True
             return found, None
+        except LastStep:
+            return {"outcome": "last_step"}, None
         except ShipmentNotFound:
             return {"outcome": "not_found"}, None
         except NeedsHuman as asked:
@@ -370,7 +390,9 @@ def main() -> int:
         # The kind the user said the number is, as a worker sends it (2026-12-10). Never
         # "person_waiting" or "details": the trial checks the basic result, which asks nobody.
         kind = kinds.get(number)
-        params = {"number_type": kind} if isinstance(kind, str) else {}
+        params: dict[str, Any] = {"number_type": kind} if isinstance(kind, str) else {}
+        if task is not None:
+            params["task"] = task
         request = TrackRequest(provider_code=key, tracking_number=number, params=params)
         keep = number in results_for
         try:

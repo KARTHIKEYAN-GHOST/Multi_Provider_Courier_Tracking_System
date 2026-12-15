@@ -109,7 +109,8 @@
       { "code": "INTERVENTION_EXPIRED", "adapter": "engineClassifier", "stages": ["lookup"] },
       { "code": "CHALLENGE_LIMIT_EXCEEDED", "adapter": "engineClassifier", "stages": ["lookup"] },
       { "code": "AMBIGUOUS_LOOKUP", "adapter": "engineClassifier", "stages": ["lookup"] },
-      { "code": "DISABLED", "adapter": "engineClassifier", "stages": ["lookup"] }
+      { "code": "DISABLED", "adapter": "engineClassifier", "stages": ["lookup"] },
+      { "code": "NOT_POSSIBLE", "adapter": "adapterErrors", "stages": ["lookup"] }
     ],
     "routes": {
       "HUMAN_CANCEL":            { "disposition": "message_only", "wake": "never", "terminal": true },
@@ -156,7 +157,9 @@
       "INTERVENTION_EXPIRED":    { "class": "INPUT_TIMEOUT", "reason": "no_answer", "disposition": "message_only", "wake": "never", "terminal": true },
       "CHALLENGE_LIMIT_EXCEEDED": { "class": "EXTERNAL_REJECTION", "reason": "{kind}_rejected", "disposition": "message_only", "wake": "if_bound_and_repeating", "terminal": true },
       "DISABLED":                { "class": "HUMAN_CANCEL", "reason": "kill_switch", "disposition": "message_only", "wake": "never", "terminal": true,
-                                   "userMessage": "The operator paused this courier, so the lookup stopped. Refresh it once the courier is back." }
+                                   "userMessage": "The operator paused this courier, so the lookup stopped. Refresh it once the courier is back." },
+      "NOT_POSSIBLE":            { "class": "EXTERNAL_REJECTION", "reason": "not_possible", "disposition": "message_only", "wake": "never", "terminal": true,
+                                   "userMessage": "This cannot be done; the reason is given with it." }
     },
     "escalation": { "repeatThreshold": 3, "windowDays": 14, "to": "owner" }
   },

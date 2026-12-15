@@ -99,6 +99,8 @@ pub enum ErrorClass {
     AmbiguousLookup,
     /// The kill switch stopped the run while it ran (DAF 09 §13): it ends `disabled`.
     Disabled,
+    /// What was asked cannot be done, and why is in the message (worker-reported; final).
+    NotPossible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -155,7 +157,7 @@ impl JobOutcome {
 }
 
 impl ErrorClass {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::NetworkTimeout,
         Self::NetworkConnect,
         Self::Http5xx,
@@ -176,6 +178,7 @@ impl ErrorClass {
         Self::ChallengeLimitExceeded,
         Self::AmbiguousLookup,
         Self::Disabled,
+        Self::NotPossible,
     ];
 
     /// Classes only the Engine may assign. They are absent from the message schema, so a
@@ -321,6 +324,7 @@ mod tests {
                 ChallengeLimitExceeded => 17,
                 AmbiguousLookup => 18,
                 Disabled => 19,
+                NotPossible => 20,
             }
         }
         fn trigger(t: JobTrigger) -> usize {

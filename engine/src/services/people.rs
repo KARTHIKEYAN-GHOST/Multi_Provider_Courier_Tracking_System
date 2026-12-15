@@ -164,6 +164,9 @@ async fn move_or_end_requests(
         Some(to) => sqlx::query(
             "UPDATE tracking_requests r SET user_id = $2, updated_at = now()
               WHERE r.user_id = $1 AND r.status = 'active'
+                -- A run of a task is its user's alone (DAF Phase 13): it ends with them.
+                AND NOT EXISTS (SELECT 1 FROM shipments rs
+                                 WHERE rs.id = r.shipment_id AND rs.inputs IS NOT NULL)
                 AND NOT EXISTS (SELECT 1 FROM tracking_requests o
                                  WHERE o.user_id = $2 AND o.shipment_id = r.shipment_id
                                    AND o.status = 'active')",

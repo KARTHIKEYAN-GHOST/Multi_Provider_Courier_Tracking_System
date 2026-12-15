@@ -16,12 +16,13 @@ import structlog
 from . import outage
 from .config import Settings
 from .discover import DiscoveryFailed, Finder, NetworkUnreachable, NoOnlineTracking
-from .engine import AwaitingReview, EngineClient, EngineUnavailable, Task
+from .engine import AwaitingReview, DraftGone, EngineClient, EngineUnavailable, Task
 from .github import GitHub, GitHubError, Reviewed
-from .llm import Model, build_model
+from .llm import BudgetUsedUp, Metered, Model, ModelError, Usage, build_model
 from .mapper import propose_mappings
 from .sandbox import Bubblewrap, SandboxUnavailable, browser_roots, keep_to_itself, python_roots
 from .service import Repairer, TaskFailed
+from .task_draft import DraftFailed, make_draft
 
 log = structlog.get_logger()
 
@@ -94,21 +95,80 @@ def discover_once(engine: EngineClient, task: Task, finder: Finder | None) -> No
         engine.failed(task, refused)
 
 
+def draft_once(engine: EngineClient, task: Task, model: Model | None) -> None:
+    """Drafts a task somebody asked for (DAF Phase 14). No clone, no website, no login: only
+    the model. Its tokens are reported before the draft ends the task."""
+    metered = Metered(model, task.token_budget) if model is not None else None
+    told = Usage()
+
+    def tell() -> None:
+        """The tokens used since the last time: the Engine adds up what it is told."""
+        if metered is None:
+            return
+        now = metered.usage
+        since = Usage()
+        since.add(
+            now.input_tokens - told.input_tokens,
+            now.output_tokens - told.output_tokens,
+            *(
+                None if a is None else a - (b or 0)
+                for a, b in (
+                    (now.cache_read_tokens, told.cache_read_tokens),
+                    (now.cache_write_tokens, told.cache_write_tokens),
+                )
+            ),
+        )
+        told.add(since.input_tokens, since.output_tokens, since.cache_read_tokens, since.cache_write_tokens)
+        _send_usage(engine, metered, since, task)
+
+    class Drafting:
+        """The Engine, told the tokens before each draft: once one is taken the task has ended."""
+
+        def draft(self, of: Task, body: dict[str, Any]) -> str | None:
+            tell()
+            return engine.draft(of, body)
+
+    try:
+        if metered is None:
+            raise DraftFailed("drafting a task is not set up in this repair service")
+        make_draft(Drafting(), metered, task)
+        log.info("task_drafted", task=task.id)
+    except KeyboardInterrupt:
+        log.warning("task_interrupted", task=task.id, adapter=task.adapter_key)
+        tell()
+        with contextlib.suppress(EngineUnavailable):
+            engine.failed(task, "the repair service was stopped while working on this task")
+        raise
+    except DraftGone:
+        log.info("draft_not_wanted", task=task.id)
+    except EngineUnavailable:
+        raise
+    except Exception as error:
+        known = isinstance(error, (DraftFailed, ModelError))
+        reason = str(error) if known else f"unexpected error in the repair service ({type(error).__name__})"
+        log.warning("task_failed", task=task.id, adapter=task.adapter_key, reason=reason[:500])
+        tell()
+        engine.failed(task, reason, token_cap=isinstance(error, BudgetUsedUp))
+
+
 def _report_usage(engine: EngineClient, repairer: Repairer, task: Task) -> None:
     """The tokens the task used, before its result (Review_1 part 3b): once the result is in,
     the task is no longer running and the Engine takes no usage for it. A usage that cannot be
     reported is logged and the result is reported anyway."""
     metered = getattr(repairer, "metered", None)
-    if metered is None:
-        return
+    if metered is not None:
+        _send_usage(engine, metered, metered.usage, task)
+
+
+def _send_usage(engine: EngineClient, metered: Metered, usage: Usage, task: Task) -> None:
     try:
         engine.usage(
             task,
-            metered.usage.input_tokens,
-            metered.usage.output_tokens,
+            usage.input_tokens,
+            usage.output_tokens,
             model=str(getattr(metered, "last_model", metered.name) or "") or None,
-            cache_read=metered.usage.cache_read_tokens,
-            cache_write=metered.usage.cache_write_tokens,
+            cache_read=usage.cache_read_tokens,
+            cache_write=usage.cache_write_tokens,
         )
     except EngineUnavailable as error:
         log.warning("usage_not_reported", task=task.id, reason=str(error)[:200])
@@ -130,6 +190,9 @@ def run_once(
         return False
     if task.kind == "discover":
         discover_once(engine, task, finder)
+        return True
+    if task.kind == "draft_task":
+        draft_once(engine, task, getattr(repairer, "model", None))
         return True
     # Only a push for this claim leaves the task claimed when stopped.
     if hasattr(repairer, "pushed_task"):
@@ -203,6 +266,9 @@ def run_once(
             _report_published(
                 engine, task, done.commit_sha, done.summary, proven=done.proven, record=done.record
             )
+            if task.kind == "new_task" or "task" in task.request:
+                # Withdrawn while it was being proposed: the Engine took no report of it.
+                repairer.take_back(task)
         else:
             engine.failed(task, "dry run: checked and committed locally, not pushed", dry_run=True)
     return True
@@ -270,6 +336,13 @@ def report_reviewed_pull_requests(
                 told += 1
             continue
         if reviewed.state == "open":
+            if task.withdrawn:
+                # The next round sees it closed and tells the Engine.
+                try:
+                    github.close_pull_request(reviewed.pull.number)
+                    log.info("withdrawn_pull_request_closed", task=task.id, pull_request=reviewed.pull.url)
+                except GitHubError as error:  # tried again in the next round
+                    log.warning("withdrawn_pull_request_not_closed", task=task.id, reason=str(error)[:200])
             continue
         if reviewed.state == "merged":
             new = engine.merged(task.id, task.commit_sha)

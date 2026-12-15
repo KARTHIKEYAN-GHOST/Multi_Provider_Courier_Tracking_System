@@ -68,4 +68,4 @@ plugins = ["pydantic.mypy"]
 # this file (the deploy gate refuses it), so a new AI adapter is covered without a change here.
 # lint_scope.py prints what follows from this list for the Makefile.
 [tool.courier-checks]
-strict-adapters = ["dummy", "demosite", "democargo", "demosecure"]
+strict-adapters = ["dummy", "demosite", "democargo", "demosecure", "demo_desk"]

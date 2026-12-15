@@ -1,0 +1,36 @@
+{
+  "title": "Book Finder",
+  "method": "scrape",
+  "minIntervalMs": 1000,
+  "requests": {
+    "reserve": {
+      "title": "Reserve a copy",
+      "result": {
+        "type": "object",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "search": {
+      "title": "Find a book",
+      "result": {
+        "type": "object",
+        "required": [
+          "price"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "price": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  }
+}

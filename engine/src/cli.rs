@@ -622,6 +622,9 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         parked_check: crate::messaging::broker::PARKED_CHECK_EVERY,
     };
 
+    // Any task, not only the one built in (DAF Phase 13).
+    offer_tasks(&pool, config.engine_tasks_dir.as_deref()).await?;
+
     let shutdown = CancellationToken::new();
     let health = BrokerHealth::default();
     let mut background = tokio::task::JoinSet::new();
@@ -760,6 +763,33 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     shutdown.cancel();
     while background.join_next().await.is_some() {}
     tracing::info!("engine stopped");
+    Ok(())
+}
+
+/// Registers the general tasks of the tasks directory. A directory that was named must be
+/// there; without one named and none found, what was registered before stays offered.
+async fn offer_tasks(pool: &PgPool, named: Option<&str>) -> anyhow::Result<()> {
+    let root = match named.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(named) => std::path::PathBuf::from(named),
+        None => match ["tasks", "../tasks"]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|p| p.is_dir())
+        {
+            Some(found) => found,
+            None => {
+                tracing::warn!(
+                    "no tasks directory found (ENGINE_TASKS_DIR); the tasks stay as they were"
+                );
+                return Ok(());
+            }
+        },
+    };
+    let done = crate::services::tasks::register(pool, &root).await?;
+    for (task, reason) in &done.refused {
+        tracing::error!(%task, %reason, "a task cannot be offered");
+    }
+    tracing::info!(tasks = ?done.tasks, withdrawn = ?done.withdrawn, "tasks registered");
     Ok(())
 }
 

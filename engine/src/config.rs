@@ -111,6 +111,10 @@ pub struct Config {
     /// somebody waits on it (Phase 7.1). 30 to 365; the Engine refuses to start otherwise.
     #[serde(default = "default_no_tracking_recheck_days")]
     pub engine_no_tracking_recheck_days: i32,
+    /// The directory of the general tasks this system offers (`tasks/`, DAF Phase 13), read
+    /// when the Engine starts. Unset: `tasks` here or one directory up, where there is one.
+    #[serde(default)]
+    pub engine_tasks_dir: Option<String>,
 }
 
 fn default_no_tracking_recheck_days() -> i32 {
@@ -406,6 +410,7 @@ impl Config {
             ai_tokens_per_day: 0,
             ai_tokens_per_organization_per_day: 0,
             engine_no_tracking_recheck_days: default_no_tracking_recheck_days(),
+            engine_tasks_dir: None,
         }
     }
 }

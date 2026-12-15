@@ -68,6 +68,9 @@ pub async fn archive_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> 
                AND (
                    -- finished for longer than the reuse window
                    s.terminal_at < clock_timestamp() - p.reuse_window_days * interval '1 day'
+                   -- a run of a task, as long after it was asked for
+                   OR (s.inputs IS NOT NULL
+                       AND s.created_at < clock_timestamp() - p.reuse_window_days * interval '1 day')
                    -- or: no subscriber, and nothing has happened for that long
                    OR (NOT EXISTS (SELECT 1 FROM tracking_requests r
                                    WHERE r.shipment_id = s.id AND r.status = 'active')
@@ -128,10 +131,39 @@ pub async fn purge_due(
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    sqlx::query("UPDATE shipments SET purged_at = clock_timestamp() WHERE id = ANY($1)")
+    // What a run was given and what it gave back (DAF Phase 13).
+    sqlx::query("DELETE FROM task_results WHERE shipment_id = ANY($1)")
         .bind(&shipments)
         .execute(&mut *tx)
         .await?;
+    // And the sentences that may repeat it: why it was not possible, what was asked on the way.
+    for sql in [
+        "UPDATE adapter_execution_logs l SET error_message = NULL
+           FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+          WHERE l.job_id = j.id AND s.id = ANY($1) AND s.inputs IS NOT NULL
+            AND l.error_message IS NOT NULL",
+        "UPDATE job_attempts a SET error_message = NULL
+           FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+          WHERE a.job_id = j.id AND s.id = ANY($1) AND s.inputs IS NOT NULL
+            AND a.error_message IS NOT NULL",
+        "UPDATE human_interventions i SET prompt = '[deleted]'
+           FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+          WHERE i.job_id = j.id AND s.id = ANY($1) AND s.inputs IS NOT NULL",
+        "UPDATE tracking_jobs j SET last_error_message = NULL
+           FROM shipments s
+          WHERE s.id = j.shipment_id AND s.id = ANY($1) AND s.inputs IS NOT NULL
+            AND j.last_error_message IS NOT NULL",
+    ] {
+        sqlx::query(sql).bind(&shipments).execute(&mut *tx).await?;
+    }
+    sqlx::query(
+        "UPDATE shipments SET purged_at = clock_timestamp(), inputs_key = NULL,
+                inputs = CASE WHEN inputs IS NOT NULL THEN '{}'::jsonb END
+          WHERE id = ANY($1)",
+    )
+    .bind(&shipments)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok((shipments.len() as u64, events, raw))
 }
@@ -300,6 +332,7 @@ pub async fn run_maintenance(
             break;
         }
     }
+    super::task_requests::purge(pool, settings.retention_days).await?;
     loop {
         let (outbox, inbox) = clean_messages(pool, settings).await?;
         report.outbox_rows_deleted += outbox;
