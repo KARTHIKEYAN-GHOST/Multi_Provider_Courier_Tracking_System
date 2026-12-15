@@ -148,7 +148,7 @@ def test_what_each_step_sends_stays_bounded_over_a_long_task() -> None:
     model = Scripted([big_reply])
     tools = Tools(lambda action: untrusted("the server's answer", "z" * 30_000))
     with pytest.raises(AgentGaveUp):
-        Agent(model, "system", max_steps=120).run("TASK " + "t" * 50_000, tools, brief="brief")  # type: ignore[arg-type]
+        Agent(model, "system", max_steps=120).run("TASK " + "t" * 50_000, tools, brief="brief")
     sizes = [sent_size("system", asked) for asked in model.asked]
     assert len(sizes) == 120
     # The last step whole (reply and result), two cut, one line per older step.
@@ -196,7 +196,7 @@ def test_a_build_the_size_of_skyking_sends_well_under_600k_tokens() -> None:
     sizes = dict(plan)
     model = Scripted([*replies, act("finish", summary="done")])
     tools = Tools(lambda action: "r" * sizes.get(action.name, 0))
-    Agent(model, prompts.AGENT_SYSTEM, max_steps=80).run(task, tools, brief=prompts.brief(task))  # type: ignore[arg-type]
+    Agent(model, prompts.AGENT_SYSTEM, max_steps=80).run(task, tools, brief=prompts.brief(task))
     sent = sum(sent_size(model.system, asked) for asked in model.asked) / CHARS_PER_TOKEN
     assert len(model.asked) == len(plan) + 1
     assert sent < 600_000, f"{sent:.0f} tokens sent"
@@ -227,7 +227,7 @@ def test_an_eighty_step_build_sends_far_less_than_the_live_one_did() -> None:
     sizes = dict(plan)
     model = Scripted([*replies, act("finish", summary="done")])
     tools = Tools(lambda action: "r" * sizes.get(action.name, 0))
-    Agent(model, prompts.AGENT_SYSTEM, max_steps=80).run(task, tools, brief=prompts.brief(task))  # type: ignore[arg-type]
+    Agent(model, prompts.AGENT_SYSTEM, max_steps=80).run(task, tools, brief=prompts.brief(task))
     steps = [sent_size(model.system, asked) for asked in model.asked]
     assert len(steps) == 80
     assert sum(steps) / CHARS_PER_TOKEN < 1_450_000, f"{sum(steps) / CHARS_PER_TOKEN:.0f} tokens sent"
@@ -256,7 +256,7 @@ def test_the_task_in_brief_names_each_file_and_kept_answer_instead_of_showing_it
 
 def test_the_task_is_sent_whole_for_the_first_steps_and_in_brief_after() -> None:
     model = Scripted([act("list_files")] * 5 + [act("finish", summary="done")])
-    Agent(model, "system", max_steps=10).run("FULL TASK", Tools(lambda action: "ok"), brief="BRIEF")  # type: ignore[arg-type]
+    Agent(model, "system", max_steps=10).run("FULL TASK", Tools(lambda action: "ok"), brief="BRIEF")
     assert [asked[0]["content"] for asked in model.asked] == ["FULL TASK"] * 3 + ["BRIEF"] * 3
 
 
@@ -288,7 +288,7 @@ def test_steps_are_extended_while_the_trial_improves_and_never_beyond_the_ceilin
     model = Scripted([act("list_files")])
     agent = Agent(model, "system", max_steps=10, ceiling=35, improving=improving)
     with pytest.raises(AgentGaveUp, match="not finished after 35 steps"):
-        agent.run("task", Tools(lambda action: "ok"))  # type: ignore[arg-type]
+        agent.run("task", Tools(lambda action: "ok"))
     assert agent.steps == 35
     assert len(asked) == 2, "asked at 10 (to 30) and at 30 (to 35); never past the ceiling"
     assert any("you get 20 more steps" in m["content"] for m in model.asked[10])
@@ -298,7 +298,7 @@ def test_steps_are_not_extended_without_progress() -> None:
     model = Scripted([act("list_files")])
     agent = Agent(model, "system", max_steps=10, ceiling=120, improving=lambda: False)
     with pytest.raises(AgentGaveUp, match="not finished after 10 steps"):
-        agent.run("task", Tools(lambda action: "ok"))  # type: ignore[arg-type]
+        agent.run("task", Tools(lambda action: "ok"))
     assert agent.steps == 10
 
 

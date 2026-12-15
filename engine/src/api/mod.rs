@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod auth;
 pub mod dto;
+pub mod files;
 pub mod handoffs;
 pub mod health;
 pub mod holds;
@@ -13,6 +14,8 @@ pub mod lifecycle;
 pub mod people;
 pub mod providers;
 pub mod rate_limit;
+pub mod recipients;
+pub mod schedules;
 pub mod status_mappings;
 pub mod task_requests;
 pub mod tasks;
@@ -168,6 +171,24 @@ pub fn router(state: AppState) -> Router {
         .route("/runs/{id}", get(tasks::run).delete(tasks::remove))
         .route("/runs/{id}/questions", get(tasks::questions))
         .route(
+            "/runs/{id}/deliveries/{delivery}",
+            post(tasks::decide_delivery),
+        )
+        .route("/files", post(files::upload).layer(files::limit()))
+        .route("/files/{id}", get(files::get_one).delete(files::remove))
+        .route("/schedules", get(schedules::list).post(schedules::create))
+        .route(
+            "/schedules/{id}",
+            get(schedules::get_one).delete(schedules::remove),
+        )
+        .route("/schedules/{id}/pause", post(schedules::pause))
+        .route("/schedules/{id}/resume", post(schedules::resume))
+        .route("/recipients", get(recipients::list).post(recipients::add))
+        .route(
+            "/recipients/{address}",
+            axum::routing::delete(recipients::remove),
+        )
+        .route(
             "/tasks/{key}/lifecycle",
             get(lifecycle::view).post(lifecycle::propose),
         )
@@ -210,6 +231,16 @@ pub fn router(state: AppState) -> Router {
 /// had no limit); also their default.
 pub(crate) const MAX_LIST_PAGE: i64 = 200;
 
+/// How long a request that carries a file may take.
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn carries_a_file(path: &str) -> bool {
+    path.starts_with("/v1/files")
+        || path.starts_with("/internal/v1/runs/files")
+        || path.starts_with("/internal/v1/repairs/")
+            && (path.ends_with("/trial-result") || path.contains("/files/"))
+}
+
 /// Outermost middleware: assigns the correlation ID, enforces the request timeout, logs one
 /// line per request, and returns the correlation ID to the client.
 ///
@@ -238,7 +269,11 @@ pub(crate) async fn request_context(
         user_id = tracing::field::Empty,
     );
     let started = Instant::now();
-    let timeout = Duration::from_millis(state.config.request_timeout_ms);
+    let mut timeout = Duration::from_millis(state.config.request_timeout_ms);
+    // Ten megabytes over a slow line take longer than any other request (DAF Phase 15).
+    if carries_a_file(request.uri().path()) {
+        timeout = timeout.max(FILE_TIMEOUT);
+    }
 
     let mut response =
         match tokio::time::timeout(timeout, next.run(request).instrument(span.clone())).await {

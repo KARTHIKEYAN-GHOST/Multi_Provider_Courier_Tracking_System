@@ -28,6 +28,8 @@ COPY --from=build /usr/local/bin/courier-engine /usr/local/bin/courier-engine
 # Every task this system offers, read when the Engine starts (docs/general-tasks.md).
 COPY tasks /usr/local/share/engine/tasks
 ENV ENGINE_TASKS_DIR=/usr/local/share/engine/tasks
+# Where results are delivered to the "folder" (DAF Phase 15); a new volume there takes this owner.
+RUN install -d -o engine -g engine -m 0750 /deliveries
 USER engine
 EXPOSE 8080
 # No secrets are baked in: DATABASE_URL and ENGINE_AMQP_URL come from the environment.

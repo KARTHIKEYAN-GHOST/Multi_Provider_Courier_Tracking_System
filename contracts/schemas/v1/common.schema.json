@@ -211,7 +211,7 @@
         "run_params": {
           "description": "DAF Phase 7 (M14): the run's parameters, fingerprinted by the run's key.",
           "type": ["object", "null"],
-          "maxProperties": 10,
+          "maxProperties": 20,
           "propertyNames": { "type": "string", "pattern": "^[A-Za-z0-9_.\\[\\]:-]{1,64}$" },
           "additionalProperties": { "type": "string", "pattern": "^h:([0-9a-f]{8}|REDACTED)$" }
         },
@@ -232,8 +232,9 @@
               "budget_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
               "precheck_ok": { "type": "boolean" },
               "sent": { "type": "boolean" },
-              "dur_ms": { "type": "integer", "minimum": 0 },
-              "equivalence": { "enum": ["byte", "events", "text", "tap"] },
+              "dur_ms": { "type": "integer", "minimum": 0, "maximum": 3600000 },
+              "browser_ms": { "type": "integer", "minimum": 0, "maximum": 3600000 },
+              "equivalence": { "enum": ["byte", "events", "text", "tap", "json", "csv"] },
               "equal": { "type": "boolean" },
               "session_after": { "enum": ["alive", "expired", "unknown"] },
               "outcome": { "enum": ["ok", "equal", "mismatch", "failed", "skipped"] },

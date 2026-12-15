@@ -49,11 +49,21 @@ fn mock_manifest(never_direct: bool) -> Manifest {
     lookup.as_object_mut().unwrap().remove("humanInput");
     lookup["steps"]["search"]["transport"] = json!({
         "current": "browser",
-        "allowed": ["browser", "hybrid:inpage", "direct"],
+        "allowed": ["browser", "hybrid:tap", "hybrid:inpage", "direct"],
         "neverDirect": never_direct,
         "properties": {"readOnly": true, "sequenceNeutral": true},
     });
     load::parse(&m.to_string()).unwrap()
+}
+
+fn ask_of(job: Uuid, attempt: i32) -> transport::Ask<'static> {
+    transport::Ask {
+        job_id: job,
+        attempt,
+        stage: "lookup",
+        step: "search",
+        code: None,
+    }
 }
 
 async fn scalar(pool: &PgPool, sql: &str) -> i64 {
@@ -164,18 +174,10 @@ async fn lookup(
     let _ = worker;
     let plan = if ask {
         let adapter = adapter(pool).await;
-        let plan = transport::plan(
-            pool,
-            &mock_manifest(false),
-            adapter,
-            job,
-            1,
-            "lookup",
-            "search",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let plan = transport::plan(pool, &mock_manifest(false), adapter, ask_of(job, 1))
+            .await
+            .unwrap()
+            .unwrap();
         Some(serde_json::to_value(plan).unwrap())
     } else {
         None
@@ -489,13 +491,13 @@ async fn probes_are_refused_and_a_stop_condition_trips_the_switch(pool: PgPool) 
         .execute(&pool)
         .await
         .unwrap();
-    let plan = transport::plan(&pool, &m, adapter(&pool).await, job, 1, "lookup", "search")
+    let plan = transport::plan(&pool, &m, adapter(&pool).await, ask_of(job, 1))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(plan.why, "excluded");
     // A step asked again in the same attempt: the browser.
-    let plan = transport::plan(&pool, &m, adapter(&pool).await, job, 1, "lookup", "search")
+    let plan = transport::plan(&pool, &m, adapter(&pool).await, ask_of(job, 1))
         .await
         .unwrap()
         .unwrap();
@@ -503,13 +505,13 @@ async fn probes_are_refused_and_a_stop_condition_trips_the_switch(pool: PgPool) 
     // Another adapter's worker, or a job not running: refused.
     let other = Uuid::now_v7();
     assert_eq!(
-        transport::plan(&pool, &m, other, job, 1, "lookup", "search")
+        transport::plan(&pool, &m, other, ask_of(job, 1))
             .await
             .unwrap(),
         Err(transport::PlanError::NotYours)
     );
     assert_eq!(
-        transport::plan(&pool, &m, adapter(&pool).await, job, 2, "lookup", "search")
+        transport::plan(&pool, &m, adapter(&pool).await, ask_of(job, 2))
             .await
             .unwrap(),
         Err(transport::PlanError::NotYours)

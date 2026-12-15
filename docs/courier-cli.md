@@ -35,6 +35,17 @@ courier runs                        # yours, newest first
 courier result 0193a1b2             # the result, or why there is none
 ```
 
+A file is given by its path, a result can be sent on, and a task can run at set times (DAF Phase 15):
+
+```
+courier run demo-desk report orders=orders.csv week_ending=2026-12-13 --deliver folder --deliver email
+courier result 0193a1b2 --save results/
+courier delivery 0193a1b2 send folder           # or: arrived
+courier schedule demo-desk summary text="one two" --every weekday --at 08:00 --deliver email
+courier schedules
+courier recipients add books@partner.example.com   # an organization's admin
+```
+
 In a terminal, a missing input is asked for, the run is waited for, and whatever the site asks (a
 code, a picture check, a sign-in) is asked right there. Something that cannot be undone is
 confirmed first; a script adds `--yes`. A task that cannot be done prints the reason and exits

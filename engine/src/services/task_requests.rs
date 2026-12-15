@@ -358,6 +358,41 @@ fn check_draft(spec: &Value, task_json: &str, service_json: &str) -> Result<Defi
     Ok(task.definition)
 }
 
+/// A file a trial gave.
+pub struct TrialFile {
+    pub artifact: String,
+    pub name: String,
+    pub generated: bool,
+    pub data: Vec<u8>,
+}
+
+/// A file among the examples of the request a running task works on, for its trial (DAF
+/// Phase 15). `None`: no such running task, or not a file of its examples.
+pub async fn example_file(
+    pool: &PgPool,
+    task_id: Uuid,
+    claim_token: Uuid,
+    file: Uuid,
+) -> Result<Option<super::files::Stored>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let Some((request_id, _)) =
+        claimed(&mut tx, task_id, claim_token, &["new_task", "repair"]).await?
+    else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT f.name, f.container, f.content
+           FROM task_requests q JOIN task_files f ON f.user_id = q.user_id
+          WHERE q.id = $1 AND f.id = $2 AND f.job_id IS NULL AND f.content IS NOT NULL
+            AND jsonb_path_exists(q.examples, '$.*.* ? (@ == $id)',
+                                  jsonb_build_object('id', f.id::text))",
+    )
+    .bind(request_id)
+    .bind(file)
+    .fetch_optional(&mut *tx)
+    .await
+}
+
 /// The result the trial of a new or repaired adapter gave for the example of `request`:
 /// the problems with its shape (none: it is right, and a new task's person sees it at once).
 /// `None`: no such running task, or the task does no such thing.
@@ -367,6 +402,7 @@ pub async fn trial_result(
     claim_token: Uuid,
     request: &str,
     result: &Value,
+    files: &[TrialFile],
 ) -> Result<Option<Vec<Problem>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let Some((request_id, kind)) =
@@ -374,19 +410,48 @@ pub async fn trial_result(
     else {
         return Ok(None);
     };
-    let definition: Option<sqlx::types::Json<Definition>> = sqlx::query_scalar(
-        // An installed task's shape is what its files say now.
-        "SELECT COALESCE((SELECT p.task_definition FROM providers p
-                               WHERE p.code = q.code AND p.kind = 'task'), q.definition)
+    let (definition, examples): (Option<sqlx::types::Json<Definition>>, Option<Value>) =
+        sqlx::query_as(
+            // An installed task's shape is what its files say now.
+            "SELECT COALESCE((SELECT p.task_definition FROM providers p
+                               WHERE p.code = q.code AND p.kind = 'task'), q.definition),
+                q.examples
                FROM task_requests q WHERE q.id = $1 FOR UPDATE OF q",
-    )
-    .bind(request_id)
-    .fetch_one(&mut *tx)
-    .await?;
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let Some(promised) = definition.and_then(|d| d.0.requests.get(request).cloned()) else {
         return Ok(None);
     };
-    let problems = schema::validate(&promised.result, result);
+    let mut problems = schema::validate(&promised.result, result);
+    // The files it gave, by the same checks as a worker's (DAF Phase 15); they are not kept.
+    let inputs = examples
+        .and_then(|e| e.get(request).cloned())
+        .unwrap_or(Value::Null);
+    for file in files {
+        if let Err(problem) = super::files::judge(
+            &promised,
+            &inputs,
+            &file.artifact,
+            &file.name,
+            file.generated,
+            &file.data,
+        ) {
+            problems.push(Problem {
+                at: format!("file {}", shown(&file.artifact, 60)),
+                problem,
+            });
+        }
+    }
+    for (name, promise) in &promised.files {
+        if !promise.rules.optional && !files.iter().any(|f| f.artifact == *name) {
+            problems.push(Problem {
+                at: format!("file {name}"),
+                problem: "was not handed over (ctx.give_file)".into(),
+            });
+        }
+    }
     if problems.is_empty() && kind == "new_task" {
         sqlx::query(
             "UPDATE task_requests
@@ -513,7 +578,12 @@ pub async fn approve(
         return Err(RequestError::ExampleMissing { missing });
     }
     for (name, request) in &definition.requests {
-        let problems = schema::validate(&request.inputs, &examples[name]);
+        let mut problems = schema::validate(&request.inputs, &examples[name]);
+        if problems.is_empty() {
+            problems.extend(
+                super::files::take_inputs(&mut tx, user_id, request, &examples[name]).await?,
+            );
+        }
         if !problems.is_empty() {
             return Err(RequestError::Example {
                 request: name.clone(),

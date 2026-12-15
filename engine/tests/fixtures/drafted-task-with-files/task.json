@@ -1,0 +1,710 @@
+{
+  "schemaVersion": 1,
+  "id": "bookfinder",
+  "version": "1.0.0",
+  "description": "Looks a book up by its title and can reserve a copy.",
+  "requestTypes": {
+    "report": {
+      "operation": "report",
+      "path": [
+        "queue",
+        "do_report"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "list",
+          "week"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "list": {
+            "type": "string",
+            "format": "file",
+            "fileTypes": [
+              "csv",
+              "xlsx"
+            ]
+          },
+          "week": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      }
+    }
+  },
+  "triggers": [
+    {
+      "kind": "api",
+      "endpoint": "tasks.run",
+      "authn": "broker_token"
+    }
+  ],
+  "authorisation": {
+    "allowListRef": "engine:users-and-api-keys",
+    "checkpoints": [
+      "entry",
+      "input",
+      "clear"
+    ]
+  },
+  "resources": [
+    {
+      "name": "run",
+      "scope": "task",
+      "maxConcurrent": 1,
+      "onBusy": "reject"
+    }
+  ],
+  "humanInputs": {
+    "challenge": {
+      "kind": "captcha_plus_otp",
+      "channel": "engineApi",
+      "binding": [
+        "sender_is_conversation",
+        "allow_listed",
+        "run",
+        "card_reply",
+        "provider_timestamp",
+        "one_use",
+        "challenge_identity"
+      ],
+      "maxAgeMs": 3600000,
+      "notBeforeCardReady": true,
+      "format": "challengeAnswer",
+      "timeoutMs": 3600000
+    }
+  },
+  "stages": {
+    "queue": {
+      "handler": "dispatch",
+      "budgetMs": 900000,
+      "retry": {
+        "maxAttempts": 3,
+        "backoffMs": [
+          5000
+        ],
+        "retryOn": [
+          "NETWORK_TIMEOUT",
+          "NETWORK_CONNECT",
+          "HTTP_5XX",
+          "RATE_LIMITED",
+          "SESSION_LOST",
+          "ADAPTER_TIMEOUT",
+          "INTERNAL",
+          "WORKER_LOST",
+          "QUEUE_WAIT_EXCEEDED",
+          "DELIVERY_LIMIT_EXCEEDED"
+        ],
+        "onlyBeforeFirstIrreversible": true,
+        "notifyUserAfterAttempt": 1
+      },
+      "positiveEvidence": [
+        "worker_claimed"
+      ],
+      "sessionActive": false,
+      "progressLabel": "Waiting for a worker",
+      "next": [
+        "do_report"
+      ]
+    },
+    "do_report": {
+      "handler": "work",
+      "next": [
+        "$complete"
+      ],
+      "positiveEvidence": [
+        "result_reported"
+      ],
+      "negativeSignatures": [
+        "blocked",
+        "auth_invalid",
+        "auth_expired",
+        "parse_error",
+        "schema_drift"
+      ],
+      "sessionActive": true,
+      "budgetMs": 300000,
+      "steps": {
+        "read": {
+          "kind": "read",
+          "transport": {
+            "current": "browser",
+            "allowed": [
+              "browser",
+              "hybrid:tap",
+              "hybrid:inpage"
+            ],
+            "maxTransport": "hybrid:inpage",
+            "neverDirect": true,
+            "properties": {
+              "readOnly": true,
+              "sequenceNeutral": true,
+              "irreversible": false
+            },
+            "fallback": {
+              "to": "browser",
+              "allowedWhen": [
+                "no_request_sent",
+                "read_only_and_sequence_neutral"
+              ],
+              "otherwise": "agent_review_required"
+            },
+            "budgetMs": 10000,
+            "maxAttemptsPerRun": 1
+          }
+        }
+      },
+      "progressLabel": "A report of a list of books"
+    }
+  },
+  "artifacts": {
+    "report_result": {
+      "container": "json",
+      "validators": [
+        "resultContract",
+        "resultSchema"
+      ],
+      "producedBy": "do_report",
+      "requestTypes": [
+        "report"
+      ]
+    },
+    "report_page": {
+      "producedBy": "do_report",
+      "container": "pdf",
+      "validators": [
+        "fileContainer",
+        "fileContent"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    },
+    "report_table": {
+      "producedBy": "do_report",
+      "container": "csv",
+      "validators": [
+        "fileContainer",
+        "fileContent"
+      ],
+      "allowGeneratedSubstitute": true,
+      "requestTypes": [
+        "report"
+      ]
+    }
+  },
+  "delivery": [
+    {
+      "target": "api",
+      "adapter": "resultStore",
+      "requiresCleanupBefore": false,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "jobId",
+          "attempt",
+          "executionId"
+        ],
+        "budgetMs": 30000
+      },
+      "key": "store:report",
+      "artifacts": [
+        "report_result"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "folder:report",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "when": "deliver includes folder",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 600000,
+        "reconcile": "folderListing"
+      },
+      "artifacts": [
+        "report_result",
+        "report_page",
+        "report_table"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "email:report",
+      "target": "email",
+      "adapter": "mailer",
+      "when": "deliver includes email",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId",
+          "serverReply"
+        ],
+        "budgetMs": 600000
+      },
+      "artifacts": [
+        "report_result",
+        "report_page",
+        "report_table"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "webhook:report",
+      "target": "api",
+      "adapter": "resultWebhook",
+      "when": "deliver includes webhook",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "deliveryId",
+          "httpStatus"
+        ],
+        "budgetMs": 600000
+      },
+      "artifacts": [
+        "report_result",
+        "report_page",
+        "report_table"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    }
+  ],
+  "cleanup": [
+    {
+      "name": "close_session",
+      "adapter": "workerSession",
+      "evidence": [
+        "resource_closed",
+        "external_expiry",
+        "unknown"
+      ],
+      "budgetMs": 30000,
+      "runOn": [
+        "success",
+        "exception",
+        "abort",
+        "timeout",
+        "sigterm",
+        "kill_switch"
+      ]
+    }
+  ],
+  "exceptions": {
+    "signatures": [
+      {
+        "code": "BLOCKED",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "AUTH_INVALID",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "AUTH_EXPIRED",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "PARSE_ERROR",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "SCHEMA_DRIFT",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "INTERVENTION_EXPIRED",
+        "adapter": "engineClassifier",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "CHALLENGE_LIMIT_EXCEEDED",
+        "adapter": "engineClassifier",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "AMBIGUOUS_LOOKUP",
+        "adapter": "engineClassifier",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "DISABLED",
+        "adapter": "engineClassifier",
+        "stages": [
+          "do_report"
+        ]
+      },
+      {
+        "code": "NOT_POSSIBLE",
+        "adapter": "adapterErrors",
+        "stages": [
+          "do_report"
+        ]
+      }
+    ],
+    "routes": {
+      "HUMAN_CANCEL": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "INPUT_TIMEOUT": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true,
+        "userMessage": "Nobody answered in time. Run the task again to try again."
+      },
+      "INPUT_STALE": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_REJECTED": {
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "INPUT_ACK_UNCONFIRMED": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect"
+        ]
+      },
+      "EXTERNAL_REJECTION": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "EXTERNAL_ERROR": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "SESSION_EXPIRED": {
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "ENV_FAULT": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "CONFIG_FAULT": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "CONTROLLER_START_FAILED": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "PROGRAM_DEFECT": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "finish",
+          "propose_change"
+        ]
+      },
+      "AMBIGUOUS_LOOKUP": {
+        "reason": "intent_without_completion",
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect"
+        ],
+        "userMessage": "The answer was sent but its result is unknown; it is not sent again. Run the task again to start over."
+      },
+      "TRANSPORT_FALLBACK": {
+        "disposition": "message_only",
+        "wake": "never"
+      },
+      "PROBE_STOP": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "DELIVERY_UNCERTAIN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "reconcile"
+        ]
+      },
+      "CONTROLLER_EXITED": {
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "HELD_ABORTED": {
+        "disposition": "closed",
+        "wake": "never",
+        "terminal": true
+      },
+      "HELD_TIMEOUT": {
+        "disposition": "closed",
+        "wake": "never",
+        "terminal": true
+      },
+      "INPUT_CHALLENGE_UNAVAILABLE": {
+        "class": "INPUT_REJECTED",
+        "reason": "challenge_unavailable",
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating"
+      },
+      "UNKNOWN": {
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "finish",
+          "propose_change"
+        ]
+      },
+      "NETWORK_TIMEOUT": {
+        "class": "EXTERNAL_ERROR",
+        "reason": "timeout",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "NETWORK_CONNECT": {
+        "class": "EXTERNAL_ERROR",
+        "reason": "unreachable",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "HTTP_5XX": {
+        "class": "EXTERNAL_ERROR",
+        "reason": "error_page",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "RATE_LIMITED": {
+        "class": "EXTERNAL_ERROR",
+        "reason": "rate_limited",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "SESSION_LOST": {
+        "class": "SESSION_EXPIRED",
+        "reason": "session_lost",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "ADAPTER_TIMEOUT": {
+        "class": "PROGRAM_DEFECT",
+        "reason": "readiness_timeout",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "INTERNAL": {
+        "class": "PROGRAM_DEFECT",
+        "reason": "internal",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "WORKER_LOST": {
+        "class": "CONTROLLER_EXITED",
+        "reason": "worker_lost",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "QUEUE_WAIT_EXCEEDED": {
+        "class": "CONTROLLER_START_FAILED",
+        "reason": "no_worker",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "DELIVERY_LIMIT_EXCEEDED": {
+        "class": "CONTROLLER_EXITED",
+        "reason": "redelivered",
+        "disposition": "auto_retry",
+        "wake": "never"
+      },
+      "BLOCKED": {
+        "class": "EXTERNAL_REJECTION",
+        "reason": "blocked",
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true,
+        "userMessage": "The task refused this; it is not tried again."
+      },
+      "AUTH_INVALID": {
+        "class": "EXTERNAL_REJECTION",
+        "reason": "credentials_rejected",
+        "disposition": "person",
+        "wake": "never",
+        "terminal": true
+      },
+      "AUTH_EXPIRED": {
+        "class": "SESSION_EXPIRED",
+        "reason": "login_expired",
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "propose_change"
+        ]
+      },
+      "PARSE_ERROR": {
+        "class": "PROGRAM_DEFECT",
+        "reason": "parsing",
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "finish",
+          "propose_change"
+        ]
+      },
+      "SCHEMA_DRIFT": {
+        "class": "PROGRAM_DEFECT",
+        "reason": "changed_ui",
+        "disposition": "agent",
+        "wake": "always",
+        "allowedAgentActions": [
+          "inspect",
+          "finish",
+          "propose_change"
+        ]
+      },
+      "INTERVENTION_EXPIRED": {
+        "class": "INPUT_TIMEOUT",
+        "reason": "no_answer",
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true
+      },
+      "CHALLENGE_LIMIT_EXCEEDED": {
+        "class": "EXTERNAL_REJECTION",
+        "reason": "{kind}_rejected",
+        "disposition": "message_only",
+        "wake": "if_bound_and_repeating",
+        "terminal": true
+      },
+      "DISABLED": {
+        "class": "HUMAN_CANCEL",
+        "reason": "kill_switch",
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true,
+        "userMessage": "The operator paused this task, so the run stopped. Run it again once the task is back."
+      },
+      "NOT_POSSIBLE": {
+        "class": "EXTERNAL_REJECTION",
+        "reason": "not_possible",
+        "disposition": "message_only",
+        "wake": "never",
+        "terminal": true,
+        "userMessage": "This cannot be done; the reason is given with it."
+      }
+    },
+    "escalation": {
+      "repeatThreshold": 3,
+      "windowDays": 14,
+      "to": "owner"
+    }
+  },
+  "progress": {
+    "template": "{label}",
+    "stageLabels": {
+      "created": "Received",
+      "waiting_input": "Waiting for your answer",
+      "complete": "Done",
+      "agent_review_required": "Stopped for review; nothing is sent again",
+      "ended_external": "Ended",
+      "cleared": "Cleared",
+      "held": "Held for the operator's check; nothing is shown yet",
+      "held_aborted": "Stopped by the operator; nothing was shown",
+      "held_timeout": "The operator's hold ran out; nothing was shown",
+      "delivering": "Being delivered",
+      "undelivered": "Done, not delivered everywhere"
+    }
+  },
+  "budgets": {
+    "commandToStartMs": 10000,
+    "runMaxMs": 10800000,
+    "slowNoticeMs": 15000
+  },
+  "telemetry": {
+    "envelopeVersion": 1,
+    "records": [
+      1,
+      2,
+      4,
+      5,
+      6,
+      7,
+      9,
+      11,
+      12,
+      13
+    ],
+    "writers": [
+      "controller",
+      "input-hook",
+      "monitor",
+      "retention"
+    ],
+    "usageSource": "host_accounting",
+    "priceTableRef": "contracts/telemetry/v1/price-table.json",
+    "retention": {
+      "runRecordsDays": 400
+    },
+    "queryPresets": [
+      "run",
+      "similar",
+      "last-good",
+      "baseline",
+      "diff",
+      "env-diff",
+      "brief",
+      "net",
+      "endpoint",
+      "path",
+      "repairs"
+    ]
+  }
+}

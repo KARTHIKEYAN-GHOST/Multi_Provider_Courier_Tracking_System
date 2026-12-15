@@ -46,8 +46,8 @@ def M(name, need, how):  # one method
 # ---------------------------------------------------------------- cover
 S += [Spacer(1, 60 * mm), Paragraph("Deterministic Automation", title), Spacer(1, 6),
       Paragraph("Project guide: what has been built, how it works, and why", sub), Spacer(1, 14),
-      Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
-      Spacer(1, 30 * mm), Paragraph("State of the repository on 30 November 2026", sub)]
+      Paragraph("Covers Phases 1 to 12 and DAF Phases 0 to 16: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
+      Spacer(1, 30 * mm), Paragraph("State of the repository on 15 December 2026", sub)]
 
 # ---------------------------------------------------------------- 1
 H1("1. What this project is")
@@ -1211,7 +1211,7 @@ B("The system runs any task described in tasks/ that has an adapter. Courier tra
   "What cannot be taken back (an order) is begun once: one attempt, and the Engine lets one execution begin it, ever, even after a restart. If it fails half-way the user is told to check before running it again.",
   "A run is its user's alone: no colleague or admin reads it or answers its questions. The one exception is the platform's own account having to sign in again.",
   "A result is shown only if it has the shape the task promises. Inputs and results are deleted by the retention settings.",
-  "Not yet: files, schedules and other delivery (Phase 15). Details: docs/general-tasks.md.")
+  "Details: docs/general-tasks.md.")
 H2("DAF Phase 14: the AI builds and repairs any task")
 B("A user says what they want done (courier ask). The AI writes a draft: what the task needs, what it gives back, which sites it uses and what cannot be undone. Nothing is built before the user approves it with an example.",
   "The AI then looks at the site, writes the adapter and tries it with the example. The Engine compares the result with the approved shape, and the user sees it at once. A person reviews the pull request; after the merge everybody can run the task.",
@@ -1219,6 +1219,20 @@ B("A user says what they want done (courier ask). The AI writes a draft: what th
   "What the user wrote stays out of the repository: the draft may not repeat their numbers or e-mail addresses, and examples and answers of the site are held back by the leak check.",
   "The task's files are written by a template from the approved draft, never by the model, and the deploy gate takes nothing else. A later repair may change the adapter only.",
   "What cannot be done ends with the reason in plain words. Details: docs/general-tasks.md.")
+
+H2("DAF Phase 15: files, delivery and set times")
+B("A run can be given files and can give files back. The Engine checks each one before the result is accepted: that it is the kind it says, and that its content is what the task promises. A file belongs to one person.",
+  "A result can also go to a folder, to an e-mail address or to the organization's webhook. Each delivery is written down before it is sent and is done only with proof (a file's checksum, the mail server's answer, the receiver's status).",
+  "What may have arrived is never sent twice by itself: the run says undelivered and the person decides.",
+  "A person can have a task run at set times in their own time zone. A missed or refused time is said, never hidden.",
+  "The demo task makes a report from a file of orders, so the whole way is tested without any courier. Details: docs/general-tasks.md.")
+
+H2("DAF Phase 16: cheaper ways for any task")
+B("The transport ladder of Phase 7 now works for every task: each step is judged by its own task's definition, not the courier's.",
+  "What the owner approves is exactly what is tried, and only what was compared is ever used. Another version of the adapter is compared again before it is used.",
+  "Adapters have two new helpers: one reads an answer the page already got, one asks the same site from inside the page. Both stay within the adapter's fence.",
+  "The AI may write such a second way for a task that only reads and asks the person nothing. It is never used before ten equal comparisons and the owner's word.",
+  "courier transport shows the time measured both ways, the probes used and what can be done next. Details: docs/transport-ladder.md.")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")

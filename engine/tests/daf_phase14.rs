@@ -60,7 +60,37 @@ fn files(id: &str) -> (String, String) {
     task["id"] = json!(id);
     service["title"] = json!("Word counter");
     service.as_object_mut().unwrap().remove("test");
+    without_files(&mut task, &mut service);
     (task.to_string(), service.to_string())
+}
+
+/// The demo task without its request with files (tests/daf_phase15.rs has those).
+fn without_files(task: &mut Value, service: &mut Value) {
+    task["requestTypes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("report");
+    service["requests"]
+        .as_object_mut()
+        .unwrap()
+        .remove("report");
+    task["stages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("make_report");
+    let not_it = |v: &mut Vec<Value>| v.retain(|one| one != "make_report");
+    not_it(task["stages"]["queue"]["next"].as_array_mut().unwrap());
+    for s in task["exceptions"]["signatures"].as_array_mut().unwrap() {
+        not_it(s["stages"].as_array_mut().unwrap());
+    }
+    task["artifacts"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|name, _| !name.starts_with("report_"));
+    task["delivery"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|d| d["requestTypes"] != json!(["report"]));
 }
 
 fn draft_of(id: &str) -> Value {
@@ -1038,6 +1068,7 @@ async fn old_requests_lose_the_persons_words_and_a_task_in_use_keeps_its_example
         outbox_retention_days: 7,
         inbox_retention_days: 7,
         telemetry_retention_days: 400,
+        file_retention_days: 0,
         batch: 100,
     };
     let check = || async {
@@ -1140,4 +1171,29 @@ fn the_files_the_ai_service_writes_are_a_task_the_engine_loads() {
     assert_eq!(task.timeout_ms, 300_000);
     assert!(task.definition.requests["reserve"].once);
     assert!(!task.definition.requests["search"].once);
+}
+
+/// The same for a task that takes a file and gives two (DAF Phase 15).
+#[test]
+fn the_files_the_ai_service_writes_for_a_task_with_files_load_too() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/drafted-task-with-files");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let task = courier_engine::task::general::load_texts(&read("task.json"), &read("service.json"))
+        .unwrap();
+    let report = &task.definition.requests["report"];
+    let names: Vec<&str> = report.files.keys().map(String::as_str).collect();
+    assert_eq!(names, ["report_page", "report_table"]);
+    assert!(report.files["report_page"].rules.optional);
+    assert!(report.files["report_table"].substitute);
+    assert_eq!(report.file_inputs().len(), 1);
+    assert_eq!(report.deliver.len(), 3);
+    // It reads and asks nobody (DAF Phase 16): its step may leave the browser, never all the way.
+    let step = task.definition.transport["do_report"]["read"]
+        .clone()
+        .unwrap();
+    let rungs: Vec<&str> = step.rungs.iter().map(|r| r.as_str()).collect();
+    assert_eq!(rungs, ["hybrid:tap", "hybrid:inpage"]);
+    assert!(step.read_only && step.sequence_neutral);
+    assert_eq!(step.budget_ms, 10_000);
 }

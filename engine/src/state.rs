@@ -18,6 +18,8 @@ pub struct AppState {
     pub secrets: Option<Arc<PgSecretStore>>,
     /// How often the public API may be called (bug fixes 7b).
     pub limits: Arc<ApiLimits>,
+    /// Where results can be delivered besides the API (DAF Phase 15).
+    pub deliveries: Arc<crate::services::deliveries::Settings>,
 }
 
 impl AppState {
@@ -32,7 +34,13 @@ impl AppState {
             broker: None,
             secrets: None,
             limits: Arc::new(limits),
+            deliveries: Arc::default(),
         }
+    }
+
+    pub fn with_deliveries(mut self, settings: crate::services::deliveries::Settings) -> Self {
+        self.deliveries = Arc::new(settings);
+        self
     }
 
     pub fn with_secrets(mut self, store: PgSecretStore) -> Self {

@@ -291,10 +291,12 @@ async fn on_result(
 ) -> Result<Handled, sqlx::Error> {
     // A run of a general task (DAF Phase 13): its result must have the shape the task promises;
     // one that has not is the adapter's failure from here on.
-    let run = super::tasks::run_of_job(conn, envelope.payload.job_id).await?;
+    let run =
+        super::tasks::run_of_job(conn, envelope.payload.job_id, envelope.payload.execution_id)
+            .await?;
     let checked = run
         .as_ref()
-        .map(|request| super::tasks::checked(request.as_ref(), &envelope.payload));
+        .map(|(request, given)| super::tasks::checked(request.as_ref(), given, &envelope.payload));
     let p = checked.as_ref().unwrap_or(&envelope.payload);
 
     // Lock order is shipment → job everywhere a shipment is written (the API's dispatch

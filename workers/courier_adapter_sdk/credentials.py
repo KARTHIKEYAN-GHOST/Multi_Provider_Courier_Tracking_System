@@ -11,6 +11,7 @@ across jobs and never written to disk.
 
 from __future__ import annotations
 
+import urllib.parse
 from collections.abc import Iterator, Mapping
 from typing import Any, Protocol
 
@@ -68,6 +69,16 @@ class Secret(Mapping[str, str]):
     __str__ = __repr__
 
 
+#: A file of 10 MB takes longer than a credential.
+FILE_TIMEOUT_S = 120.0
+
+
+def file_name(disposition: str) -> str:
+    """The exact name in a ``Content-Disposition`` (``filename*=UTF-8''...``), without a path."""
+    coded = disposition.partition("filename*=UTF-8''")[2].partition(";")[0].strip()
+    return urllib.parse.unquote(coded).replace("/", "_").replace("\\", "_") or "file"
+
+
 class CredentialResolver(Protocol):
     async def resolve(self, credential_ref: str, job_id: str, attempt: int) -> Secret: ...
 
@@ -109,8 +120,12 @@ class HttpCredentialResolver:
             transport=transport,
         )
 
-    async def _post(self, path: str, body: dict[str, object]) -> httpx.Response:
+    async def _post(
+        self, path: str, body: dict[str, object], *, within_s: float | None = None
+    ) -> httpx.Response:
         try:
+            if within_s is not None:
+                return await self._client.post(path, json=body, timeout=within_s)
             return await self._client.post(path, json=body)
         except httpx.HTTPError as error:
             # The exception text can include the URL but never the token (it is a header).
@@ -201,12 +216,77 @@ class HttpCredentialResolver:
         reason = "worker token rejected" if response.status_code == 401 else "not permitted for this job"
         raise CredentialDenied(f"the Engine did not let the run begin: {reason}")
 
-    async def transport_plan(self, job_id: str, attempt: int, stage: str, step: str) -> dict[str, Any] | None:
+    async def read_file(self, job_id: str, attempt: int, file: str) -> tuple[str, bytes]:
+        """DAF Phase 15: the name and content of a file this running job was given."""
+        response = await self._post(
+            "/internal/v1/runs/files/read",
+            {"job_id": job_id, "attempt": attempt, "file": file},
+            within_s=FILE_TIMEOUT_S,
+        )
+        if response.status_code == 200:
+            return file_name(response.headers.get("content-disposition", "")), response.content
+        if response.status_code >= 500:
+            raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
+        raise CredentialDenied("the Engine did not hand over the file: it is gone, or not this job's")
+
+    async def give_file(
+        self,
+        job_id: str,
+        attempt: int,
+        execution_id: str,
+        artifact: str,
+        name: str,
+        data: bytes,
+        generated: bool,
+    ) -> str | None:
+        """DAF Phase 15: hands a file of this running job to the Engine. Returns why it is not
+        the one the task promises, or None when it was taken."""
+        try:
+            response = await self._client.post(
+                "/internal/v1/runs/files",
+                params={
+                    "job_id": job_id,
+                    "attempt": attempt,
+                    "execution_id": execution_id,
+                    "artifact": artifact,
+                    "name": name,
+                    "generated": "true" if generated else "false",
+                },
+                content=data,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=FILE_TIMEOUT_S,
+            )
+        except httpx.HTTPError as error:
+            raise CredentialServiceUnavailable(
+                f"the Engine's internal API is unreachable ({type(error).__name__})"
+            ) from None
+        if response.status_code == 204:
+            return None
+        if response.status_code == 422:
+            # The Engine's own words: a rule's name, never what the file holds.
+            try:
+                return str(response.json()["error"]["message"])[:500]
+            except (ValueError, KeyError, TypeError):
+                return "the file is not the one the task promises"
+        if response.status_code >= 500:
+            raise CredentialServiceUnavailable(f"the Engine's internal API answered {response.status_code}")
+        raise CredentialDenied("the Engine did not take the file: the job is not this worker's any more")
+
+    async def transport_plan(
+        self, job_id: str, attempt: int, stage: str, step: str, code: str | None = None
+    ) -> dict[str, Any] | None:
         """DAF Phase 7 (M15): the Engine's transport decision for one step of this job; None
-        (the browser) when it has none."""
+        (the browser) when it has none. ``code`` tells one state of the adapter's files from
+        another: what was compared with other files is compared again."""
         response = await self._post(
             "/internal/v1/transport/plan",
-            {"job_id": job_id, "attempt": attempt, "stage": stage, "step": step},
+            {
+                "job_id": job_id,
+                "attempt": attempt,
+                "stage": stage,
+                "step": step,
+                **({"code": code} if code else {}),
+            },
         )
         if response.status_code != 200:
             return None

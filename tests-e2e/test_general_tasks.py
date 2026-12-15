@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -70,3 +71,40 @@ def test_a_question_is_answered_wrong_then_right_and_the_order_is_placed_once(st
         run["id"],
     )
     assert attempts[0]["n"] == 1
+
+
+def test_a_file_goes_in_and_a_checked_report_comes_out_and_is_delivered(stack: Stack, user: User) -> None:
+    """DAF Phase 15: the whole way of a file, and the folder, with proof of both."""
+    orders = b"item,quantity,price\npen,2,1.50\ncup,1,4\n"
+    kept = user.http.post("/files", params={"name": "orders.csv"}, content=orders)
+    assert kept.status_code == 201, kept.text
+    run = user.http.post(
+        "/tasks/demo-desk/runs",
+        json={
+            "request": "report",
+            "inputs": {"orders": kept.json()["id"], "week_ending": "2026-12-13"},
+            "deliver": ["folder"],
+        },
+    )
+    assert run.status_code == 201, run.text
+    done = reaches(user, run.json()["id"], "done")
+    assert done["result"] == {"lines": 2, "total": 7.0}
+    report = user.http.get(f"/files/{done['files'][0]['id']}").content
+    assert report == b"week_ending,item,quantity,total\n2026-12-13,cup,1,4.00\n2026-12-13,pen,2,3.00\n"
+    delivered = Path(done["deliveries"][0]["receipt"]["path"])
+    assert delivered.is_relative_to(stack.deliveries)
+    assert (delivered / "orders-2026-12-13.csv").read_bytes() == report
+
+
+def test_a_schedule_is_kept_paused_and_removed(user: User) -> None:
+    made = user.http.post(
+        "/schedules",
+        json={"task": "demo-desk", "request": "summary", "inputs": {"text": "a b"},
+              "cron": "0 8 * * 1", "timezone": "Asia/Kolkata"},
+    )  # fmt: skip
+    assert made.status_code == 201, made.text
+    path = f"/schedules/{made.json()['id']}"
+    assert user.http.post(f"{path}/pause").json()["next_run_at"] is None
+    assert user.http.post(f"{path}/resume").json()["next_run_at"]
+    assert user.http.delete(path).status_code == 204
+    assert user.http.get(path).status_code == 404

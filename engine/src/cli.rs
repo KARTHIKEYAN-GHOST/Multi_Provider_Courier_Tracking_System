@@ -603,6 +603,7 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         bail!(problem);
     }
     let webhooks = config.webhook_settings().map_err(anyhow::Error::msg)?;
+    let deliveries = config.delivery_settings().map_err(anyhow::Error::msg)?;
     let amqp_url = config
         .engine_amqp_url
         .clone()
@@ -723,6 +724,26 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
         webhooks,
         shutdown.clone(),
     ));
+    // DAF Phase 15: results delivered to the folder, by e-mail and to webhooks; runs at set times.
+    tracing::info!(
+        folder = deliveries.folder.is_some(),
+        mail = deliveries.mail.is_some(),
+        "result deliveries"
+    );
+    // Stopped at the signal itself: a result just being sent has the whole grace period.
+    let no_more_sending = shutdown.child_token();
+    background.spawn(crate::services::deliveries::run_loop(
+        state.pool.clone(),
+        state.secrets.clone(),
+        deliveries.clone(),
+        no_more_sending.clone(),
+    ));
+    background.spawn(crate::services::schedules::run_loop(
+        state.pool.clone(),
+        deliveries.clone(),
+        shutdown.clone(),
+    ));
+    let state = state.with_deliveries(deliveries);
 
     // The internal API (credential resolve for workers) has its own listener, so it can be
     // kept off any network that users can reach.
@@ -756,7 +777,10 @@ async fn serve(pool: PgPool, config: Config) -> anyhow::Result<()> {
     // With each connection's address, for the rate limit of refused keys (bug fixes 7b).
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            no_more_sending.cancel();
+        })
         .await?;
 
     // The API has drained; now let each background task finish the message it is on.

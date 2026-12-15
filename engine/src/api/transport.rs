@@ -70,7 +70,7 @@ fn refused(error: OwnerError) -> Response {
         }
         OwnerError::TermsNotConfirmed => conflict(
             "terms_not_confirmed",
-            "a direct (L2) budget needs the courier's terms confirmed".into(),
+            "a budget of level L2 or L4 needs the site's terms confirmed".into(),
         ),
         OwnerError::Invalid(why) => ApiError::validation("body", why).into_response(),
     }
@@ -91,7 +91,7 @@ pub async fn view(
     if let Some(task) = &query.task
         && !lifecycle::valid_key(task)
     {
-        return Err(ApiError::validation("task", "a courier key"));
+        return Err(ApiError::validation("task", "a courier's or task's code"));
     }
     Ok(Json(
         transport::view(&state.pool, query.task.as_deref()).await?,
@@ -112,7 +112,10 @@ pub async fn switch(
 ) -> Result<Response, ApiError> {
     owner(&caller)?;
     if body.scope != "all" && !lifecycle::valid_key(&body.scope) {
-        return Err(ApiError::validation("scope", "all or a courier key"));
+        return Err(ApiError::validation(
+            "scope",
+            "all, or a courier's or task's code",
+        ));
     }
     transport::set_switch(&state.pool, caller.user_id, &body.scope, body.probing).await?;
     Ok(Json(json!({"scope": body.scope, "probing": body.probing})).into_response())

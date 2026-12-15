@@ -69,6 +69,7 @@ class Sandbox(Protocol):
         env: dict[str, str] | None = None,
         address_space: int | None = None,
         paused: Callable[[], float] | None = None,
+        max_line: int = ...,
     ) -> tuple[Run, Any]: ...
 
 
@@ -276,6 +277,7 @@ class Bubblewrap:
         env: dict[str, str] | None = None,
         address_space: int | None = None,
         paused: Callable[[], float] | None = None,
+        max_line: int = _MAX_LINE,
     ) -> tuple[Run, Any]:
         """Runs ``command`` in the sandbox (clone read-only) and talks with it line by line.
 
@@ -286,7 +288,8 @@ class Bubblewrap:
         inside (never a secret: the environment stays empty otherwise). ``address_space``: the
         limit instead of MEMORY_BYTES (a browser's trial, BROWSER_ADDRESS_SPACE_BYTES).
         ``paused``: seconds the caller spent waiting on its own account (a person asked for a
-        code while the program waits): added to the time limit.
+        code while the program waits): added to the time limit. ``max_line``: the longest
+        message either way (a task's file, DAF Phase 15).
         """
         settings = [part for name, value in (env or {}).items() for part in ("--setenv", name, value)]
         with _filter() as filter_fd:
@@ -346,7 +349,7 @@ class Bubblewrap:
                         del errors[:-20_000]
                         continue
                     pending += data
-                    if len(pending) > _MAX_LINE:
+                    if len(pending) > max_line:
                         return stop("the run sent a line that is too long")
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
@@ -364,7 +367,7 @@ class Bubblewrap:
                                 kind = type(error).__name__
                                 return stop(f"the run sent a request that could not be answered ({kind})")
                             outbox += json.dumps(reply).encode() + b"\n"
-                            if len(outbox) > _MAX_LINE * 2:
+                            if len(outbox) > max_line * 2:
                                 return stop("the run does not read its answers")
                         elif isinstance(message, dict) and "result" in message:
                             result = message["result"]

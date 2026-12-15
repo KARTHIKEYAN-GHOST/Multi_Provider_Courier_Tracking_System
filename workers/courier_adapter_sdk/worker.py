@@ -29,6 +29,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
+import hashlib
+import inspect
 import json
 import os
 import secrets
@@ -38,6 +41,7 @@ import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, NoReturn, Protocol
 
 import aio_pika
@@ -106,6 +110,24 @@ CRASH_EXIT_CODE = 70
 #: A session outlives the challenge's own lifetime by this much, so that an answer given at
 #: the last moment can still be used after the resume message waited in the queue.
 SESSION_MARGIN_S = 900
+
+
+@functools.cache
+def code_digest(adapter: type[Any]) -> str | None:
+    """Tells one state of an adapter's files from another, whatever version it says (DAF Phase
+    16): its folder's, and those the adapters share. None when they cannot be read."""
+    try:
+        folder = Path(inspect.getfile(adapter)).resolve().parent
+        shared = folder.parent if folder.parent.name == "adapters" else folder
+        digest = hashlib.sha256()
+        own = folder.rglob("*.py") if shared != folder else folder.glob("*.py")
+        for file in sorted({*own, *shared.glob("*.py")}):
+            digest.update(
+                str(file.relative_to(shared)).encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest()
+            )
+        return digest.hexdigest()[:16]
+    except (OSError, TypeError):
+        return None
 
 
 def _parse_job(body: bytes) -> JobTrackEnvelope | JobResumeEnvelope:
@@ -370,6 +392,7 @@ class Worker:
         )
         adapter = self.adapter
         ctx._logout_hook = lambda: adapter.logout(ctx)
+        ctx._adapter_code = code_digest(type(adapter))
         # DAF Phase 7 (M14): the run's own parameter, fingerprinted by the run's key.
         ctx._journal_v2.param("tracking_number", job.tracking_number)
         if getattr(job, "params", None) and job.params.get("details") is True:
@@ -651,6 +674,7 @@ class Worker:
         duplicate = False
         try:
             try:
+                ctx._ends_at = time.monotonic() + job.timeout_ms / 1000
                 async with asyncio.timeout(job.timeout_ms / 1000):
                     answer = await self._call_adapter(job, request, ctx)
             except FaultInjection as fault:

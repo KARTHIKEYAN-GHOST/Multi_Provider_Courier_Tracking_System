@@ -27,9 +27,11 @@ from .value_fp import RunKey
 
 MAX_LINES = 100
 MAX_FIELDS = 60
+#: The most run parameters and fixed values of a result (the contract's limit).
+MAX_PARAMS = 20
 _INITIATORS = frozenset({"http", "xhr", "fetch", "document", "form", "nav", "script"})
 _NAME = re.compile(r"^[A-Za-z0-9_.\[\]:-]{1,64}$")
-_HIDDEN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
+_HIDDEN = re.compile(r"<input\b[^<>]{0,4096}>", re.IGNORECASE)
 _ATTR = re.compile(r"""\b(name|value|type)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 
 
@@ -117,6 +119,22 @@ def _scalar(value: Any) -> str | None:
     return None
 
 
+def _leaves(name: str, value: Any, depth: int = 0) -> list[tuple[str, str | None]]:
+    """Every value a JSON body sends, by its way there (``a.b``, ``a[]``); None for one too deep."""
+    if isinstance(value, (dict, list)) and value:
+        if depth >= 5:
+            return [(name, None)]
+        inner = (
+            [(f"{name}.{k}" if name else str(k), v) for k, v in value.items()]
+            if isinstance(value, dict)
+            else [(f"{name}[]", v) for v in value[: MAX_FIELDS + 1]]
+        )
+        return [leaf for k, v in inner for leaf in _leaves(k, v, depth + 1)]
+    if isinstance(value, bool):
+        return [(name, "true" if value else "false")]
+    return [(name, "" if value is None or isinstance(value, (dict, list)) else str(value))]
+
+
 class JournalV2:
     """One lookup's v2 journal. ``own_hosts`` are the courier's own domains: a request to another
     is third party (its fields are not recorded). Without them, the domain of the run's first
@@ -130,6 +148,8 @@ class JournalV2:
         self._params: dict[str, str] = {}
         #: The run parameters' values (in memory for the run only; see ``param``).
         self._param_values: set[str] = set()
+        #: Fixed values the adapter declares (``constant``): they stand in its code.
+        self._constant_values: set[str] = set()
         #: The step running now (``JobContext.step``): its requests are attributed to it.
         self.stage, self.step = "lookup", "main"
 
@@ -137,7 +157,9 @@ class JournalV2:
 
     def _fp(self, field: str, value: str) -> str:
         try:
-            return self._key.fingerprint(field, value, run_parameter=value in self._param_values)
+            return self._key.fingerprint(
+                field, value, run_parameter=value in self._param_values or value in self._constant_values
+            )
         except RuntimeError:
             return "h:REDACTED"
 
@@ -169,11 +191,19 @@ class JournalV2:
             self._param_values.add(str(value))
             self._params[safe] = self._fp(safe, str(value))
 
+    def constant(self, name: str, value: str) -> None:
+        """A fixed value a step sends (DAF Phase 16): what equals it is explained by the code."""
+        safe = _name(f"config.{name}")
+        if safe is not None and value and (safe in self._params or len(self._params) < MAX_PARAMS):
+            self._constant_values.add(str(value))
+            self._params[safe] = self._fp(safe, str(value))
+
     def request(
         self, method: str, url: str, *, content_type: str = "", body: bytes | None = None,
-        initiator: str = "http",
+        initiator: str = "http", at: tuple[str, str] | None = None,
     ) -> int | None:  # fmt: skip
-        """Notes a request; returns its id (for the answer), or None if not an http(s) one."""
+        """Notes a request; returns its id (for the answer), or None if not an http(s) one. ``at``:
+        the stage and step it was sent in, when that is not the one running now."""
         try:
             where = template(url, frozenset(self._param_values))
             if where is None:
@@ -182,6 +212,7 @@ class JournalV2:
             self._seq += 1
             third = self._third_party(host)
             pairs: list[tuple[str, str, str]] = []
+            unread = False
             if not third:
                 pairs += [("query", k, v) for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
                 kind = content_type.split(";")[0].strip().lower()
@@ -191,16 +222,26 @@ class JournalV2:
                         for k, v in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
                     ]
                 elif body and "json" in kind:
-                    data = json.loads(body.decode("utf-8", "replace"))
-                    if isinstance(data, dict):
-                        pairs += [
-                            ("json", str(k), s) for k, v in data.items() if (s := _scalar(v)) is not None
-                        ]
+                    try:
+                        data = json.loads(body.decode("utf-8", "replace"))
+                        sent = _leaves("", data) if data not in ({}, []) else []
+                    except (ValueError, RecursionError):
+                        sent, unread = [], True
+                    unread = unread or any(v is None for _, v in sent)
+                    pairs += [("json", k, v) for k, v in sent if v is not None]
+                elif body:
+                    unread = True
             fields = self._fields(pairs)
+            if unread or len(fields) < len(pairs):
+                # Something was sent that has no line of its own: the request is not explained
+                # (never a value: what stands for it is the same for every request).
+                unknown = {"name": "body.unread", "in": "body", "shape": "s:mixed:1",
+                           "fp": self._key.fingerprint("body.unread", "\0unread")}  # fmt: skip
+                fields = [*fields[: MAX_FIELDS - 1], unknown]
             names = sorted({f["name"] for f in fields})
             self._add({
                 "v": 2, "seq": self._seq, "phase": "request", "req_id": self._seq,
-                "stage": self.stage, "step": self.step,
+                "stage": at[0] if at else self.stage, "step": at[1] if at else self.step,
                 "method": str(method).upper()[:10], "origin": host, "path_template": path,
                 "initiator": initiator if initiator in _INITIATORS else "other",
                 "third_party": third,
@@ -224,33 +265,14 @@ class JournalV2:
             return
         try:
             kind = content_type.split(";")[0].strip().lower()
-            keys: list[tuple[str, str, str]] = []
-            request = next(
-                (x for x in self._lines if x.get("req_id") == req_id and x["phase"] == "request"), None
-            )
-            if body and request is not None and not request["third_party"]:
-                text = body[:1_000_000].decode("utf-8", "replace")
-                if "json" in kind:
-                    data = json.loads(text)
-                    if isinstance(data, dict):
-                        keys += [
-                            ("json", str(k), s) for k, v in data.items() if (s := _scalar(v)) is not None
-                        ]
-                elif "html" in kind:
-                    for tag in _HIDDEN.findall(text):
-                        attrs = {
-                            m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
-                            for m in _ATTR.finditer(tag)
-                        }
-                        if attrs.get("type", "").lower() == "hidden" and attrs.get("name"):
-                            keys.append(("hidden", attrs["name"], attrs.get("value", "")))
+            carried = self._carried_fields(req_id, kind, body)
             self._seq += 1
             line: dict[str, Any] = {
                 "v": 2, "seq": self._seq, "phase": "response", "req_id": req_id,
                 "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
                 "content_type": re.sub(r"[^a-z0-9.+/-]", "", kind)[:80] or None,
                 "download": bool(download),
-                "fields": [{k: v for k, v in f.items() if k != "shape"} for f in self._fields(keys)],
+                "fields": carried,
             }  # fmt: skip
             if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms >= 0:
                 line["dur_ms"] = min(int(dur_ms), 3_600_000)
@@ -260,6 +282,42 @@ class JournalV2:
         except Exception:
             return
 
+    def response_body(self, req_id: int, content_type: str, body: bytes) -> None:
+        """What the answer to ``req_id`` carried, when it is read only after the answer was noted
+        (a page's answers, DAF Phase 16). The answer keeps its place among the requests."""
+        try:
+            kind = content_type.split(";")[0].strip().lower()
+            line = next(
+                (x for x in self._lines if x.get("req_id") == req_id and x["phase"] == "response"), None
+            )
+            if line is not None:
+                line["fields"] = self._carried_fields(req_id, kind, body)
+        except Exception:
+            return
+
+    def _carried_fields(self, req_id: int, kind: str, body: bytes | None) -> list[dict[str, str]]:
+        """The JSON keys and hidden inputs of an answer of the site's own, fingerprinted."""
+        request = next(
+            (x for x in self._lines if x.get("req_id") == req_id and x["phase"] == "request"), None
+        )
+        if not body or request is None or request["third_party"]:
+            return []
+        keys: list[tuple[str, str, str]] = []
+        text = body[:1_000_000].decode("utf-8", "replace")
+        if "json" in kind:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                keys += [("json", str(k), s) for k, v in data.items() if (s := _scalar(v)) is not None]
+        elif "html" in kind:
+            for tag in _HIDDEN.findall(text):
+                attrs = {
+                    m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+                    for m in _ATTR.finditer(tag)
+                }
+                if attrs.get("type", "").lower() == "hidden" and attrs.get("name"):
+                    keys.append(("hidden", attrs["name"], attrs.get("value", "")))
+        return [{k: v for k, v in f.items() if k != "shape"} for f in self._fields(keys)]
+
     def lines(self) -> list[dict[str, Any]]:
         return list(self._lines)
 
@@ -268,4 +326,5 @@ class JournalV2:
 
     def close(self) -> None:
         self._param_values.clear()
+        self._constant_values.clear()
         self._key.close()

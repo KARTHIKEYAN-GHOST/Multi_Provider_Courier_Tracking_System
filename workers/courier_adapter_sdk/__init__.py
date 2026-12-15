@@ -2,7 +2,7 @@
 
 from . import dates
 from .base import Adapter, Answer, TrackingResult, TrackRequest
-from .context import JobContext
+from .context import JobContext, TaskFile, csv_file
 from .contracts import Location, RawResponse, ShipmentDetails, TrackingEvent, Weight
 from .credentials import CredentialDenied, Secret
 from .errors import (
@@ -36,6 +36,7 @@ from .runner import run
 from .saved_logins import SavedLogin
 from .sessions import RELOGIN_KEY
 from .tasks import TaskAdapter, TaskRequest
+from .transport import Step, StopCondition, csv_equal, json_equal
 
 __all__ = [
     "RELOGIN_KEY",
@@ -64,7 +65,10 @@ __all__ = [
     "Secret",
     "ShipmentDetails",
     "ShipmentNotFound",
+    "Step",
+    "StopCondition",
     "TaskAdapter",
+    "TaskFile",
     "TaskRequest",
     "TrackRequest",
     "TrackingEvent",
@@ -72,8 +76,11 @@ __all__ = [
     "Weight",
     "WrongShipment",
     "captcha_required",
+    "csv_equal",
+    "csv_file",
     "dates",
     "details_required",
+    "json_equal",
     "login_required",
     "otp_required",
     "relogin_required",

@@ -224,6 +224,70 @@
       ]
     },
     {
+      "key": "folder:reserve",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "when": "deliver includes folder",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 600000,
+        "reconcile": "folderListing"
+      },
+      "artifacts": [
+        "reserve_result"
+      ],
+      "requestTypes": [
+        "reserve"
+      ]
+    },
+    {
+      "key": "email:reserve",
+      "target": "email",
+      "adapter": "mailer",
+      "when": "deliver includes email",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId",
+          "serverReply"
+        ],
+        "budgetMs": 600000
+      },
+      "artifacts": [
+        "reserve_result"
+      ],
+      "requestTypes": [
+        "reserve"
+      ]
+    },
+    {
+      "key": "webhook:reserve",
+      "target": "api",
+      "adapter": "resultWebhook",
+      "when": "deliver includes webhook",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "deliveryId",
+          "httpStatus"
+        ],
+        "budgetMs": 600000
+      },
+      "artifacts": [
+        "reserve_result"
+      ],
+      "requestTypes": [
+        "reserve"
+      ]
+    },
+    {
       "target": "api",
       "adapter": "resultStore",
       "requiresCleanupBefore": false,
@@ -237,6 +301,70 @@
         "budgetMs": 30000
       },
       "key": "store:search",
+      "artifacts": [
+        "search_result"
+      ],
+      "requestTypes": [
+        "search"
+      ]
+    },
+    {
+      "key": "folder:search",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "when": "deliver includes folder",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 600000,
+        "reconcile": "folderListing"
+      },
+      "artifacts": [
+        "search_result"
+      ],
+      "requestTypes": [
+        "search"
+      ]
+    },
+    {
+      "key": "email:search",
+      "target": "email",
+      "adapter": "mailer",
+      "when": "deliver includes email",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId",
+          "serverReply"
+        ],
+        "budgetMs": 600000
+      },
+      "artifacts": [
+        "search_result"
+      ],
+      "requestTypes": [
+        "search"
+      ]
+    },
+    {
+      "key": "webhook:search",
+      "target": "api",
+      "adapter": "resultWebhook",
+      "when": "deliver includes webhook",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "deliveryId",
+          "httpStatus"
+        ],
+        "budgetMs": 600000
+      },
       "artifacts": [
         "search_result"
       ],
@@ -634,7 +762,9 @@
       "cleared": "Cleared",
       "held": "Held for the operator's check; nothing is shown yet",
       "held_aborted": "Stopped by the operator; nothing was shown",
-      "held_timeout": "The operator's hold ran out; nothing was shown"
+      "held_timeout": "The operator's hold ran out; nothing was shown",
+      "delivering": "Being delivered",
+      "undelivered": "Done, not delivered everywhere"
     }
   },
   "budgets": {

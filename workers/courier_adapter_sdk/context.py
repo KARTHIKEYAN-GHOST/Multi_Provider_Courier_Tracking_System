@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
+import io
 import json
+import math
+import time
 import traceback
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -16,20 +21,23 @@ import pydantic
 import structlog
 
 from .contracts import RawResponse, ShipmentDetails, TrackingEvent
-from .credentials import CredentialDenied, CredentialResolver, Secret
-from .errors import SchemaDrift
+from .credentials import CredentialDenied, CredentialResolver, CredentialServiceUnavailable, Secret
+from .errors import NotPossible, SchemaDrift
 from .evidence import CLEANUP_RESULTS, NetworkJournal
+from .fence import AddressRefused
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
 from .journal_v2 import JournalV2
 from .saved_logins import LoginStore, SavedLogin, login_digest
-from .transport import Ambiguous, Attempt, Plan, Step, run_step
+from .transport import DEFAULT_BUDGET_MS, Ambiguous, Attempt, Plan, Step, run_step, running_rung
 
 if TYPE_CHECKING:
     from .browser import Page
 
 #: How long a resumed lookup waits for its login, to hide it (see ``learn_login``).
 LEARN_LOGIN_TIMEOUT_S = 10.0
+#: The pauses between the tries to hand a file to the Engine (DAF Phase 15).
+HAND_OVER_WAITS_S = (1.0, 5.0, 15.0)
 
 
 #: A provider answer kept as evidence is cut to this many bytes, measured as it travels (JSON
@@ -115,6 +123,52 @@ def _sendable(raw: RawResponse) -> RawResponse:
 BROWSER_ACTION_TIMEOUT_S = 30.0
 
 
+@dataclass(frozen=True)
+class TaskFile:
+    """A file a person gave a run (DAF Phase 15)."""
+
+    name: str
+    data: bytes = field(repr=False)
+
+    def text(self) -> str:
+        try:
+            return self.data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise NotPossible("The file is not a text file in UTF-8.") from None
+
+    def rows(self) -> list[dict[str, str]]:
+        """A CSV file: one dict for each line, by the names in its first line."""
+        text = self.text()
+        first = text.partition("\n")[0]
+        separator = max(",;\t", key=first.count)
+        try:
+            found = csv.DictReader(io.StringIO(text, newline=""), delimiter=separator)
+            # A line with too few cells has empty ones; cells beyond the last name are dropped.
+            return [{k: v or "" for k, v in row.items() if isinstance(k, str)} for row in found]
+        except csv.Error:
+            raise NotPossible("The file is not a CSV file.") from None
+
+
+def csv_file(columns: Sequence[str], rows: Iterable[Sequence[object]]) -> bytes:
+    """A CSV file to give back (``ctx.give_file``)."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(columns)
+    writer.writerows(rows)
+    return out.getvalue().encode()
+
+
+async def _not_from_the_page(request: httpx.Request) -> None:
+    """What was approved as reading in the page is no approval for requests of the worker's."""
+    if running_rung() in ("hybrid:tap", "hybrid:inpage"):
+        raise AddressRefused("ctx.http() is only for a candidate with rung direct")
+
+
+def _budget_ms(value: Any) -> int:
+    fits = isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 60_000
+    return value if fits else DEFAULT_BUDGET_MS
+
+
 @dataclass
 class JobContext:
     """Everything an adapter may know about the execution it is running.
@@ -176,6 +230,8 @@ class JobContext:
     #: sent with every result for the miner; and (M15) what each transport step did.
     _journal_v2: JournalV2 = field(default_factory=JournalV2, repr=False)
     _transport_attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    #: The answers of the page that are being read for the journal.
+    _reading_answers: set[asyncio.Future[None]] = field(default_factory=set, repr=False)
     #: DAF Phase 3 (M6): the adapter's sign-out (``Adapter.logout``, bound by the worker), run
     #: at most once per job, also on shutdown; not when the courier session is kept for a
     #: person's answer (``_keep_session``). ``_cleanup_result`` is how the cleanup ended.
@@ -186,6 +242,14 @@ class JobContext:
     #: Whether this job may do what cannot be taken back: the worker begins such a run once and
     #: never repeats it (``point_of_no_return``). Set by the worker from the job.
     acts_once: bool = field(default=True, repr=False)
+    #: ``point_of_no_return`` was passed.
+    _past_return: bool = field(default=False, repr=False)
+    #: When the worker stops the run (``time.monotonic``), and what tells one state of the
+    #: adapter's code from another (DAF Phase 16; both set by the worker).
+    _ends_at: float = field(default=math.inf, repr=False)
+    _adapter_code: str | None = field(default=None, repr=False)
+    #: DAF Phase 15: the files this run gives back, by their name in the task.
+    _given: dict[str, tuple[str, bytes, bool]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.saved_login = SavedLogin(
@@ -358,6 +422,15 @@ class JobContext:
         if on is None:
             return
 
+        #: Where the run was when the page sent each request: an answer may come after it.
+        sent_in: OrderedDict[int, tuple[Any, tuple[str, str]]] = OrderedDict()
+
+        def asked(request: Any) -> None:
+            # The request is kept with it, so that its id is not given to another one.
+            sent_in[id(request)] = (request, (self._journal_v2.stage, self._journal_v2.step))
+            if len(sent_in) > 500:
+                sent_in.popitem(last=False)
+
         def answered(response: Any) -> None:
             with contextlib.suppress(Exception):
                 self._network_journal.note(response.request.method, response.url, int(response.status))
@@ -376,6 +449,7 @@ class JobContext:
                         "fetch": "fetch",
                         "script": "script",
                     }.get(getattr(request, "resource_type", ""), "other"),
+                    at=sent_in.get(id(request), (None, None))[1],
                 )
                 answer_headers = response.headers or {}
                 timing = getattr(request, "timing", None) or {}
@@ -393,12 +467,31 @@ class JobContext:
                     else None,
                     resp_bytes=int(length) if length.isdigit() else None,
                 )
+                told = str(answer_headers.get("content-type", "")).lower()
+                small = not length.isdigit() or int(length) <= 1_000_000
+                if (
+                    rid is not None
+                    and small
+                    and ("json" in told or "html" in told)
+                    and request.resource_type in ("document", "xhr", "fetch")
+                ):
+                    # What it carried (a hidden input, a JSON key) explains what the page sends
+                    # next (DAF Phase 16). Read on the side: the page waits for nothing.
+                    reading = asyncio.ensure_future(carried(rid, response))
+                    self._reading_answers.add(reading)
+                    reading.add_done_callback(self._reading_answers.discard)
+
+        async def carried(rid: int, response: Any) -> None:
+            with contextlib.suppress(Exception):
+                kind = (response.headers or {}).get("content-type", "")
+                self._journal_v2.response_body(rid, kind, await response.body())
 
         def failed(request: Any) -> None:
             with contextlib.suppress(Exception):
                 self._network_journal.note(request.method, request.url, None)
 
         with contextlib.suppress(Exception):
+            on("request", asked)
             on("response", answered)
             on("requestfailed", failed)
 
@@ -460,6 +553,7 @@ class JobContext:
     def http(self, **options: Any) -> httpx.AsyncClient:
         """An HTTP client for this job. It is closed when the job ends, however it ends."""
         client = new_client(observe=self._observe, **options)
+        client.event_hooks.setdefault("request", []).insert(0, _not_from_the_page)
         client.event_hooks.setdefault("response", []).append(self._journal_answer)
         self._stack.push_async_callback(client.aclose)
         return client
@@ -497,9 +591,10 @@ class JobContext:
         reports what it did with the result."""
         plan = Plan.browser(stage, step)
         ask = getattr(self._resolver, "transport_plan", None)
-        if ask is not None and implementations.candidate is not None:
+        # After the first thing that cannot be taken back nothing is tried or compared.
+        if ask is not None and implementations.candidate is not None and not self._past_return:
             try:
-                answer = await ask(self.job_id, self.attempt, stage, step)
+                answer = await ask(self.job_id, self.attempt, stage, step, self._adapter_code)
                 if isinstance(answer, dict):
                     plan = Plan(
                         stage,
@@ -510,12 +605,21 @@ class JobContext:
                         budget_id=answer.get("budgetId"),
                         read_only=bool(answer.get("readOnly", True)),
                         sequence_neutral=bool(answer.get("sequenceNeutral", False)),
+                        budget_ms=_budget_ms(answer.get("budgetMs")),
                     )
             except Exception as error:  # no plan: the browser, as always
                 self.log.warning("transport_plan_unavailable", error_type=type(error).__name__)
+        for name, value in implementations.constants.items():
+            self._journal_v2.constant(name, value)
         self._journal_v2.stage, self._journal_v2.step = stage, step
         try:
-            result, attempt = await run_step(plan, implementations)
+            result, attempt = await run_step(
+                plan,
+                implementations,
+                past_return=lambda: self._past_return,
+                time_left=lambda: self._ends_at - time.monotonic(),
+                lost=self._note_attempt,
+            )
         except Ambiguous as failed:
             # A stop condition or an unsafe failure is reported too: the Engine trips the
             # switch or demotes the step on it.
@@ -558,8 +662,60 @@ class JobContext:
         }
 
     def _note_attempt(self, attempt: Attempt) -> None:
-        self._transport_attempts.append(attempt.wire())
-        del self._transport_attempts[:-5]
+        """Keeps five: what went wrong goes last, a step the browser simply did goes first."""
+
+        def worth(a: dict[str, Any]) -> int:
+            if a["mode"] in ("browser", "keepalive_browser"):
+                return 0
+            return 1 if a["outcome"] in ("ok", "equal") and a["mode"] != "fallback" else 2
+
+        kept = self._transport_attempts
+        kept.append(attempt.wire())
+        if len(kept) > 5:
+            kept.remove(min(kept, key=worth))
+
+    async def read_file(self, file: str) -> TaskFile:
+        """A file the person gave this run (DAF Phase 15): ``await
+        ctx.read_file(request.inputs["orders"])``. Its bytes are what somebody uploaded: of the
+        kind the task asks for, and nothing more is known of them."""
+        fetch = getattr(self._resolver, "read_file", None)
+        if fetch is None:
+            raise CredentialDenied("this worker is not configured to read files")
+        name, data = await fetch(self.job_id, self.attempt, file)
+        return TaskFile(name, data)
+
+    def give_file(self, file: str, name: str, data: bytes, *, generated: bool = False) -> None:
+        """A file this run gives back (DAF Phase 15): ``file`` is its name in the task
+        (``files`` in service.json), ``name`` the one the person sees. It goes to the Engine
+        with the result, so give it after the last question to the person. The Engine checks it;
+        one that is not what the task promises fails the run. ``generated``: the adapter made it
+        itself because the site had none; the person is told so."""
+        if not isinstance(data, bytes):
+            raise SchemaDrift("a file's content is bytes")
+        self._given[file] = (name, data, generated)
+
+    async def _hand_over(self) -> None:
+        """Gives the files to the Engine, before the result is reported."""
+        if not self._given:
+            return
+        give = getattr(self._resolver, "give_file", None)
+        if give is None:
+            raise CredentialDenied("this worker is not configured to hand over files")
+        for file, (name, data, generated) in self._given.items():
+            for wait_s in (*HAND_OVER_WAITS_S, None):
+                try:
+                    problem = await give(
+                        self.job_id, self.attempt, self.execution_id, file, name, data, generated
+                    )
+                    break
+                except CredentialServiceUnavailable:
+                    # What the run did may be impossible to take back or do again: its file is
+                    # worth another try. The same file twice is one file to the Engine.
+                    if wait_s is None:
+                        raise
+                    await asyncio.sleep(wait_s)
+            if problem:
+                raise SchemaDrift(f"file {file}: {problem}")
 
     def point_of_no_return(self) -> None:
         """Call this right before the first thing that cannot be taken back (an order placed, a
@@ -571,6 +727,9 @@ class JobContext:
         as one that may be repeated: there it refuses, before anything could be done twice."""
         if not self.acts_once:
             raise SchemaDrift("this request may be repeated, so it must do nothing that cannot be taken back")
+        if running_rung() is not None:
+            raise SchemaDrift("a step's candidate must do nothing that cannot be taken back")
+        self._past_return = True
 
     async def enter[T](self, resource: AbstractAsyncContextManager[T]) -> T:
         """Enter an async context manager; it is exited when the job ends."""

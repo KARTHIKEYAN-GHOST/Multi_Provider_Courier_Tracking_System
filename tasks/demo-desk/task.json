@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "demo-desk",
-  "version": "1.0.0",
-  "description": "A made-up task for trying the system: it counts the words of a text, or places a pretend order that needs a one-time code. It contacts nobody.",
+  "version": "1.1.0",
+  "description": "A made-up task for trying the system: it counts the words of a text, makes a report from a file of orders, or places a pretend order that needs a one-time code. It contacts nobody.",
   "requestTypes": {
     "summary": {
       "operation": "summary",
@@ -50,6 +50,36 @@
             "type": "integer",
             "minimum": 1,
             "description": "How many"
+          }
+        }
+      }
+    },
+    "report": {
+      "operation": "report",
+      "path": [
+        "queue",
+        "make_report"
+      ],
+      "parameters": {
+        "type": "object",
+        "required": [
+          "orders",
+          "week_ending"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "orders": {
+            "type": "string",
+            "format": "file",
+            "fileTypes": [
+              "csv"
+            ],
+            "description": "The orders: a CSV file with the columns item, quantity, price"
+          },
+          "week_ending": {
+            "type": "string",
+            "format": "date",
+            "description": "The last day of the week it is for"
           }
         }
       }
@@ -102,7 +132,8 @@
       "handler": "dispatch",
       "next": [
         "read",
-        "place_order"
+        "place_order",
+        "make_report"
       ],
       "budgetMs": 900000,
       "retry": {
@@ -182,6 +213,31 @@
       ],
       "sessionActive": true,
       "progressLabel": "Placing the order"
+    },
+    "make_report": {
+      "handler": "work",
+      "next": [
+        "$complete"
+      ],
+      "budgetMs": 30000,
+      "steps": {
+        "read": {
+          "kind": "read"
+        }
+      },
+      "positiveEvidence": [
+        "result_reported",
+        "file_accepted"
+      ],
+      "negativeSignatures": [
+        "blocked",
+        "auth_invalid",
+        "auth_expired",
+        "parse_error",
+        "schema_drift"
+      ],
+      "sessionActive": true,
+      "progressLabel": "Making the report"
     }
   },
   "artifacts": {
@@ -205,6 +261,29 @@
       ],
       "requestTypes": [
         "order"
+      ]
+    },
+    "report_result": {
+      "producedBy": "make_report",
+      "container": "json",
+      "validators": [
+        "resultContract",
+        "resultSchema"
+      ],
+      "requestTypes": [
+        "report"
+      ]
+    },
+    "report_csv": {
+      "producedBy": "make_report",
+      "container": "csv",
+      "validators": [
+        "fileContainer",
+        "fileContent"
+      ],
+      "allowGeneratedSubstitute": true,
+      "requestTypes": [
+        "report"
       ]
     }
   },
@@ -250,6 +329,94 @@
       "requestTypes": [
         "order"
       ]
+    },
+    {
+      "key": "store:report",
+      "target": "api",
+      "adapter": "resultStore",
+      "artifacts": [
+        "report_result"
+      ],
+      "requiresCleanupBefore": false,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "jobId",
+          "attempt",
+          "executionId"
+        ],
+        "budgetMs": 30000
+      },
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "folder:report",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "when": "deliver includes folder",
+      "artifacts": [
+        "report_result",
+        "report_csv"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 600000,
+        "reconcile": "folderListing"
+      },
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "email:report",
+      "target": "email",
+      "adapter": "mailer",
+      "when": "deliver includes email",
+      "artifacts": [
+        "report_result",
+        "report_csv"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId",
+          "serverReply"
+        ],
+        "budgetMs": 600000
+      },
+      "requestTypes": [
+        "report"
+      ]
+    },
+    {
+      "key": "webhook:report",
+      "target": "api",
+      "adapter": "resultWebhook",
+      "when": "deliver includes webhook",
+      "artifacts": [
+        "report_result",
+        "report_csv"
+      ],
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "deliveryId",
+          "httpStatus"
+        ],
+        "budgetMs": 600000
+      },
+      "requestTypes": [
+        "report"
+      ]
     }
   ],
   "cleanup": [
@@ -279,7 +446,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -287,7 +455,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -295,7 +464,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -303,7 +473,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -311,7 +482,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -319,7 +491,8 @@
         "adapter": "engineClassifier",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -327,7 +500,8 @@
         "adapter": "engineClassifier",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -335,7 +509,8 @@
         "adapter": "engineClassifier",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -343,7 +518,8 @@
         "adapter": "engineClassifier",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       },
       {
@@ -351,7 +527,8 @@
         "adapter": "adapterErrors",
         "stages": [
           "read",
-          "place_order"
+          "place_order",
+          "make_report"
         ]
       }
     ],
@@ -641,7 +818,9 @@
       "cleared": "Cleared",
       "held": "Held for the operator's check; nothing is shown yet",
       "held_aborted": "Stopped by the operator; nothing was shown",
-      "held_timeout": "The operator's hold ran out; nothing was shown"
+      "held_timeout": "The operator's hold ran out; nothing was shown",
+      "delivering": "Being delivered",
+      "undelivered": "Done, not delivered everywhere"
     }
   },
   "budgets": {

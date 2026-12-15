@@ -27,6 +27,8 @@ pub struct RetentionSettings {
     pub inbox_retention_days: i32,
     /// Days a run's telemetry is kept after the run ended (its index line stays). 0 = forever.
     pub telemetry_retention_days: i32,
+    /// Days the content of a run's files is kept (DAF Phase 15). 0 = as long as the run.
+    pub file_retention_days: i32,
     /// Rows handled per statement.
     pub batch: i64,
 }
@@ -45,6 +47,7 @@ pub struct MaintenanceReport {
     pub telemetry_runs_deleted: u64,
     pub telemetry_events_deleted: u64,
     pub telemetry_system_events_deleted: u64,
+    pub files_deleted: u64,
 }
 
 impl MaintenanceReport {
@@ -133,6 +136,15 @@ pub async fn purge_due(
         .rows_affected();
     // What a run was given and what it gave back (DAF Phase 13).
     sqlx::query("DELETE FROM task_results WHERE shipment_id = ANY($1)")
+        .bind(&shipments)
+        .execute(&mut *tx)
+        .await?;
+    // Its files, and where it was sent (DAF Phase 15).
+    sqlx::query("DELETE FROM task_files WHERE shipment_id = ANY($1)")
+        .bind(&shipments)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM run_deliveries WHERE shipment_id = ANY($1)")
         .bind(&shipments)
         .execute(&mut *tx)
         .await?;
@@ -333,6 +345,16 @@ pub async fn run_maintenance(
         }
     }
     super::task_requests::purge(pool, settings.retention_days).await?;
+    // DAF Phase 15: files nobody needs any more, and what became of set times long ago.
+    loop {
+        let deleted =
+            super::files::clean(pool, settings.file_retention_days, settings.batch).await?;
+        report.files_deleted += deleted;
+        if (deleted as i64) < settings.batch {
+            break;
+        }
+    }
+    super::schedules::clean(pool).await?;
     loop {
         let (outbox, inbox) = clean_messages(pool, settings).await?;
         report.outbox_rows_deleted += outbox;

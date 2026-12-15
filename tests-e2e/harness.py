@@ -16,9 +16,11 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -202,6 +204,7 @@ class Stack:
         # A master key that exists only for this run.
         self.master_key = secrets.token_hex(32)
         #: The token the AI repair service uses on the internal API (only this run's).
+        self.deliveries = Path(tempfile.mkdtemp(prefix="e2e-deliveries-"))
         self.repair_token = secrets.token_hex(32)
         engine_env = {
             **os.environ,
@@ -212,6 +215,8 @@ class Stack:
             "ENGINE_INTERNAL_ADDR": f"127.0.0.1:{self.internal_port}",
             "CREDENTIAL_MASTER_KEY": self.master_key,
             "ENGINE_REPAIR_TOKEN": self.repair_token,
+            # Where results are delivered (DAF Phase 15).
+            "ENGINE_DELIVERY_DIR": str(self.deliveries),
             "ENABLE_DUMMY_PROVIDER": "true",
             # The tests poll many times a second; the limits have tests of their own.
             "API_RATE_LIMIT_PER_MINUTE": "0",
@@ -535,6 +540,7 @@ class Stack:
         return self._answerer
 
     def shutdown(self) -> None:
+        shutil.rmtree(self.deliveries, ignore_errors=True)
         for worker in self.workers.values():
             worker.stop()
         self.site.stop()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.server
 import json
 import shutil
@@ -14,11 +15,11 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
-from ai_repair import deploy_gate, guard, task_prompts, taskspec
+from ai_repair import deploy_gate, guard, scaffold, task_prompts, task_trial, taskspec
 from ai_repair.__main__ import draft_once, run_once
 from ai_repair.agent import Net, Toolbox
+from ai_repair.agent.actions import Action, BadAction
 from ai_repair.agent.net import NetRefused, origins_in
-from ai_repair.agent.tools import Action, BadAction
 from ai_repair.config import Settings
 from ai_repair.engine import DraftGone, EngineClient, EngineUnavailable, Task
 from ai_repair.github import PullRequest
@@ -28,6 +29,7 @@ from ai_repair.service import Repairer, TaskFailed
 from ai_repair.task_draft import DraftFailed, make_draft, personal_in
 from ai_repair.task_trial import (
     NOTHING_PROVEN,
+    Check,
     TaskCase,
     TaskGone,
     TaskTrial,
@@ -112,7 +114,7 @@ def install(repo: Path, code: str) -> Path:
     return repo
 
 
-def accepts(request: str, result: dict[str, Any]) -> list[str] | None:
+def accepts(request: str, result: dict[str, Any], files: list[dict[str, Any]]) -> list[str] | None:
     return []
 
 
@@ -123,7 +125,7 @@ def try_it(
     code: str = task_prompts._EXAMPLE,
     *,
     requests: tuple[str, ...] = ("price", "reserve"),
-    check: Callable[[str, dict[str, Any]], list[str] | None] = accepts,
+    check: Check = accepts,
     ask: Callable[[dict[str, Any]], Any] | None = None,
     new: bool = True,
 ) -> Report:
@@ -139,6 +141,101 @@ def try_it(
 
 # ------------------------------------------------------------------------------ the trial
 
+FILE_ID = "0193a1b2-cccb-7000-8000-000000000009"
+OTHER_ID = "0193a1b2-cccb-7000-8000-000000000010"
+FILE_SPEC = taskspec.parse(
+    {
+        **draft(),
+        "requests": {
+            "prices": {
+                "title": "Prices for a list of books",
+                "inputs": _object(books={"type": "string", "format": "file", "fileTypes": ["csv"]}),
+                "result": _object(books={"type": "integer"}),
+                "files": {"list": {"type": "csv", "title": "The prices", "columns": ["title", "price"]}},
+                "irreversible": False,
+                "minutes": 2,
+            }
+        },
+    }
+)
+LISTS = """\
+from courier_adapter_sdk import JobContext, TaskAdapter, TaskRequest, csv_file
+
+
+class ExampleBooksAdapter(TaskAdapter):
+    key = "examplebooks"
+    version = "1.0.0"
+
+    def __init__(self, transport=None):
+        self._transport = transport
+
+    async def run(self, request: TaskRequest, ctx: JobContext):
+        given = await ctx.read_file(%s)
+        lines = []
+        for row in given.rows():
+            address = "https://www.examplebooks.com/api/search"
+            answer = await ctx.http().get(address, params={"q": row["title"]})
+            lines.append([row["title"], answer.json()["books"][0]["price"]])
+        ctx.give_file("prices_list", "prices.csv", csv_file(["title", "price"], lines))
+        return {"books": len(lines)}
+"""
+
+
+def test_whatever_the_model_sees_of_a_file_is_the_persons() -> None:
+    texts = task_trial.file_texts
+    assert texts("a.csv", b"name,city\nRavi Kumar,Karur\n") == ["Ravi Kumar", "Karur"]
+    assert texts("a.csv", b"Ravi Kumar,98430 12345\n") == ["98430 12345"]
+    assert texts("a.json", b'{"name": "Ravi Kumar"}') == ["Ravi Kumar"]
+    assert texts("a.json", b"Ravi Kumar {") == ["Ravi Kumar {"]
+    assert "Ravi Kumar" in texts("a.txt", b"caf\xe9\nRavi Kumar\n")
+    assert texts("a.pdf", b"%PDF-1.7 Ravi Kumar") == []
+    assert "Priya Raman" in texts("a.log", b"Customer: Priya Raman\n" + b"x" * 4000 + b"\0")
+    assert "Priya Raman" in texts("a.tsv", b"7\tPriya Raman\tKarur")
+    files = {FILE_ID: ("Ravi Kumar 2026.csv", b"a\n")}
+    work = TaskWork(FILE_SPEC, (), accepts, files=files)
+    assert {"Ravi Kumar 2026", "Ravi Kumar 2026.csv"} <= set(work.private)
+
+
+def test_a_task_reads_the_persons_file_and_its_own_file_is_judged(sandbox: Bubblewrap, source: Path) -> None:
+    given: list[dict[str, Any]] = []
+
+    def check(request: str, result: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
+        given.extend(files)
+        return [] if result == {"books": 1} else ["books is wrong"]
+
+    work = TaskWork(
+        FILE_SPEC,
+        cases_of(FILE_SPEC, {"prices": {"books": FILE_ID}}),
+        check,
+        files={FILE_ID: ("mine.csv", f"title\n{TITLE}\n".encode()), OTHER_ID: ("other.csv", b"title\nx\n")},
+    )
+    # The titles in the file are the person's, as their typed examples are: never committed.
+    assert TITLE in work.private
+    assert TITLE in task_prompts.new_task(work)
+    assert 'ctx.give_file("prices_list"' in task_prompts.new_task(work)
+
+    def run(code: str) -> Report:
+        tools = Toolbox(Folder(Path("/nonexistent")), "x", Net(set()), lambda saved: None)
+        trial = TaskTrial(
+            sandbox, str(VENV / "bin" / "python"), lambda: Net({HOST}, pause_s=0),
+            fill=tools.fill, hide=tools.hide, holds=tools.holds_login, timeout_s=120,
+            transport=httpx.MockTransport(Shop()),
+        )  # fmt: skip
+        return trial.run_tasks(install(source, code), KEY, work, new=True)
+
+    good = LISTS % 'request.inputs["books"]'
+    guard.check_proposal([ProposedFile(ADAPTER, good)], KEY, {HOST}, before={})
+    report = run(good)
+    assert report.ok, report.problems
+    assert [(f["artifact"], f["name"], f["generated"]) for f in given] == [
+        ("prices_list", "prices.csv", False)
+    ]
+    assert base64.b64decode(given[0]["data"]).decode() == f"title,price\n{TITLE},12.50\n"
+    # A file that is not this request's example is not handed over.
+    report = run(LISTS % f'"{OTHER_ID}"')
+    assert not report.ok
+    assert len(given) == 1
+
 
 def test_the_example_adapter_of_the_prompt_keeps_the_rules() -> None:
     guard.check_proposal([ProposedFile(ADAPTER, task_prompts._EXAMPLE)], KEY, {HOST}, before={})
@@ -151,7 +248,7 @@ def test_a_task_is_done_for_real_and_what_cannot_be_taken_back_stops_before_it(
     shop = Shop()
     results: list[tuple[str, dict[str, Any]]] = []
 
-    def check(request: str, result: dict[str, Any]) -> list[str]:
+    def check(request: str, result: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
         results.append((request, result))
         return []
 
@@ -236,12 +333,16 @@ def test_a_result_without_the_last_step_is_refused(sandbox: Bubblewrap, source: 
 
 def test_a_result_of_another_shape_goes_back_to_the_agent(sandbox: Bubblewrap, source: Path) -> None:
     report = try_it(
-        sandbox, source, Shop(), requests=("price",), check=lambda request, result: ["price must be integer"]
+        sandbox,
+        source,
+        Shop(),
+        requests=("price",),
+        check=lambda request, result, files: ["price must be integer"],
     )
     assert "price must be integer" in report.problems[0]
     assert report.read == 0
     with pytest.raises(TaskGone):
-        try_it(sandbox, source, Shop(), requests=("price",), check=lambda request, result: None)
+        try_it(sandbox, source, Shop(), requests=("price",), check=lambda request, result, files: None)
 
 
 def test_nothing_found_for_the_only_example_proves_nothing(sandbox: Bubblewrap, source: Path) -> None:
@@ -286,7 +387,7 @@ def test_a_question_of_the_task_reaches_the_person(sandbox: Bubblewrap, source: 
         asked.append(question)
         return "998877"
 
-    def check(request: str, result: dict[str, Any]) -> list[str]:
+    def check(request: str, result: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
         results.append(result)
         return []
 
@@ -625,10 +726,10 @@ def test_the_engines_answer_to_a_result() -> None:
         "http://engine.internal", "t" * 40, transport=httpx.MockTransport(lambda request: answers.pop(0))
     )
     task = Task("t-1", "new_task", KEY, None, 1, {})
-    assert engine.trial_result(task, "price", {}) == ["price: is missing"]
-    assert engine.trial_result(task, "price", {}) is None
+    assert engine.trial_result(task, "price", {}, []) == ["price: is missing"]
+    assert engine.trial_result(task, "price", {}, []) is None
     with pytest.raises(EngineUnavailable):
-        engine.trial_result(task, "price", {})
+        engine.trial_result(task, "price", {}, [])
 
 
 # ------------------------------------------------------------------------------ a whole build
@@ -640,7 +741,12 @@ class Judge:
     def __init__(self) -> None:
         self.results: list[tuple[str, dict[str, Any]]] = []
 
-    def trial_result(self, task: Task, request: str, result: dict[str, Any]) -> list[str]:
+    def example_file(self, task: Task, file: str) -> tuple[str, bytes] | None:
+        return None
+
+    def trial_result(
+        self, task: Task, request: str, result: dict[str, Any], files: list[dict[str, Any]]
+    ) -> list[str]:
         self.results.append((request, result))
         return []
 
@@ -711,7 +817,7 @@ def test_a_new_task_is_built_tried_and_proposed_and_the_deploy_gate_takes_it(
     changed = git(remote, "show", "--name-only", "--format=", branch).splitlines()
     assert changed == sorted(
         [ADAPTER, f"workers/adapters/{KEY}/__init__.py", f"workers/adapters/{KEY}/__main__.py",
-         *taskspec.paths(KEY), taskspec.TOPOLOGY, taskspec.COMPOSE]
+         *taskspec.paths(KEY), scaffold.TOPOLOGY, scaffold.COMPOSE]
     )  # fmt: skip
     assert git(remote, "show", f"{branch}:tasks/{KEY}/task.json") == taskspec.task_json(SPEC).strip()
     everything = git(remote, "show", branch) + json.dumps(pull_requests.opened)

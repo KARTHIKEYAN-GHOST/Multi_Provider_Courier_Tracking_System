@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import yaml
 
-from ai_repair import taskspec
+from ai_repair import scaffold, taskspec
 from ai_repair.scaffold import ScaffoldError
 
 from .conftest import ROOT, git
@@ -66,6 +66,78 @@ def test_the_files_are_those_the_engine_is_tested_with() -> None:
     assert (GOLDEN / "service.json").read_text() == taskspec.service_json(spec)
 
 
+#: A request that takes a file and gives two (DAF Phase 15), and the fixture of its files.
+WITH_FILES: dict[str, Any] = {
+    **DRAFT,
+    "requests": {
+        "report": {
+            "title": "A report of a list of books",
+            "inputs": {
+                "type": "object",
+                "required": ["list", "week"],
+                "additionalProperties": False,
+                "properties": {
+                    "list": {"type": "string", "format": "file", "fileTypes": ["csv", "xlsx"]},
+                    "week": {"type": "string", "format": "date"},
+                },
+            },
+            "result": {"type": "object", "properties": {"books": {"type": "integer"}}},
+            "irreversible": False,
+            "asks_person": False,
+            "files": {
+                "table": {"type": "csv", "title": "The books", "columns": ["title", "price"],
+                          "minRows": 1, "mentions": ["week"], "substitute": True},
+                "page": {"type": "pdf", "title": "The shop's page", "optional": True},
+            },
+        }
+    },
+}  # fmt: skip
+GOLDEN_FILES = ROOT / "engine" / "tests" / "fixtures" / "drafted-task-with-files"
+
+
+def test_the_files_of_a_task_with_files_are_those_the_engine_is_tested_with() -> None:
+    spec = taskspec.parse(WITH_FILES)
+    assert (GOLDEN_FILES / "task.json").read_text() == taskspec.task_json(spec)
+    assert (GOLDEN_FILES / "service.json").read_text() == taskspec.service_json(spec)
+    assert spec.requests[0].file_inputs == ("list",)
+    read = taskspec.from_files(taskspec.task_json(spec), taskspec.service_json(spec, "api"), spec.hosts)
+    assert read == spec
+
+
+@pytest.mark.parametrize(
+    ("files", "why"),
+    [
+        ([], "an object"),
+        ({"a_result": {"type": "csv", "title": "T"}}, "end in result"),
+        ({"Report": {"type": "csv", "title": "T"}}, "lowercase"),
+        ({"a": {"type": "exe", "title": "T"}}, "one of pdf"),
+        ({"a": {"type": "csv"}}, "title"),
+        ({"a": {"type": "csv", "title": "T", "path": "/etc"}}, "unknown keys: path"),
+        ({f"f{n}": {"type": "png", "title": "T"} for n in range(6)}, "at most 5"),
+    ],
+)
+def test_a_draft_with_wrong_files_is_refused(files: Any, why: str) -> None:
+    draft = copy.deepcopy(WITH_FILES)
+    draft["requests"]["report"]["files"] = files
+    with pytest.raises(taskspec.BadSpec, match=why):
+        taskspec.parse(draft)
+
+
+def test_only_what_reads_and_asks_nobody_may_leave_the_browser() -> None:
+    def step(**said: Any) -> tuple[bool, bool]:
+        draft = copy.deepcopy(DRAFT)
+        draft["requests"]["search"].update(said)
+        spec = taskspec.parse(draft)
+        stage = json.loads(taskspec.task_json(spec))["stages"]["do_search"]
+        assert taskspec.from_files(taskspec.task_json(spec), taskspec.service_json(spec), spec.hosts) == spec
+        return "humanInput" in stage, any("transport" in s for s in stage["steps"].values())
+
+    assert step() == (True, False)
+    assert step(asks_person=True) == (True, False)
+    assert step(asks_person=False) == (False, True)
+    assert step(asks_person=False, irreversible=True) == (True, False)
+
+
 def test_a_spec_survives_its_files() -> None:
     spec = taskspec.parse(DRAFT)
     read = taskspec.from_files(taskspec.task_json(spec), taskspec.service_json(spec, "api"), spec.hosts)
@@ -103,6 +175,8 @@ def changed(path: str, value: Any) -> dict[str, Any]:
         ("requests", {}),
         ("requests.search.irreversible", "no"),
         ("requests.search.irreversible", None),
+        ("requests.search.asks_person", "no"),
+        ("requests.search.asks_person", None),
         ("requests.search.minutes", 11),
         ("requests.search.minutes", True),
         ("requests.search.result", {"type": "array"}),
@@ -132,7 +206,7 @@ def test_a_new_task_written_by_the_templates_passes(repo: Path) -> None:  # noqa
     before = sorted((repo / "engine" / "migrations").iterdir())
     new_task(repo)
     assert sorted((repo / "engine" / "migrations").iterdir()) == before
-    queues = {q["name"]: q for q in yaml.safe_load((repo / taskspec.TOPOLOGY).read_text())["queues"]}
+    queues = {q["name"]: q for q in yaml.safe_load((repo / scaffold.TOPOLOGY).read_text())["queues"]}
     assert queues["adapter.bookfinder.jobs"]["domain"] == "example.com"
     ai_commit(repo, "AI: new task Book Finder")
     assert run_gate(repo, start) == []
