@@ -108,8 +108,21 @@ class SavedSessionLost(AdapterError):
     retryable = True
 
 
+class NotPossible(AdapterError):
+    """What was asked cannot be done (the shop sells at most 100 of one item, the account may
+    not see that report). Never retried. The message is shown to the person who asked: write
+    the reason in plain words, as a whole sentence."""
+
+    error_class = ErrorClass.NOT_POSSIBLE
+    retryable = False
+
+
 class ShipmentNotFound(Exception):
     """The provider does not know the tracking number. This is an answer, not a failure."""
+
+
+class NothingFound(ShipmentNotFound):
+    """A general task's word for it: the site has nothing for these inputs."""
 
 
 def describe(error: BaseException) -> ErrorInfo:

@@ -25,6 +25,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:trixie-slim
 RUN useradd --system --uid 10001 --no-create-home engine
 COPY --from=build /usr/local/bin/courier-engine /usr/local/bin/courier-engine
+# Every task this system offers, read when the Engine starts (docs/general-tasks.md).
+COPY tasks /usr/local/share/engine/tasks
+ENV ENGINE_TASKS_DIR=/usr/local/share/engine/tasks
 USER engine
 EXPOSE 8080
 # No secrets are baked in: DATABASE_URL and ENGINE_AMQP_URL come from the environment.

@@ -39,7 +39,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import early, guard, outage, prompts, psl
+from . import early, guard, outage, prompts, psl, task_prompts, taskspec
 from .agent import Agent, AgentGaveUp, BadAction, Net, Toolbox
 from .agent.browser import Browser
 from .agent.net import NetRefused, checked_transport, origins_in
@@ -71,6 +71,7 @@ from .scaffold import (
 )
 from .scrub import TRACKING_PLACEHOLDER, scrub, scrub_all
 from .synthesis import WriterTools
+from .task_trial import TaskGone, TaskTrial, TaskWork, cases_of, last_step_missing
 from .trial import (
     NO_DATA_FOR_NUMBER,
     Case,
@@ -456,6 +457,12 @@ def _shape_differs(real: Shape, invented: Shape) -> str | None:
     return None
 
 
+def guard_method(ws: Workspace, key: str) -> str:
+    """How an adapter reaches its site, when the agent did not say."""
+    in_browser = guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "")
+    return "browser" if in_browser else "scrape"
+
+
 class Repairer:
     def __init__(
         self,
@@ -533,6 +540,10 @@ class Repairer:
         self.metered: Metered | None = None
 
     # ------------------------------------------------------------------ the checks
+
+    @property
+    def model(self) -> Model:
+        return self._model
 
     def _python(self, ws: Workspace) -> tuple[str, Path]:
         """The interpreter the checks run with, and the directory tree it lives in."""
@@ -803,6 +814,7 @@ class Repairer:
         site_trusted: bool = False,
         doc_hosts: set[str] | None = None,
         public: Sequence[str] = (),
+        work: TaskWork | None = None,
     ) -> tuple[str, list[str]]:
         """The agent works in steps until its work passes the checks. Summary and written paths.
 
@@ -814,7 +826,11 @@ class Repairer:
         ``verify_site``: the site was approved automatically; the trial adds a made-up number
         that must be answered "not found" (the negative control). ``site_trusted``: the operator
         or a platform admin set the site; a passing trial's results for the requesters' numbers
-        go to the users at once (2026-12-09)."""
+        go to the users at once (2026-12-09).
+
+        ``work`` (DAF Phase 14): a general task instead of a courier. Its trial does the
+        requests with the person's examples (``task_trial``) in place of looking numbers up, and
+        nothing of the couriers' proof of a site, kinds of number or logins applies."""
         settings = self._settings
         # The address the trial and the workers use may be set by the operator (below).
         operator = self._operator_address(key, existing=bool(before))
@@ -828,6 +844,7 @@ class Repairer:
             max_requests=settings.ai_repair_agent_max_requests,
             domain=domain,
             doc_hosts=doc_hosts,
+            read_only=work is not None and work.read_only,
         )
         #: The credential mode the trial runs proved (Phase 6), and the last trial's problems.
         self._checked_mode, self._trial_problems = None, []
@@ -838,7 +855,12 @@ class Repairer:
         self._trial_counts, self._shapes = {}, []
         ws.leaks.add_numbers(case.number for case in cases or [])
         progress = TrialProgress()
-        probe = probe_number(cases or []) if ask_method else None
+        probe = probe_number(cases or []) if ask_method and work is None else None
+        examples = work.private if work is not None else []
+        if work is not None:
+            # What the person approved is in the task's files: public, whatever the site shows.
+            ws.leaks.add_public([taskspec.task_json(work.spec), taskspec.service_json(work.spec)])
+            ws.leaks.add_result_strings(examples)
         if probe is not None:
             # Real to the courier's eyes as any number sent: never in what is committed.
             ws.leaks.add_numbers([probe])
@@ -868,11 +890,23 @@ class Repairer:
                 guard.check_proposal(files, key, hosts, before=before, origins=origins, domain=domain)
             except Rejected as error:
                 return f"rejected by the code rules: {error}"
-            work = [*paths, *tools.fixtures.values()]
+            if work is not None:
+                sources = [ws.read(path) or "" for path in self._sources(ws, key)]
+                if (missing := last_step_missing(work.spec, sources)) is not None:
+                    return f"rejected by the code rules: {missing}"
+                for path in paths:
+                    if ("/tests/" in path or "fixtures" in path) and work.copied_example(ws.read(path) or ""):
+                        return (
+                            f"rejected by the code rules: {path} holds a value of the person's example. "
+                            "Invent other values for tests and fixtures"
+                        )
+            written = [*paths, *tools.fixtures.values()]
             # Before the leak check: what the adapter reads from a kept page is real data too.
-            failed, shape_notes = self._shape_check(ws, key, tools, repair=bool(before))
+            failed, shape_notes = (
+                self._shape_check(ws, key, tools, repair=bool(before)) if work is None else (None, [])
+            )
             if failed is None:
-                failed = self._leak_check(ws, work)
+                failed = self._leak_check(ws, written)
             if failed is None:
                 now = self._work_files(ws, key, tools)
                 if self._passed is not None and self._passed.digest == _digest(now):
@@ -882,7 +916,7 @@ class Repairer:
                     self._trial_note = self._passed.trial_note
                 else:
                     tools.after_pass = None
-                    failed = try_live()
+                    failed = try_live() if work is None else try_task(work)
                     if failed is None and settings.ai_repair_trial:
                         # Kept as the files stand at the end of these checks (below).
                         tried_and_passed[0] = True
@@ -891,12 +925,14 @@ class Repairer:
                     elif failed is not None and self._passed is not None:
                         failed += KEEP_PASSED_NOTE
             if failed is None:
-                failed = self._leak_check(ws, work)
+                failed = self._leak_check(ws, written)
             if failed is not None:
                 return failed
             new_tests = [file for file, page in tools.imitates.items() if tools.local[page].sample]
-            structure = guard.structure_notes(
-                files, key, before=before, fixtures=saved, new_test_fixtures=new_tests
+            structure = (
+                guard.structure_notes(files, key, before=before, fixtures=saved, new_test_fixtures=new_tests)
+                if work is None
+                else []
             )
             failed, agent_notes, commit_notes = self._advisory(ws, key, present, before)
             if failed is not None:
@@ -908,6 +944,44 @@ class Repairer:
                 # After the notes: a failing test file they left out is out of this version too.
                 self._passed = PassedWork(self._work_files(ws, key, tools), self._trial_note)
             return None
+
+        def try_task(work: TaskWork) -> str | None:
+            """The trial run of a general task (see ``task_trial``)."""
+            if not settings.ai_repair_trial:
+                self._trial_note = "not tried (switched off)"
+                return None
+            python, _ = self._python(ws)
+            base = operator
+            extra = origins_in(base)
+            in_browser = guard.uses_browser(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "")
+            allowance = settings.ai_repair_trial_max_requests * (4 if in_browser else 1)
+            trial = TaskTrial(
+                self._sandbox, python,
+                lambda: Net(
+                    hosts | {host for host, _ in extra}, origins_in(code) | (origins or set()) | extra,
+                    max_requests=min(allowance, 200), domain=domain,
+                    secret_hosts=hosts | {host for host, _ in extra} | net.secret_hosts,
+                ),
+                fill=tools.fill, hide=tools.hide, holds=tools.holds_login,
+                timeout_s=settings.ai_repair_sandbox_timeout_s,
+                transport=self.trial_transport, env={f"{key.upper()}_BASE_URL": base} if base else None,
+                browser=in_browser, ask=tools.ask_for_trial, why_not_asked=tools.why_not_asked,
+            )  # fmt: skip
+            report = trial.run_tasks(ws.repo, key, work, new=not before)
+            self._trial_problems = list(report.problems)
+            progress.record(report.read, passed=report.ok)
+            ws.leaks.add_result_strings(report.strings)
+            if report.behind_bot_wall:
+                log.warning("bot_wall", adapter=key)
+                raise TaskFailed("the website blocks automated visitors", bot_wall=True)
+            self._trial_note = report.note() + (
+                " (the site could not always be asked)" if report.inconclusive else ""
+            )
+            log.info("trial_run", adapter=key, ok=report.ok, result=report.note()[:300])
+            if report.ok:
+                self._fail_fixed = bool(before) and report.read > 0
+                return None
+            return "The checks pass, but the trial run failed:\n- " + "\n- ".join(report.problems)
 
         def try_live() -> str | None:
             """The trial run: the adapter looks up real numbers once (see ``trial``)."""
@@ -1019,7 +1093,8 @@ class Repairer:
         browser = Browser(net) if settings.ai_repair_agent_browser else None
         tools = Toolbox(
             ws, key, net, verify, browser=browser, login=login, ask_method=ask_method,
-            known_numbers=[case.number for case in cases or []],
+            known_numbers=[*(case.number for case in cases or []), *examples],
+            task_mode=work is not None,
             asker=self._asker, deadline=self._deadline, real=self._real_courier, link=self._link,
             new_courier=ask_method,
             requester_numbers=[case.number for case in cases or [] if case.expect == "requester"],
@@ -1041,17 +1116,23 @@ class Repairer:
             raise TaskFailed(f"the task's sample could not be kept: {error}") from None
         model = self.metered if self.metered is not None else self._model
         agent = Agent(
-            model, prompts.AGENT_SYSTEM, max_steps=settings.ai_repair_agent_max_steps,
+            model, prompts.AGENT_SYSTEM if work is None else task_prompts.SYSTEM,
+            max_steps=settings.ai_repair_agent_max_steps,
             ceiling=settings.ai_repair_agent_step_ceiling, improving=progress.improving,
             only_lint_left=lambda: tools.only_lint_left,
+            go_on=work.go_on if work is not None else None,
         )  # fmt: skip
-        task_text = prompts.agent_task(first_message, hosts, browser=browser is not None, domain=domain)
+        if work is None:
+            task_text = prompts.agent_task(first_message, hosts, browser=browser is not None, domain=domain)
+        else:
+            about = task_prompts.reach(tuple(hosts), browser=browser is not None)
+            task_text = f"{first_message}\n\n{about}"
         if tools.login_fields:
             task_text += "\n\n" + LOGIN_NOTE.format(fields=", ".join(tools.login_fields))
         if self._asker is not None:
-            task_text += "\n\n" + ASK_NOTE
+            task_text += "\n\n" + (ASK_NOTE if work is None else task_prompts.ASK_NOTE)
         if self._real_courier:
-            task_text += "\n\n" + REAL_COURIER_NOTE
+            task_text += "\n\n" + (REAL_COURIER_NOTE if work is None else task_prompts.PEOPLE_NOTE)
         if probe is not None:
             task_text += "\n\n" + NOT_FOUND_PROBE_NOTE.format(number=probe)
         task_text += kind_note(cases or [])
@@ -1099,6 +1180,9 @@ class Repairer:
             )
         if tools.no_tracking is not None:
             log.warning("no_online_tracking", adapter=key, steps=agent.steps)
+            if work is not None:
+                # Shown to the person who asked, as it is.
+                raise TaskFailed(tools.no_tracking, no_online_tracking="agent")
             raise TaskFailed(
                 f"the courier has no online tracking: {tools.no_tracking}", no_online_tracking="agent"
             )
@@ -1108,7 +1192,7 @@ class Repairer:
                 f"the courier refused the stored login: {tools.login_refused}", login_refused=True
             )
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
-        if recorded is not None:
+        if recorded is not None and work is None:
             self._write_script(ws, key, tools, model, recorded)
         # The model's words go into the commit message and the pull request: a login it read
         # (or was steered into writing) is hidden there too (bug fixes 6a), a number masked,
@@ -1127,6 +1211,11 @@ class Repairer:
         one removed (a deletion is part of the version, and of its digest)."""
         paths = {path for path in ws.changed() if guard.kind_of(path, key)} | set(tools.fixtures.values())
         return {path: ws.read(path) for path in sorted(paths)}
+
+    def _sources(self, ws: Workspace, key: str) -> list[str]:
+        """The adapter's Python files as they are now."""
+        folder = ws.repo / ADAPTERS / key
+        return [f"{ADAPTERS}/{key}/{file.name}" for file in sorted(folder.glob("*.py")) if file.is_file()]
 
     def _restore_passed(self, ws: Workspace, key: str, tools: Toolbox) -> None:
         """Puts the work back as it was when its trial passed (``_passed``). A file changed
@@ -1542,6 +1631,8 @@ class Repairer:
     ) -> tuple[str, list[str], str]:
         key = task.adapter_key
         before = _adapter_files(ws, key)
+        if isinstance(task.request.get("task"), dict):
+            return self._repair_task(ws, task, before)
         self._before_digest = _script_digest(
             {p: t for p, t in before.items() if p.startswith(f"{ADAPTERS}/{key}/")}
         )
@@ -1719,6 +1810,88 @@ class Repairer:
         _browser_worker(ws, key)
         return summary, [*paths, *scaffolded], f"AI: new adapter for {spec.name} ({key})"
 
+    # ------------------------------------------------------------------ general tasks
+
+    @staticmethod
+    def _is_task(task: Task) -> bool:
+        return task.kind == "new_task" or isinstance(task.request.get("task"), dict)
+
+    def _work(self, task: Task, request: dict[str, Any]) -> TaskWork:
+        """What was approved, and the person's examples, from the Engine's message. Checked
+        again: it ends up in files."""
+        try:
+            spec = taskspec.parse(request.get("spec"))
+        except taskspec.BadSpec as error:
+            raise TaskFailed(f"the approved task cannot be read: {error}") from None
+        if spec.id != task.adapter_key:
+            raise TaskFailed("the request does not match the task")
+        cases = cases_of(spec, request.get("examples"))
+        if not cases:
+            raise TaskFailed("the request came without an example to try it with")
+        engine = self._engine
+
+        def check(name: str, result: dict[str, Any]) -> list[str] | None:
+            return [] if engine is None else engine.trial_result(task, name, result)
+
+        return TaskWork(spec, cases, check, lambda: self._withdrawn(task))
+
+    def _withdrawn(self, task: Task) -> bool:
+        return self._engine is not None and self._is_task(task) and self._engine.withdrawn(task)
+
+    def take_back(self, task: Task) -> None:
+        """Closes the pull request of a task whose person withdrew it while it was proposed."""
+        if not self._withdrawn(task):
+            return
+        prefix = f"{self._settings.ai_repair_branch_prefix}{task.id}-"
+        try:
+            opened = self.github().open_from(prefix)
+            if opened is not None:
+                self.github().close_pull_request(opened.number)
+                self.github().delete_branch(opened.head)
+                log.info("withdrawn_pull_request_closed", task=task.id, pull_request=opened.url)
+        except GitHubError as error:
+            log.warning("withdrawn_pull_request_not_closed", task=task.id, reason=str(error)[:200])
+
+    def _new_task(self, ws: Workspace, task: Task) -> tuple[str, list[str], str]:
+        work = self._work(task, task.request)
+        spec, key = work.spec, work.spec.id
+        try:
+            scaffolded = taskspec.scaffold_task(ws.repo, spec)
+        except ScaffoldError as error:
+            raise TaskFailed(f"the task could not be set up: {error}") from None
+        self.courier_hosts = list(spec.hosts)
+        summary, paths = self._agent_until_accepted(
+            ws, key, task_prompts.new_task(work), set(spec.hosts), {}, [], ask_method=True,
+            domain=taskspec.provider_spec(spec).topology_domain, public=[spec.title], work=work,
+        )  # fmt: skip
+        method = self._built_method or guard_method(ws, key)
+        taskspec.write_method(ws.repo, spec, method)
+        _browser_worker(ws, key)
+        return summary, [*paths, *scaffolded], f"AI: new task {spec.title} ({key})"
+
+    def _repair_task(self, ws: Workspace, task: Task, before: dict[str, str]) -> tuple[str, list[str], str]:
+        request = task.request["task"]
+        work = self._work(task, request)
+        key = task.adapter_key
+        if f"{ADAPTERS}/{key}/adapter.py" not in before:
+            raise TaskFailed(f"the repository has no adapter '{key}'")
+        self._before_digest = _script_digest(
+            {p: t for p, t in before.items() if p.startswith(f"{ADAPTERS}/{key}/")}
+        )
+        self.courier_hosts = list(work.spec.hosts)
+        raw = request.get("failures")
+        failures = [
+            (str(one.get("class"))[:40], int(one.get("runs") or 0))
+            for one in (raw if isinstance(raw, list) else [])
+            if isinstance(one, dict)
+        ]
+        summary, paths = self._agent_until_accepted(
+            ws, key, task_prompts.repair(work, before, failures), set(work.spec.hosts), before, [],
+            domain=taskspec.provider_spec(work.spec).topology_domain, public=[work.spec.title], work=work,
+        )  # fmt: skip
+        version = guard.adapter_version(ws.read(f"{ADAPTERS}/{key}/adapter.py") or "") or "?"
+        return summary, [*paths, *_browser_worker(ws, key)], f"AI repair: {key} adapter {version}"
+
     # ------------------------------------------------------------------ entry
 
     def github(self) -> GitHub:
@@ -1751,7 +1924,7 @@ class Repairer:
         quoted = f"{fence}text\n{summary}\n{fence}"
         return (
             "**Written by an AI model; review the diff before merging.**\n\n"
-            "The model read courier web pages and API answers while it worked. Those are not "
+            "The model read web pages and API answers while it worked. Those are not "
             "trusted, so anything below may have been steered by them: judge the code, not the "
             "description. Nothing reaches this device until this pull request is merged; then "
             "the automatic update checks it again (deploy gate, the adapter's tests in a sandbox) "
@@ -1761,6 +1934,12 @@ class Repairer:
             f"- commit: `{COMMIT_SLOT}`\n"
             f"- model: {self._used}\n"
             f"- tried live before proposing: {self._trial_note}\n\n"
+            + (
+                "This is a new task somebody asked for and approved: `tasks/` says what it promises. Read "
+                "what it may do for everybody who uses this system before merging.\n\n"
+                if task.kind == "new_task"
+                else ""
+            )
             + (f"{notes}\n" if notes else "")
             + "The model's own summary (untrusted):\n\n"
             + f"{quoted}\n"
@@ -1913,8 +2092,11 @@ class Repairer:
                 summary, paths, title = self._repair(ws, task, login)
             elif task.kind == "new_provider":
                 summary, paths, title = self._new_provider(ws, task, login)
+            elif task.kind == "new_task":
+                summary, paths, title = self._new_task(ws, task)
             else:
                 raise TaskFailed(f"unknown kind of task '{task.kind}'")
+            site = "site" if self._is_task(task) else "courier"
             message = (
                 f"{title}\n\n{summary}\n\n"
                 + (
@@ -1927,7 +2109,7 @@ class Repairer:
                 + self._notes_text(ws)
                 + f"\nWritten by the AI model {self._used} and proposed by the repair service in a "
                 "pull request, after the code rules, the leak check and the trial run against the "
-                f"courier passed.\n\nRepair-Task: {task.id}"
+                f"{site} passed.\n\nRepair-Task: {task.id}"
             )
             if task.kind == "new_provider":
                 paths = _migration_numbered_after_base(ws, task, paths, settings.ai_repair_branch_prefix)
@@ -1943,6 +2125,8 @@ class Repairer:
                 return Published(
                     sha, summary, sorted(set(paths)), pushed=False, proven=self._proven, record=record
                 )
+            if self._withdrawn(task):
+                raise TaskGone
             stage = "push and pull request"
             url = self._propose(ws, task)
             log.info("pull_request_opened", task=task.id, commit=sha[:12], pull_request=url)
@@ -1951,6 +2135,8 @@ class Repairer:
                 sha, summary, sorted(set(paths)), pushed=True, pull_request=url, proven=self._proven,
                 record=record,
             )  # fmt: skip
+        except TaskGone:
+            raise TaskFailed("the request was withdrawn while its adapter was being built") from None
         except GitError as error:
             # Said in the log (2026-12-09: a build that passed and opened no pull request left
             # no trace of why): the stage and the error's text, which never holds the token.

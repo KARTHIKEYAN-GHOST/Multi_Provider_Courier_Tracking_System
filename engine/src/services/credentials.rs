@@ -1032,6 +1032,10 @@ async fn close_lookups_with(
             -- Not a job whose result the operator holds (DAF Phase 5).
             AND NOT EXISTS (SELECT 1 FROM daf_holds h WHERE h.job_id = j.id AND h.state = 'held')
             AND s.access_scope = COALESCE('org:' || c.organization_id::text, 'public')
+            -- Never a run of a general task (DAF Phase 13): one that cannot be taken back may be
+            -- half done, and another try would do it twice. One still queued is refused the
+            -- login by `resolve`.
+            AND s.inputs IS NULL
           ORDER BY j.id
           FOR UPDATE OF j SKIP LOCKED",
     )

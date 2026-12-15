@@ -36,7 +36,7 @@ declare -A DOCKERFILE=(
 )
 # What goes into each image (see its Dockerfile); the build context is the repository root.
 declare -A INPUTS=(
-    [engine]="engine contracts/topology.yaml .dockerignore"
+    [engine]="engine tasks contracts/topology.yaml contracts/public_suffix_list.dat contracts/hosting_denylist.txt contracts/paste_denylist.txt contracts/telemetry/v1/registry.json .dockerignore"
     [adapters]="workers contracts/topology.yaml .dockerignore"
     [browser-adapters]="workers contracts/topology.yaml .dockerignore"
     [ai-repair]="agent workers/pyproject.toml workers/uv.lock workers/.python-version .dockerignore"

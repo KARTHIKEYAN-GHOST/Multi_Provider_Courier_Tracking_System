@@ -41,6 +41,16 @@ _ORIGIN = re.compile(r"https?://(?:[^/?#@\s\"'<>]*@)?([A-Za-z0-9.-]+|\[[0-9a-fA-
 STATIC_KINDS = frozenset({"script", "stylesheet", "image", "font", "media"})
 
 
+#: The methods that only read (DAF Phase 14).
+READING = frozenset({"GET", "HEAD", "OPTIONS"})
+#: Said when a request that could change something is held back while a task that cannot be
+#: taken back is being built.
+ONLY_READING = (
+    "not sent: this task does something that cannot be taken back, so while its adapter is being "
+    "built only requests that read (GET) are sent"
+)
+
+
 class NetRefused(Exception):
     """The address is outside what the agent may reach, or its allowance is used up."""
 
@@ -135,7 +145,10 @@ class Net:
         secret_hosts: set[str] | None = None,
         carries_secret: Callable[[str], bool] | None = None,
         doc_hosts: set[str] | None = None,
+        read_only: bool = False,
     ) -> None:
+        #: DAF Phase 14: only requests that read are sent (``method_allowed``), and no WebSocket.
+        self.read_only = read_only
         self.hosts = {host.lower() for host in hosts}
         #: Hosts outside the domain a platform admin approved for READING ONLY (Phase 6, M6):
         #: ``read_doc`` reads one address there once, as plain text. ``allowed`` never includes
@@ -157,6 +170,9 @@ class Net:
         #: goes: that stays ``secret_hosts``.
         self.page_hosts: set[str] = set()
         self._left, self._pause_s, self._last = max_requests, pause_s, 0.0
+
+    def method_allowed(self, method: str) -> bool:
+        return not self.read_only or method.upper() in READING
 
     def in_domain(self, host: str) -> bool:
         """Whether ``host`` is under the courier's domain (and not inside): reachable without

@@ -114,9 +114,9 @@ def test_with_the_switch_off_the_test_providers_are_not_offered(stack: Stack, us
         return sorted(p["code"] for p in user.http.get("/providers").json()["items"])
 
     # Real couriers stay listed whatever the switch says. (The list grows with new adapters.)
-    real = [row["code"] for row in stack.query("SELECT code FROM providers WHERE NOT is_test ORDER BY code")]
+    real = [row["code"] for row in stack.query("SELECT code FROM providers WHERE NOT is_test AND kind = 'courier' ORDER BY code")]
     # The test couriers: dummy, demosite and the demo couriers the AI built (migration 0051).
-    test = [row["code"] for row in stack.query("SELECT code FROM providers WHERE is_test ORDER BY code")]
+    test = [row["code"] for row in stack.query("SELECT code FROM providers WHERE is_test AND kind = 'courier' ORDER BY code")]
     assert {"democargo", "demosecure", "demosite", "dummy"} <= set(test)
 
     assert offered() == sorted([*real, *test])
@@ -126,6 +126,8 @@ def test_with_the_switch_off_the_test_providers_are_not_offered(stack: Stack, us
     try:
         assert offered() == real
         assert user.track(number("OK")).status_code == 404
+        # A test task neither (DAF Phase 13).
+        assert [t["task"] for t in user.http.get("/tasks").json()["items"]] == ["courier_tracking"]
     finally:
         stack.engine.stop()
         stack.engine.start(ENABLE_DUMMY_PROVIDER="true")

@@ -31,7 +31,7 @@ ENGINE_DB := . infrastructure/lib/dotenv.sh && dotenv_load .env && DATABASE_URL=
 # The demo courier website and the workers of the demo and dummy couriers: tests only (Compose
 # profile "test"), with the test couriers switched on. make up and make deploy never start them.
 TEST_COMPOSE := ENABLE_DUMMY_PROVIDER=true $(COMPOSE) --profile test
-TEST_SERVICES := demo-site adapter-dummy adapter-demosite adapter-demosecure adapter-democargo
+TEST_SERVICES := demo-site adapter-dummy adapter-demosite adapter-demosecure adapter-democargo adapter-demo_desk
 
 .PHONY: install install-cli deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
 

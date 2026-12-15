@@ -797,25 +797,34 @@ pub(crate) async fn lookup_of(
     conn: &mut PgConnection,
     job_id: Uuid,
 ) -> Result<Lookup, sqlx::Error> {
-    let (number_type, lookup, padded, person, details, platform): (
+    let (number_type, lookup, padded, person, details, platform, task): (
         Option<String>,
         Option<String>,
         bool,
         bool,
         bool,
         bool,
+        Option<serde_json::Value>,
     ) = sqlx::query_as(
         "SELECT s.number_type, COALESCE(j.lookup_number, s.lookup_number),
                 j.lookup_number IS NOT NULL, j.initiated_by IS NOT NULL,
                 j.wants_details AND j.initiated_by IS NOT NULL,
-                s.access_scope NOT LIKE 'org:%'
-           FROM tracking_jobs j JOIN shipments s ON s.id = j.shipment_id
+                s.access_scope NOT LIKE 'org:%',
+                -- A run of a general task (DAF Phase 13): what was asked. `once`: it cannot be
+                -- taken back, so the worker never does it twice.
+                CASE WHEN s.inputs IS NOT NULL THEN jsonb_build_object(
+                    'request', s.request_type, 'inputs', s.inputs,
+                    'once', COALESCE((p.task_definition->'requests'->s.request_type->>'once')::boolean,
+                                     true)) END
+           FROM tracking_jobs j
+           JOIN shipments s ON s.id = j.shipment_id
+           JOIN providers p ON p.id = s.provider_id
           WHERE j.id = $1",
     )
     .bind(job_id)
     .fetch_optional(&mut *conn)
     .await?
-    .unwrap_or((None, None, false, false, false, false));
+    .unwrap_or((None, None, false, false, false, false, None));
     let mut params = serde_json::Map::new();
     if padded {
         params.insert("padded".into(), serde_json::Value::Bool(true));
@@ -830,6 +839,9 @@ pub(crate) async fn lookup_of(
     // this lookup may ask them for those details.
     if details {
         params.insert("details".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(task) = task {
+        params.insert("task".into(), task);
     }
     if let Some(number_type) = number_type {
         params.insert("number_type".into(), serde_json::Value::String(number_type));

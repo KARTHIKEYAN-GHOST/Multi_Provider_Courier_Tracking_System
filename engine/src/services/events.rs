@@ -289,7 +289,13 @@ async fn on_result(
     envelope: &Envelope<JobResult>,
     policy: RetryPolicy,
 ) -> Result<Handled, sqlx::Error> {
-    let p = &envelope.payload;
+    // A run of a general task (DAF Phase 13): its result must have the shape the task promises;
+    // one that has not is the adapter's failure from here on.
+    let run = super::tasks::run_of_job(conn, envelope.payload.job_id).await?;
+    let checked = run
+        .as_ref()
+        .map(|request| super::tasks::checked(request.as_ref(), &envelope.payload));
+    let p = checked.as_ref().unwrap_or(&envelope.payload);
 
     // Lock order is shipment → job everywhere a shipment is written (the API's dispatch
     // path does the same), so the two can never deadlock each other.
@@ -446,7 +452,12 @@ async fn on_result(
     .fetch_optional(&mut *conn)
     .await?
     .flatten();
-    if closed.is_some() && p.outcome == JobOutcome::Success && details_of.is_some() {
+    if run.is_some() {
+        // A run has no events and no status: only its result is kept.
+        if closed.is_some() && p.outcome == JobOutcome::Success {
+            super::tasks::store(conn, shipment_id, p).await?;
+        }
+    } else if closed.is_some() && p.outcome == JobOutcome::Success && details_of.is_some() {
         sqlx::query(
             "UPDATE tracking_requests SET details_events = $3, details_at = now(), updated_at = now()
               WHERE shipment_id = $1 AND user_id = $2 AND status = 'active'",
@@ -476,7 +487,9 @@ async fn on_result(
     }
     // An answer the adapter could not read is kept as material for repairing the adapter.
     if closed.is_some() {
-        super::repairs::record_failure(conn, provider_id, p).await?;
+        // Of a run only that it failed and how: its inputs and pages are its user's (DAF
+        // Phase 14).
+        super::repairs::record_failure(conn, provider_id, p, run.is_some()).await?;
         // The courier's site did not answer, or did (A17, A19).
         let failure = match (&p.outcome, &p.error) {
             (JobOutcome::Failure, Some(e)) => Some((e.class, e.message.as_str())),
@@ -1216,7 +1229,7 @@ pub async fn record_manual(
                FROM tracking_requests r
                JOIN users u ON u.id = r.user_id
                JOIN shipments s ON s.id = r.shipment_id
-              WHERE r.id = $1
+              WHERE r.id = $1 AND s.inputs IS NULL
               FOR UPDATE OF s",
     )
     .bind(request_id)

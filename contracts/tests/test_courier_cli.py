@@ -1877,6 +1877,7 @@ def test_another_organizations_request_id_answers_nothing(
     assert [r["path"] for r in fake.requests] == [
         f"/v1/interventions/{stranger}",
         f"/v1/tracking-requests/{stranger}/challenges",
+        f"/v1/runs/{stranger}/questions",
     ]
     assert cli.main(["answer", "eeeeee"], env(fake)) == 1
     assert "no waiting challenge or request starts with that" in capsys.readouterr().err

@@ -56,7 +56,7 @@ pub async fn list_visible(
                 CASE WHEN $4 THEN p.build_round END AS build_round,
                 CASE WHEN $4 THEN p.next_round_at END AS next_round_at
            FROM providers p
-          WHERE (($4 AND p.enabled) OR ",
+          WHERE p.kind = 'courier' AND (($4 AND p.enabled) OR ",
         visible_to!(),
         ") AND ($2::text IS NULL OR p.code > $2) ORDER BY p.code LIMIT $3"
     ))
@@ -257,7 +257,7 @@ pub async fn state_by_code(
                 credential_kinds,
                 EXISTS (SELECT 1 FROM adapters a WHERE a.provider_id = providers.id) AS has_adapter,
                 next_round_at
-           FROM providers WHERE code = $1",
+           FROM providers WHERE code = $1 AND kind = 'courier'",
     )
     .bind(code)
     .fetch_optional(conn)
@@ -294,7 +294,9 @@ macro_rules! dispatch_target_select {
                                 AND t.created_at > clock_timestamp() - interval '6 hours')
                             OR (t.status = 'published'
                                 AND (t.merged_at IS NULL
-                                     OR (t.verification IS NULL
+                                     -- A task's runs are its users' own to start: the fix
+                                     -- is seen working by the next one (DAF Phase 14).
+                                     OR (t.verification IS NULL AND p.kind = 'courier'
                                          AND t.merged_at > clock_timestamp() - interval '6 hours')))))
                     AS under_repair,
                 p.enabled AND a.enabled AS enabled
@@ -305,13 +307,15 @@ macro_rules! dispatch_target_select {
     };
 }
 
+/// A courier's (a general task is run by `services::tasks`, never tracked).
 pub async fn dispatch_target_by_code(
     conn: &mut PgConnection,
     code: &str,
 ) -> Result<Option<DispatchTarget>, sqlx::Error> {
     sqlx::query_as::<_, DispatchTarget>(concat!(
         dispatch_target_select!(),
-        " WHERE p.enabled AND a.enabled AND p.code = $1 ORDER BY a.key LIMIT 1"
+        " WHERE p.enabled AND a.enabled AND p.kind = 'courier' AND p.code = $1
+          ORDER BY a.key LIMIT 1"
     ))
     .bind(code)
     .fetch_optional(conn)

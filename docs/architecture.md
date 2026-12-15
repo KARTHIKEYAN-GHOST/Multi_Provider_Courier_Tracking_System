@@ -111,7 +111,7 @@ class Adapter(ABC):
 - One worker process serves one adapter and runs several jobs concurrently (semaphore-bounded asyncio tasks, per-job timeout, guaranteed cleanup).
 - Each Python component has its own `pyproject.toml`, `.python-version` (3.13), `uv.lock` and `.venv`. The system Python is never used or modified.
 
-**Error taxonomy.** Reported by workers: `NETWORK_TIMEOUT, NETWORK_CONNECT, HTTP_5XX, RATE_LIMITED, BLOCKED, AUTH_INVALID, AUTH_EXPIRED, PARSE_ERROR, SCHEMA_DRIFT, ADAPTER_TIMEOUT, INTERNAL, UNKNOWN`. Assigned only by the Engine: `DELIVERY_LIMIT_EXCEEDED, QUEUE_WAIT_EXCEEDED, WORKER_LOST`. Later phases add `SESSION_LOST`.
+**Error taxonomy.** Reported by workers: `NETWORK_TIMEOUT, NETWORK_CONNECT, HTTP_5XX, RATE_LIMITED, BLOCKED, AUTH_INVALID, AUTH_EXPIRED, PARSE_ERROR, SCHEMA_DRIFT, ADAPTER_TIMEOUT, INTERNAL, UNKNOWN`. Assigned only by the Engine: `DELIVERY_LIMIT_EXCEEDED, QUEUE_WAIT_EXCEEDED, WORKER_LOST`. Later phases add `SESSION_LOST` and `NOT_POSSIBLE` (docs/general-tasks.md).
 
 ## 5. Status models
 

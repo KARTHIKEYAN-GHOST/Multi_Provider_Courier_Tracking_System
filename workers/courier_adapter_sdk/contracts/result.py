@@ -49,6 +49,8 @@ class ErrorClass(StrEnum):
     UNKNOWN = "UNKNOWN"
     #: The session saved for a challenge is gone; the lookup has to start again.
     SESSION_LOST = "SESSION_LOST"
+    #: What was asked cannot be done; the message says why, for the person who asked.
+    NOT_POSSIBLE = "NOT_POSSIBLE"
 
 
 class Location(Contract):
@@ -226,6 +228,9 @@ class JobResult(ExecutionIdentity):
     raw_response: RawResponse | None = None
     events: list[TrackingEvent] | None = Field(default=None, max_length=1000)
     shipment: ShipmentDetails | None = None
+    #: What a general task gave back (DAF Phase 13): the Engine checks it against the task's
+    #: own schema.
+    result: dict[str, Any] | None = None
     error: ErrorInfo | None = None
     metrics: Metrics | None = None
 
@@ -239,6 +244,8 @@ class JobResult(ExecutionIdentity):
             raise ValueError("FAILURE requires an error")
         if self.outcome is not Outcome.SUCCESS and self.shipment is not None:
             raise ValueError("only SUCCESS describes the shipment")
+        if self.outcome is not Outcome.SUCCESS and self.result is not None:
+            raise ValueError("only SUCCESS carries a result")
         return self
 
 

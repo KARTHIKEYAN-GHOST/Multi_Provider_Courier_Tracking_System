@@ -1,0 +1,57 @@
+{
+  "title": "Demo Desk",
+  "method": "api",
+  "test": true,
+  "requests": {
+    "summary": {
+      "title": "Count the words of a text",
+      "result": {
+        "type": "object",
+        "required": [
+          "words",
+          "characters",
+          "longest_word"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "words": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "characters": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "longest_word": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "order": {
+      "title": "Place a pretend order",
+      "result": {
+        "type": "object",
+        "required": [
+          "confirmation",
+          "item",
+          "quantity"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "minLength": 1
+          },
+          "item": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  }
+}

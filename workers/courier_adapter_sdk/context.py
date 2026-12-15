@@ -17,6 +17,7 @@ import structlog
 
 from .contracts import RawResponse, ShipmentDetails, TrackingEvent
 from .credentials import CredentialDenied, CredentialResolver, Secret
+from .errors import SchemaDrift
 from .evidence import CLEANUP_RESULTS, NetworkJournal
 from .hiding import WITHHELD, LoginHider
 from .http import new_client
@@ -182,6 +183,9 @@ class JobContext:
     _keep_session: bool = field(default=False, repr=False)
     _cleanup_result: str | None = field(default=None, repr=False)
     _sign_out_done: bool = field(default=False, repr=False)
+    #: Whether this job may do what cannot be taken back: the worker begins such a run once and
+    #: never repeats it (``point_of_no_return``). Set by the worker from the job.
+    acts_once: bool = field(default=True, repr=False)
 
     def __post_init__(self) -> None:
         self.saved_login = SavedLogin(
@@ -317,6 +321,11 @@ class JobContext:
         except (pydantic.ValidationError, TypeError):
             return details
         return self._login_hider.shipment(details)
+
+    def without_login_in_result(self, result: Any) -> Any:
+        """A general task's result (DAF Phase 13) with the login replaced in its text, as in
+        events. Kept as it is if the login is not known: it is what the person asked for."""
+        return None if result is None else self._login_hider.body(result, top=False)
 
     async def browser(self) -> Page:
         """A page of a real browser, for a courier whose page is built by scripts (Review_1
@@ -551,6 +560,17 @@ class JobContext:
     def _note_attempt(self, attempt: Attempt) -> None:
         self._transport_attempts.append(attempt.wire())
         del self._transport_attempts[:-5]
+
+    def point_of_no_return(self) -> None:
+        """Call this right before the first thing that cannot be taken back (an order placed, a
+        form sent, a message posted), in a general task's adapter (DAF Phase 14). Everything
+        before it only reads.
+
+        While the adapter is being built, the run stops here, so that nothing is done for real
+        with the example. In a worker it does nothing, except for a request that was approved
+        as one that may be repeated: there it refuses, before anything could be done twice."""
+        if not self.acts_once:
+            raise SchemaDrift("this request may be repeated, so it must do nothing that cannot be taken back")
 
     async def enter[T](self, resource: AbstractAsyncContextManager[T]) -> T:
         """Enter an async context manager; it is exited when the job ends."""

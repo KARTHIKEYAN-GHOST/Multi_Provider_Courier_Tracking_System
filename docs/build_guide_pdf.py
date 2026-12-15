@@ -44,14 +44,15 @@ def M(name, need, how):  # one method
         Paragraph(f"<b>Why it is needed:</b> {need}", bul), Paragraph(f"<b>How it works:</b> {how}", bul), Spacer(1, 3)]))
 
 # ---------------------------------------------------------------- cover
-S += [Spacer(1, 60 * mm), Paragraph("Courier Tracking System", title), Spacer(1, 6),
+S += [Spacer(1, 60 * mm), Paragraph("Deterministic Automation", title), Spacer(1, 6),
       Paragraph("Project guide: what has been built, how it works, and why", sub), Spacer(1, 14),
       Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
       Spacer(1, 30 * mm), Paragraph("State of the repository on 30 November 2026", sub)]
 
 # ---------------------------------------------------------------- 1
 H1("1. What this project is")
-P("The Courier Tracking System tracks parcels across many courier companies through one API. A user asks "
+P("This system does tasks for people on web sites and services, the same way every time. A user runs a task by name with its inputs; the system does it, asks the user if the site needs a code or a sign-in, and returns the result or a clear reason why it cannot be done. Tracking parcels was the first task and is one of them, not the whole system (chapter 20, DAF Phase 13). Most chapters below were written while it was the only one and explain the parts with it.")
+P("<b>Courier tracking</b> follows parcels across many courier companies through one API. A user asks "
   "\"where is tracking number X of courier Y?\"; the system asks the courier, stores the answer, translates the "
   "courier's own wording into one common set of statuses, and keeps the history.")
 P("Couriers differ a lot: some have an official API, some only a website, some need a login or an OTP. The system "
@@ -1203,6 +1204,22 @@ B("A task starts only with a complete charter: what it is for, what it may never
   "Every path has a state, from suspected to proven live, and the owner can ban one for good.",
   "The agent can wait for an element, read a download, and run a short prepared burst for a code that soon expires. All are recorded and guarded like every other action.")
 
+H2("DAF Phase 13: any task, not only couriers")
+B("The system runs any task described in tasks/ that has an adapter. Courier tracking is one of them and works as before. A user lists the tasks (courier tasks), runs one by name with its inputs (courier run) and gets its own result (courier result); the same program is also installed as daf.",
+  "The flow is the couriers' flow: the Engine checks the inputs, a worker does the work, a question of the site goes to the person who asked, and the result comes back by itself.",
+  "What cannot be done is answered with the reason: no such task, wrong inputs (with what is needed), a login is missing or refused, the task is paused, or the adapter says why it is not possible.",
+  "What cannot be taken back (an order) is begun once: one attempt, and the Engine lets one execution begin it, ever, even after a restart. If it fails half-way the user is told to check before running it again.",
+  "A run is its user's alone: no colleague or admin reads it or answers its questions. The one exception is the platform's own account having to sign in again.",
+  "A result is shown only if it has the shape the task promises. Inputs and results are deleted by the retention settings.",
+  "Not yet: files, schedules and other delivery (Phase 15). Details: docs/general-tasks.md.")
+H2("DAF Phase 14: the AI builds and repairs any task")
+B("A user says what they want done (courier ask). The AI writes a draft: what the task needs, what it gives back, which sites it uses and what cannot be undone. Nothing is built before the user approves it with an example.",
+  "The AI then looks at the site, writes the adapter and tries it with the example. The Engine compares the result with the approved shape, and the user sees it at once. A person reviews the pull request; after the merge everybody can run the task.",
+  "What cannot be undone is never done while building: the adapter marks its last step (ctx.point_of_no_return()), the trial stops there, and until then only reading requests leave the machine, whatever the adapter does.",
+  "What the user wrote stays out of the repository: the draft may not repeat their numbers or e-mail addresses, and examples and answers of the site are held back by the leak check.",
+  "The task's files are written by a template from the approved draft, never by the model, and the deploy gate takes nothing else. A later repair may change the adapter only.",
+  "What cannot be done ends with the reason in plain words. Details: docs/general-tasks.md.")
+
 H1("21. Current state, open points and what comes next")
 H2("Verified")
 B("942 automated tests passed at the time: 99 contract, 210 Engine, 389 adapter, 31 human-interface (since removed with the interface), 160 AI repair service, 53 end-to-end.",
@@ -1254,10 +1271,10 @@ T(["Term", "Meaning"], [
 def footer(canvas, doc):
     canvas.saveState(); canvas.setFont("Helvetica", 8); canvas.setFillColor(colors.HexColor("#7b8794"))
     if doc.page > 1:
-        canvas.drawString(20 * mm, 11 * mm, "Courier Tracking System - project guide")
+        canvas.drawString(20 * mm, 11 * mm, "Deterministic Automation - project guide")
         canvas.drawRightString(190 * mm, 11 * mm, f"Page {doc.page}")
     canvas.restoreState()
 
 doc = SimpleDocTemplate(OUT, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=18 * mm, bottomMargin=18 * mm,
-                        title="Courier Tracking System - Project Guide", author="Courier Tracking System")
+                        title="Deterministic Automation - Project Guide", author="Deterministic Automation")
 doc.build(S, onFirstPage=footer, onLaterPages=footer)

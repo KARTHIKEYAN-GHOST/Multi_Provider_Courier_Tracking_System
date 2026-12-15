@@ -53,6 +53,21 @@ queues:
       - exchange: courier.jobs
         routing_key: job.resume.v1.demosite
 
+  - name: adapter.demo_desk.jobs
+    durable: true
+    consumer: adapter-worker
+    arguments:
+      x-queue-type: quorum
+      x-delivery-limit: 3
+      x-dead-letter-exchange: courier.dlx
+      x-dead-letter-routing-key: adapter.demo_desk.jobs
+    bindings:
+      - exchange: courier.jobs
+        routing_key: job.track.v1.demo_desk
+      # A lookup continued after a human answer; same queue, same delivery limit.
+      - exchange: courier.jobs
+        routing_key: job.resume.v1.demo_desk
+
   - name: adapter.demosecure.jobs
     durable: true
     consumer: adapter-worker
@@ -118,6 +133,15 @@ queues:
     bindings:
       - exchange: courier.dlx
         routing_key: adapter.demosite.jobs
+
+  - name: adapter.demo_desk.jobs.dlq
+    durable: true
+    consumer: engine-dead-letter-consumer
+    arguments:
+      x-queue-type: quorum
+    bindings:
+      - exchange: courier.dlx
+        routing_key: adapter.demo_desk.jobs
 
   - name: adapter.demosecure.jobs.dlq
     durable: true

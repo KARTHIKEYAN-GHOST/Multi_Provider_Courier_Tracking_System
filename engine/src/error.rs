@@ -16,6 +16,13 @@ pub enum ApiError {
     /// request IDs cannot be probed.
     #[error("{0} not found")]
     NotFound(&'static str),
+    /// A missing thing somebody named, with what there is instead (DAF Phase 13).
+    #[error("{message}")]
+    NotFoundWith {
+        code: &'static str,
+        message: String,
+        details: Value,
+    },
     #[error("{message}")]
     Validation { message: String, details: Value },
     /// The request is well-formed but cannot be carried out in the resource's current state.
@@ -112,6 +119,12 @@ impl IntoResponse for ApiError {
                 "not_found",
                 self.to_string(),
                 Value::Null,
+            ),
+            ApiError::NotFoundWith { code, details, .. } => (
+                StatusCode::NOT_FOUND,
+                *code,
+                self.to_string(),
+                details.clone(),
             ),
             ApiError::Validation { details, .. } => (
                 StatusCode::UNPROCESSABLE_ENTITY,

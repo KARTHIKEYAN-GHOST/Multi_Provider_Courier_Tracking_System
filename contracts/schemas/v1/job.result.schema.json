@@ -38,6 +38,10 @@
           "items": { "$ref": "common.schema.json#/$defs/trackingEvent" }
         },
         "shipment": { "$ref": "common.schema.json#/$defs/shipmentDetails" },
+        "result": {
+          "type": "object",
+          "description": "What a general task gave back (DAF Phase 13). The Engine checks it against the task's own schema (tasks/<id>/service.json)."
+        },
         "error": { "$ref": "common.schema.json#/$defs/error" },
         "metrics": { "$ref": "common.schema.json#/$defs/metrics" }
       },
@@ -58,6 +62,11 @@
         {
           "description": "Only SUCCESS describes the shipment.",
           "if": { "required": ["shipment"] },
+          "then": { "required": ["outcome"], "properties": { "outcome": { "const": "SUCCESS" } } }
+        },
+        {
+          "description": "Only SUCCESS carries a task's result.",
+          "if": { "required": ["result"] },
           "then": { "required": ["outcome"], "properties": { "outcome": { "const": "SUCCESS" } } }
         },
         {

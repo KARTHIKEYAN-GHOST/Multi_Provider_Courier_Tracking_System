@@ -1,9 +1,9 @@
-# The `courier` command-line tool
+# The `courier` command-line tool (also `daf`)
 
 There is no web application. The server has an HTTP API, and `courier` is the tool people use
 with it. It is a single file at the top of the checkout (`./courier`). It needs Python 3.10 or
 newer and the standard library only, so there is nothing to install. `./install.sh` and
-`make install-cli` link it as `~/.local/bin/courier` (no sudo; an existing file there that is
+`make install-cli` link it as `~/.local/bin/courier` and `~/.local/bin/daf` (no sudo; an existing file there that is
 not this link is kept) and say when `~/.local/bin` is not on your PATH yet.
 
 ## Signing in
@@ -22,6 +22,34 @@ symbolic link.
 key would travel readable. `COURIER_ALLOW_HTTP=1` allows it anyway and prints a warning. A
 redirect is never followed, so the key never goes to the place a redirect points to. Proxies
 from the environment are not used.
+
+## Any task
+
+Tracking a parcel is one task. `courier tasks` lists every task the system does.
+
+```
+courier tasks                       # all of them
+courier tasks demo-desk             # what one needs
+courier run demo-desk summary text="one two three"
+courier runs                        # yours, newest first
+courier result 0193a1b2             # the result, or why there is none
+```
+
+In a terminal, a missing input is asked for, the run is waited for, and whatever the site asks (a
+code, a picture check, a sign-in) is asked right there. Something that cannot be undone is
+confirmed first; a script adds `--yes`. A task that cannot be done prints the reason and exits
+with 1. `--json` prints the server's answer. See [general-tasks.md](general-tasks.md).
+
+A task the system does not have is asked for, and the AI builds it:
+
+```
+courier ask "the price of a book at www.examplebooks.com"
+courier asked                       # what you asked for, and where it stands
+courier asked 0193a1b2 --approve title="Emma"
+```
+
+In a terminal `courier ask` waits for the draft, shows it, asks for your approval and an example, and
+passes on what the AI needs to know while it builds.
 
 ## Tracking
 

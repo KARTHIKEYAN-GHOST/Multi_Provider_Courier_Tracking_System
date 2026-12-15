@@ -507,6 +507,7 @@ pub async fn deliver_due(
                                           OR (d.shipment_id IS NULL
                                               AND rs.provider_id = d.provider_id))
                                      AND r.status = 'active'
+                                     AND rs.inputs IS NULL  -- a task's run is its user's alone
                                      AND ru.organization_id = d.organization_id
                                    ORDER BY r.id LIMIT $2) x), '{}') AS request_ids,
                 CASE WHEN d.event = 'courier.failed' THEN p2.next_round_at

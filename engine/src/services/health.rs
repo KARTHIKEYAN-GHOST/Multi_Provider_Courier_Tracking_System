@@ -37,6 +37,7 @@ pub async fn check_health(pool: &PgPool) -> Result<usize, sqlx::Error> {
                  AND l.disposition = 'accepted'
                  -- The user's to fix, not the adapter's.
                  AND l.error_class IS DISTINCT FROM 'AUTH_INVALID'
+                 AND l.error_class IS DISTINCT FROM 'NOT_POSSIBLE'
                  AND l.error_class IS DISTINCT FROM 'INTERVENTION_EXPIRED'
                  AND l.error_class IS DISTINCT FROM 'CHALLENGE_LIMIT_EXCEEDED'
               UNION ALL

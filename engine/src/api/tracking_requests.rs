@@ -480,7 +480,7 @@ pub async fn put_extras(
         "SELECT s.provider_id, p.code FROM tracking_requests r
            JOIN shipments s ON s.id = r.shipment_id
            JOIN providers p ON p.id = s.provider_id
-          WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active'",
+          WHERE r.id = $1 AND r.user_id = $2 AND r.status = 'active' AND s.inputs IS NULL",
     )
     .bind(id)
     .bind(caller.user_id)

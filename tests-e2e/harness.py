@@ -270,6 +270,13 @@ class Stack:
                 WORKER_SESSION_STORE_URL=self.redis_url or "",
                 WORKER_SESSION_KEY=secrets.token_hex(32),
             ),
+            # A general task, no courier (DAF Phase 13).
+            "demo_desk": worker(
+                "demo_desk",
+                WORKER_ENGINE_INTERNAL_URL=self.internal_url,
+                WORKER_SESSION_STORE_URL=self.redis_url or "",
+                WORKER_SESSION_KEY=secrets.token_hex(32),
+            ),
         }
         self.worker = self.workers["dummy"]
         self.site = Supervised(

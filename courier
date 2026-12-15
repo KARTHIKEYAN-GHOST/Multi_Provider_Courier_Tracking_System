@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""courier: track parcels with the courier tracking system from a terminal.
+"""courier (also installed as daf): run any task of the automation system from a terminal.
+
+Tracking a parcel is one of its tasks; `courier tasks` shows the others.
 
 One file, Python 3.10 or newer, the standard library only. It talks to the Engine's HTTP API
 with your API key, which it reads from COURIER_API_KEY or ~/.config/courier/key (written by
@@ -41,8 +43,28 @@ MAX_LIST = 1000
 USER_AGENT = "courier-cli/1"
 
 USAGE = """\
-courier: track parcels with the courier tracking system.
+courier: run any task of the automation system. Tracking a parcel is one of them.
+(The same program is also installed as daf.)
 
+  courier tasks [<task>]
+      Every task the system does; with a name, what that task needs and gives back.
+  courier run <task> [<request>] [name=value ...] [--yes]
+      Run a task:         courier run demo-desk summary text="one two three"
+      What is missing is asked for. In a terminal it waits for the result and prints it;
+      whatever the site asks for on the way is asked right there. What cannot be done is
+      answered with the reason. --yes: do not ask before something that cannot be undone.
+  courier ask "<what you want done>" [--site <address>]
+      Ask for a task the system does not do yet. The AI drafts it, you approve
+      the draft with an example, and the AI builds and tries it.
+      Example:            courier ask "the price of a book at www.examplebooks.com"
+  courier asked [<id>]
+      The tasks you asked for; with an id: where it stands, its draft, and its questions.
+  courier asked <id> --approve [<request>.]<input>=<value> ... | --change "<what>" | --remove
+      Approve the draft with your example, have it changed, or withdraw it.
+  courier runs
+      Your runs, newest first.
+  courier result <run id> [--remove]
+      A run's result, or why there is none (--remove: take it off your list).
   courier login
       Store your API key (asked for, hidden) in ~/.config/courier/key.
   courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
@@ -149,8 +171,8 @@ courier: track parcels with the courier tracking system.
       Gate T2 (promote a promotable step), or stop a step, or start it again as a candidate.
   courier handoffs                                                (platform admins)
       Lookups stopped for the agent: open, waiting, finished or told to the owner.
-  courier login <courier> [--expires 2027-01-31]                (an organization's admin)
-      Store your organization's login for a courier (typed hidden); a warning comes 7 days
+  courier login <courier or task> [--expires 2027-01-31]        (an organization's admin)
+      Store your organization's login for a courier or a task (typed hidden); a warning comes 7 days
       before it expires.
   courier disable-user <email> [--transfer-to <email>] [--yes]  (an organization's admin)
       Someone left: their keys stop at once; their requests move to the colleague or end.
@@ -790,7 +812,7 @@ class Cli:
         given, options = split_options(args, {"--expires": True})
         if not given:
             usage("courier login <courier> [--expires 2027-01-31] (the values are asked for)")
-        item = self.courier_of(given)
+        item = self.task_login(given) or self.courier_of(given)
         kinds = [str(k) for k in item.get("credential_kinds") or [] if str(k) in KIND_LABELS]
         login: dict[str, Any] = {}
         for kind in kinds or ["username", "password"]:
@@ -835,9 +857,12 @@ class Cli:
         out(f"{name}: retired; {clean(answer.get('requests_ended', 0))} request(s) told{successor_name}")
 
     def _switch_scope(self, given: str) -> tuple[str, str]:
-        """`all`, or a courier (its code and name)."""
+        """`all`, or a courier or a task (its code and name)."""
         if given == "all":
             return "all", "every courier"
+        status, task = self.api.call("GET", f"/v1/tasks/{urllib.parse.quote(given, safe='')}")
+        if status < 400 and isinstance(task, dict) and task.get("task") and not task.get("command"):
+            return str(task["task"]), clean(task.get("title", ""))
         item = self.courier_of(given)
         return str(item["code"]), clean(item.get("name", ""))
 
@@ -1295,6 +1320,352 @@ class Cli:
         if self.interactive():
             self.wait_for_answer(str(answer["id"]), answer)
 
+    # ------------------------------------------------------------------------ any task
+
+    def tasks(self, args: list[str]) -> None:
+        if len(args) > 1:
+            usage("courier tasks [<task>]")
+        if args:
+            task = self.api.ok("GET", f"/v1/tasks/{urllib.parse.quote(args[0], safe='')}")
+            if self.as_json:
+                self.dump(task)
+            else:
+                describe_task(task)
+            return
+        answer = self.api.ok("GET", "/v1/tasks")
+        if self.as_json:
+            self.dump(answer)
+            return
+        for task in answer.get("items") or []:
+            out(f"{clean(task.get('task', ''))}  {clean(task.get('title', ''))}")
+            out(f"  {clean(task.get('description') or '')}")
+        out("What one needs: courier tasks <task>. Run it: courier run <task>")
+
+    def task_login(self, given: str) -> dict[str, Any] | None:
+        """The task of that name, when it is one that signs in; None for a courier."""
+        status, task = self.api.call("GET", f"/v1/tasks/{urllib.parse.quote(given, safe='')}")
+        if status >= 400 or not isinstance(task, dict) or task.get("command") or not task.get("task"):
+            return None
+        if not task.get("needs_login"):
+            raise Failure(f"{clean(task.get('title', ''))} needs no login")
+        return {
+            "code": task["task"],
+            "name": task.get("title", ""),
+            "credential_kinds": task.get("credential_kinds"),
+        }
+
+    def run_task(self, args: list[str]) -> None:
+        """Runs a task with the inputs given as name=value, asking for what is missing; in a
+        terminal it waits for the result."""
+        given, options = split_many(args, {"--yes": False})
+        if not given:
+            usage("courier run <task> [<request>] [name=value ...]")
+        task = self.api.ok("GET", f"/v1/tasks/{urllib.parse.quote(given[0], safe='')}")
+        if task.get("command"):
+            usage(f"{clean(task.get('title', ''))} has its own command: courier {clean(task['command'])}")
+        offered = {str(r.get("request")): r for r in task.get("requests") or [] if isinstance(r, dict)}
+        rest = given[1:]
+        if rest and "=" not in rest[0]:
+            name = rest.pop(0)
+        elif len(offered) == 1:
+            name = next(iter(offered))
+        else:
+            raise Failure(f"say which one: this task does {', '.join(map(clean, offered))}", 2)
+        request = offered.get(name)
+        if request is None:
+            raise Failure(
+                f"this task does not do {clean(name)}; it does: {', '.join(map(clean, offered))}", 2
+            )
+        schema = request.get("inputs") or {}
+        properties = schema.get("properties") or {}
+        inputs: dict[str, Any] = {}
+        for word in rest:
+            field, sign, text = word.partition("=")
+            if not sign:
+                usage(f"{clean(word)} is no input: write name=value (a value with spaces in quotes)")
+            if field not in properties:
+                usage(f"{clean(field)} is no input of this task; it takes: {', '.join(map(clean, properties))}")
+            inputs[field] = read_value(field, text, properties[field])
+        if self.interactive():
+            for field in schema.get("required") or []:
+                if field not in inputs:
+                    rule = properties.get(field) or {}
+                    label = clean(rule.get("description") or field).replace("\n", " ")
+                    inputs[field] = read_value(field, input(f"{label}: "), rule)
+        if request.get("cannot_be_undone") and not options.get("--yes"):
+            if not self.interactive():
+                raise Failure("this cannot be undone; add --yes to do it", 3)
+            confirm(options, "This cannot be undone. Do it? [y/N] ")
+        path = f"/v1/tasks/{urllib.parse.quote(str(task['task']), safe='')}/runs"
+        status, run = self.api.call("POST", path, {"request": name, "inputs": inputs})
+        if status >= 400:
+            raise Failure(error_message(status, run))
+        if self.as_json:
+            self.dump(run)
+            return
+        if status == 200:
+            out("The same thing is already under way; this is that run.")
+        out(f"Run {clean(run.get('id', ''))}")
+        if self.interactive():
+            self.wait_for_run(run)
+        else:
+            out(f"{say(run.get('message', ''))}\nSee it with: courier result {clean(run.get('id', ''))}")
+
+    def ask(self, args: list[str]) -> None:
+        """Asks for a task the system does not have yet (DAF Phase 14); in a terminal it waits
+        for the draft and goes on with it."""
+        given, options = split_many(args, {"--site": True})
+        need = " ".join(given).strip()
+        if not need:
+            usage('courier ask "<what you want done>" [--site <address>]')
+        body = {"need": need, **({"site": options["--site"]} if options.get("--site") else {})}
+        asked = self.api.ok("POST", "/v1/task-requests", body)
+        if self.as_json:
+            self.dump(asked)
+            return
+        out(f"Request {clean(asked.get('id', ''))}")
+        self.follow_asked(asked)
+
+    def asked(self, args: list[str]) -> None:
+        options_known = {"--approve": False, "--change": True, "--remove": False}
+        given, options = split_many(args, options_known)
+        if "--change" in options and not str(options["--change"]).strip():
+            usage('courier asked <id> --change "<what should be different>"')
+        if len([name for name in options_known if options.get(name)]) > 1:
+            usage("courier asked <id> takes one of --approve, --change and --remove")
+        if not given:
+            if options:
+                usage("courier asked <id> --approve | --change | --remove")
+            self.list_asked()
+            return
+        if len(given) > 1 and not options.get("--approve"):
+            usage("courier asked <id> [--approve [<request>.]<input>=<value> ...]")
+        path = f"/v1/task-requests/{self.resolve_asked(given[0])}"
+        if options.get("--remove"):
+            self.api.ok("DELETE", path)
+            out("Withdrawn; what you wrote is deleted.")
+            return
+        if options.get("--change"):
+            answer = self.api.ok("POST", f"{path}/revise", {"comment": options["--change"]})
+        else:
+            answer = self.api.ok("GET", path)
+            if options.get("--approve"):
+                examples = self.examples_for(answer, given[1:])
+                answer = self.api.ok("POST", f"{path}/approve", {"examples": examples})
+        if self.as_json:
+            self.dump(answer)
+        else:
+            self.follow_asked(answer)
+
+    def list_asked(self) -> None:
+        answer = self.api.ok("GET", "/v1/task-requests?limit=50")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = [i for i in answer.get("items") or [] if isinstance(i, dict)]
+        if not items:
+            out('Nothing asked for yet. Ask with: courier ask "<what you want done>"')
+        shown = short_ids([str(i.get("id", "")) for i in items])
+        for item in items:
+            need = clean(item.get("need") or "").replace("\n", " ")
+            parts = (shown[str(item.get("id", ""))], clean(item.get("state") or ""), need[:80])
+            out("  ".join(parts))
+
+    def resolve_asked(self, given: str) -> str:
+        given = given.strip().lower()
+        if not re.fullmatch(r"[0-9a-f-]{6,36}", given):
+            usage("give the request's id as courier asked shows it, or at least its first 6 characters")
+        if len(given) == 36:
+            return given
+        answer = self.api.ok("GET", "/v1/task-requests?limit=200")
+        items = [i for i in answer.get("items") or [] if isinstance(i, dict)]
+        found = [str(i["id"]) for i in items if str(i.get("id", "")).startswith(given)]
+        if len(found) != 1:
+            many = "more than one request starts with that; give more of it"
+            raise Failure(many if found else "no request starts with that")
+        return found[0]
+
+    def examples_for(self, asked: Mapping[str, Any], words: list[str]) -> dict[str, Any]:
+        """One example's inputs for each thing the draft does, from ``[request.]input=value``
+        and, in a terminal, by asking for the rest."""
+        draft = asked.get("draft")
+        if asked.get("state") != "waiting_for_approval" or not isinstance(draft, dict):
+            raise Failure(say(asked.get("message", "")) or "there is no draft to approve now")
+        requests = {
+            str(r.get("request")): r for r in draft.get("requests") or [] if isinstance(r, dict)
+        }
+        examples: dict[str, Any] = {name: {} for name in requests}
+        for word in words:
+            field, sign, text = word.partition("=")
+            name, dot, inner = field.partition(".")
+            if not dot and len(requests) == 1:
+                name, inner = next(iter(requests)), field
+            properties = ((requests.get(name) or {}).get("inputs") or {}).get("properties") or {}
+            if not sign or inner not in properties:
+                usage(f"{clean(field)} is no input of this draft; write [<request>.]<input>=<value>")
+            examples[name][inner] = read_value(inner, text, properties[inner])
+        if self.interactive():
+            for name, request in requests.items():
+                schema = request.get("inputs") or {}
+                missing = [f for f in schema.get("required") or [] if f not in examples[name]]
+                if missing:
+                    out(f"An example for: {clean(request.get('title') or name)}")
+                for field in missing:
+                    rule = (schema.get("properties") or {}).get(field) or {}
+                    label = clean(rule.get("description") or field).replace("\n", " ")
+                    examples[name][field] = read_value(field, input(f"  {label}: "), rule)
+        return examples
+
+    def follow_asked(self, asked: dict[str, Any]) -> None:
+        """Says where a request stands; in a terminal, stays with it: the draft is shown and
+        approved or changed here, and the AI's questions are answered here."""
+        asked_id = str(asked.get("id", ""))
+        if not re.fullmatch(r"[0-9a-f-]{36}", asked_id):
+            return
+        path = f"/v1/task-requests/{asked_id}"
+        handled: set[str] = set()
+        said = None
+        failures = 0
+        waited = 0.0
+        try:
+            while True:
+                state = asked.get("state")
+                if state in ("failed", "not_possible"):
+                    raise Failure(say(asked.get("message", "")))
+                if asked.get("message") != said:
+                    said = asked.get("message")
+                    if state == "waiting_for_approval":
+                        describe_draft(asked)
+                    out(say(said))
+                if state in ("ready", "in_review", "installing") and asked.get("first_results"):
+                    out("What your example gave:")
+                    out(whole(json.dumps(asked["first_results"], indent=2, ensure_ascii=False)))
+                if not self.interactive() or state in ("ready", "in_review", "installing"):
+                    break
+                if state == "waiting_for_approval":
+                    choice = input("Approve it? [y]es, [c]hange something, [l]ater: ").strip().lower()
+                    if choice in ("y", "yes"):
+                        examples = self.examples_for(asked, [])
+                        asked = self.api.ok("POST", f"{path}/approve", {"examples": examples})
+                    elif choice in ("c", "change"):
+                        comment = input("What should be different? ")
+                        asked = self.api.ok("POST", f"{path}/revise", {"comment": comment})
+                    else:
+                        break
+                    waited = 0.0
+                    continue
+                questions = [q for q in asked.get("questions") or [] if isinstance(q, dict) and q.get("id")]
+                self.ask_fresh(questions, handled)
+                if waited >= self.TRACK_FOR_S:
+                    break
+                self.sleep(self.TRACK_EVERY_S)
+                waited += self.TRACK_EVERY_S
+                try:
+                    asked = self.api.ok("GET", path)
+                    failures = 0
+                except Failure:
+                    failures += 1
+                    if failures >= self.GIVE_UP_AFTER:
+                        raise
+        except (EOFError, KeyboardInterrupt):
+            out()
+        out(f"See it later with: courier asked {asked_id}")
+
+    def wait_for_run(self, run: dict[str, Any], answered: set[str] | None = None) -> None:
+        """Waits for a run as ``wait_for_answer`` does for a lookup: each new message is said
+        once, each question of the site is asked right here, and the result is printed."""
+        run_id = str(run.get("id", ""))
+        if not re.fullmatch(r"[0-9a-f-]{36}", run_id):
+            return
+        handled: set[str] = set(answered or ())
+        said = None
+        staff_said = False
+        failures = 0
+        waited = quiet = 0.0
+        try:
+            while not run.get("ended"):
+                if run.get("message") != said:
+                    said = run.get("message")
+                    out(say(said))
+                    quiet = 0.0
+                elif quiet >= self.PROGRESS_EVERY_S:
+                    out(f"Still working on it ({int(waited // 60)} min so far; Ctrl+C stops waiting).")
+                    quiet = 0.0
+                if run.get("state") == "needs_answer":
+                    asked = self.answer_waiting(run_id, handled, f"/v1/runs/{run_id}/questions")
+                    if asked == "staff" and not staff_said:
+                        out("Waiting for the service's staff to answer it; the run goes on by itself.")
+                        staff_said = True
+                if waited >= self.TRACK_FOR_S:
+                    break
+                self.sleep(self.TRACK_EVERY_S)
+                waited += self.TRACK_EVERY_S
+                quiet += self.TRACK_EVERY_S
+                try:
+                    run = self.api.ok("GET", f"/v1/runs/{run_id}")
+                    failures = 0
+                except Failure:
+                    failures += 1
+                    if failures >= self.GIVE_UP_AFTER:
+                        raise
+        except KeyboardInterrupt:
+            out()
+        if run.get("ended"):
+            show_run(run)
+        else:
+            out(f"It goes on by itself. See it later with: courier result {clean(run_id)}")
+
+    def runs(self, args: list[str]) -> None:
+        if args:
+            usage("courier runs takes no arguments")
+        answer = self.api.ok("GET", "/v1/runs?limit=50")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = [i for i in answer.get("items") or [] if isinstance(i, dict)]
+        if not items:
+            out("No run yet. Start one with: courier run <task>")
+        shown = short_ids([str(i.get("id", "")) for i in items])
+        for item in items:
+            parts = (shown[str(item.get("id", ""))], item.get("task"), item.get("request"), item.get("state"))
+            out("  ".join([*(clean(p or "") for p in parts), moment_text(item.get("created_at"))]))
+
+    def result(self, args: list[str]) -> None:
+        given, options = split_many(args, {"--remove": False})
+        if len(given) != 1:
+            usage("courier result <run id> [--remove]")
+        run_id = self.resolve_run(given[0])
+        if run_id is None:
+            raise Failure("no run starts with that")
+        if options.get("--remove"):
+            self.api.ok("DELETE", f"/v1/runs/{run_id}")
+            out("Removed.")
+            return
+        run = self.api.ok("GET", f"/v1/runs/{run_id}")
+        if self.as_json:
+            self.dump(run)
+        elif run.get("ended"):
+            show_run(run)
+        elif self.interactive():
+            self.wait_for_run(run)
+        else:
+            out(say(run.get("message", "")))
+
+    def resolve_run(self, given: str) -> str | None:
+        """The run an id, or the start of one, stands for; None when there is none."""
+        given = given.strip().lower()
+        if not re.fullmatch(r"[0-9a-f-]{6,36}", given):
+            usage("give the run's id as courier runs shows it, or at least its first 6 characters")
+        if len(given) == 36:
+            status, _ = self.api.call("GET", f"/v1/runs/{given}")
+            return given if status < 400 else None
+        status, answer = self.api.call("GET", "/v1/runs?limit=200")
+        items = answer.get("items") or [] if status < 400 and isinstance(answer, dict) else []
+        found = [str(i["id"]) for i in items if str(i.get("id", "")).startswith(given)]
+        if len(found) > 1:
+            raise Failure("more than one run starts with that; give more of it")
+        return found[0] if found else None
+
     def interactive(self) -> bool:
         """In a terminal, and not asked for JSON: questions are asked and the result waited for."""
         return not self.as_json and sys.stdin.isatty() and sys.stdout.isatty()
@@ -1476,16 +1847,22 @@ class Cli:
         now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 (Python 3.10)
         return (next_at - now).total_seconds() <= left_s
 
-    def answer_waiting(self, request_id: str, handled: set[str]) -> str:
+    def answer_waiting(self, request_id: str, handled: set[str], path: str | None = None) -> str:
         """Asks each challenge waiting for the request that the caller may answer and was not
         asked yet (``handled``), as `courier answer` does. Returns ``staff`` when none is the
         caller's and the service's staff answer one, else ``asked``."""
-        status, listing = self.api.call("GET", f"/v1/tracking-requests/{request_id}/challenges")
+        status, listing = self.api.call("GET", path or f"/v1/tracking-requests/{request_id}/challenges")
         if status >= 400 or not isinstance(listing, dict):
             return "asked"
         items = [i for i in listing.get("items") or [] if isinstance(i, dict) and i.get("id")]
-        fresh = [i for i in items if str(i["id"]) not in handled]
-        for item in fresh:
+        self.ask_fresh(items, handled)
+        if not items and int(listing.get("answered_by_others") or 0) > 0:
+            return "staff"
+        return "asked"
+
+    def ask_fresh(self, items: list[dict[str, Any]], handled: set[str]) -> None:
+        """Asks each of these questions that was not asked yet."""
+        for item in [i for i in items if str(i["id"]) not in handled]:
             challenge_id = str(item["id"])
             handled.add(challenge_id)
             if not re.fullmatch(r"[0-9a-f-]{36}", challenge_id):
@@ -1499,9 +1876,6 @@ class Cli:
                 out("Answer sent. Waiting for the result ...")
             except Failure as failure:
                 out(f"Not answered: {failure}")
-        if not items and int(listing.get("answered_by_others") or 0) > 0:
-            return "staff"
-        return "asked"
 
     def name_only(self, words: list[str]) -> bool:
         """Whether unquoted words with no digit in the last are a courier's name alone, or a
@@ -1957,10 +2331,16 @@ class Cli:
                 request_id = self.resolve_request(given)
             except Failure as failure:
                 if str(failure) == "no request starts with that":
+                    run_id = self.resolve_run(given)
+                    if run_id is not None:
+                        return self.challenge_of_request(run_id, exact=True)
                     raise Failure("no waiting challenge or request starts with that") from None
                 raise
         self._answered_for = request_id
         status, answer = self.api.call("GET", f"/v1/tracking-requests/{request_id}/challenges")
+        if status == 404:  # a run of a general task has its questions elsewhere
+            status, answer = self.api.call("GET", f"/v1/runs/{request_id}/questions")
+            self._answered_run = status < 400
         if status == 404:
             raise Failure("no waiting challenge or request has that id")
         if status >= 400:
@@ -1990,9 +2370,13 @@ class Cli:
         if len(args) != 1:
             usage("courier answer <id> (as courier challenges shows it, or at least its first 6 characters)")
         self._answered_for = None
+        self._answered_run = False
         challenge_id = self.resolve_challenge(args[0])
         if not challenge_id and self._answered_for:
-            self.wait_for_answer(self._answered_for)
+            if self._answered_run:
+                self.wait_for_run(self.api.ok("GET", f"/v1/runs/{self._answered_for}"))
+            else:
+                self.wait_for_answer(self._answered_for)
             return
         item = self.api.ok("GET", f"/v1/interventions/{challenge_id}")
         _, expired = deadline(item)
@@ -2003,10 +2387,15 @@ class Cli:
         request_id = str(item.get("request_id") or self._answered_for or "")
         if self.interactive() and re.fullmatch(r"[0-9a-f-]{36}", request_id):
             out("Waiting for the result ...")
-            self.wait_for_answer(request_id, answered={challenge_id})
+            if item.get("is_run") or self._answered_run:
+                self.wait_for_run(self.api.ok("GET", f"/v1/runs/{request_id}"), {challenge_id})
+            else:
+                self.wait_for_answer(request_id, answered={challenge_id})
 
     #: The request a request id given to `courier answer` named (set by challenge_of_request).
     _answered_for: str | None = None
+    #: That id was a run's (a general task's), not a tracking request's.
+    _answered_run: bool = False
 
     def answer_item(self, challenge_id: str, item: Mapping[str, Any]) -> None:
         """Shows one challenge (its prompt, the time left, the picture) and asks for its
@@ -2605,11 +2994,96 @@ MORE_DETAILS = {
 }
 
 
+def read_value(name: str, text: str, rule: Mapping[str, Any]) -> Any:
+    """What was typed for an input, as the type the task asks for. The server checks the rest."""
+    kinds = rule.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else list(kinds or [])
+    if "string" in kinds or not kinds:
+        return text
+    word = text.strip()
+    if "boolean" in kinds and word.lower() in ("y", "yes", "true", "n", "no", "false"):
+        return word.lower() in ("y", "yes", "true")
+    if "boolean" in kinds and len(kinds) == 1:
+        raise Failure(f"{clean(name)}: answer yes or no", 2)
+    try:
+        value = json.loads(word, parse_constant=lambda _: None)
+    except (ValueError, RecursionError):
+        if {"integer", "number"} & set(kinds):
+            raise Failure(f"{clean(name)}: must be a number", 2) from None
+        raise Failure(f"{clean(name)}: must be JSON, like [1, 2] or {{\"a\": 1}}", 2) from None
+    return value
+
+
+def describe_draft(asked: Mapping[str, Any]) -> None:
+    """The draft of a task, as its person decides on it: what it needs and gives, where."""
+    draft = asked.get("draft")
+    if not isinstance(draft, dict):
+        return
+    describe_task({**draft, "task": asked.get("task") or ""})
+    for request in draft.get("requests") or []:
+        fields = (request.get("result") or {}).get("properties") or {}
+        out(f"\n{clean(request.get('request', ''))} gives: {', '.join(clean(f) for f in fields) or 'nothing'}")
+    out(f"\nIt uses: {', '.join(clean(site) for site in draft.get('sites') or [])}")
+    out(clean(draft.get("shared") or ""))
+
+
+def describe_task(task: Mapping[str, Any]) -> None:
+    out(f"{clean(task.get('title', ''))} ({clean(task.get('task', ''))})")
+    out(f"  {clean(task.get('description') or '')}")
+    if task.get("needs_login"):
+        out(f"  Needs a login, stored once: courier login {clean(task.get('task', ''))}")
+    for request in task.get("requests") or []:
+        undo = "  (cannot be undone)" if request.get("cannot_be_undone") else ""
+        out(f"\n{clean(request.get('request', ''))}: {clean(request.get('title', ''))}{undo}")
+        schema = request.get("inputs") or {}
+        for name, rule in (schema.get("properties") or {}).items():
+            kinds = rule.get("type") or "text"
+            kind = " or ".join(kinds) if isinstance(kinds, list) else str(kinds)
+            needed = "" if name in (schema.get("required") or []) else ", optional"
+            note = f": {clean(rule['description'])}" if rule.get("description") else ""
+            out(f"  {clean(name)} ({clean(kind)}{needed}){note}")
+    if task.get("command"):
+        out(f"\nIts own command: courier {clean(task['command'])}")
+
+
+def whole(value: Any) -> str:
+    """A result's text made safe like ``clean``, but never cut: it is what was asked for."""
+    text = str(value)
+    return "".join(clean(text[at : at + 1000]) for at in range(0, len(text), 1000))
+
+
+def show_run(run: Mapping[str, Any]) -> None:
+    """An ended run: its result, or why there is none (then the command fails)."""
+    message = say(run.get("message", ""))
+    if run.get("state") in ("failed", "not_possible"):
+        raise Failure(message)
+    out(message)
+    result = run.get("result")
+    if not isinstance(result, dict):
+        return
+    for name, value in result.items():
+        if isinstance(value, (dict, list)):
+            out(f"{clean(name)}:")
+            for line in json.dumps(value, indent=2, ensure_ascii=False).splitlines():
+                out("  " + whole(line))
+        else:
+            text = "-" if value is None else value
+            if isinstance(value, bool):
+                text = "yes" if value else "no"
+            out(f"{clean(name)}: {whole(text)}")
+
+
 def usage(problem: str) -> NoReturn:
     raise Failure(f"{problem}\n(courier help shows every command)", 2)
 
 
 COMMANDS = {
+    "tasks": "tasks",
+    "run": "run_task",
+    "ask": "ask",
+    "asked": "asked",
+    "runs": "runs",
+    "result": "result",
     "login": "login",
     "track": "track",
     "list": "list_requests",
@@ -2648,13 +3122,14 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     args = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in args
     args = [a for a in args if a != "--json"]
+    name = "daf" if argv is None and Path(sys.argv[0]).name == "daf" else "courier"
     if not args or args[0] in ("help", "-h", "--help"):
-        out(USAGE)
+        out(re.sub(r"(?m)^(  )?courier(?=[ :])", rf"\g<1>{name}", USAGE) if name != "courier" else USAGE)
         return 0
     command, rest = args[0], args[1:]
     if command not in COMMANDS:
         print(
-            f"courier: unknown command {clean(command)}\n(courier help shows every command)", file=sys.stderr
+            f"{name}: unknown command {clean(command)}\n(courier help shows every command)", file=sys.stderr
         )
         return 2
     if any(a in ("-h", "--help") for a in rest):
@@ -2663,7 +3138,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     try:
         getattr(Cli(as_json, env), COMMANDS[command])(rest)
     except Failure as failure:
-        print(f"courier: {failure}", file=sys.stderr)
+        print(f"{name}: {failure}", file=sys.stderr)
         return failure.code
     except KeyboardInterrupt:
         print("", file=sys.stderr)

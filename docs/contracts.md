@@ -106,12 +106,22 @@ See [phase-8.md](phase-8.md) for the workflow.
 exchanges for the user's answer over the internal API) and `session_ref`. It keeps the
 attempt number: resuming is not a retry. Neither message ever contains the answer or the session.
 
+## A general task's run (DAF Phase 13)
+
+A run of any task (docs/general-tasks.md) uses the same messages. `job.track` and `job.resume`
+carry it in `params.task`: `{request, inputs, once}`. Its `job.result` carries `result`, a JSON
+object, on a SUCCESS only. The Engine checks it against the task's own schema; one that does not
+fit becomes a `SCHEMA_DRIFT` failure and is never shown.
+
 ## Error classes
 
 | Reported by workers | Retryable |
 |---|---|
 | `NETWORK_TIMEOUT`, `NETWORK_CONNECT`, `HTTP_5XX`, `RATE_LIMITED`, `ADAPTER_TIMEOUT`, `INTERNAL`, `SESSION_LOST` | yes |
-| `BLOCKED`, `AUTH_INVALID`, `AUTH_EXPIRED`, `PARSE_ERROR`, `SCHEMA_DRIFT`, `UNKNOWN` | no |
+| `BLOCKED`, `AUTH_INVALID`, `AUTH_EXPIRED`, `PARSE_ERROR`, `SCHEMA_DRIFT`, `UNKNOWN`, `NOT_POSSIBLE` | no |
+
+`NOT_POSSIBLE` (DAF Phase 13): what was asked cannot be done. Its message is the reason, written for
+the person who asked, and is shown to them.
 
 The worker states `retryable` in the message; the Engine decides whether attempts are left.
 

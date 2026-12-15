@@ -272,6 +272,20 @@ NO_UDP = (
 )
 
 
+#: While only reading is allowed (DAF Phase 14): a page's background workers send requests and
+#: WebSockets that the page gate never sees, so there are none. A page that looks for them
+#: finds a browser without them.
+NO_SHARED_WORKERS = ("--disable-shared-workers",)
+NO_WORKERS = """(() => {
+  for (const name of ["Worker", "SharedWorker", "WebSocketStream", "WebTransport"]) {
+    try { delete globalThis[name]; } catch (error) {}
+    try {
+      Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false });
+    } catch (error) {}
+  }
+})();"""
+
+
 def gate_decision(
     net: Net, url: str, kind: str, post_data: str | None, headers: dict[str, str], frame_url: str
 ) -> str:
@@ -375,7 +389,7 @@ class Browser:
                 env={},
                 proxy={"server": self._proxy.url},
                 executable_path=str(chromium),
-                args=list(NO_UDP),
+                args=[*NO_UDP, *(NO_SHARED_WORKERS if self._net.read_only else ())],
             )
         except BrowserUnavailable:
             self.close()
@@ -389,6 +403,10 @@ class Browser:
         context = self._browser.new_context(accept_downloads=False, service_workers="block")
         context.set_default_timeout(self._timeout_ms)
         context.route("**/*", self._gate)
+        if self._net.read_only:
+            # A page could send what it was asked to do over a WebSocket, past the gate.
+            context.route_web_socket("**/*", lambda socket: socket.close())
+            context.add_init_script(NO_WORKERS)
         context.on("response", self._note)
         self._page = context.new_page()
         return self._page
@@ -415,9 +433,11 @@ class Browser:
             headers = dict(request.headers)
         except Exception:
             headers = {}
-        decision = gate_decision(
-            self._net, request.url, request.resource_type, request.post_data, headers, frame_url
-        )
+        decision = "refused"
+        if self._net.method_allowed(str(request.method)):
+            decision = gate_decision(
+                self._net, request.url, request.resource_type, request.post_data, headers, frame_url
+            )
         if decision == "learned":
             host = (urlsplit(request.url).hostname or "").lower()
             if len(self._requests) < 200:

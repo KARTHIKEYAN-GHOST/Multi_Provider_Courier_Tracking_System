@@ -86,11 +86,24 @@ pub async fn record_failure(
     conn: &mut PgConnection,
     provider_id: Uuid,
     p: &JobResult,
+    is_run: bool,
 ) -> Result<(), sqlx::Error> {
     let raw = p.raw_response.as_ref();
     // (class, message, the answer kept, the signal) of a failure that may point at a broken
     // adapter (Phase 6 adds the signals: no answer to show, or a moved address).
     let (class, message, kept, signal) = match (p.outcome, &p.error) {
+        // A run of a general task (DAF Phase 14): the AI is told the kind of failure only, and
+        // tries the task itself with the examples given for that when it was asked for.
+        (JobOutcome::Failure, Some(error)) if is_run => match error.class {
+            ErrorClass::ParseError | ErrorClass::SchemaDrift | ErrorClass::Internal => (
+                class_name(error.class),
+                "a run of this task failed".to_string(),
+                None,
+                Some("run"),
+            ),
+            _ => return Ok(()),
+        },
+        _ if is_run => return Ok(()),
         (JobOutcome::Failure, Some(error))
             if matches!(
                 error.class,
@@ -213,15 +226,28 @@ pub async fn record_failure(
     .execute(&mut *conn)
     .await?;
 
+    if is_run && !repairable(conn, &p.adapter_key).await? {
+        // Written by people, or whoever asked for it withdrew the examples: nothing the AI
+        // could try a fix with.
+        return alert_needs_person(
+            conn,
+            &p.adapter_key,
+            "task_failing",
+            &today_key(&p.adapter_key),
+        )
+        .await;
+    }
     let opened: Option<Uuid> = sqlx::query_scalar(concat!(
         "WITH ",
         fix_pending_at!("$8"),
-        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version)
-         SELECT $1, 'repair', $2, $3
+        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, task_request_id)
+         SELECT $1, 'repair', $2, $3,
+                (SELECT q.id FROM task_requests q JOIN providers tp ON tp.code = q.code
+                  WHERE q.code = $2 AND q.status = 'ready' AND tp.kind = 'task')
           WHERE ((SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
                    WHERE f.adapter_key = $2 AND f.adapter_version = $3
                      -- An answer, or a moved address (which comes with its answer).
-                     AND (f.signal IS NULL OR f.signal = 'moved')
+                     AND (f.signal IS NULL OR f.signal IN ('moved', 'run'))
                      AND f.created_at > now() - make_interval(hours => $5)
                      AND NOT EXISTS (SELECT 1 FROM fix_pending_at m
                                       WHERE m.adapter_key = $2 AND m.adapter_version = $3
@@ -230,7 +256,7 @@ pub async fn record_failure(
                  -- this version has not succeeded since.
                  OR (SELECT count(DISTINCT f.tracking_number) FROM adapter_failure_samples f
                       WHERE f.adapter_key = $2 AND f.adapter_version = $3
-                        AND (f.signal IS NULL OR f.signal = 'moved')
+                        AND (f.signal IS NULL OR f.signal IN ('moved', 'run'))
                         AND f.created_at > now() - make_interval(days => $10)
                         AND f.created_at > COALESCE(
                             (SELECT v.last_success_at FROM adapter_versions v
@@ -323,6 +349,19 @@ pub async fn record_failure(
         .await?;
     }
     Ok(())
+}
+
+/// Whether the AI can try a fix of the general task `adapter_key`: somebody asked for it, and
+/// their examples are kept.
+async fn repairable(conn: &mut PgConnection, adapter_key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM task_requests
+                         WHERE code = $1 AND status = 'ready' AND examples IS NOT NULL
+                           AND draft IS NOT NULL)",
+    )
+    .bind(adapter_key)
+    .fetch_one(conn)
+    .await
 }
 
 /// An adapter that keeps failing but has had its `MAX_REPAIRS_PER_DAY` repairs today gets no
@@ -620,6 +659,32 @@ pub async fn claim_within(
             request = json!({});
         }
         request["domain"] = json!(domain.filter(|d| super::psl::acceptable_domain(d)));
+        // A general task (DAF Phase 14): what it is, the examples a fix is tried with, and how
+        // its runs failed, never what they were given.
+        let task: Option<(Value, Value)> = sqlx::query_as(
+            "SELECT q.draft, q.examples FROM repair_tasks t
+               JOIN task_requests q ON q.id = t.task_request_id
+              WHERE t.id = $1 AND q.draft IS NOT NULL AND q.examples IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((spec, examples)) = task {
+            let failures: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT error_class::text, count(*) FROM adapter_failure_samples
+                  WHERE adapter_key = $1 GROUP BY 1 ORDER BY 2 DESC, 1",
+            )
+            .bind(&adapter_key)
+            .fetch_all(&mut *tx)
+            .await?;
+            request["task"] = json!({
+                "spec": spec,
+                "examples": examples,
+                "failures": failures.iter()
+                    .map(|(class, runs)| json!({ "class": class, "runs": runs }))
+                    .collect::<Vec<_>>(),
+            });
+        }
     }
     // Whose login this claim is given, chosen once (bug fixes 6a): the samples and trial numbers
     // below are then only shared shipments and that owner's. Before, they came from every
@@ -687,7 +752,12 @@ pub async fn claim_within(
         }
         add_failed_numbers(&mut trial_numbers, &samples);
     }
-    let handoffs = if kind == "repair" {
+    if request.get("task").is_some() {
+        // Not looked up: it is tried with its examples.
+        trial_numbers.clear();
+    }
+    // A task's stopped runs are their users': nothing of them goes to the AI (DAF Phase 14).
+    let handoffs = if kind == "repair" && request.get("task").is_none() {
         super::handoffs::open_briefs(&mut tx, &adapter_key, 20).await?
     } else {
         Vec::new()
@@ -1255,7 +1325,7 @@ pub async fn finish(
           WHERE id = $1 AND status = 'running' AND claim_token = $6
             -- A discovery task ends with the site it found (`discovery::found`), never with a
             -- commit: it has no pull request (Phase 1).
-            AND NOT (kind = 'discover' AND $2 = 'published')
+            AND NOT (kind IN ('discover', 'draft_task') AND $2 = 'published')
           RETURNING adapter_key, kind",
     )
     .bind(id)
@@ -1441,6 +1511,23 @@ pub async fn finish(
             *site_not_trusted,
         )
         .await?;
+    }
+    // Something a person asked for that this system cannot do (DAF Phase 14).
+    match outcome {
+        Finish::Failed { bot_wall: true, .. } => {
+            super::task_requests::not_possible(
+                &mut tx,
+                id,
+                "the website does not let automated visitors in",
+            )
+            .await?;
+        }
+        Finish::Failed {
+            no_online_tracking: Some(_),
+            reason,
+            ..
+        } => super::task_requests::not_possible(&mut tx, id, reason).await?,
+        _ => {}
     }
     if let Finish::Failed {
         courier_unreachable,
@@ -1904,12 +1991,18 @@ async fn unrecorded(
 /// links to no pull request for days is reported as never linked (bug fixes 6c).
 pub async fn awaiting_review(
     pool: &PgPool,
-) -> Result<Vec<(Uuid, String, String, Option<Timestamp>, String)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, String, String, Option<Timestamp>, String, bool)>, sqlx::Error> {
     sqlx::query_as(
         // Newest first: a task GitHub never links to a pull request (its branch deleted, say)
         // must not keep newer ones from being asked about. Only full commit ids can be asked.
         // The kind tells the service whose review notes to read (a new courier's, Phase 9).
-        "SELECT id, adapter_key, commit_sha, finished_at, kind FROM repair_tasks
+        // A new task its person withdrew is wanted by nobody: the service closes its pull
+        // request (a repair of an installed task is everybody's).
+        "SELECT id, adapter_key, commit_sha, finished_at, kind,
+                kind = 'new_task'
+                AND EXISTS (SELECT 1 FROM task_requests q
+                             WHERE q.id = task_request_id AND q.status = 'cancelled') AS withdrawn
+           FROM repair_tasks
           WHERE status = 'published' AND merged_at IS NULL AND commit_sha ~ '^[0-9a-f]{40}$'
           ORDER BY finished_at DESC, id LIMIT 200",
     )
@@ -2139,6 +2232,10 @@ async fn end_unmerged(
         return Ok(why);
     };
     let mut rebuilt = false;
+    if kind == "new_task" {
+        let notes = review.as_ref().and_then(|notes| notes.as_deref());
+        super::task_requests::turned_down(&mut tx, id, notes).await?;
+    }
     if kind == "new_provider" {
         if let Some(notes) = &review {
             rebuilt = sqlx::query(
@@ -2383,8 +2480,10 @@ pub(crate) async fn open_as(
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
-        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, request)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO repair_tasks (id, kind, adapter_key, adapter_version, request, task_request_id)
+         VALUES ($1, $2, $3, $4, $5,
+                 (SELECT q.id FROM task_requests q JOIN providers tp ON tp.code = q.code
+                   WHERE $2 = 'repair' AND q.code = $3 AND q.status = 'ready' AND tp.kind = 'task'))
          ON CONFLICT DO NOTHING",
     )
     .bind(id)
@@ -2497,6 +2596,20 @@ pub async fn request_repair(pool: &PgPool, adapter_key: &str) -> Result<Uuid, Re
             "no unreadable answer is stored for this adapter, so there is nothing to repair from",
         ));
     };
+    let mut conn = pool.acquire().await?;
+    let is_task: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM providers WHERE code = $1 AND kind = 'task')",
+    )
+    .bind(adapter_key)
+    .fetch_one(&mut *conn)
+    .await?;
+    if is_task && !repairable(&mut conn, adapter_key).await? {
+        return Err(RequestError::Invalid(
+            "there is no example to try a repair of this task with: it was written by people, or \
+             who asked for it withdrew the request",
+        ));
+    }
+    drop(conn);
     open_as(
         pool,
         "repair",

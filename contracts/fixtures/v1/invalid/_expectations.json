@@ -345,5 +345,21 @@
       "cleanup"
     ],
     "reason": "a cleanup ends in one of four known ways (DAF Phase 3)"
+  },
+  "job.result.result_not_object.json": {
+    "keyword": "type",
+    "path": [
+      "payload",
+      "result"
+    ],
+    "reason": "a task's result is an object (DAF Phase 13)"
+  },
+  "job.result.failure_with_result.json": {
+    "keyword": "const",
+    "path": [
+      "payload",
+      "outcome"
+    ],
+    "reason": "only a SUCCESS carries a task's result (DAF Phase 13)"
   }
 }

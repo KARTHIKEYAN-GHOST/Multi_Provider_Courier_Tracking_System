@@ -121,6 +121,8 @@ class AwaitingReview:
     #: "repair" or "new_provider" ("" from an Engine that does not say): a new courier's
     #: closed pull request is rebuilt once from its review (Phase 9, 0b).
     kind: str = ""
+    #: The person withdrew the task they asked for (DAF Phase 14): nobody wants it merged.
+    withdrawn: bool = False
 
 
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -202,6 +204,23 @@ class TaskQuestions:
 
     def answer(self, question_id: str) -> dict[str, Any]:
         return self._engine.question_answer(self._task, question_id)
+
+
+class DraftGone(Exception):
+    """The Engine takes no draft for this task any more."""
+
+
+def _problem(response: httpx.Response) -> str:
+    """The Engine's reason for refusing a body, as one line."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    error = data.get("error") if isinstance(data, dict) else None
+    said = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(said, str) or not said.strip():
+        return f"the Engine refused it (HTTP {response.status_code})"
+    return " ".join(said.split())[:1500]
 
 
 class EngineClient:
@@ -646,6 +665,48 @@ class EngineClient:
         log.warning("first_result_not_taken", task=task.id, status=response.status_code)
         return False
 
+    def draft(self, task: Task, body: dict[str, Any]) -> str | None:
+        """Hands in the draft of a task somebody asked for (DAF Phase 14): ``{"spec",
+        "task_json", "service_json"}``, or ``{"not_possible": reason}``. None when it was taken,
+        otherwise what is wrong with it, for the model. Raises ``DraftGone`` when the Engine
+        takes nothing for this task any more (the person cancelled it)."""
+        response = self._post(f"/internal/v1/repairs/{task.id}/draft", body, claim_token=task.claim_token)
+        if response.status_code == 204:
+            return None
+        if response.status_code == 404:
+            raise DraftGone("the request was cancelled")
+        if response.status_code == 409:
+            return "id: a task of this name exists already; choose another one"
+        if response.status_code in (400, 413, 422):
+            return _problem(response)
+        raise EngineUnavailable(f"unexpected answer to a draft (HTTP {response.status_code})")
+
+    def trial_result(self, task: Task, request: str, result: dict[str, Any]) -> list[str] | None:
+        """The problems with the shape of a trial's result (none: it is right, and the person
+        sees it at once). None: the Engine takes no result for this task any more."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/trial-result",
+            {"request": request, "result": result},
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code in (400, 413, 422):
+            return [_problem(response)]
+        if response.status_code != 200:
+            raise EngineUnavailable(f"unexpected answer to a trial's result (HTTP {response.status_code})")
+        found = response.json().get("problems")
+        return [str(one)[:500] for one in found] if isinstance(found, list) else []
+
+    def withdrawn(self, task: Task) -> bool:
+        """Whether the person withdrew the request this task works on (DAF Phase 14). An Engine
+        that cannot be reached for the moment has not said so."""
+        try:
+            response = self._request("GET", f"/internal/v1/repairs/{task.id}/withdrawn")
+        except EngineUnavailable:
+            return False
+        return response.status_code == 200 and response.json().get("withdrawn") is True
+
     def finished_lookups(self, task: Task, results: list[dict[str, Any]]) -> int:
         """DAF Phase 4 (M9): what the repair's candidate fix read for the courier's stopped
         lookups. Returns how many handoffs the Engine finished (0: none open for these numbers,
@@ -676,6 +737,7 @@ class EngineClient:
                 str(item["commit_sha"]),
                 _time(item.get("published_at")),
                 str(item.get("kind") or ""),
+                item.get("withdrawn") is True,
             )
             for item in items
             if isinstance(item, dict) and item.get("id") and item.get("commit_sha")

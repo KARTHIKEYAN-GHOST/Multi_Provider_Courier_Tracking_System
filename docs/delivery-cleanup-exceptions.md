@@ -99,6 +99,7 @@ codes of one class apart. In a reason, `{kind}` becomes the kind of the challeng
 | RATE_LIMITED | EXTERNAL_ERROR | rate_limited |
 | BLOCKED | EXTERNAL_REJECTION | blocked |
 | AUTH_INVALID | EXTERNAL_REJECTION | credentials_rejected |
+| NOT_POSSIBLE | EXTERNAL_REJECTION | not_possible |
 | CHALLENGE_LIMIT_EXCEEDED | EXTERNAL_REJECTION | otp_rejected, captcha_rejected, credentials_rejected, ... |
 | AUTH_EXPIRED | SESSION_EXPIRED | login_expired |
 | SESSION_LOST | SESSION_EXPIRED | session_lost |

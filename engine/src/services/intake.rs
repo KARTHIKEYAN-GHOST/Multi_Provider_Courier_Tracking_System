@@ -508,7 +508,7 @@ pub async fn match_courier(
                            WHERE c.provider_id = p.id
                              AND c.organization_id IS NOT DISTINCT FROM $1), '{}') AS chosen
            FROM providers p
-          WHERE p.enabled
+          WHERE p.enabled AND p.kind = 'courier'
             AND ($2 OR p.status = 'live' OR p.added_by_organization IS NULL
                  OR p.added_by_organization = $1)
           ORDER BY p.code",

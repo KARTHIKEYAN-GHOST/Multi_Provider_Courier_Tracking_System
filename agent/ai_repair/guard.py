@@ -202,6 +202,8 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # DAF Phase 13: general tasks and the claim that keeps one from being begun twice.
+    {"_as_result", "_begin_once", "_once", "_scalar_inputs", "_too_deep", "_too_late"} |
     # DAF Phase 7: the journal v2 and the transport steps (an adapter that wrote them could
     # forge the miner's evidence or a probe's report).
     {"_add", "_bytes", "_fp", "_holds", "_journal_answer", "_journal_v2", "_key", "_lines", "_ms",

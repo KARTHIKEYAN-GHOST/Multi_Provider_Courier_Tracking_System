@@ -91,6 +91,8 @@ pub mod repairs;
 pub mod retention;
 pub mod retry_scheduler;
 pub mod spend;
+pub mod task_requests;
+pub mod tasks;
 pub mod transport;
 pub mod verification;
 pub mod webhooks;

@@ -36,6 +36,12 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/claim", post(claim_repair))
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
+        .route("/internal/v1/repairs/{id}/draft", post(task_drafted))
+        .route("/internal/v1/repairs/{id}/trial-result", post(trial_result))
+        .route(
+            "/internal/v1/repairs/{id}/withdrawn",
+            axum::routing::get(task_withdrawn),
+        )
         .route("/internal/v1/repairs/{id}/first-result", post(first_result))
         .route(
             "/internal/v1/repairs/{id}/finished-lookups",
@@ -87,6 +93,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/internal/v1/credentials/resolve", post(resolve))
         .route("/internal/v1/transport/plan", post(transport_plan))
+        .route("/internal/v1/runs/begin", post(begin_run))
         .route(
             "/internal/v1/interventions/resolve",
             post(resolve_intervention),
@@ -204,6 +211,40 @@ async fn transport_plan(
             "stage and step are lowercase names",
         )),
         Err(crate::services::transport::PlanError::NotYours) => Err(ApiError::Forbidden {
+            code: "not_this_workers_job",
+            message: "the job is not this worker's running attempt",
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BeginBody {
+    job_id: Uuid,
+    attempt: i32,
+    execution_id: Uuid,
+}
+
+/// POST /internal/v1/runs/begin
+///
+/// DAF Phase 13: asked by a worker before it begins a run that cannot be taken back.
+/// `{"begin": true}` for one execution of a run ever, `false` for every other one.
+async fn begin_run(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<BeginBody>,
+) -> Result<Response, ApiError> {
+    let first = crate::services::tasks::begin(
+        &state.pool,
+        worker.adapter_id,
+        body.job_id,
+        body.attempt,
+        body.execution_id,
+    )
+    .await?;
+    match first {
+        Some(begin) => Ok(Json(json!({ "begin": begin })).into_response()),
+        None => Err(ApiError::Forbidden {
             code: "not_this_workers_job",
             message: "the job is not this worker's running attempt",
         }),
@@ -973,6 +1014,108 @@ async fn mappings_proposed(
     })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftBody {
+    #[serde(default)]
+    not_possible: Option<String>,
+    #[serde(default)]
+    spec: Option<serde_json::Value>,
+    #[serde(default)]
+    task_json: Option<String>,
+    #[serde(default)]
+    service_json: Option<String>,
+}
+
+/// POST /internal/v1/repairs/{id}/draft
+/// The draft of a task a person asked for (DAF Phase 14): its spec and files, or why it is not
+/// possible. 204: taken; 404: no such running draft for this claim; 409 `code_taken`; 422: the
+/// Engine would refuse the task, with the reason.
+async fn task_drafted(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<DraftBody>,
+) -> Result<Response, ApiError> {
+    use crate::services::task_requests::{Draft, DraftTaken, drafted};
+    let token = claim_token(&headers)?;
+    let draft = match &body {
+        DraftBody {
+            not_possible: Some(reason),
+            spec: None,
+            task_json: None,
+            service_json: None,
+        } => Draft::NotPossible { reason },
+        DraftBody {
+            not_possible: None,
+            spec: Some(spec),
+            task_json: Some(task_json),
+            service_json: Some(service_json),
+        } => Draft::Task {
+            spec,
+            task_json,
+            service_json,
+        },
+        _ => {
+            return Err(ApiError::validation(
+                "draft",
+                "either not_possible, or spec, task_json and service_json",
+            ));
+        }
+    };
+    match drafted(&state.pool, id, token, &draft).await? {
+        DraftTaken::Taken => Ok(StatusCode::NO_CONTENT.into_response()),
+        DraftTaken::NoTask => Err(ApiError::NotFound("repair task")),
+        DraftTaken::CodeTaken => Err(ApiError::Conflict {
+            code: "code_taken",
+            message: "another task or courier has this name",
+        }),
+        DraftTaken::Refused(reason) => Err(ApiError::validation("draft", reason)),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialResultBody {
+    request: String,
+    result: serde_json::Value,
+}
+
+/// POST /internal/v1/repairs/{id}/trial-result
+/// What a task's adapter gave in its trial for the example of `request` (DAF Phase 14):
+/// `{"problems": [...]}`, none when it has the shape the task promises.
+async fn trial_result(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<TrialResultBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = claim_token(&headers)?;
+    let problems = crate::services::task_requests::trial_result(
+        &state.pool,
+        id,
+        token,
+        &body.request,
+        &body.result,
+    )
+    .await?
+    .ok_or(ApiError::NotFound("repair task"))?;
+    Ok(Json(json!({
+        "problems": problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })))
+}
+
+/// GET /internal/v1/repairs/{id}/withdrawn
+/// Whether the person withdrew the request this task works on (DAF Phase 14): the AI service
+/// asks while it works, and stops.
+async fn task_withdrawn(
+    State(state): State<AppState>,
+    super::ApiPath(id): super::ApiPath<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let withdrawn = crate::services::task_requests::withdrawn(&state.pool, id).await?;
+    Ok(Json(json!({ "withdrawn": withdrawn })))
+}
+
 /// One site found: the candidates of Phase 9 (best first), or the single site of a service
 /// from before it.
 #[derive(Debug, serde::Deserialize)]
@@ -1179,10 +1322,12 @@ async fn repairs_awaiting_review(State(state): State<AppState>) -> Result<Respon
     let items: Vec<_> = repairs::awaiting_review(&state.pool)
         .await?
         .into_iter()
-        .map(|(id, adapter_key, commit_sha, published_at, kind)| {
-            json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha,
-                    "published_at": published_at, "kind": kind })
-        })
+        .map(
+            |(id, adapter_key, commit_sha, published_at, kind, withdrawn)| {
+                json!({ "id": id, "adapter_key": adapter_key, "commit_sha": commit_sha,
+                    "published_at": published_at, "kind": kind, "withdrawn": withdrawn })
+            },
+        )
         .collect();
     Ok(Json(json!({ "items": items })).into_response())
 }

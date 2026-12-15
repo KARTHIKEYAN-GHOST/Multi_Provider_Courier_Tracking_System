@@ -195,6 +195,10 @@ pub struct JobResult {
     /// by `checks::job_result`; on a SUCCESS only. Nothing about the recipient.
     #[serde(default)]
     pub shipment: Option<serde_json::Value>,
+    /// What a general task gave back (DAF Phase 13), on a SUCCESS only: checked against the
+    /// task's own schema by `services::tasks`.
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
     #[serde(default)]
     pub error: Option<WorkerError>,
     #[serde(default)]
@@ -1152,6 +1156,16 @@ pub mod validate {
                 return fail(path, "only SUCCESS describes the shipment");
             }
             Some(shipment) => self::shipment(shipment)?,
+        }
+
+        match p.get("result") {
+            None => {}
+            Some(_) if outcome != JobOutcome::Success => {
+                return fail(path, "only SUCCESS carries a result");
+            }
+            Some(result) => {
+                object(result, "payload.result")?;
+            }
         }
 
         if let Some(error) = p.get("error") {
