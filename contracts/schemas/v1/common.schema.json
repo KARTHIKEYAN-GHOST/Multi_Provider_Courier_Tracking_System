@@ -200,7 +200,10 @@
               },
               "shape_digest": { "type": "string", "pattern": "^fn:[0-9a-f]{8}$" },
               "status": { "type": "integer", "minimum": 100, "maximum": 599 },
-              "download": { "type": "boolean" }
+              "download": { "type": "boolean" },
+              "dur_ms": { "type": "integer", "minimum": 0, "maximum": 3600000 },
+              "req_bytes": { "type": "integer", "minimum": 0 },
+              "resp_bytes": { "type": "integer", "minimum": 0 }
             }
           }
         },

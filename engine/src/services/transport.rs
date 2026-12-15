@@ -158,6 +158,9 @@ struct Seen {
     calls: i32,
     content_type: Option<String>,
     download: bool,
+    /// DAF Phase 11: each answer's time and size, as the journal gave them.
+    durations: Vec<i64>,
+    sizes: Vec<i64>,
 }
 
 impl Seen {
@@ -197,6 +200,13 @@ impl Seen {
             None
         }
     }
+}
+
+/// The median (the lower one of an even count); `None` for none.
+fn median(values: &[i64]) -> Option<i64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    sorted.get(sorted.len().saturating_sub(1) / 2).copied()
 }
 
 fn str_of<'a>(line: &'a Value, key: &str) -> Option<&'a str> {
@@ -253,6 +263,20 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
                     .get("download")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if let Some(ms) = line
+                    .get("dur_ms")
+                    .and_then(Value::as_i64)
+                    .filter(|n| *n >= 0)
+                {
+                    seen.durations.push(ms);
+                }
+                if let Some(n) = line
+                    .get("resp_bytes")
+                    .and_then(Value::as_i64)
+                    .filter(|n| *n >= 0)
+                {
+                    seen.sizes.push(n);
+                }
             }
             continue;
         }
@@ -310,6 +334,8 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
             calls: 1,
             content_type: None,
             download: false,
+            durations: Vec::new(),
+            sizes: Vec::new(),
         };
         let key = seen.endpoint_id("");
         requests.insert(req_id, key.clone());
@@ -559,8 +585,9 @@ async fn mine_one(
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "INSERT INTO daf_endpoint_runs (job_id, endpoint_id, calls, statuses, template_digest, explained)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO daf_endpoint_runs (job_id, endpoint_id, calls, statuses, template_digest, explained,
+                                            p50_ms, max_ms, resp_bytes_p50)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(job_id)
         .bind(&id)
@@ -568,6 +595,9 @@ async fn mine_one(
         .bind(json!(s.statuses))
         .bind(&digest)
         .bind(explained)
+        .bind(median(&s.durations).map(|n| n.min(i64::from(i32::MAX)) as i32))
+        .bind(s.durations.iter().max().map(|n| (*n).min(i64::from(i32::MAX)) as i32))
+        .bind(median(&s.sizes))
         .execute(&mut *conn)
         .await?;
         if drift || blocked.is_some() {

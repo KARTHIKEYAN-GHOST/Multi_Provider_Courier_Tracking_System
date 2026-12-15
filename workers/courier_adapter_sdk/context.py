@@ -368,8 +368,21 @@ class JobContext:
                         "script": "script",
                     }.get(getattr(request, "resource_type", ""), "other"),
                 )
+                answer_headers = response.headers or {}
+                timing = getattr(request, "timing", None) or {}
+                start, end = timing.get("requestStart", -1), timing.get("responseEnd", -1)
+                if not isinstance(end, (int, float)) or end < 0:
+                    end = timing.get("responseStart", -1)
+                length = str(answer_headers.get("content-length", ""))
                 self._journal_v2.response(
-                    rid, int(response.status), content_type=(response.headers or {}).get("content-type", "")
+                    rid,
+                    int(response.status),
+                    content_type=answer_headers.get("content-type", ""),
+                    download="attachment" in str(answer_headers.get("content-disposition", "")).lower(),
+                    dur_ms=end - start
+                    if isinstance(start, (int, float)) and isinstance(end, (int, float)) and 0 <= start <= end
+                    else None,
+                    resp_bytes=int(length) if length.isdigit() else None,
                 )
 
         def failed(request: Any) -> None:
@@ -453,12 +466,18 @@ class JobContext:
             # or large one is left to the adapter (its keys are then not journalled).
             if ("json" in kind or "html" in kind) and length.isdigit() and int(length) <= 1_000_000:
                 body = await response.aread()
+            try:
+                took: float | None = response.elapsed.total_seconds() * 1000
+            except RuntimeError:  # not known before the answer is closed
+                took = None
             self._journal_v2.response(
                 response.request.extensions.get("daf_req_id"),
                 response.status_code,
                 content_type=kind,
                 body=body,
                 download="attachment" in response.headers.get("content-disposition", "").lower(),
+                dur_ms=took,
+                resp_bytes=int(length) if length.isdigit() else (len(body) if body is not None else None),
             )
         except Exception:
             return

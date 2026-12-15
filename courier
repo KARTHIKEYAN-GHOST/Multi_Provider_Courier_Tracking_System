@@ -123,9 +123,12 @@ courier: track parcels with the courier tracking system.
   courier lifecycle <courier>                                     (platform admins)
       The courier task's lifecycle: state, gates passed, recordings, paths, explorations.
   courier lifecycle <courier> propose [--risk A|B|C]              (platform admins)
-  courier lifecycle <courier> <step> [--ref TEXT] [--repair ID]   (platform admins)
-      Steps: charter (G0, --ref), skip_exploration (G2), offline_passed (G3, --ref),
-      promote (G4), degrade (G5, --ref), rerecord, unblock, retire, accept_fix (G6, --repair).
+  courier lifecycle <courier> <step> [--ref TEXT] [--repair ID] [--file F] [--path P-ID]
+                                                                  (platform admins)
+      Steps: charter (G0, --file CHARTER.json; docs/charter.example.json is a template),
+      skip_exploration (G2), offline_passed (G3, --ref), promote (G4), exit_probation (G5),
+      degrade (G5, --ref), rerecord, unblock, retire, accept_fix (G6, --repair),
+      ban_path (--path: never explored or scripted).
       A gate that is not passed prints its criteria and changes nothing.
   courier supervised-run <courier> <job-id> [--agent-actions N] [--override] [--no-logout]
                          [--rejected] [--type NAME]               (platform admins)
@@ -930,9 +933,11 @@ class Cli:
     # ------------------------------------------------------------------ DAF Phase 6 (M13)
 
     def lifecycle(self, args: list[str]) -> None:
-        positional, options = split_many(args, {"--risk": True, "--ref": True, "--repair": True})
+        positional, options = split_many(args, {"--risk": True, "--ref": True, "--repair": True,
+                                                    "--file": True, "--path": True})  # fmt: skip
         if not positional or not re.fullmatch(r"[a-z][a-z0-9_]{0,49}", positional[0]) or len(positional) > 2:
-            usage("courier lifecycle <courier> [propose|<step>] [--risk A|B|C] [--ref TEXT] [--repair ID]")
+            usage("courier lifecycle <courier> [propose|<step>] [--risk A|B|C] [--ref TEXT] [--repair ID] "
+                  "[--file CHARTER.json] [--path P-ID]")  # fmt: skip
         key = positional[0]
         if len(positional) == 1:
             if options:
@@ -949,6 +954,12 @@ class Cli:
                     f" by {clean(str(event.get('approvedBy', '')))}")  # fmt: skip
             for path in answer.get("paths") or []:
                 out(f"  path {clean(str(path.get('pathId', '')))}: {clean(str(path.get('state', '')))}")
+            probation = answer.get("probation") or {}
+            if probation:
+                out("  probation: " + ("passed" if probation.get("passed") else "not over yet"))
+                for c in probation.get("criteria") or []:
+                    mark = "ok" if c.get("pass") else "not yet"
+                    out(f"    {clean(str(c.get('name', '')))}: {clean(str(c.get('value', '')))} ({mark})")
             return
         step = positional[1]
         if step == "propose":
@@ -958,6 +969,12 @@ class Cli:
             answer = self.api.ok("POST", f"/v1/tasks/{key}/lifecycle", body)
         else:
             body = {"step": step}
+            if step == "charter" and "--file" not in options:
+                usage("courier lifecycle <courier> charter --file CHARTER.json [--ref TEXT]")
+            if "--file" in options:
+                body["charter"] = self._charter_file(str(options["--file"]))
+            if "--path" in options:
+                body["pathId"] = str(options["--path"])
             if "--ref" in options:
                 body["ref"] = str(options["--ref"])
             if "--repair" in options:
@@ -967,6 +984,19 @@ class Cli:
             self.dump(answer)
             return
         out(f"{key}: {clean(str(answer.get('state', '')))}")
+
+    @staticmethod
+    def _charter_file(name: str) -> dict[str, Any]:
+        """The charter document (12 §2) from a file: a JSON object of at most 32 KB."""
+        try:
+            with open(name, "rb") as file:
+                raw = file.read(32_769)
+            document = json.loads(raw.decode("utf-8")) if len(raw) <= 32_768 else None
+        except (OSError, ValueError) as error:
+            raise Failure(f"the charter could not be read: {type(error).__name__}", 2) from None
+        if not isinstance(document, dict):
+            raise Failure("the charter is a JSON object of at most 32 KB", 2)
+        return document
 
     # ------------------------------------------------------------------ DAF Phase 7 (M15)
 

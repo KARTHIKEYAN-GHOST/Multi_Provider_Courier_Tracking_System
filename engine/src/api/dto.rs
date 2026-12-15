@@ -146,6 +146,38 @@ pub struct JobView {
     pub progress: Option<String>,
     /// DAF Phase 3 (M7): the last error in the closed taxonomy (class and reason).
     pub exception: Option<crate::task::taxonomy::Exception>,
+    /// DAF Phase 11 (09 §2 budgets and retry): told while the run is still working, once it
+    /// retries after `notifyUserAfterAttempt` attempts, or once it runs longer than
+    /// `slowNoticeMs`. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+/// The notice of a running job (see [`JobView::notice`]).
+pub fn job_notice(
+    run_state: Option<&str>,
+    attempt: i32,
+    max_attempts: i32,
+    created_at: Timestamp,
+    now: Timestamp,
+) -> Option<String> {
+    let stage = run_state?.strip_prefix("running:")?;
+    let m = crate::task::courier::load().ok()?;
+    let notify_after = m
+        .stages
+        .get(stage)
+        .and_then(|s| s.retry.as_ref())
+        .and_then(|r| r.notify_user_after_attempt)
+        .unwrap_or(1);
+    if attempt > i32::try_from(notify_after).unwrap_or(i32::MAX) {
+        return Some(format!(
+            "The first try did not work; trying again (attempt {attempt} of {max_attempts})."
+        ));
+    }
+    let slow_ms = m.budgets.slow_notice_ms.unwrap_or(15_000);
+    let running_ms = (now.unix_micros() - created_at.unix_micros()) / 1000;
+    (running_ms > i64::try_from(slow_ms).unwrap_or(i64::MAX))
+        .then(|| "This is taking longer than usual; it is still running.".to_owned())
 }
 
 /// The progress text and exception of a job (DAF Phase 3); none if the manifest is not loaded
@@ -188,6 +220,13 @@ impl From<JobRow> for JobView {
             execution_count: j.execution_count,
             created_at: j.created_at,
             completed_at: j.completed_at,
+            notice: job_notice(
+                Some(&j.run_state),
+                j.attempt,
+                j.max_attempts,
+                j.created_at,
+                Timestamp::now(),
+            ),
             progress,
             exception,
         }
@@ -387,6 +426,13 @@ impl TrackingRequestView {
                     r.job_challenge_kind.as_deref(),
                 )
                 .1,
+                notice: job_notice(
+                    r.job_run_state.as_deref(),
+                    attempt,
+                    max_attempts,
+                    created_at,
+                    Timestamp::now(),
+                ),
             }),
             _ => None,
         };
@@ -1217,6 +1263,7 @@ mod stage_tests {
             created_at: Timestamp::now(),
             completed_at: None,
             progress: None,
+            notice: None,
             exception: None,
         }
     }

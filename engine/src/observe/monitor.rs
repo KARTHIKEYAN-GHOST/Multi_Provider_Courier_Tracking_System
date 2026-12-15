@@ -71,6 +71,8 @@ pub struct Pass {
     pub blocked: usize,
     pub privacy_indexed: usize,
     pub sessions_indexed: usize,
+    /// Lines of the other ledgers (DAF Phase 11, see `ledgers`).
+    pub ledgers_indexed: usize,
     /// Runs or index steps that failed this pass (logged; tried again next pass).
     pub failed: usize,
 }
@@ -78,7 +80,12 @@ pub struct Pass {
 impl Pass {
     /// Whether anything was written.
     pub fn progressed(&self) -> bool {
-        self.summarized + self.blocked + self.privacy_indexed + self.sessions_indexed > 0
+        self.summarized
+            + self.blocked
+            + self.privacy_indexed
+            + self.sessions_indexed
+            + self.ledgers_indexed
+            > 0
     }
 }
 
@@ -125,6 +132,9 @@ pub async fn pass(pool: &PgPool, limit: i64, settle: Duration) -> anyhow::Result
             done.failed += 1;
         }
     }
+    let (indexed, failed) = super::ledgers::index_all(pool).await;
+    done.ledgers_indexed = indexed;
+    done.failed += failed;
     Ok(done)
 }
 

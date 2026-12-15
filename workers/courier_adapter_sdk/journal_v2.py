@@ -207,6 +207,8 @@ class JournalV2:
                 "content_type": re.sub(r"[^a-z0-9.+/-]", "", content_type.split(";")[0].lower())[:80] or None,
                 "fields": fields,
                 "shape_digest": "fn:" + hashlib.sha256("\n".join(names).encode()).hexdigest()[:8],
+                # Rounded up to whole KiB: an exact size could tell a sent login's length.
+                "req_bytes": -(-len(body) // 1024) * 1024 if body else 0,
             })  # fmt: skip
             return self._seq
         except Exception:  # never fails a lookup
@@ -214,9 +216,10 @@ class JournalV2:
 
     def response(
         self, req_id: int | None, status: int | None, *, content_type: str = "", body: bytes | None = None,
-        download: bool = False,
+        download: bool = False, dur_ms: float | None = None, resp_bytes: int | None = None,
     ) -> None:  # fmt: skip
-        """Notes the answer to request ``req_id``: JSON keys and hidden inputs, fingerprinted."""
+        """Notes the answer to request ``req_id``: JSON keys and hidden inputs, fingerprinted;
+        how long it took and how big it was, when known (DAF Phase 11, spec 13 §5)."""
         if req_id is None:
             return
         try:
@@ -242,13 +245,18 @@ class JournalV2:
                         if attrs.get("type", "").lower() == "hidden" and attrs.get("name"):
                             keys.append(("hidden", attrs["name"], attrs.get("value", "")))
             self._seq += 1
-            self._add({
+            line: dict[str, Any] = {
                 "v": 2, "seq": self._seq, "phase": "response", "req_id": req_id,
                 "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
                 "content_type": re.sub(r"[^a-z0-9.+/-]", "", kind)[:80] or None,
                 "download": bool(download),
                 "fields": [{k: v for k, v in f.items() if k != "shape"} for f in self._fields(keys)],
-            })  # fmt: skip
+            }  # fmt: skip
+            if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms >= 0:
+                line["dur_ms"] = min(int(dur_ms), 3_600_000)
+            if isinstance(resp_bytes, int) and not isinstance(resp_bytes, bool) and resp_bytes >= 0:
+                line["resp_bytes"] = resp_bytes
+            self._add(line)
         except Exception:
             return
 

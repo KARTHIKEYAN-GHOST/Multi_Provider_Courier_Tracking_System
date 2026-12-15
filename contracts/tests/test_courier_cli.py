@@ -2554,7 +2554,10 @@ def test_a_courier_that_shows_everything_asks_nothing_more(
 # --------------------------------------------------------------------------- DAF Phase 6: lifecycle
 
 
-def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys: Any) -> None:
+def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys: Any, tmp_path: Any) -> None:
+    charter = tmp_path / "charter.json"
+    charter.write_text('{"goal": "Read events."}')
+
     def route(method: str, path: str, body: Any) -> Reply:
         if path == "/v1/tasks/acme/lifecycle" and method == "GET":
             return 200, {"state": "supervised", "riskClass": "B", "events": [
@@ -2568,7 +2571,8 @@ def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys
     assert cli.main(["lifecycle", "acme"], env(fake)) == 0
     assert "acme: supervised" in capsys.readouterr().out
     assert cli.main(["lifecycle", "acme", "propose", "--risk", "C"], env(fake)) == 0
-    assert cli.main(["lifecycle", "acme", "charter", "--ref", "charter.json"], env(fake)) == 0
+    assert cli.main(["lifecycle", "acme", "charter", "--file", str(charter), "--ref", "kept"], env(fake)) == 0
+    assert cli.main(["lifecycle", "acme", "ban_path", "--path", "P-pay"], env(fake)) == 0
     assert cli.main(["lifecycle", "acme", "accept_fix", "--repair", REQUEST_ID], env(fake)) == 0
     assert cli.main(["supervised-run", "acme", REQUEST_ID, "--agent-actions", "2", "--no-logout"], env(fake)) == 0
     assert cli.main(["explore", REQUEST_ID, "approve", "P-1,P-2"], env(fake)) == 0
@@ -2576,7 +2580,9 @@ def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys
     sent = [(r["method"], r["path"], r["body"]) for r in fake.requests]
     assert sent[1:] == [
         ("POST", "/v1/tasks/acme/lifecycle", {"riskClass": "C"}),
-        ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "charter", "ref": "charter.json"}),
+        ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "charter", "ref": "kept",
+                                                   "charter": {"goal": "Read events."}}),  # fmt: skip
+        ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "ban_path", "pathId": "P-pay"}),
         ("POST", "/v1/tasks/acme/lifecycle/step", {"step": "accept_fix", "repairId": REQUEST_ID}),
         ("POST", "/v1/tasks/acme/supervised-runs", {"jobId": REQUEST_ID, "agentActions": 2, "humanOverride": False,
                                                     "logoutVerified": False, "accepted": True}),  # fmt: skip
@@ -2591,6 +2597,9 @@ def test_the_lifecycle_commands_send_what_the_engine_expects(engine: Any, capsys
         ["lifecycle"],
         ["lifecycle", "Bad Key"],
         ["lifecycle", "acme", "charter", "extra"],
+        ["lifecycle", "acme", "charter", "--ref", "charter.json"],
+        ["lifecycle", "acme", "charter", "--file", "/nowhere/charter.json"],
+        ["lifecycle", "acme", "charter", "--file", "/dev/null"],
         ["supervised-run", "acme", "not-a-job"],
         ["supervised-run", "acme", REQUEST_ID, "--agent-actions", "x"],
         ["explore", REQUEST_ID, "approve"],

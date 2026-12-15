@@ -105,7 +105,8 @@ def event_schema(event_type: str) -> dict[str, Any]:
         "data": {
             "type": "object",
             "additionalProperties": False,
-            "required": sorted(data),
+            # A field added later may be absent from events written before it existed.
+            "required": sorted(name for name, field in data.items() if not field.get("absentOk")),
             "properties": {name: field_schema(field) for name, field in data.items()},
         },
     }
@@ -168,7 +169,7 @@ def test_the_registry_is_consistent() -> None:
         for field, field_spec in spec["data"].items():
             assert re.fullmatch(r"[a-z][A-Za-z]{0,31}", field), f"{name}.{field}"
             assert field_spec["kind"] in KINDS, f"{name}.{field}"
-            assert set(field_spec) <= {"kind", "values", "min", "prefix", "nullable", "missingOk"}, f"{name}.{field}"
+            assert set(field_spec) <= {"kind", "values", "min", "prefix", "nullable", "missingOk", "absentOk"}, f"{name}.{field}"
             if field_spec["kind"] == "enum":
                 values = field_spec["values"]
                 values = REGISTRY[values] if isinstance(values, str) else values

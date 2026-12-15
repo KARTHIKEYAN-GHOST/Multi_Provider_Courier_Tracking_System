@@ -469,6 +469,21 @@ class EngineClient:
         answer = response.json()
         return answer if isinstance(answer, dict) else None
 
+    def synthesis(self, task: Task, rec_id: str, report: dict[str, Any]) -> bool | None:
+        """DAF Phase 12: the counts of the script-writer's coverage map for a recording of this
+        task, and the paths it suspects. Whether the map is complete, as the Engine decides it;
+        None: the claim ended or the courier has no lifecycle."""
+        response = self._post(
+            f"/internal/v1/repairs/{task.id}/synthesis",
+            {"recId": rec_id, **report},
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 204:
+            return None
+        if response.status_code != 200:
+            raise EngineUnavailable(f"the Engine did not take the coverage map: {_error(response)}")
+        return response.json().get("passed") is True
+
     def published(
         self,
         task: Task,

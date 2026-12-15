@@ -297,7 +297,7 @@ pub async fn export(pool: &PgPool, dir: &Path) -> anyhow::Result<Exported> {
         };
         after = (kind.clone(), key.clone());
         for (kind, _, line) in rows {
-            if !["runs", "env", "privacy", "agent-sessions"].contains(&kind.as_str()) {
+            if !super::ledgers::KINDS.contains(&kind.as_str()) {
                 anyhow::bail!("an index line has the unknown kind {kind:?}");
             }
             append_line(&dir.join("index").join(format!("{kind}.jsonl")), &line)?;
@@ -320,4 +320,80 @@ fn write_event(folder: &Path, writer: &str, event: &Value) -> anyhow::Result<()>
         &canonical_line(event),
     )?;
     Ok(())
+}
+
+/// The nightly verify (DAF Phase 11; 13 §2): once a day, by whichever Engine claims the day
+/// first, `verify` over everything stored. Its counts are kept; corruption raises an operator
+/// alert (`needs_attention`, reason `telemetry_corrupt`). `None`: the day was already claimed.
+/// A verify that fails half way leaves the day unfinished and is not retried until the next.
+pub async fn nightly(pool: &PgPool) -> anyhow::Result<Option<bool>> {
+    let day: Option<time::Date> = sqlx::query_scalar(
+        "INSERT INTO telemetry_verify_runs (day) VALUES ((now() AT TIME ZONE 'UTC')::date)
+         ON CONFLICT DO NOTHING RETURNING day",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(day) = day else {
+        return Ok(None);
+    };
+    let report = match verify(pool).await {
+        Ok(report) => report,
+        Err(error) => {
+            // Released, so the next try (within the hour) runs it again.
+            sqlx::query("DELETE FROM telemetry_verify_runs WHERE day = $1 AND finished_at IS NULL")
+                .bind(day)
+                .execute(pool)
+                .await?;
+            return Err(error);
+        }
+    };
+    let corrupt = report.corrupt();
+    let counts = serde_json::json!({
+        "eventsChecked": report.events_checked,
+        "invalidEvents": report.invalid_events,
+        "secretHits": report.secret_hits,
+        "summariesChecked": report.summaries_checked,
+        "summaryMismatches": report.summary_mismatches.len(),
+        "indexMismatches": report.index_mismatches.len(),
+        "runsWithSeqGaps": report.runs_with_seq_gaps.len(),
+        "summariesPending": report.summaries_pending,
+        "writeFailures": report.write_failures,
+    });
+    sqlx::query(
+        "UPDATE telemetry_verify_runs SET finished_at = clock_timestamp(), corrupt = $1, counts = $2
+          WHERE day = $3",
+    )
+    .bind(corrupt)
+    .bind(&counts)
+    .bind(day)
+    .execute(pool)
+    .await?;
+    if corrupt {
+        tracing::error!(%counts, "the nightly telemetry verify found corrupt records");
+        sqlx::query("SELECT daf_attention('telemetry_corrupt', NULL, $1, $2::text)")
+            .bind(&counts)
+            .bind(day)
+            .execute(pool)
+            .await?;
+    } else {
+        tracing::info!(%counts, "the nightly telemetry verify passed");
+    }
+    Ok(Some(corrupt))
+}
+
+/// Tries the nightly verify every `every` (it runs once a day).
+pub async fn run_nightly(
+    pool: PgPool,
+    every: std::time::Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    loop {
+        if let Err(error) = nightly(&pool).await {
+            tracing::error!(%error, "the nightly telemetry verify failed");
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(every) => {}
+        }
+    }
 }

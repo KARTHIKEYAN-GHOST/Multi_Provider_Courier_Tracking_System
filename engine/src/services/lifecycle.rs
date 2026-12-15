@@ -24,7 +24,12 @@ use sqlx::{PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::credentials::{Audit, audit};
+use sha2::{Digest, Sha256};
+
+use super::{
+    charter,
+    credentials::{Audit, audit},
+};
 use crate::observe::writer::{self, AppendError, Writer};
 
 /// G1's criteria (spec 12 §3.4), as the agent's lint names them.
@@ -43,6 +48,19 @@ pub const MAX_FAILED_RECORDINGS: i32 = 3;
 pub const MAX_EXPLORATION_ACTIONS: i32 = 50;
 pub const MAX_DECISION_TTL_HOURS: i64 = 168;
 pub const MAX_OPEN_EXPLORATIONS: i64 = 3;
+/// The path a first run walks from start to end (12 §4, kind `happy`).
+pub const HAPPY_PATH: &str = "P-happy";
+/// Suspected paths a task keeps at most (the script-writer's guesses).
+pub const MAX_HYPOTHESES: i64 = 50;
+/// G4: no stage slower than this many times its recording (12 §7.3). Below the floor a
+/// difference is the network's, not the script's.
+pub const MAX_STAGE_SLOWDOWN: i64 = 2;
+pub const SLOWDOWN_FLOOR_MS: i64 = 2_000;
+/// G5, probation exit (12 §8).
+pub const PROBATION_RUNS: i64 = 20;
+pub const PROBATION_AGENT_FREE_PERCENT: i64 = 90;
+/// A live-proven path not seen for this long is stale (12 §4).
+pub const STALE_AFTER_DAYS: i32 = 180;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Criterion {
@@ -117,9 +135,10 @@ impl Risk {
 /// What a platform admin asks of a task's lifecycle.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// G0: the charter is signed (`ref` names it).
+    /// G0: the owner signs the charter (`charter::check`); `ref` may name where it is kept.
     Charter {
-        reference: String,
+        charter: Value,
+        reference: Option<String>,
     },
     /// G2, answered "no more paths": straight to offline replay.
     SkipExploration,
@@ -129,6 +148,12 @@ pub enum Step {
     },
     /// G4: promotion, with the owner's sign-off (the caller).
     Promote,
+    /// G5: the task leaves its probation.
+    ExitProbation,
+    /// A path is never scripted: people only (12 §4).
+    BanPath {
+        path_id: String,
+    },
     /// G5: the drift trigger fired.
     Degrade {
         reference: String,
@@ -169,21 +194,32 @@ struct Locked {
     state: String,
     risk: Risk,
     failed: i32,
+    /// Whether the task was started under a checked charter (Phase 12). An older one keeps the
+    /// gate criteria it was started under.
+    chartered: bool,
+    on_probation: bool,
 }
 
 async fn lock(conn: &mut PgConnection, key: &str) -> Result<Option<Locked>, sqlx::Error> {
-    let row: Option<(String, String, i32)> = sqlx::query_as(
-        "SELECT state, risk_class, failed_recordings FROM daf_task_lifecycle
-          WHERE task_key = $1 FOR UPDATE",
+    let row: Option<(String, String, i32, bool, bool)> = sqlx::query_as(
+        "SELECT state, risk_class, failed_recordings,
+                EXISTS (SELECT 1 FROM daf_charters c WHERE c.task_key = l.task_key),
+                probation_passed_at IS NULL
+           FROM daf_task_lifecycle l
+          WHERE task_key = $1 FOR UPDATE OF l",
     )
     .bind(key)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|(state, risk, failed)| Locked {
-        state,
-        risk: Risk::parse(&risk).unwrap_or(Risk::B),
-        failed,
-    }))
+    Ok(
+        row.map(|(state, risk, failed, chartered, on_probation)| Locked {
+            state,
+            risk: Risk::parse(&risk).unwrap_or(Risk::B),
+            failed,
+            chartered,
+            on_probation,
+        }),
+    )
 }
 
 /// One state change: the row, the event line, the audit line and the telemetry event.
@@ -199,7 +235,10 @@ async fn change(
     reference: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE daf_task_lifecycle SET state = $2, since = now(),
+        "UPDATE daf_task_lifecycle SET state = $2,
+                since = CASE WHEN state = $2 THEN since ELSE now() END,
+                probation_passed_at = CASE WHEN $2 = 'production' AND state <> 'production'
+                                           THEN NULL ELSE probation_passed_at END,
                 failed_recordings = CASE WHEN $2 = 'recording' AND state <> 'recording' THEN 0
                                          ELSE failed_recordings END
           WHERE task_key = $1",
@@ -306,12 +345,21 @@ fn reference_ok(reference: &str) -> Result<(), LifecycleError> {
 /// A platform admin's step. Returns the new state.
 pub async fn step(pool: &PgPool, actor: Uuid, key: &str, step: Step) -> Outcome<String> {
     match &step {
-        Step::Charter { reference }
+        Step::Charter {
+            reference: Some(reference),
+            ..
+        }
         | Step::OfflinePassed { reference }
         | Step::Degrade { reference } => {
             if let Err(error) = reference_ok(reference) {
                 return Ok(Err(error));
             }
+        }
+        Step::BanPath { path_id } if !valid_path_id(path_id) => {
+            return Ok(Err(LifecycleError::Invalid(
+                "pathId",
+                "P- and a name".into(),
+            )));
         }
         _ => {}
     }
@@ -327,12 +375,28 @@ pub async fn step(pool: &PgPool, actor: Uuid, key: &str, step: Step) -> Outcome<
         Vec<Criterion>,
         Option<String>,
     ) = match step {
-        Step::Charter { reference } if state == "proposed" => (
-            "recording",
-            Some("G0"),
-            vec![criterion("charter_signed", true, true)],
-            Some(reference),
-        ),
+        Step::Charter { charter, reference } if state == "proposed" => {
+            let kept = match charter::check(&charter, key, task.risk.id()) {
+                Ok(kept) => kept,
+                Err((field, why)) => return Ok(Err(LifecycleError::Invalid(field, why))),
+            };
+            let digest = sign_charter(&mut tx, key, &kept, &by).await?;
+            (
+                "recording",
+                Some("G0"),
+                vec![
+                    criterion("charter_complete", digest, true),
+                    criterion("terms_confirmed", true, true),
+                    criterion(
+                        "official_channel_check",
+                        kept["officialChannelCheck"]["result"].clone(),
+                        true,
+                    ),
+                    criterion("charter_signed", true, true),
+                ],
+                reference,
+            )
+        }
         Step::SkipExploration if state == "synthesising" => {
             refuse_open_explorations(&mut tx, key, &by).await?;
             (
@@ -343,32 +407,78 @@ pub async fn step(pool: &PgPool, actor: Uuid, key: &str, step: Step) -> Outcome<
             )
         }
         Step::OfflinePassed { reference } if state == "offline_replay" => {
-            let criteria = g3_criteria(&mut tx, key).await?;
+            let criteria = g3_criteria(&mut tx, key, task.chartered).await?;
             if criteria.iter().any(|c| !c.pass) {
                 return Ok(Err(LifecycleError::GateFailed {
                     gate: "G3",
                     criteria,
                 }));
             }
+            script_paths(&mut tx, key).await?;
             ("supervised", Some("G3"), criteria, Some(reference))
         }
         Step::Promote if state == "supervised" => {
-            let criteria = g4_criteria(&mut tx, key, task.risk).await?;
+            let criteria = g4_criteria(&mut tx, key, task.risk, task.chartered).await?;
             if criteria.iter().any(|c| !c.pass) {
                 return Ok(Err(LifecycleError::GateFailed {
                     gate: "G4",
                     criteria,
                 }));
             }
+            // The clean supervised runs walked the script's main path with no agent.
+            sqlx::query(
+                "UPDATE daf_path_inventory SET state = 'live_proven', updated_at = now(),
+                        last_seen_at = now()
+                  WHERE task_key = $1 AND path_id = $2 AND state = 'scripted'",
+            )
+            .bind(key)
+            .bind(HAPPY_PATH)
+            .execute(&mut *tx)
+            .await?;
             ("production", Some("G4"), criteria, None)
         }
-        Step::Degrade { reference } if state == "production" => (
-            "degraded",
-            Some("G5"),
-            vec![criterion("drift_trigger", true, false)],
-            Some(reference),
-        ),
-        Step::Rerecord if state == "degraded" => ("recording", None, vec![], None),
+        Step::ExitProbation if state == "production" && task.on_probation => {
+            let criteria = probation_criteria(&mut tx, key).await?;
+            if criteria.iter().any(|c| !c.pass) {
+                return Ok(Err(LifecycleError::GateFailed {
+                    gate: "G5",
+                    criteria,
+                }));
+            }
+            sqlx::query(
+                "UPDATE daf_task_lifecycle SET probation_passed_at = now() WHERE task_key = $1",
+            )
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+            (state, Some("G5"), criteria, None)
+        }
+        Step::BanPath { path_id } if state != "retired" => {
+            let next = ban_path(&mut tx, key, &path_id, state, &by).await?;
+            (next, None, vec![], Some(format!("ban:{path_id}")))
+        }
+        Step::Degrade { reference } if state == "production" => {
+            // The site changed under the script: what was proven live is to be seen again.
+            sqlx::query(
+                "UPDATE daf_path_inventory SET state = 'stale', updated_at = now()
+                  WHERE task_key = $1 AND state = 'live_proven'",
+            )
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+            (
+                "degraded",
+                Some("G5"),
+                vec![criterion("drift_trigger", true, false)],
+                Some(reference),
+            )
+        }
+        // An incomplete recording, or a script that fails its offline gate, is answered with
+        // another recording (12 §5.1), never with a look at the live site.
+        Step::Rerecord if matches!(state, "degraded" | "synthesising" | "offline_replay") => {
+            refuse_open_explorations(&mut tx, key, &by).await?;
+            ("recording", None, vec![], None)
+        }
         Step::Unblock if state == "blocked" => ("recording", None, vec![], None),
         Step::Retire if state != "retired" => ("retired", None, vec![], None),
         Step::AcceptFix { repair_id }
@@ -376,7 +486,7 @@ pub async fn step(pool: &PgPool, actor: Uuid, key: &str, step: Step) -> Outcome<
         {
             let scripted = sqlx::query(
                 "UPDATE daf_path_inventory SET state = 'scripted', updated_at = now()
-                      WHERE task_key = $1 AND repair_id = $2 AND state = 'observed'",
+                  WHERE task_key = $1 AND repair_id = $2 AND state = 'observed'",
             )
             .bind(key)
             .bind(repair_id)
@@ -420,31 +530,102 @@ pub async fn step(pool: &PgPool, actor: Uuid, key: &str, step: Step) -> Outcome<
     Ok(Ok(to))
 }
 
-/// G3 (spec 12 §7.1), the part the Engine can see: every successful recording passed G1, and no
-/// exploration is still open. The CI build named by the ref covers the rest.
-async fn g3_criteria(conn: &mut PgConnection, key: &str) -> Result<Vec<Criterion>, sqlx::Error> {
-    let (recordings, not_g1): (i64, i64) = sqlx::query_as(
-        // This cycle only: recordings since the task last entered `recording`.
-        "SELECT count(*), count(*) FILTER (WHERE NOT g1_passed)
-           FROM daf_recordings WHERE task_key = $1 AND outcome = 'success'
-            AND created_at >= coalesce((SELECT max(at) FROM daf_lifecycle_events
-                                       WHERE task_key = $1 AND to_state = 'recording'), '-infinity')",
+/// Keeps the signed charter (written once). Returns its digest.
+async fn sign_charter(
+    conn: &mut PgConnection,
+    key: &str,
+    charter: &Value,
+    by: &str,
+) -> Result<String, sqlx::Error> {
+    let hash = Sha256::digest(charter.to_string().as_bytes());
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = format!("sha256:{hex}");
+    sqlx::query(
+        "INSERT INTO daf_charters (task_key, charter, digest, signed_by) VALUES ($1, $2, $3, $4)",
     )
     .bind(key)
-    .fetch_one(&mut *conn)
+    .bind(charter)
+    .bind(&digest)
+    .bind(by)
+    .execute(&mut *conn)
     .await?;
-    let open: i64 = sqlx::query_scalar(
+    Ok(digest)
+}
+
+/// The successful recordings of the task's current cycle (since it last entered `recording`).
+const CYCLE_RECORDINGS: &str = "
+    SELECT r.rec_id, r.repair_id, r.purpose, r.g1_passed, r.counts, r.created_at FROM daf_recordings r
+     WHERE r.task_key = $1 AND r.outcome = 'success'
+       AND r.created_at >= coalesce((SELECT max(at) FROM daf_lifecycle_events
+                                      WHERE task_key = $1 AND to_state = 'recording'
+                                        AND from_state IS DISTINCT FROM 'recording'), '-infinity')";
+
+/// G3 (spec 12 §7.1), from what the Engine recorded: every successful recording of this cycle
+/// passed G1 and no exploration is open; and, for a task with a charter, every one of them has
+/// a complete coverage map (each procedure step and each recorded action tied to a handler),
+/// the build of the latest recording (an exploration aside) was merged (its CI passed), and the recording timed its actions.
+async fn g3_criteria(
+    conn: &mut PgConnection,
+    key: &str,
+    chartered: bool,
+) -> Result<Vec<Criterion>, sqlx::Error> {
+    let (recordings, not_g1, not_mapped, merged, baseline): (i64, i64, i64, bool, Option<i64>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH cycle AS ({CYCLE_RECORDINGS})
+             SELECT count(*), count(*) FILTER (WHERE NOT c.g1_passed),
+                    count(*) FILTER (WHERE s.passed IS NOT TRUE),
+                    coalesce((array_agg(t.merged_at IS NOT NULL ORDER BY c.created_at DESC)
+                              FILTER (WHERE c.purpose <> 'exploration'))[1], false),
+                    max((c.counts->>'systemMs')::bigint)
+               FROM cycle c
+               LEFT JOIN daf_syntheses s ON s.rec_id = c.rec_id
+               LEFT JOIN repair_tasks t ON t.id = c.repair_id"
+        )))
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+    let open = open_explorations(&mut *conn, key).await?;
+    let mut criteria = vec![
+        criterion("recordings", recordings, recordings > 0),
+        criterion("every_bundle_passed_g1", not_g1 == 0, not_g1 == 0),
+        criterion("explorations_settled", open == 0, open == 0),
+    ];
+    if chartered {
+        criteria.extend([
+            criterion(
+                "every_bundle_replayed",
+                recordings - not_mapped,
+                recordings > 0 && not_mapped == 0,
+            ),
+            criterion("build_merged", merged, merged),
+            criterion("duration_baseline", baseline, baseline.is_some()),
+        ]);
+    }
+    Ok(criteria)
+}
+
+/// G3 passed: the paths this cycle's recordings observed have their handlers (12 §4). A
+/// repair's own path waits for G6.
+async fn script_paths(conn: &mut PgConnection, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE daf_path_inventory p SET state = 'scripted', updated_at = now()
+          WHERE p.task_key = $1 AND p.state = 'observed' AND p.repair_id IS NULL
+            AND p.rec_id IN (SELECT c.rec_id FROM ({CYCLE_RECORDINGS}) c)"
+    )))
+    .bind(key)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn open_explorations(conn: &mut PgConnection, key: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT count(*) FROM daf_explorations
           WHERE task_key = $1 AND state IN ('requested', 'approved')",
     )
     .bind(key)
     .fetch_one(&mut *conn)
-    .await?;
-    Ok(vec![
-        criterion("recordings", recordings, recordings > 0),
-        criterion("every_bundle_passed_g1", not_g1 == 0, not_g1 == 0),
-        criterion("explorations_settled", open == 0, open == 0),
-    ])
+    .await
 }
 
 /// G4 (spec 12 §7.3): per request type, the last N supervised runs are clean (no agent action,
@@ -454,6 +635,7 @@ async fn g4_criteria(
     conn: &mut PgConnection,
     key: &str,
     risk: Risk,
+    chartered: bool,
 ) -> Result<Vec<Criterion>, sqlx::Error> {
     let required = risk.runs_required();
     let rows: Vec<(String, bool, bool)> = sqlx::query_as(
@@ -462,7 +644,8 @@ async fn g4_criteria(
                 logout_verified
            FROM daf_supervised_runs WHERE task_key = $1
             AND at >= coalesce((SELECT max(at) FROM daf_lifecycle_events
-                                       WHERE task_key = $1 AND to_state = 'supervised'), '-infinity')
+                                       WHERE task_key = $1 AND to_state = 'supervised'
+                       AND (from_state IS DISTINCT FROM 'supervised' OR gate = 'G6')), '-infinity')
           ORDER BY request_type, at DESC, job_id",
     )
     .bind(key)
@@ -473,13 +656,19 @@ async fn g4_criteria(
              SELECT DISTINCT ON (request_type) accepted FROM daf_supervised_runs
               WHERE task_key = $1
                 AND at >= coalesce((SELECT max(at) FROM daf_lifecycle_events
-                                       WHERE task_key = $1 AND to_state = 'supervised'), '-infinity')
+                                       WHERE task_key = $1 AND to_state = 'supervised'
+                       AND (from_state IS DISTINCT FROM 'supervised' OR gate = 'G6')), '-infinity')
               ORDER BY request_type, at, job_id) AS first",
     )
     .bind(key)
     .fetch_one(&mut *conn)
     .await?;
-    let mut types: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    // Under a charter, every request type it names; else the types that were run.
+    let charter_types = charter_request_types(&mut *conn, key).await?;
+    let mut types: Vec<&str> = match &charter_types {
+        Some(named) => named.iter().map(String::as_str).collect(),
+        None => rows.iter().map(|r| r.0.as_str()).collect(),
+    };
     types.dedup();
     let mut fewest = if types.is_empty() { 0 } else { usize::MAX };
     for kind in &types {
@@ -491,7 +680,7 @@ async fn g4_criteria(
         fewest = fewest.min(clean);
     }
     let logouts = rows.iter().all(|r| r.2) && !rows.is_empty();
-    Ok(vec![
+    let mut criteria = vec![
         criterion(
             "clean_supervised_runs",
             i64::try_from(fewest).unwrap_or(0),
@@ -501,7 +690,215 @@ async fn g4_criteria(
         criterion("first_run_accepted", first_accepted, first_accepted),
         criterion("logout_verified", logouts, logouts),
         criterion("owner_sign_off", true, true),
+    ];
+    if chartered {
+        criteria.extend(measured_criteria(&mut *conn, key, required).await?);
+    }
+    Ok(criteria)
+}
+
+/// The request types the task's charter names; None for a task without a charter.
+async fn charter_request_types(
+    conn: &mut PgConnection,
+    key: &str,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ARRAY(SELECT jsonb_array_elements_text(charter->'requestTypes'))
+           FROM daf_charters WHERE task_key = $1",
+    )
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// G4's measured part, over the latest `required` supervised runs of each request type: no
+/// answer of a person was sent twice, and no lookup was slower than twice its recording.
+async fn measured_criteria(
+    conn: &mut PgConnection,
+    key: &str,
+    required: usize,
+) -> Result<Vec<Criterion>, sqlx::Error> {
+    let (runs, measured, slowest, submits): (i64, i64, Option<i64>, i64) = sqlx::query_as(
+        "WITH evidence AS (
+             SELECT job_id FROM (
+                 SELECT job_id, row_number() OVER (PARTITION BY request_type
+                                                   ORDER BY at DESC, job_id) AS n
+                   FROM daf_supervised_runs WHERE task_key = $1
+                    AND at >= coalesce((SELECT max(at) FROM daf_lifecycle_events
+                                         WHERE task_key = $1 AND to_state = 'supervised'
+                       AND (from_state IS DISTINCT FROM 'supervised' OR gate = 'G6')),
+                                       '-infinity')) x
+              WHERE n <= $2),
+         timed AS (
+             -- The lookup stage of the run's last attempt, without a person's waiting time;
+             -- the worker's own measure when the telemetry has none.
+             SELECT coalesce(
+                        (SELECT sum((t.event->'data'->>'durMs')::bigint)::bigint
+                           FROM telemetry_events t
+                          WHERE t.run_id = e.job_id AND t.type = 'stage.ended'
+                            AND t.event->>'stage' = 'lookup'
+                            AND (t.event->>'attempt')::int = j.attempt),
+                        (SELECT (l.metrics->>'duration_ms')::bigint
+                           FROM job_attempts a
+                           JOIN adapter_execution_logs l
+                             ON l.execution_id = a.accepted_execution_id
+                          WHERE a.job_id = j.id AND a.attempt = j.attempt
+                            AND l.metrics->>'duration_ms' ~ '^[0-9]{1,9}$')) AS ms
+               FROM evidence e JOIN tracking_jobs j ON j.id = e.job_id)
+         SELECT (SELECT count(*) FROM evidence), count(ms), max(ms),
+                (SELECT coalesce(max(n), 0) FROM (
+                     SELECT count(*) AS n FROM daf_submission_journal s
+                       JOIN evidence e ON e.job_id = s.run_id
+                      WHERE s.phase = 'intent' GROUP BY s.idempotency_key) k)
+           FROM timed",
+    )
+    .bind(key)
+    .bind(i64::try_from(required).unwrap_or(5))
+    .fetch_one(&mut *conn)
+    .await?;
+    let baseline: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT max((c.counts->>'systemMs')::bigint) FROM ({CYCLE_RECORDINGS}) c"
+    )))
+    .bind(key)
+    .fetch_one(&mut *conn)
+    .await?;
+    let in_time = match (baseline, slowest) {
+        (Some(base), Some(ms)) if runs > 0 && measured == runs => {
+            ms <= base
+                .saturating_mul(MAX_STAGE_SLOWDOWN)
+                .max(SLOWDOWN_FLOOR_MS)
+        }
+        _ => false,
+    };
+    Ok(vec![
+        criterion("irreversible_at_most_once", submits, submits <= 1),
+        criterion(
+            "stage_durations",
+            json!({"slowestMs": slowest, "baselineMs": baseline}),
+            in_time,
+        ),
     ])
+}
+
+/// G5, probation exit (12 §8): since the task was promoted, 20 finished lookups, 90% of them
+/// with no agent, and a proven fix after every failure that was the program's.
+async fn probation_criteria(
+    conn: &mut PgConnection,
+    key: &str,
+) -> Result<Vec<Criterion>, sqlx::Error> {
+    let (runs, agent_free, open_defects): (i64, i64, i64) = sqlx::query_as(
+        "WITH entered AS (
+             SELECT coalesce(max(at), '-infinity') AS at FROM daf_lifecycle_events
+              WHERE task_key = $1 AND to_state = 'production'
+                AND from_state IS DISTINCT FROM 'production'),
+         runs AS (
+             SELECT j.id, j.completed_at, j.last_error_class::text AS code, j.status::text AS status,
+                    j.run_state = 'agent_review_required'
+                    OR EXISTS (SELECT 1 FROM daf_handoffs h
+                                WHERE h.job_id = j.id AND h.event = 'enqueued') AS agent
+               FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id, entered
+              WHERE a.key = $1 AND j.status IN ('COMPLETED', 'FAILED')
+                AND j.created_at >= entered.at)
+         SELECT count(*), count(*) FILTER (WHERE NOT coalesce(agent, false)),
+                count(*) FILTER (
+                    WHERE status = 'FAILED'
+                      AND (telemetry_category(code) = 'program' OR coalesce(agent, false))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM daf_repair_records r
+                            JOIN repair_tasks t ON t.id = r.repair_id
+                           WHERE r.adapter_key = $1 AND r.fail_before_pass_after
+                             AND t.merged_at >= runs.completed_at
+                             AND (r.fingerprint = telemetry_digest12(code || '|lookup|' || $1)
+                                  OR EXISTS (SELECT 1 FROM unnest(r.handoff_keys) k
+                                              WHERE k LIKE runs.id::text || ':%'))))
+           FROM runs",
+    )
+    .bind(key)
+    .fetch_one(&mut *conn)
+    .await?;
+    let percent = if runs == 0 {
+        0
+    } else {
+        agent_free * 100 / runs
+    };
+    Ok(vec![
+        criterion("production_runs", runs, runs >= PROBATION_RUNS),
+        criterion(
+            "agent_free_percent",
+            percent,
+            percent >= PROBATION_AGENT_FREE_PERCENT,
+        ),
+        criterion(
+            "defects_without_regression",
+            open_defects,
+            open_defects == 0,
+        ),
+    ])
+}
+
+/// Bans a path (12 §4: never scripted, people only). Explorations still open that name it end:
+/// nothing more is spent on them. Returns the task's state after (it moves on when it waited
+/// only for those).
+async fn ban_path<'a>(
+    conn: &mut PgConnection,
+    key: &str,
+    path: &str,
+    state: &'a str,
+    by: &str,
+) -> Result<&'a str, sqlx::Error> {
+    let open: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, state FROM daf_explorations
+          WHERE task_key = $1 AND state IN ('requested', 'approved')
+            AND items @> jsonb_build_array(jsonb_build_object('pathId', $2::text))
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(key)
+    .bind(path)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ended = !open.is_empty();
+    for (id, was) in open {
+        if was == "requested" {
+            close_unapproved(&mut *conn, key, id, "refused", by).await?;
+        } else {
+            expire_approved(&mut *conn, key, id).await?;
+        }
+    }
+    sqlx::query(
+        "INSERT INTO daf_path_inventory (task_key, path_id, state, origin) VALUES ($1, $2, 'banned', 'owner')
+         ON CONFLICT (task_key, path_id) DO UPDATE SET state = 'banned', updated_at = now()",
+    )
+    .bind(key)
+    .bind(path)
+    .execute(&mut *conn)
+    .await?;
+    let waited = state == "exploring" || (ended && state == "synthesising");
+    if waited && open_explorations(&mut *conn, key).await? == 0 {
+        return Ok("offline_replay");
+    }
+    Ok(state)
+}
+
+/// Ends an approved exploration whose budget may not be spent any more: the paths it was to
+/// look at are only suspected again.
+async fn expire_approved(conn: &mut PgConnection, key: &str, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE daf_explorations SET state = 'expired' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    unexplored(&mut *conn, key, id).await
+}
+
+async fn unexplored(conn: &mut PgConnection, key: &str, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE daf_path_inventory SET state = 'hypothesised', updated_at = now()
+          WHERE task_key = $1 AND origin = $2 AND state = 'approved_to_explore'",
+    )
+    .bind(key)
+    .bind(format!("exploration:{id}"))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -536,6 +933,14 @@ pub async fn record_supervised(
     };
     if task.state != "supervised" {
         return Ok(Err(wrong(&task.state)));
+    }
+    if let Some(named) = charter_request_types(&mut tx, key).await?
+        && !named.contains(&run.request_type)
+    {
+        return Ok(Err(LifecycleError::Invalid(
+            "requestType",
+            format!("one the charter names: {}", named.join(", ")),
+        )));
     }
     let job: Option<(String, String)> = sqlx::query_as(
         "SELECT a.key, j.status::text FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id
@@ -704,7 +1109,7 @@ pub async fn record_recording(
         || !summary
             .counts
             .iter()
-            .all(|(k, v)| count_name(k) && v.is_u64())
+            .all(|(k, v)| count_name(k) && v.as_i64().is_some_and(|n| n >= 0))
     {
         return Ok(Err(LifecycleError::Invalid(
             "counts",
@@ -799,6 +1204,16 @@ pub async fn record_recording(
                 Some(&summary.rec_id),
             )
             .await?; // fmt: skip
+            add_path(
+                &mut tx,
+                &key,
+                HAPPY_PATH,
+                "observed",
+                "first_run",
+                Some(&summary.rec_id),
+                None,
+            )
+            .await?; // fmt: skip
             state = "synthesising".into();
         }
         ("first_run" | "recovery", "recording") => {
@@ -849,14 +1264,10 @@ pub async fn record_recording(
                     )
                     .await?; // fmt: skip
                 }
+            } else {
+                unexplored(&mut tx, &key, id).await?;
             }
-            let open: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM daf_explorations
-                  WHERE task_key = $1 AND state IN ('requested', 'approved')",
-            )
-            .bind(&key)
-            .fetch_one(&mut *tx)
-            .await?;
+            let open = open_explorations(&mut tx, &key).await?;
             if task.state == "exploring" && open == 0 {
                 change(
                     &mut tx,
@@ -899,6 +1310,114 @@ pub async fn record_recording(
     })))
 }
 
+/// What the script-writer's session hands in for one recording (12 §5.2): counts of its
+/// coverage map, and the paths it suspects but never saw.
+#[derive(Debug, Clone)]
+pub struct SynthesisSummary {
+    pub rec_id: String,
+    pub steps_total: i32,
+    pub steps_mapped: i32,
+    pub actions_total: i32,
+    pub actions_mapped: i32,
+    pub suspected: Vec<String>,
+}
+
+/// Keeps a coverage map's counts (G3 reads them) and lists the suspected paths as
+/// `hypothesised`. `Ok(None)`: the claim is not current, or the courier has no lifecycle.
+pub async fn record_synthesis(
+    pool: &PgPool,
+    repair_id: Uuid,
+    claim: Uuid,
+    summary: SynthesisSummary,
+) -> Outcome<Option<bool>> {
+    let pairs = [
+        (summary.steps_mapped, summary.steps_total),
+        (summary.actions_mapped, summary.actions_total),
+    ];
+    if pairs
+        .iter()
+        .any(|(mapped, total)| *mapped < 0 || mapped > total || *total > 10_000)
+    {
+        return Ok(Err(LifecycleError::Invalid(
+            "counts",
+            "mapped is at most the total".into(),
+        )));
+    }
+    if summary.suspected.len() > 10 || !summary.suspected.iter().all(|p| valid_path_id(p)) {
+        return Ok(Err(LifecycleError::Invalid(
+            "suspected",
+            "up to 10 pathIds (P-...)".into(),
+        )));
+    }
+    let mut tx = pool.begin().await?;
+    let Some(key) = claimed_task(&mut tx, repair_id, claim).await? else {
+        return Ok(Ok(None));
+    };
+    if lock(&mut tx, &key).await?.is_none() {
+        return Ok(Ok(None));
+    }
+    // The claim's own recording only.
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM daf_recordings
+                         WHERE rec_id = $1 AND task_key = $2 AND repair_id = $3)",
+    )
+    .bind(&summary.rec_id)
+    .bind(&key)
+    .bind(repair_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !own {
+        return Ok(Err(LifecycleError::NotFound("recording")));
+    }
+    sqlx::query(
+        "INSERT INTO daf_syntheses (rec_id, task_key, repair_id, steps_total, steps_mapped,
+                                    actions_total, actions_mapped)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (rec_id) DO UPDATE
+            SET steps_total = EXCLUDED.steps_total, steps_mapped = EXCLUDED.steps_mapped,
+                actions_total = EXCLUDED.actions_total, actions_mapped = EXCLUDED.actions_mapped,
+                at = now()
+          WHERE NOT daf_syntheses.passed",
+    )
+    .bind(&summary.rec_id)
+    .bind(&key)
+    .bind(repair_id)
+    .bind(summary.steps_total)
+    .bind(summary.steps_mapped)
+    .bind(summary.actions_total)
+    .bind(summary.actions_mapped)
+    .execute(&mut *tx)
+    .await?;
+    let passed: bool = sqlx::query_scalar("SELECT passed FROM daf_syntheses WHERE rec_id = $1")
+        .bind(&summary.rec_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    for path in &summary.suspected {
+        let known: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM daf_path_inventory
+              WHERE task_key = $1 AND state = 'hypothesised'",
+        )
+        .bind(&key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if known >= MAX_HYPOTHESES {
+            break;
+        }
+        add_path(
+            &mut tx,
+            &key,
+            path,
+            "hypothesised",
+            "synthesis_hypothesis",
+            None,
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Ok(Some(passed)))
+}
+
 async fn add_path(
     conn: &mut PgConnection,
     key: &str,
@@ -908,15 +1427,24 @@ async fn add_path(
     rec_id: Option<&str>,
     repair_id: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
-    // A path already known keeps its state (an owner's refusal included) unless it was only
-    // observed and is observed again.
+    // 12 §4: an observation counts for a path that was suspected, approved, observed or stale;
+    // never against the owner's word (refused, banned) nor for a scripted one. Only the owner's
+    // own approval lifts a refusal, and only a suspected path is refused.
     sqlx::query(
-        "INSERT INTO daf_path_inventory (task_key, path_id, state, origin, rec_id, repair_id)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO daf_path_inventory (task_key, path_id, state, origin, rec_id, repair_id,
+                                         last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = 'observed' THEN now() END)
          ON CONFLICT (task_key, path_id) DO UPDATE
             SET state = EXCLUDED.state, origin = EXCLUDED.origin, rec_id = EXCLUDED.rec_id,
-                repair_id = EXCLUDED.repair_id, updated_at = now()
-          WHERE daf_path_inventory.state = 'observed' AND EXCLUDED.state = 'observed'",
+                repair_id = EXCLUDED.repair_id, updated_at = now(),
+                last_seen_at = coalesce(EXCLUDED.last_seen_at, daf_path_inventory.last_seen_at)
+          WHERE CASE EXCLUDED.state
+                    WHEN 'observed' THEN daf_path_inventory.state IN
+                        ('hypothesised', 'approved_to_explore', 'observed', 'stale')
+                    WHEN 'approved_to_explore' THEN daf_path_inventory.state IN
+                        ('hypothesised', 'refused')
+                    WHEN 'refused' THEN daf_path_inventory.state = 'hypothesised'
+                    ELSE false END",
     )
     .bind(key)
     .bind(path)
@@ -991,13 +1519,33 @@ pub async fn request_exploration(
     ) {
         return Ok(Err(wrong(&task.state)));
     }
-    let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM daf_explorations
-          WHERE task_key = $1 AND state IN ('requested', 'approved')",
+    let stance: Option<String> = sqlx::query_scalar(
+        "SELECT charter->>'explorationStance' FROM daf_charters WHERE task_key = $1",
     )
     .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if stance.as_deref() == Some("none") {
+        return Ok(Err(LifecycleError::Invalid(
+            "items",
+            "the charter allows no exploration".into(),
+        )));
+    }
+    let banned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM daf_path_inventory
+                         WHERE task_key = $1 AND state = 'banned' AND path_id = ANY($2))",
+    )
+    .bind(&key)
+    .bind(&ids)
     .fetch_one(&mut *tx)
     .await?;
+    if banned {
+        return Ok(Err(LifecycleError::Invalid(
+            "items",
+            "a path the owner banned is never explored".into(),
+        )));
+    }
+    let open = open_explorations(&mut tx, &key).await?;
     if open >= MAX_OPEN_EXPLORATIONS {
         return Ok(Err(LifecycleError::Invalid(
             "items",
@@ -1021,6 +1569,18 @@ pub async fn request_exploration(
     .bind(i32::try_from(ttl_hours).unwrap_or(72))
     .fetch_one(&mut *tx)
     .await?;
+    for path in &ids {
+        add_path(
+            &mut tx,
+            &key,
+            path,
+            "hypothesised",
+            &format!("exploration:{id}"),
+            None,
+            None,
+        )
+        .await?;
+    }
     audit(
         &mut tx,
         Audit {
@@ -1166,6 +1726,18 @@ pub async fn decide_exploration(
         )
         .await?;
     }
+    for path in &approve {
+        add_path(
+            &mut tx,
+            &key,
+            path,
+            "approved_to_explore",
+            &format!("exploration:{id}"),
+            None,
+            None,
+        )
+        .await?;
+    }
     if task.state == "synthesising" {
         let criteria = vec![criterion(
             "approved_paths",
@@ -1188,30 +1760,24 @@ pub async fn decide_exploration(
     Ok(Ok("approved".into()))
 }
 
-/// A task in `synthesising` with no exploration left open goes on to offline replay (G2: no).
+/// A task that waited for explorations, with none left open, goes on to offline replay (from
+/// `synthesising`: G2's "no").
 async fn settle_waiting(
     conn: &mut PgConnection,
     key: &str,
     state: &str,
 ) -> Result<(), sqlx::Error> {
-    if state != "synthesising" {
+    if !matches!(state, "synthesising" | "exploring") {
         return Ok(());
     }
-    let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM daf_explorations
-          WHERE task_key = $1 AND state IN ('requested', 'approved')",
-    )
-    .bind(key)
-    .fetch_one(&mut *conn)
-    .await?;
-    if open == 0 {
+    if open_explorations(&mut *conn, key).await? == 0 {
         let criteria = vec![criterion("explore_more_paths", false, true)];
         change(
             &mut *conn,
             key,
-            Some("synthesising"),
+            Some(state),
             "offline_replay",
-            Some("G2"),
+            (state == "synthesising").then_some("G2"),
             &criteria,
             "program",
             None,
@@ -1253,10 +1819,10 @@ pub async fn use_exploration(
     };
     match state.as_str() {
         "approved" if late => {
-            sqlx::query("UPDATE daf_explorations SET state = 'expired' WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            expire_approved(&mut tx, &key, id).await?;
+            if task.state == "exploring" {
+                settle_waiting(&mut tx, &key, &task.state).await?;
+            }
             tx.commit().await?;
             return Ok(Err(LifecycleError::Expired));
         }
@@ -1314,18 +1880,9 @@ pub async fn sweep(pool: &PgPool) -> Result<u64, sqlx::Error> {
             close_unapproved(&mut tx, &key, id, "expired", "program").await?;
             settle_waiting(&mut tx, &key, &task.state).await?;
         } else {
-            sqlx::query("UPDATE daf_explorations SET state = 'expired' WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            expire_approved(&mut tx, &key, id).await?;
             // An exploring task whose last approved budget expired unused goes on.
-            let open: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM daf_explorations
-                  WHERE task_key = $1 AND state IN ('requested', 'approved')",
-            )
-            .bind(&key)
-            .fetch_one(&mut *tx)
-            .await?;
+            let open = open_explorations(&mut tx, &key).await?;
             if task.state == "exploring" && open == 0 {
                 change(
                     &mut tx,
@@ -1346,6 +1903,52 @@ pub async fn sweep(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(ended)
 }
 
+/// Moves paths on by time and live evidence (12 §4): a repaired path whose fix was seen working
+/// with no agent is live-proven; a live-proven one not seen for 180 days is stale. Returns how
+/// many moved.
+pub async fn settle_paths(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let proven = sqlx::query(
+        "UPDATE daf_path_inventory p SET state = 'live_proven', updated_at = now(),
+                last_seen_at = greatest(p.last_seen_at, j.completed_at)
+           FROM daf_repair_records r JOIN tracking_jobs j ON j.id = r.first_live_proof_run_id
+          WHERE p.state = 'scripted' AND p.repair_id = r.repair_id
+            AND r.adapter_key = p.task_key",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    // The main path is seen by every lookup that finished with no agent. Looked up only for one
+    // about to go stale.
+    sqlx::query(
+        "UPDATE daf_path_inventory p SET last_seen_at = s.at
+           FROM (SELECT i.task_key,
+                        (SELECT max(j.completed_at)
+                           FROM tracking_jobs j JOIN adapters a ON a.id = j.adapter_id
+                          WHERE a.key = i.task_key AND j.status = 'COMPLETED'
+                            AND j.run_state IS DISTINCT FROM 'agent_review_required'
+                            AND j.completed_at >= now() - make_interval(days => $2)
+                            AND NOT EXISTS (SELECT 1 FROM daf_handoffs h
+                                             WHERE h.job_id = j.id AND h.event = 'enqueued')) AS at
+                   FROM daf_path_inventory i
+                  WHERE i.path_id = $1 AND i.state = 'live_proven'
+                    AND i.last_seen_at < now() - make_interval(days => $2)) s
+          WHERE p.task_key = s.task_key AND p.path_id = $1 AND s.at IS NOT NULL",
+    )
+    .bind(HAPPY_PATH)
+    .bind(STALE_AFTER_DAYS)
+    .execute(pool)
+    .await?;
+    let stale = sqlx::query(
+        "UPDATE daf_path_inventory SET state = 'stale', updated_at = now()
+          WHERE state = 'live_proven' AND last_seen_at < now() - make_interval(days => $1)",
+    )
+    .bind(STALE_AFTER_DAYS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(proven + stale)
+}
+
 pub async fn run_sweeper(pool: PgPool, every: Duration, shutdown: CancellationToken) {
     loop {
         tokio::select! {
@@ -1357,20 +1960,42 @@ pub async fn run_sweeper(pool: PgPool, every: Duration, shutdown: CancellationTo
             Ok(n) => tracing::info!(ended = n, "explorations ended"),
             Err(error) => tracing::warn!(error = %error, "exploration sweep failed"),
         }
+        if let Err(error) = settle_paths(&pool).await {
+            tracing::warn!(error = %error, "path inventory sweep failed");
+        }
     }
 }
 
 /// A task's lifecycle for the admin API: state, recent events, recordings, paths, explorations.
 pub async fn view(pool: &PgPool, key: &str) -> Result<Option<Value>, sqlx::Error> {
-    let row: Option<(String, String, i32, String)> = sqlx::query_as(
+    let row: Option<(String, String, i32, String, bool)> = sqlx::query_as(
         "SELECT state, risk_class, failed_recordings, to_char(since AT TIME ZONE 'UTC',
-                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM daf_task_lifecycle WHERE task_key = $1",
+                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), probation_passed_at IS NULL
+           FROM daf_task_lifecycle WHERE task_key = $1",
     )
     .bind(key)
     .fetch_optional(pool)
     .await?;
-    let Some((state, risk, failed, since)) = row else {
+    let Some((state, risk, failed, since, on_probation)) = row else {
         return Ok(None);
+    };
+    let charter: Option<Value> = sqlx::query_scalar(
+        "SELECT charter || jsonb_build_object('digest', digest, 'approvedBy', signed_by,
+                                              'approvedAt', signed_at)
+           FROM daf_charters WHERE task_key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    let probation = if state == "production" {
+        let criteria = if on_probation {
+            probation_criteria(&mut *pool.acquire().await?, key).await?
+        } else {
+            vec![]
+        };
+        json!({"passed": !on_probation, "criteria": criteria})
+    } else {
+        Value::Null
     };
     let events: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_agg(e ORDER BY e.id DESC), '[]') FROM (
@@ -1384,7 +2009,10 @@ pub async fn view(pool: &PgPool, key: &str) -> Result<Option<Value>, sqlx::Error
     let recordings: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_agg(r ORDER BY r.created_at DESC), '[]') FROM (
            SELECT rec_id AS \"recId\", purpose, outcome, g1_passed AS \"g1Passed\", criteria,
-                  counts, created_at FROM daf_recordings
+                  counts, created_at,
+                  (SELECT s.passed FROM daf_syntheses s WHERE s.rec_id = daf_recordings.rec_id)
+                      AS replayed
+             FROM daf_recordings
             WHERE task_key = $1 ORDER BY created_at DESC LIMIT 20) r",
     )
     .bind(key)
@@ -1401,7 +2029,8 @@ pub async fn view(pool: &PgPool, key: &str) -> Result<Option<Value>, sqlx::Error
     let explorations = explorations(pool, Some(key)).await?;
     Ok(Some(json!({
         "task": key, "state": state, "riskClass": risk, "failedRecordings": failed,
-        "since": since, "events": events, "recordings": recordings, "paths": paths,
+        "since": since, "charter": charter, "probation": probation, "events": events,
+        "recordings": recordings, "paths": paths,
         "explorations": explorations,
     })))
 }

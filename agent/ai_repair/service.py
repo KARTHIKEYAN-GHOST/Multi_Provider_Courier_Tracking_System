@@ -30,6 +30,8 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy as shallow_copy
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,7 @@ from .scaffold import (
     write_migration,
 )
 from .scrub import TRACKING_PLACEHOLDER, scrub, scrub_all
+from .synthesis import WriterTools
 from .trial import (
     NO_DATA_FOR_NUMBER,
     Case,
@@ -1084,7 +1087,7 @@ class Repairer:
             # The task's real end: a run that passed a trial once and then gave up, or stopped
             # for a login, is not a successful recording.
             ended_well = sys.exc_info()[0] is None and progress.passed and not tools.stopped_short()
-            self._close_recording(tools, agent, passed=ended_well)
+            recorded = self._close_recording(tools, agent, passed=ended_well)
             tools.close()
         if tools.needs_login is not None:
             log.warning("needs_login", adapter=key, kinds=tools.needs_login, steps=agent.steps)
@@ -1105,6 +1108,8 @@ class Repairer:
                 f"the courier refused the stored login: {tools.login_refused}", login_refused=True
             )
         log.info("agent_finished", adapter=key, steps=agent.steps, model=self._used)
+        if recorded is not None:
+            self._write_script(ws, key, tools, model, recorded)
         # The model's words go into the commit message and the pull request: a login it read
         # (or was steered into writing) is hidden there too (bug fixes 6a), a number masked,
         # and a summary holding other real data is not used at all (the choke point would
@@ -1240,19 +1245,118 @@ class Repairer:
     #: Recordings kept on this machine (the newest).
     KEPT_RECORDINGS = 50
 
-    def _close_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> None:
+    def _close_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> Path | None:
         """DAF Phase 6 (M13): writes the run's recording bundle on this machine and logs its
         G1 result (never a value). A refused bundle (a value survived) is not written. Never
-        fatal: a lost recording never fails the task (it runs while the task ends)."""
+        fatal: a lost recording never fails the task (it runs while the task ends). The bundle's
+        folder when the courier's lifecycle now waits for its script-writer (DAF Phase 12)."""
         try:
-            self._write_recording(tools, agent, passed=passed)
+            return self._write_recording(tools, agent, passed=passed)
         except Exception as error:
             log.warning("recording_failed", error=type(error).__name__)
+            return None
 
-    def _write_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> None:
+    #: The script-writer's session: at most this many steps, and only with this long left.
+    WRITER_STEPS = 25
+    WRITER_NEEDS_S = 10 * 60
+    #: Its own limit, and what is left of the task's time after it (to publish the work).
+    WRITER_LIMIT_S = 15 * 60
+    WRITER_LEAVES_S = 5 * 60
+    #: What a trial leaves behind, put back when the writer's version is dropped.
+    _TRIAL_STATE = (
+        "_trial_note", "_trial_counts", "_trial_problems", "_checked_mode", "_proof_verdict",
+        "_answered_without_data", "_notes", "_agent_notes", "_shapes", "_shape_note", "_fail_fixed",
+    )  # fmt: skip
+
+    def _write_script(self, ws: Workspace, key: str, tools: Toolbox, model: Model, folder: Path) -> None:
+        """DAF Phase 12 (12 §5): the script-writer's session over the recording just made. It ties
+        the recording to the adapter; a change it makes is kept only when it passes the same
+        checks and trial as any other, and is never made when the trial would have to ask a
+        person again. Whatever goes wrong here, the version whose trial passed is handed in."""
+        passed = self._passed
+        if passed is None:
+            return
+        if self._deadline is not None and self._deadline - time.monotonic() < self.WRITER_NEEDS_S:
+            log.info("script_writer_skipped", adapter=key, reason="no_time")
+            return
+        writer: WriterTools | None = None
+        before = _digest(self._work_files(ws, key, tools))
+        kept = {name: shallow_copy(getattr(self, name)) for name in self._TRIAL_STATE}
+        try:
+            stop_at = time.monotonic() + self.WRITER_LIMIT_S
+            if self._deadline is not None:
+                stop_at = min(stop_at, self._deadline - self.WRITER_LEAVES_S)
+            writer = WriterTools(
+                ws, key, folder, tools.hide, writable=not tools.people_asked, stop_at=stop_at
+            )
+            agent = Agent(model, writer.system(), max_steps=self.WRITER_STEPS)
+            try:
+                agent.run(f"Courier task: {key}. Start with the recording.", writer, label=f"{key}:script")
+            except AgentGaveUp as error:
+                log.warning("script_writer_gave_up", adapter=key, reason=str(error)[:120])
+            log.info("script_writer_finished", adapter=key, steps=agent.steps)
+        except Exception as error:  # the task's work is proven: nothing here may lose it
+            log.warning("script_writer_failed", adapter=key, error=type(error).__name__)
+        try:
+            if _digest(self._work_files(ws, key, tools)) != before:
+                self._keep_or_drop(ws, key, tools, passed, kept)
+        finally:
+            if writer is not None:
+                self._report_script(writer, folder)
+
+    def _keep_or_drop(
+        self, ws: Workspace, key: str, tools: Toolbox, passed: PassedWork, kept: dict[str, Any]
+    ) -> None:
+        """The script-writer changed the adapter: checked and tried like any version, and put
+        back as it was unless everything passes, or when no time is left to try it."""
+        # What its trial reads is known only to that trial: dropped with the version.
+        leaks: dict[str, Any] | None = None
+        problem: str | None
+        try:
+            leaks = deepcopy(vars(ws.leaks))
+            if self._deadline is not None and self._deadline - time.monotonic() < self.WRITER_LEAVES_S:
+                problem = "no time left to try it"
+            else:
+                problem = tools.verify_now()
+        except Exception as error:
+            problem = type(error).__name__
+        if problem is None:
+            log.info("script_writer_version_kept", adapter=key)
+            if self._built_method is not None:
+                self._built_method = tools.method_from_code(self._built_method)
+            return
+        log.warning("script_writer_version_dropped", adapter=key, problem=problem.splitlines()[0][:120])
+        self._passed = passed
+        self._restore_passed(ws, key, tools)
+        if leaks is not None:
+            vars(ws.leaks).clear()
+            vars(ws.leaks).update(leaks)
+        for name, value in kept.items():
+            setattr(self, name, value)
+
+    def _report_script(self, writer: WriterTools, folder: Path) -> None:
+        """Keeps the coverage map beside the bundle and tells the Engine its counts, checked
+        against the adapter as it is handed in. Never fatal."""
+        try:
+            if writer.coverage is not None:
+                writer.coverage = writer.check()
+                writer.write_notes()
+            report = writer.report()
+            if report is None or self._engine is None or self._task is None:
+                return
+            complete = self._engine.synthesis(self._task, folder.name, report)
+            log.info("script_reported", rec=folder.name, complete=complete, steps=report["stepsMapped"],
+                     actions=report["actionsMapped"], suspected=len(report["suspected"]))  # fmt: skip
+        except Exception as error:
+            log.warning("script_not_reported", rec=folder.name, error=type(error).__name__)
+        finally:
+            writer.close()
+
+    def _write_recording(self, tools: Toolbox, agent: Agent, *, passed: bool) -> Path | None:
         recorder = tools.recorder
         if recorder is None:
-            return
+            return None
+        waits: Path | None = None
         # Counted here, from the model supplier's answers (never the model's own word): the
         # metered model's usage when the task has one, else the steps alone.
         usage: dict[str, Any] = {"steps": agent.steps, "model": str(agent.used)[:80]}
@@ -1265,10 +1369,10 @@ class Repairer:
             bundle = recorder.close(outcome="success" if passed else "failure", usage=usage)
         except RecordingRefused as error:
             log.warning("recording_refused", rec=recorder.rec_id, error=str(error)[:200])
-            return
+            return None
         except Exception as error:  # a disk problem never fails the task
             log.warning("recording_not_written", rec=recorder.rec_id, error=type(error).__name__)
-            return
+            return None
         failed = [c["name"] for c in bundle["g1"]["criteria"] if not c["pass"]]
         log.info("recording_written", rec=recorder.rec_id, g1=bundle["g1"]["passed"], failed=failed,
                  actions=bundle["counts"]["actions"])  # fmt: skip
@@ -1281,12 +1385,17 @@ class Repairer:
             else:
                 if answer is not None:
                     log.info("recording_reported", rec=recorder.rec_id, state=answer.get("state"))
+                    if passed and answer.get("state") in (
+                        "synthesising", "exploring", "offline_replay",
+                    ):  # fmt: skip
+                        waits = recorder.root / recorder.rec_id
         try:
             folders = sorted(recorder.root.glob("rec_*"), key=lambda p: p.stat().st_mtime)
             for old in folders[: max(0, len(folders) - self.KEPT_RECORDINGS)]:
                 shutil.rmtree(old, ignore_errors=True)
         except OSError:
             pass
+        return waits
 
     def _send_early_result(self, number: str, body: str, content_type: str) -> None:
         """An early first result (2026-12-09): the agent's own request, or the page's request to

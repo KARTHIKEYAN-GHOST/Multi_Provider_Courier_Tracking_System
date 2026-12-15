@@ -39,6 +39,8 @@ pub struct Field {
     pub kind: Kind,
     pub nullable: bool,
     pub missing_ok: bool,
+    /// Added after events were first written (DAF Phase 11): those events may lack it.
+    pub absent_ok: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +116,7 @@ impl Registry {
                         kind,
                         nullable: f["nullable"].as_bool().unwrap_or(false),
                         missing_ok: f["missingOk"].as_bool().unwrap_or(false),
+                        absent_ok: f["absentOk"].as_bool().unwrap_or(false),
                     },
                 );
             }
@@ -250,6 +253,7 @@ impl Registry {
         }
         for (name, field) in &spec.data {
             match data.get(name) {
+                None if field.absent_ok => {}
                 None => found.push(format!("missing data field {name}")),
                 Some(value) if !self.field_ok(field, value) => {
                     found.push(format!("data field {name} is not a valid {:?}", field.kind))
