@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -681,12 +682,18 @@ class EngineClient:
             return _problem(response)
         raise EngineUnavailable(f"unexpected answer to a draft (HTTP {response.status_code})")
 
-    def trial_result(self, task: Task, request: str, result: dict[str, Any]) -> list[str] | None:
+    def trial_result(
+        self, task: Task, request: str, result: dict[str, Any], files: list[dict[str, Any]]
+    ) -> list[str] | None:
         """The problems with the shape of a trial's result (none: it is right, and the person
         sees it at once). None: the Engine takes no result for this task any more."""
         response = self._post(
             f"/internal/v1/repairs/{task.id}/trial-result",
-            {"request": request, "result": result},
+            {
+                "request": request,
+                "result": result,
+                **({"files": files} if files else {}),
+            },
             claim_token=task.claim_token,
         )
         if response.status_code == 404:
@@ -697,6 +704,21 @@ class EngineClient:
             raise EngineUnavailable(f"unexpected answer to a trial's result (HTTP {response.status_code})")
         found = response.json().get("problems")
         return [str(one)[:500] for one in found] if isinstance(found, list) else []
+
+    def example_file(self, task: Task, file: str) -> tuple[str, bytes] | None:
+        """A file among the examples this task is tried with (DAF Phase 15): its name and
+        content. None when it is there no more."""
+        response = self._request(
+            "GET",
+            f"/internal/v1/repairs/{task.id}/files/{urllib.parse.quote(file, safe='')}",
+            claim_token=task.claim_token,
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise EngineUnavailable(f"unexpected answer to a file (HTTP {response.status_code})")
+        coded = response.headers.get("content-disposition", "").partition("filename*=UTF-8''")[2]
+        return urllib.parse.unquote(coded.partition(";")[0].strip()) or "file", response.content
 
     def withdrawn(self, task: Task) -> bool:
         """Whether the person withdrew the request this task works on (DAF Phase 14). An Engine

@@ -17,6 +17,8 @@ import base64
 import contextlib
 import datetime
 import getpass
+import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -38,6 +40,9 @@ from typing import Any, NoReturn
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 TIMEOUT_S = 30
+#: A file of 10 MB over a slow line.
+FILE_TIMEOUT_S = 180
+MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TEXT = 2000
 MAX_LIST = 1000
 USER_AGENT = "courier-cli/1"
@@ -48,11 +53,23 @@ courier: run any task of the automation system. Tracking a parcel is one of them
 
   courier tasks [<task>]
       Every task the system does; with a name, what that task needs and gives back.
-  courier run <task> [<request>] [name=value ...] [--yes]
+  courier run <task> [<request>] [name=value ...] [--deliver WHERE] [--yes]
       Run a task:         courier run demo-desk summary text="one two three"
       What is missing is asked for. In a terminal it waits for the result and prints it;
       whatever the site asks for on the way is asked right there. What cannot be done is
       answered with the reason. --yes: do not ask before something that cannot be undone.
+      A file is given by its path:  courier run demo-desk report orders=orders.csv week_ending=2026-12-13
+      --deliver: send the result and its files somewhere too: folder, webhook, email (to you)
+      or email:<address> (one your organization's admins allowed). May be given more than once.
+  courier schedule <task> [<request>] [name=value ...] --every day|weekday|monday|... --at 08:00
+                   [--zone Asia/Kolkata] [--deliver WHERE] [--yes]
+      Run a task by itself at set times:
+      courier schedule demo-desk summary text="one two" --every monday --at 08:00 --deliver email
+      (--cron "0 8 * * 1" in place of --every and --at: minute hour day month weekday)
+  courier schedules [<id>] [--pause | --resume | --remove]
+      Your schedules: the next time of each, and what became of the last ones.
+  courier recipients [add <address> | remove <address>]
+      Who results may be e-mailed to besides yourself (changed by an organization's admin).
   courier ask "<what you want done>" [--site <address>]
       Ask for a task the system does not do yet. The AI drafts it, you approve
       the draft with an example, and the AI builds and tries it.
@@ -63,8 +80,12 @@ courier: run any task of the automation system. Tracking a parcel is one of them
       Approve the draft with your example, have it changed, or withdraw it.
   courier runs
       Your runs, newest first.
-  courier result <run id> [--remove]
-      A run's result, or why there is none (--remove: take it off your list).
+  courier result <run id> [--save FOLDER] [--remove]
+      A run's result, or why there is none (--save: also its files; --remove: take it off
+      your list).
+  courier delivery <run id> send|arrived [folder|webhook|email|email:<address>]
+      For a delivery that failed, or nobody knows whether it arrived: send it (again), or say
+      that it is there.
   courier login
       Store your API key (asked for, hidden) in ~/.config/courier/key.
   courier track <courier name> <number> [--number TEXT] [--ref TEXT] [--extra] [--force]
@@ -158,6 +179,9 @@ courier: run any task of the automation system. Tracking a parcel is one of them
   courier explorations                                            (platform admins)
       The agent's requests to explore more paths; undecided ones are refused at their TTL.
   courier explore <id> approve P-1,P-2 | refuse                   (platform admins)
+  courier preflight [<courier or task>]                           (platform admins)
+      What each worker checked before it took work: whether it passed, on which versions, and
+      whether the site's start page is still as its program expects.
   courier transport [<courier>]                                   (platform admins)
       The transport ladder: the probing switch, each step's state, the endpoint catalogue
       (names and classes of parameters only, never a value).
@@ -173,7 +197,11 @@ courier: run any task of the automation system. Tracking a parcel is one of them
       Lookups stopped for the agent: open, waiting, finished or told to the owner.
   courier login <courier or task> [--expires 2027-01-31]        (an organization's admin)
       Store your organization's login for a courier or a task (typed hidden); a warning comes 7 days
-      before it expires.
+      before it expires. For a task the AI built: once it has asked somebody to sign in.
+  courier logins                                                (an organization's admin)
+      The stored logins: for what, whose, by whom and when, last used, refused or expiring; never a value.
+  courier login-remove <courier or task> [--yes]                (an organization's admin)
+      Take your organization's login back; its stored value is erased at once.
   courier disable-user <email> [--transfer-to <email>] [--yes]  (an organization's admin)
       Someone left: their keys stop at once; their requests move to the colleague or end.
   courier api-keys [--email E] [--org NAME]                     (admins)
@@ -323,6 +351,91 @@ def read_key(env: Mapping[str, str] | None = None) -> str:
     return key
 
 
+#: The approval each way needs, in words.
+RUNGS = {
+    "hybrid:tap": ("L1", "read the answer the page gets anyway"),
+    "hybrid:inpage": ("L2", "ask from inside the page"),
+    "direct": ("L4", "ask without a browser"),
+}
+
+
+PREFLIGHT_WORDS = {
+    "passed": "passed",
+    "failed": "FAILED: takes no work until it passes",
+    "partly": "works, but one copy of its worker FAILED its checks",
+    "old": "passed, but the full checks are too old",
+    "not_reported": "nothing reported (its worker is not running, or is an older one)",
+}
+LOOK_WORDS = {
+    "as_expected": "as expected",
+    "changed": "CHANGED: what the program needs is not on it",
+    "unreachable": "could not be reached",
+    "blocked": "refused the program (a protection page)",
+}
+
+
+def one_line(text: Any) -> str:
+    """Server text that must not look like a line of ours."""
+    return " ".join(clean(text).split())
+
+
+def preflight_lines(one: dict[str, Any], *, full: bool) -> list[str]:
+    """One worker's checks; all of them when ``full``, else only what is wrong."""
+    state = str(one.get("state", ""))
+    lines = [f"{one_line(one.get('task', ''))}: {PREFLIGHT_WORDS.get(state, clean(state))}"]
+    if full and one.get("checkedAt"):
+        lines.append(f"  checked {one_line(one['checkedAt'])[:16]} ({one_line(one.get('mode', ''))} checks)")
+        found = one.get("environment") if isinstance(one.get("environment"), dict) else {}
+        versions = [f"{word} {one_line(found[key])}" for word, key in (
+            ("program", "adapter_version"), ("Python", "runtime_version"), ("browser", "browser_version"),
+        ) if found.get(key)]  # fmt: skip
+        lines.append(f"  on: {', '.join(versions)}")
+    for suite in one.get("suites") or []:
+        result = str(suite.get("result", ""))
+        if full or result != "passed":
+            why = f" ({one_line(suite['detail'])})" if suite.get("detail") else ""
+            lines.append(f"  {one_line(suite.get('name', ''))}: {clean(result)}{why}")
+    look = one.get("look") if isinstance(one.get("look"), dict) else None
+    if look and (full or look.get("result") != "as_expected"):
+        seen = str(look.get("result", ""))
+        lines.append(f"  the site's start page: {LOOK_WORDS.get(seen, clean(seen))}")
+        lines += [f"    not found: {one_line(m)}" for m in look.get("missing") or []]
+    if look and full and one.get("pageDiffers"):
+        lines.append("  its forms differ from those seen before the last change")
+    return lines
+
+
+def step_notes(st: dict[str, Any]) -> list[str]:
+    """What the owner may want to know of a transport step, and what they can do next."""
+    notes = []
+    seen = st.get("last30Days") if isinstance(st.get("last30Days"), dict) else {}
+    browser, cheaper = seen.get("browserMs"), seen.get("cheaperMs")
+    if seen.get("runs"):
+        line = (f"last 30 days: {seen['runs']} runs, {seen.get('cheaper') or 0} without the browser's way, "
+                f"{seen.get('fallbacks') or 0} fallbacks")  # fmt: skip
+        if isinstance(browser, int | float) and isinstance(cheaper, int | float):
+            line += f"; browser {browser:.0f} ms, the other way {cheaper:.0f} ms"
+        notes.append(line)
+    budget = st.get("budget") if isinstance(st.get("budget"), dict) else None
+    if budget:
+        notes.append(f"approved: level {clean(str(budget.get('level', '')))}, "
+                     f"{budget.get('used', 0)} of {budget.get('total', 0)} probes used")  # fmt: skip
+    if st.get("reason"):
+        notes.append(f"why: {clean(str(st['reason']))}")
+    where = " ".join(clean(str(st.get(k, ""))) for k in ("task", "stage", "step"))
+    state = st.get("state")
+    ways = [RUNGS[r] for r in st.get("rungs") or [] if r in RUNGS]
+    if ways and (state in ("candidate", "demoted") or (state in ("approved_shadow", "shadowing") and not budget)):
+        level, _ = ways[0]
+        words = "; ".join(f"{name}: {what}" for name, what in ways)
+        terms = "" if level == "L1" else " --terms-confirmed"
+        notes.append(f"to have it compared ({words}):")
+        notes.append(f"  courier transport budget {where} --level {level} --total 20 --per-day 5 --days 14{terms}")
+    elif state == "promotable":
+        notes.append(f"to use it: courier transport promote {where}")
+    return notes
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is never followed: it would carry the key to wherever it points."""
 
@@ -341,27 +454,59 @@ class Api:
 
     def call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, method=method)
-        request.add_header("Authorization", f"Bearer {self.key}")
-        request.add_header("User-Agent", USER_AGENT)
-        request.add_header("Accept", "application/json")
-        if data is not None:
-            request.add_header("Content-Type", "application/json")
-        try:
-            with _OPENER.open(request, timeout=TIMEOUT_S) as response:
-                status, raw = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, raw = error.code, error.read()
-        except (urllib.error.URLError, OSError) as error:
-            reason = getattr(error, "reason", error)
-            raise Failure(f"cannot reach the server at {self.base}: {clean(reason)}") from None
-        if 300 <= status < 400:
-            raise Failure("the server answered with a redirect; it is not followed (check COURIER_URL)")
+        status, raw = self.exchange(method, path, data, "application/json")
         try:
             answer = json.loads(raw) if raw else None
         except ValueError:
             answer = None
         return status, answer
+
+    def exchange(
+        self, method: str, path: str, data: bytes | None, kind: str, timeout: float = TIMEOUT_S
+    ) -> tuple[int, bytes]:
+        request = urllib.request.Request(self.base + path, data=data, method=method)
+        request.add_header("Authorization", f"Bearer {self.key}")
+        request.add_header("User-Agent", USER_AGENT)
+        request.add_header("Accept", "application/json")
+        if data is not None:
+            request.add_header("Content-Type", kind)
+        try:
+            with _OPENER.open(request, timeout=timeout) as response:
+                status, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, error.read()
+        except http.client.HTTPException:
+            raise Failure("the server's answer was cut off; try again") from None
+        except (urllib.error.URLError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            raise Failure(f"cannot reach the server at {self.base}: {clean(reason)}") from None
+        if 300 <= status < 400:
+            raise Failure("the server answered with a redirect; it is not followed (check COURIER_URL)")
+        return status, raw
+
+    def upload(self, name: str, data: bytes) -> str:
+        """Keeps a file for a run; its id."""
+        path = "/v1/files?" + urllib.parse.urlencode({"name": name})
+        status, raw = self.exchange("POST", path, data, "application/octet-stream", FILE_TIMEOUT_S)
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            answer = None
+        if status >= 400 or not isinstance(answer, dict) or not answer.get("id"):
+            raise Failure(error_message(status, answer))
+        return str(answer["id"])
+
+    def download(self, file_id: str) -> bytes:
+        status, raw = self.exchange(
+            "GET", f"/v1/files/{urllib.parse.quote(file_id, safe='')}", None, "", FILE_TIMEOUT_S
+        )
+        if status >= 400:
+            try:
+                answer = json.loads(raw)
+            except ValueError:
+                answer = None
+            raise Failure(error_message(status, answer))
+        return raw
 
     def ok(self, method: str, path: str, body: Any = None) -> Any:
         status, answer = self.call(method, path, body)
@@ -815,8 +960,13 @@ class Cli:
         item = self.task_login(given) or self.courier_of(given)
         kinds = [str(k) for k in item.get("credential_kinds") or [] if str(k) in KIND_LABELS]
         login: dict[str, Any] = {}
-        for kind in kinds or ["username", "password"]:
-            label, secret = KIND_LABELS[kind]
+        # What the site of a task the AI built asked for, by the names its adapter gave.
+        fields = [f for f in item.get("login_fields") or [] if isinstance(f, dict) and f.get("name")]
+        asked: list[tuple[str, str, bool]] = [
+            (str(f["name"]), clean(f["name"]).replace("_", " ").capitalize(), f.get("secret") is not False)
+            for f in fields
+        ] or [(kind, *KIND_LABELS[kind]) for kind in kinds or ["username", "password"]]
+        for kind, label, secret in asked:
             value = getpass.getpass(f"{label} (hidden): ") if secret else input(f"{label}: ").strip()
             if value:
                 login[kind] = value
@@ -832,6 +982,57 @@ class Cli:
             return
         expiry = f" (expires {clean(str(options['--expires']))})" if options.get("--expires") else ""
         out(f"{clean(item.get('name', ''))}: login stored encrypted{expiry}.")
+
+    def logins(self, args: list[str]) -> None:
+        """The logins stored now, never a value (DAF Phase 18)."""
+        if args:
+            usage("courier logins")
+        answer = self.api.ok("GET", "/v1/logins")
+        if self.as_json:
+            self.dump(answer)
+            return
+        items = answer.get("items") or []
+        if not items:
+            out("No login is stored. Store one with: courier login <courier or task>")
+        for item in items:
+            whose = item.get("organization") or "the platform"
+            out(f"{clean(item.get('name', ''))} ({clean(item.get('code', ''))}), {clean(whose)}: {login_state(item)}")
+            by = f" by {clean(item['stored_by'])}" if item.get("stored_by") else ""
+            used = f"last used {moment_text(item['last_used_at'])}" if item.get("last_used_at") else "not used yet"
+            until = f", expires {moment_text(item['expires_at'])}" if item.get("expires_at") else ""
+            out(f"  stored {moment_text(item.get('stored_at'))}{by}, {used}{until}")
+
+    def login_remove(self, args: list[str]) -> None:
+        """Takes the organization's login back (a platform admin: the platform's)."""
+        given, options = split_options(args, {"--yes": False})
+        if not given:
+            usage("courier login-remove <courier or task> [--yes]")
+        wanted = given.strip().lower()
+        stored = self.api.ok("GET", "/v1/logins").get("items") or []
+        # A platform admin sees every organization's; only the platform's is theirs to take back.
+        mine = [item for item in stored if item.get("yours")]
+        found = [item for item in mine if item.get("code") in (wanted, wanted.replace("-", "_"))] or [
+            item for item in mine if str(item.get("name", "")).lower() == wanted
+        ]
+        if not found:
+            raise Failure(f"no login for {clean(given)} is yours to remove (courier logins shows what is stored)")
+        used = [item for item in found if item.get("state") != "held"]
+        if not used:
+            raise Failure("that login was never used: it is kept back, and deleted by itself if the site is not confirmed")
+        if len({item.get("code") for item in used}) > 1:
+            codes = ", ".join(sorted(clean(item.get("code", "")) for item in used))
+            raise Failure(f"more than one is named {clean(given)}; give its code: {codes}")
+        item = used[0]
+        name = f"{clean(item.get('name', ''))} ({clean(item.get('code', ''))})"
+        confirm(
+            options,
+            f"Remove the stored login for {name}? What needs it stops until a new one is stored. [y/N] ",
+        )
+        self.api.ok("DELETE", f"/v1/providers/{urllib.parse.quote(str(item['code']), safe='')}/login")
+        if self.as_json:
+            self.dump({"code": item["code"], "removed": True})
+            return
+        out(f"{name}: login removed; its stored value is erased.")
 
     def retire(self, args: list[str]) -> None:
         """A courier closed its tracking (platform admins, Phase 9 A17)."""
@@ -1023,6 +1224,22 @@ class Cli:
             raise Failure("the charter is a JSON object of at most 32 KB", 2)
         return document
 
+    # ------------------------------------------------------------------ DAF Phase 17 (M5)
+
+    def preflight(self, args: list[str]) -> None:
+        if len(args) > 1 or not all(re.fullmatch(r"[a-z][a-z0-9_-]{0,49}", a) for a in args):
+            usage("courier preflight [<courier or task>]")
+        query = f"?task={args[0].replace('-', '_')}" if args else ""
+        answer = self.api.ok("GET", f"/v1/preflight{query}")
+        if self.as_json:
+            self.dump(answer)
+            return
+        for one in answer.get("items") or []:
+            for line in preflight_lines(one, full=bool(args)):
+                out(line)
+        if not answer.get("items"):
+            out("no courier or task is in use")
+
     # ------------------------------------------------------------------ DAF Phase 7 (M15)
 
     def transport(self, args: list[str]) -> None:
@@ -1043,9 +1260,12 @@ class Cli:
             for st in answer.get("steps") or []:
                 name = " ".join(clean(str(st.get(k, ""))) for k in ("task", "stage"))
                 name = f"{name}.{clean(str(st.get('step', '')))}"
-                counts = f"shadow {st.get('shadowEqual', 0)}/10, primary {st.get('primaryRuns', 0)}/10"
+                counts = (f"shadow {st.get('shadowEqual', 0)}/{st.get('shadowRequired', 10)}, "
+                          f"primary {st.get('primaryRuns', 0)}/{st.get('primaryRequired', 10)}")  # fmt: skip
                 where = f"{clean(str(st.get('state', '')))} {clean(str(st.get('transport', '')))}"
                 out(f"{name}: {where} ({counts})")
+                for line in step_notes(st):
+                    out(f"    {line}")
             for ep in answer.get("endpoints") or []:
                 blocked = f" ({clean(str(ep.get('blockedBy')))})" if ep.get("blockedBy") else ""
                 out(f"  {clean(str(ep.get('endpointId', '')))} {clean(str(ep.get('method', '')))} "
@@ -1056,7 +1276,7 @@ class Cli:
         if args[:1] == ["switch"]:
             scope_ok = len(args) == 3 and (args[1] == "all" or re.fullmatch(word, args[1]))
             if not scope_ok or args[2] not in ("on", "off"):
-                usage("courier transport switch all|<courier> on|off")
+                usage("courier transport switch all|<courier or task> on|off")
             self.api.ok("POST", "/v1/transport/switch", {"scope": args[1], "probing": args[2] == "on"})
             out(f"probing {args[1]}: {args[2]}")
             return
@@ -1071,7 +1291,7 @@ class Cli:
                 or options.get("--level") not in ("L1", "L2", "L4")
                 or not all(re.fullmatch(r"[0-9]{1,3}", n) for n in numbers)
             ):
-                usage("courier transport budget <courier> <stage> <step> --level L1|L2|L4 --total N --per-day N "
+                usage("courier transport budget <courier or task> <stage> <step> --level L1|L2|L4 --total N --per-day N "
                       "--days N [--terms-confirmed]")  # fmt: skip
             key, stage, step = positional
             body = {"level": options["--level"], "total": int(numbers[0]), "perDay": int(numbers[1]),
@@ -1093,8 +1313,8 @@ class Cli:
                 return
             out(f"{key} {stage}.{step}: {clean(str(answer.get('state', '')))}")
             return
-        usage("courier transport [<courier>] | switch | budget "
-              "| promote|ban|reject|reset <courier> <stage> <step>")  # fmt: skip
+        usage("courier transport [<courier or task>] | switch | budget "
+              "| promote|ban|reject|reset <courier or task> <stage> <step>")  # fmt: skip
 
     def supervised_run(self, args: list[str]) -> None:
         flags = {"--agent-actions": True, "--type": True, "--override": False, "--no-logout": False,
@@ -1346,20 +1566,64 @@ class Cli:
         status, task = self.api.call("GET", f"/v1/tasks/{urllib.parse.quote(given, safe='')}")
         if status >= 400 or not isinstance(task, dict) or task.get("command") or not task.get("task"):
             return None
-        if not task.get("needs_login"):
-            raise Failure(f"{clean(task.get('title', ''))} needs no login")
+        if not task.get("needs_login") and not task.get("login_fields"):
+            raise Failure(
+                f"{clean(task.get('title', ''))} has not asked for a login so far. If its site wants one, "
+                "the first run asks for it; then it can be stored"
+            )
         return {
             "code": task["task"],
             "name": task.get("title", ""),
             "credential_kinds": task.get("credential_kinds"),
+            "login_fields": None if task.get("needs_login") else task.get("login_fields"),
         }
+
+    def value_of(self, name: str, text: str, rule: Mapping[str, Any]) -> Any:
+        """What was typed for an input; a file is named by its path and uploaded."""
+        if rule.get("format") != "file":
+            return read_value(name, text, rule)
+        path = Path(text.strip().removeprefix("@")).expanduser()
+        try:
+            if not path.is_file():
+                raise Failure(f"{clean(name)}: there is no file {clean(path)}", 2)
+            if path.stat().st_size > MAX_FILE_BYTES:
+                raise Failure(f"{clean(name)}: {clean(path)} is larger than 10 MB", 2)
+            data = path.read_bytes()
+        except OSError as error:
+            raise Failure(f"{clean(name)}: cannot read {clean(path)}: {error.strerror}", 2) from None
+        return self.api.upload(path.name, data)
 
     def run_task(self, args: list[str]) -> None:
         """Runs a task with the inputs given as name=value, asking for what is missing; in a
         terminal it waits for the result."""
+        args, deliver = take_all(args, "--deliver")
         given, options = split_many(args, {"--yes": False})
         if not given:
             usage("courier run <task> [<request>] [name=value ...]")
+        task, name, request, inputs = self.what_to_run(given)
+        if request.get("cannot_be_undone") and not options.get("--yes"):
+            if not self.interactive():
+                raise Failure("this cannot be undone; add --yes to do it", 3)
+            confirm(options, "This cannot be undone. Do it? [y/N] ")
+        path = f"/v1/tasks/{urllib.parse.quote(str(task['task']), safe='')}/runs"
+        body = {"request": name, "inputs": inputs, **({"deliver": deliver} if deliver else {})}
+        status, run = self.api.call("POST", path, body)
+        if status >= 400:
+            raise Failure(error_message(status, run))
+        if self.as_json:
+            self.dump(run)
+            return
+        if status == 200:
+            out("The same thing is already under way; this is that run.")
+        out(f"Run {clean(run.get('id', ''))}")
+        if self.interactive():
+            self.wait_for_run(run)
+        else:
+            out(f"{say(run.get('message', ''))}\nSee it with: courier result {clean(run.get('id', ''))}")
+
+    def what_to_run(self, given: list[str]) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+        """The task, the request's name, the request and its inputs, from the words given and,
+        in a terminal, by asking for the rest."""
         task = self.api.ok("GET", f"/v1/tasks/{urllib.parse.quote(given[0], safe='')}")
         if task.get("command"):
             usage(f"{clean(task.get('title', ''))} has its own command: courier {clean(task['command'])}")
@@ -1385,31 +1649,93 @@ class Cli:
                 usage(f"{clean(word)} is no input: write name=value (a value with spaces in quotes)")
             if field not in properties:
                 usage(f"{clean(field)} is no input of this task; it takes: {', '.join(map(clean, properties))}")
-            inputs[field] = read_value(field, text, properties[field])
+            inputs[field] = self.value_of(field, text, properties[field])
         if self.interactive():
             for field in schema.get("required") or []:
                 if field not in inputs:
                     rule = properties.get(field) or {}
                     label = clean(rule.get("description") or field).replace("\n", " ")
-                    inputs[field] = read_value(field, input(f"{label}: "), rule)
-        if request.get("cannot_be_undone") and not options.get("--yes"):
-            if not self.interactive():
-                raise Failure("this cannot be undone; add --yes to do it", 3)
-            confirm(options, "This cannot be undone. Do it? [y/N] ")
-        path = f"/v1/tasks/{urllib.parse.quote(str(task['task']), safe='')}/runs"
-        status, run = self.api.call("POST", path, {"request": name, "inputs": inputs})
-        if status >= 400:
-            raise Failure(error_message(status, run))
-        if self.as_json:
-            self.dump(run)
-            return
-        if status == 200:
-            out("The same thing is already under way; this is that run.")
-        out(f"Run {clean(run.get('id', ''))}")
-        if self.interactive():
-            self.wait_for_run(run)
+                    ask = f"{label} (the path of a file): " if rule.get("format") == "file" else f"{label}: "
+                    inputs[field] = self.value_of(field, input(ask), rule)
+        return task, name, request, inputs
+
+    def schedule(self, args: list[str]) -> None:
+        """Has a task run by itself at set times (DAF Phase 15)."""
+        args, deliver = take_all(args, "--deliver")
+        known = {"--every": True, "--at": True, "--cron": True, "--zone": True, "--yes": False}
+        given, options = split_many(args, known)
+        if not given:
+            usage("courier schedule <task> [<request>] [name=value ...] --every monday --at 08:00")
+        if "--cron" in options:
+            if "--every" in options or "--at" in options:
+                usage("give --cron, or --every and --at")
+            cron = str(options["--cron"])
         else:
-            out(f"{say(run.get('message', ''))}\nSee it with: courier result {clean(run.get('id', ''))}")
+            cron = cron_of(str(options.get("--every", "")), str(options.get("--at", "")))
+        zone = str(options.get("--zone") or local_zone() or "")
+        if not zone:
+            usage("say which time zone the times are in, like --zone Asia/Kolkata")
+        task, name, request, inputs = self.what_to_run(given)
+        repeats = bool(request.get("cannot_be_undone"))
+        if repeats and not options.get("--yes"):
+            if not self.interactive():
+                raise Failure("this cannot be undone and would be done every time; add --yes", 3)
+            confirm(options, "This cannot be undone, and it will be done every time. Set it up? [y/N] ")
+        body = {"task": str(task["task"]), "request": name, "inputs": inputs, "deliver": deliver,
+                "cron": cron, "timezone": zone, "confirm_repeats": repeats}  # fmt: skip
+        made = self.api.ok("POST", "/v1/schedules", body)
+        if self.as_json:
+            self.dump(made)
+        else:
+            show_schedule(made)
+
+    def schedules(self, args: list[str]) -> None:
+        known = {"--pause": False, "--resume": False, "--remove": False}
+        given, options = split_many(args, known)
+        if len(given) > 1 or len(options) > 1 or (options and not given):
+            usage("courier schedules [<id>] [--pause | --resume | --remove]")
+        items = [s for s in self.api.ok("GET", "/v1/schedules").get("items") or [] if isinstance(s, dict)]
+        if given:
+            start = given[0].strip().lower()
+            if not re.fullmatch(r"[0-9a-f-]{6,36}", start):
+                usage("give the schedule's id as courier schedules shows it, or at least its first 6 characters")
+            items = [s for s in items if str(s.get("id", "")).startswith(start)]
+            if len(items) != 1:
+                raise Failure("more than one schedule starts with that" if items else "no schedule starts with that")
+            path = f"/v1/schedules/{items[0]['id']}"
+            if options.get("--remove"):
+                self.api.ok("DELETE", path)
+                out("Removed. Runs it started go on.")
+                return
+            if options:
+                step = "pause" if options.get("--pause") else "resume"
+                items = [self.api.ok("POST", f"{path}/{step}")]
+        if self.as_json:
+            self.dump(items[0] if given else {"items": items})
+            return
+        if not items:
+            out("No schedule yet. Set one up with: courier schedule <task> --every monday --at 08:00")
+        for one in items:
+            show_schedule(one)
+
+    def recipients(self, args: list[str]) -> None:
+        if args and (len(args) != 2 or args[0] not in ("add", "remove")):
+            usage("courier recipients [add <address> | remove <address>]")
+        if args and args[0] == "add":
+            added = self.api.ok("POST", "/v1/recipients", {"address": args[1]})
+            out(f"Results may be e-mailed to {clean(added.get('address', ''))} now.")
+            return
+        if args:
+            self.api.ok("DELETE", f"/v1/recipients/{urllib.parse.quote(args[1], safe='')}")
+            out("Removed: nothing more is sent there.")
+            return
+        answer = self.api.ok("GET", "/v1/recipients")
+        if self.as_json:
+            self.dump(answer)
+            return
+        for address in answer.get("items") or []:
+            out(clean(address))
+        out("Besides these, everybody may have results e-mailed to their own address.")
 
     def ask(self, args: list[str]) -> None:
         """Asks for a task the system does not have yet (DAF Phase 14); in a terminal it waits
@@ -1503,7 +1829,7 @@ class Cli:
             properties = ((requests.get(name) or {}).get("inputs") or {}).get("properties") or {}
             if not sign or inner not in properties:
                 usage(f"{clean(field)} is no input of this draft; write [<request>.]<input>=<value>")
-            examples[name][inner] = read_value(inner, text, properties[inner])
+            examples[name][inner] = self.value_of(inner, text, properties[inner])
         if self.interactive():
             for name, request in requests.items():
                 schema = request.get("inputs") or {}
@@ -1513,7 +1839,8 @@ class Cli:
                 for field in missing:
                     rule = (schema.get("properties") or {}).get(field) or {}
                     label = clean(rule.get("description") or field).replace("\n", " ")
-                    examples[name][field] = read_value(field, input(f"  {label}: "), rule)
+                    ask = f"  {label} (the path of a file): " if rule.get("format") == "file" else f"  {label}: "
+                    examples[name][field] = self.value_of(field, input(ask), rule)
         return examples
 
     def follow_asked(self, asked: dict[str, Any]) -> None:
@@ -1631,9 +1958,9 @@ class Cli:
             out("  ".join([*(clean(p or "") for p in parts), moment_text(item.get("created_at"))]))
 
     def result(self, args: list[str]) -> None:
-        given, options = split_many(args, {"--remove": False})
-        if len(given) != 1:
-            usage("courier result <run id> [--remove]")
+        given, options = split_many(args, {"--remove": False, "--save": True})
+        if len(given) != 1 or len(options) > 1:
+            usage("courier result <run id> [--save FOLDER | --remove]")
         run_id = self.resolve_run(given[0])
         if run_id is None:
             raise Failure("no run starts with that")
@@ -1642,10 +1969,79 @@ class Cli:
             out("Removed.")
             return
         run = self.api.ok("GET", f"/v1/runs/{run_id}")
+        if options.get("--save"):
+            self.save_files(run, Path(str(options["--save"])).expanduser())
+            return
         if self.as_json:
             self.dump(run)
         elif run.get("ended"):
             show_run(run)
+        elif self.interactive():
+            self.wait_for_run(run)
+        else:
+            out(say(run.get("message", "")))
+
+    def save_files(self, run: Mapping[str, Any], folder: Path) -> None:
+        """Downloads a run's files. The names are the server's: only their last part counts, and
+        nothing that is there already is overwritten."""
+        files = [f for f in run.get("files") or [] if isinstance(f, dict)]
+        if not files:
+            raise Failure("this run gave no files")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise Failure(f"cannot make the folder {clean(folder)}: {error.strerror}") from None
+        saved: set[str] = set()
+        for file in files:
+            name = re.sub(r"[/\\:]", "_", clean(file.get("name") or "file").replace("\n", " ")).lstrip(".") or "file"
+            if file.get("deleted"):
+                out(f"{name}: deleted, its time to be kept ended")
+                continue
+            data = self.api.download(str(file.get("id", "")))
+            if hashlib.sha256(data).hexdigest() != file.get("sha256"):
+                raise Failure(f"{name}: the download is not the file the run gave; try again")
+            stem, dot, ending = name.rpartition(".")
+            number = 1
+            while name in saved:  # two files of one run may have the same name
+                number += 1
+                name = f"{stem}-{number}.{ending}" if dot else f"{ending}-{number}"
+            saved.add(name)
+            path = folder / name
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as target:
+                    target.write(data)
+            except FileExistsError:
+                raise Failure(f"{clean(path)} exists already; it is not overwritten") from None
+            except OSError as error:
+                raise Failure(f"cannot write {clean(path)}: {error.strerror}") from None
+            out(f"Saved {clean(path)}")
+
+    def delivery(self, args: list[str]) -> None:
+        """What became of a delivery that failed or of which nobody knows whether it arrived."""
+        if len(args) not in (2, 3) or args[1] not in ("send", "arrived"):
+            usage("courier delivery <run id> send|arrived [folder|webhook|email|email:<address>]")
+        run_id = self.resolve_run(args[0])
+        if run_id is None:
+            raise Failure("no run starts with that")
+        run = self.api.ok("GET", f"/v1/runs/{run_id}")
+        open_for = ("failed", "uncertain") if args[1] == "send" else ("uncertain",)
+        waiting = [
+            d
+            for d in run.get("deliveries") or []
+            if isinstance(d, dict)
+            and d.get("status") in open_for
+            and (len(args) == 2 or args[2] in (d.get("target"), f"{d.get('target')}:{d.get('recipient')}"))
+        ]
+        if not waiting:
+            raise Failure("no delivery of this run waits for that")
+        if len(waiting) > 1:
+            names = ", ".join(f"{clean(d.get('target'))}:{clean(d.get('recipient') or '')}".rstrip(":") for d in waiting)
+            raise Failure(f"say which one: {names}", 2)
+        path = f"/v1/runs/{run_id}/deliveries/{urllib.parse.quote(str(waiting[0].get('id')), safe='')}"
+        run = self.api.ok("POST", path, {"action": args[1]})
+        if self.as_json:
+            self.dump(run)
         elif self.interactive():
             self.wait_for_run(run)
         else:
@@ -2927,6 +3323,61 @@ def split_many(args: list[str], known: dict[str, bool]) -> tuple[list[str], dict
     return positional, options
 
 
+def take_all(args: list[str], name: str) -> tuple[list[str], list[str]]:
+    """The arguments without option ``name``, and every value it was given with."""
+    rest, values = [], []
+    words = list(args)
+    while words:
+        word = words.pop(0)
+        if word != name:
+            rest.append(word)
+        elif not words:
+            usage(f"{name} needs a value")
+        else:
+            values.append(words.pop(0))
+    return rest, values
+
+
+#: Cron's number of each day of the week.
+DAYS = {"sunday": "0", "monday": "1", "tuesday": "2", "wednesday": "3", "thursday": "4",
+        "friday": "5", "saturday": "6", "weekday": "1-5", "day": "*"}  # fmt: skip
+
+
+def cron_of(every: str, at: str) -> str:
+    """``--every monday --at 08:30`` as the server takes it."""
+    day = DAYS.get(every.strip().lower())
+    if day is None:
+        usage(f"--every takes one of: {', '.join(DAYS)} (or give --cron)")
+    time_of_day = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", at.strip())
+    if time_of_day is None:
+        usage("--at takes a time like 08:30")
+    return f"{int(time_of_day[2])} {int(time_of_day[1])} * * {day}"
+
+
+def local_zone() -> str | None:
+    """This machine's time zone by name, as the server knows it."""
+    for link in (os.environ.get("TZ", ""), os.path.realpath("/etc/localtime")):
+        name = link.lstrip(":").rpartition("zoneinfo/")[2]
+        if re.fullmatch(r"[A-Z][A-Za-z_+\-0-9]*(/[A-Za-z_+\-0-9]+){0,2}", name):
+            return name
+    return None
+
+
+def show_schedule(one: Mapping[str, Any]) -> None:
+    what = f"{clean(one.get('task', ''))} {clean(one.get('request', ''))}"
+    where = ", ".join(clean(d) for d in one.get("deliver") or [])
+    out(f"{clean(one.get('id', ''))}  {what}" + (f"  -> {where}" if where else ""))
+    out(f"  times: {clean(one.get('cron', ''))} ({clean(one.get('timezone', ''))})")
+    if one.get("paused"):
+        out(f"  paused: {say(one['paused'])}")
+    elif one.get("next_run_at"):
+        out(f"  next: {moment_text(one['next_run_at'])}")
+    for past in (one.get("last_times") or [])[:3]:
+        run = f"run {clean(past['run_id'])}" if past.get("run_id") else ""
+        note = say(past.get("note") or "")
+        out(f"  {moment_text(past.get('at'))}: {'  '.join(p for p in (run, note) if p) or '-'}")
+
+
 def confirm(options: dict[str, Any], question: str) -> None:
     if options.get("--yes"):
         return
@@ -2946,6 +3397,17 @@ VISIBLE_SLOTS = [
     ("client_id", "Client id"),
     ("link", "Link the courier gave you"),
 ]
+
+
+def login_state(item: Mapping[str, Any]) -> str:
+    state = str(item.get("state", ""))
+    return {
+        "in_use": "in use",
+        "held": "kept back until the courier's website is confirmed",
+        "refused": "REFUSED by the site; store a new one",
+        "unreadable": "cannot be read any more; store it again",
+        "expired": "past the expiry you gave",
+    }.get(state, clean(state))
 
 
 #: The kinds of login a courier may ask for (the Engine's canonical names): label, and whether
@@ -3032,6 +3494,11 @@ def describe_task(task: Mapping[str, Any]) -> None:
     out(f"  {clean(task.get('description') or '')}")
     if task.get("needs_login"):
         out(f"  Needs a login, stored once: courier login {clean(task.get('task', ''))}")
+    elif task.get("login_fields"):
+        out(
+            "  Its site asks for a sign-in. Each run asks you, unless your organization's admin stores one: "
+            f"courier login {clean(task.get('task', ''))}"
+        )
     for request in task.get("requests") or []:
         undo = "  (cannot be undone)" if request.get("cannot_be_undone") else ""
         out(f"\n{clean(request.get('request', ''))}: {clean(request.get('title', ''))}{undo}")
@@ -3039,9 +3506,16 @@ def describe_task(task: Mapping[str, Any]) -> None:
         for name, rule in (schema.get("properties") or {}).items():
             kinds = rule.get("type") or "text"
             kind = " or ".join(kinds) if isinstance(kinds, list) else str(kinds)
+            if rule.get("format") == "file":
+                kind = f"a file: {' or '.join(map(str, rule.get('fileTypes') or []))}"
             needed = "" if name in (schema.get("required") or []) else ", optional"
             note = f": {clean(rule['description'])}" if rule.get("description") else ""
             out(f"  {clean(name)} ({clean(kind)}{needed}){note}")
+        for file in request.get("files") or []:
+            maybe = ", when there is one" if file.get("optional") else ""
+            out(f"  gives back a {clean(file.get('type', ''))} file{maybe}: {clean(file.get('title', ''))}")
+        if request.get("deliver"):
+            out(f"  can be delivered to: {', '.join(clean(d) for d in request['deliver'])}")
     if task.get("command"):
         out(f"\nIts own command: courier {clean(task['command'])}")
 
@@ -3071,6 +3545,15 @@ def show_run(run: Mapping[str, Any]) -> None:
             if isinstance(value, bool):
                 text = "yes" if value else "no"
             out(f"{clean(name)}: {whole(text)}")
+    files = [f for f in run.get("files") or [] if isinstance(f, dict)]
+    for file in files:
+        made = " (made by the task itself: the site had none)" if file.get("generated") else ""
+        gone = " (deleted, its time to be kept ended)" if file.get("deleted") else ""
+        out(f"file: {clean(file.get('name', ''))}, {int(file.get('size') or 0)} bytes{made}{gone}")
+    if any(not f.get("deleted") for f in files):
+        out(f"Save them with: courier result {clean(run.get('id', ''))} --save <folder>")
+    if run.get("state") == "undelivered":
+        out(f"Then: courier delivery {clean(run.get('id', ''))} send|arrived")
 
 
 def usage(problem: str) -> NoReturn:
@@ -3084,7 +3567,13 @@ COMMANDS = {
     "asked": "asked",
     "runs": "runs",
     "result": "result",
+    "delivery": "delivery",
+    "schedule": "schedule",
+    "schedules": "schedules",
+    "recipients": "recipients",
     "login": "login",
+    "logins": "logins",
+    "login-remove": "login_remove",
     "track": "track",
     "list": "list_requests",
     "show": "show",
@@ -3112,6 +3601,7 @@ COMMANDS = {
     "supervised-run": "supervised_run",
     "explorations": "explorations",
     "explore": "explore",
+    "preflight": "preflight",
     "transport": "transport",
     "disable-user": "disable_user",
     "api-keys": "api_keys",

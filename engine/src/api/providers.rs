@@ -112,6 +112,10 @@ impl From<CredentialError> for ApiError {
             CredentialError::UnknownProvider => ApiError::NotFound("provider"),
             CredentialError::Database(error) => error.into(),
             // Field names or sizes only; a secret value is never part of the message.
+            CredentialError::OnlyAnOrganizations => ApiError::Conflict {
+                code: "login_for_everybody_not_taken",
+                message: "this task asks each person to sign in, so it takes no login for everybody: an organization's admin stores the organization's own",
+            },
             CredentialError::InvalidSecret(problem) => ApiError::validation("login", problem),
             CredentialError::InvalidLabel(problem) => ApiError::validation("label", problem),
             CredentialError::Crypto(_) => {
@@ -169,6 +173,48 @@ pub struct LoginBody {
     /// When the login stops working (RFC 3339, A22): the organization is warned 7 days before.
     #[serde(default)]
     expires_at: Option<String>,
+}
+
+/// GET /v1/logins (DAF Phase 18): the logins stored now, and never a value: an organization's
+/// admin sees the organization's own, a platform admin all of them.
+pub async fn list_logins(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<Value>, ApiError> {
+    if !caller.may_manage_logins() {
+        return Err(ApiError::Forbidden {
+            code: "not_allowed_to_manage_logins",
+            message: "only an organization's admin may see its stored logins; ask yours",
+        });
+    }
+    let organization = match (caller.is_admin(), caller.organization_id) {
+        (true, _) => None,
+        (false, Some(own)) => Some(own),
+        // Never "all of them" for somebody without an organization.
+        (false, None) => return Ok(Json(json!({ "items": [] }))),
+    };
+    let items: Vec<Value> = credentials::logins(&state.pool, organization)
+        .await?
+        .iter()
+        .map(|login| {
+            json!({
+                "ref": format!("secret://{}/login", login.code),
+                "code": login.code,
+                "name": login.name,
+                "task": login.kind == "task",
+                "label": login.label,
+                "organization": login.organization,
+                // Whether the caller may replace it or take it back.
+                "yours": login.organization.is_none() == caller.is_admin(),
+                "state": login.state,
+                "stored_at": login.stored_at,
+                "stored_by": login.stored_by,
+                "last_used_at": login.last_used_at,
+                "expires_at": login.expires_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }
 
 /// PUT /v1/providers/{code}/login: stores the caller's organization's own login for a courier

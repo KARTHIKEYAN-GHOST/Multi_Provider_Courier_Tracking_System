@@ -29,24 +29,30 @@ never Playwright's own objects (from which a browser outside the fence could be 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import glob
 import json
 import os
 import shutil
+import signal
 import tempfile
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
 from . import botwall, seccomp
 from .contracts import ErrorClass
-from .errors import AdapterError, Blocked
+from .errors import AdapterError, Blocked, ParseError, SchemaDrift
 from .fence import AddressRefused, Fence, fenced_transport
 from .http import DEFAULT_TIMEOUT, _SizeLimited
 from .sessions import MAX_BROWSER_STATE_BYTES
+from .transport import StopCondition, running_rung
 
 #: Nothing in the background, no QUIC; shared memory in /tmp (the container's /dev/shm is small).
 CHROMIUM_ARGS = (
@@ -247,6 +253,57 @@ def kept_browser_state(state: Any, hosts: set[str]) -> dict[str, Any] | None:
 
 # ---------------------------------------------------------------------------- the page
 
+#: The most an answer read in the page may have, and how many answers a page remembers.
+MAX_IN_PAGE_BYTES = 10 * 1024 * 1024
+_REMEMBERED = 50
+#: Sent by the page itself: its cookies, its origin, its client. Never to another site.
+_FETCH = """
+async ([url, method, headers, body, limit]) => {
+  const answer = await fetch(url, {method, headers, body: body === null ? undefined : body,
+                                   credentials: "same-origin", redirect: "follow"});
+  const bytes = new Uint8Array(await answer.arrayBuffer());
+  if (bytes.length > limit) throw new Error("the answer is too large");
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 32768)
+    text += String.fromCharCode.apply(null, bytes.subarray(at, at + 32768));
+  return [answer.status, answer.headers.get("content-type") || "", btoa(text)];
+}
+"""
+
+
+@dataclass(frozen=True)
+class InPageAnswer:
+    """An answer read in the page (``page.fetch``, ``page.tapped``)."""
+
+    status: int
+    content_type: str
+    data: bytes
+
+    def text(self) -> str:
+        return self.data.decode("utf-8", "replace")
+
+    def json(self) -> Any:
+        try:
+            return json.loads(self.data)
+        except ValueError:
+            raise ParseError("the answer read in the page is not JSON") from None
+
+
+def _in_page_answer(status: int, content_type: str, data: bytes) -> InPageAnswer:
+    """The answer, or the stop condition it is: nothing a cheaper way may go on after."""
+    if botwall.detect(status, {"content-type": content_type}, data[: botwall.MAX_BYTES]) is not None:
+        raise StopCondition("security_notice")
+    if status >= 400:
+        raise StopCondition("unexpected_status")
+    return InPageAnswer(status, content_type, data)
+
+
+def _by_hand_only() -> None:
+    """The page's actions belong to the browser's way of a step: a candidate that clicked would
+    send what nobody approved (DAF Phase 16)."""
+    if running_rung() is not None:
+        raise AddressRefused("a candidate only reads (page.fetch, page.tapped): it does not act on the page")
+
 
 class Page:
     """The page an adapter gets from ``ctx.browser()``: actions by CSS selector, text in and
@@ -254,6 +311,11 @@ class Page:
 
     def __init__(self, page: Any) -> None:
         self._page = page
+        #: The newest answers the page got (``tapped``).
+        self._page_answers: deque[Any] = deque(maxlen=_REMEMBERED)
+        on = getattr(page, "on", None)
+        if on is not None:
+            on("response", lambda response: self._page_answers.append(response))
 
     @property
     def url(self) -> str:
@@ -263,6 +325,7 @@ class Page:
     async def goto(self, url: str) -> int | None:
         """Opens ``url`` (http or https only); the HTTP status of the page, if there was an
         answer."""
+        _by_hand_only()
         if urlsplit(url).scheme.lower() not in ("http", "https"):
             # file://, data:, javascript: … never reach the relay, so never the fence.
             raise AddressRefused(f"the browser opens only http and https addresses, not {url[:60]!r}")
@@ -283,15 +346,19 @@ class Page:
         return status
 
     async def fill(self, selector: str, value: str) -> None:
+        _by_hand_only()
         await self._page.fill(selector, value)
 
     async def click(self, selector: str) -> None:
+        _by_hand_only()
         await self._page.click(selector)
 
     async def press(self, selector: str, key: str) -> None:
+        _by_hand_only()
         await self._page.press(selector, key)
 
     async def select_option(self, selector: str, value: str) -> None:
+        _by_hand_only()
         await self._page.select_option(selector, value)
 
     async def wait_for_selector(self, selector: str) -> bool:
@@ -313,6 +380,54 @@ class Page:
         """The text of the first element that matches, or None if none does (now)."""
         element = await self._page.query_selector(selector)
         return None if element is None else str(await element.inner_text())
+
+    async def tapped(self, path: str) -> InPageAnswer:
+        """The newest answer the page already got from ``path`` (``/api/prices``): nothing is sent
+        (the rung ``hybrid:tap``, DAF Phase 16). ``SchemaDrift`` when it got none."""
+        for response in reversed(self._page_answers):
+            if urlsplit(str(response.url)).path == path:
+                kind = str((response.headers or {}).get("content-type", ""))
+                return _in_page_answer(int(response.status), kind, bytes(await response.body()))
+        raise SchemaDrift(f"the page got no answer from {path[:80]}")
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        json_body: Any = None,
+    ) -> InPageAnswer:
+        """Asks the page's own site from inside the page, with its cookies (the rung
+        ``hybrid:inpage``, DAF Phase 16): a GET, or a POST of ``data`` (a form) or ``json_body``.
+        Only for what reads, and only as the candidate of a ``Step``. Like every request of the
+        page it goes through the adapter's fence."""
+        if running_rung() != "hybrid:inpage":
+            raise AddressRefused("page.fetch is only for the candidate of a Step with rung hybrid:inpage")
+        here = urlsplit(self.url)
+        there = urlsplit(urljoin(self.url, url))
+        if here.scheme not in ("http", "https") or (there.scheme, there.netloc) != (here.scheme, here.netloc):
+            raise AddressRefused("a page asks only its own site: open the page first")
+        query = "&".join(part for part in (there.query, urlencode(params or {})) if part)
+        headers: dict[str, str] = {}
+        body: str | None = None
+        if json_body is not None:
+            headers["content-type"], body = "application/json", json.dumps(json_body)
+        elif data is not None:
+            headers["content-type"], body = "application/x-www-form-urlencoded", urlencode(data)
+        status, kind, encoded = await self._page.evaluate(
+            _FETCH,
+            [
+                urlunsplit((there.scheme, there.netloc, there.path, query, "")),
+                "GET" if body is None else "POST",
+                headers,
+                body,
+                MAX_IN_PAGE_BYTES,
+            ],
+        )
+        if len(str(encoded)) > MAX_IN_PAGE_BYTES * 4 // 3 + 4:  # the page may have changed its own fetch
+            raise SchemaDrift("the answer read in the page is too large")
+        return _in_page_answer(int(status), str(kind), base64.b64decode(str(encoded)))
 
     async def content(self) -> str:
         """The page's HTML as it is now: read it with the parser, keep it with ``keep_page``."""
@@ -363,6 +478,8 @@ def contained_chromium(work: Path) -> Path:
     after = [
         "--ro-bind", str(browsers), str(browsers),
         "--unshare-pid", "--unshare-net", "--proc", "/proc", "--die-with-parent", "--seccomp", "9",
+        # Tells this browser from another one of the machine (``_kill_browser``).
+        "--setenv", "WORKER_BROWSER", str(work),
         "--", str(shell),
     ]  # fmt: skip
     wrapper = work / "chromium"
@@ -379,6 +496,30 @@ def contained_chromium(work: Path) -> Path:
     )
     wrapper.chmod(0o700)
     return wrapper
+
+
+#: How long a browser, and then its driver, may take to end by themselves.
+STOP_STEP_S = 4.0
+
+
+def _kill_browser(work: Path) -> None:
+    """Ends the browser of this work folder, which did not end by itself, and its driver: the
+    bubblewrap that names the folder, and the process that started it when that is ours."""
+    for entry in Path("/proc").iterdir():
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            if not entry.name.isdigit() or str(work).encode() not in (entry / "cmdline").read_bytes().split(
+                b"\0"
+            ):
+                continue
+            driver = _parent_of(int(entry.name))
+            os.kill(int(entry.name), signal.SIGKILL)  # all in it go too (--die-with-parent)
+            if driver > 1 and _parent_of(driver) == os.getpid():
+                os.kill(driver, signal.SIGKILL)
+
+
+def _parent_of(pid: int) -> int:
+    # The name, in brackets, may hold anything; the parent is the second word after it.
+    return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
 
 
 class ContainedBrowser:
@@ -476,10 +617,17 @@ class ContainedBrowser:
         return list(self._refused)
 
     async def _stop(self) -> None:
+        # Each step has its own time: a browser that does not answer must not keep its driver and
+        # its folder alive (DAF Phase 17).
+        stopped = True
         for thing, method in ((self._browser, "close"), (self._playwright, "stop")):
             if thing is not None:
+                stopped = False
                 with contextlib.suppress(Exception):
-                    await getattr(thing, method)()
+                    await asyncio.wait_for(getattr(thing, method)(), STOP_STEP_S)
+                    stopped = True
+        if not stopped and self._work is not None:
+            _kill_browser(self._work)
         if self._work is not None:
             shutil.rmtree(self._work, ignore_errors=True)
         self._playwright = self._browser = self._work = None

@@ -16,6 +16,7 @@ from ai_repair.guard import (
     TESTS,
     ProposedFile,
     Rejected,
+    _check_step_constants,
     check_proposal,
     encoding_problem,
     hosts_in,
@@ -1541,3 +1542,41 @@ def test_a_repair_may_not_change_the_couriers_number_examples() -> None:
     # A note for the review since 2026-12-09, no longer a rejection.
     check_proposal([ProposedFile(ADAPTER, changed), ProposedFile(TEST, GOOD_TEST)], KEY, HOSTS, before=before)
     assert noted(notes(adapter=changed, before=before), "number_examples changed in a repair")
+
+
+@pytest.mark.parametrize(
+    ("said", "good"),
+    [
+        ('constants={"lang": "en"}', True),
+        ("", True),
+        ('constants={"csrf": token}', False),
+        ("constants=found", False),
+        ('constants={"lang": f"{token}"}', False),
+        ("**more", False),
+        ('a, "hybrid:inpage", found', False),
+    ],
+)
+def test_a_steps_constants_are_written_out(said: str, good: bool) -> None:
+    """DAF Phase 16: a value of the page named as a constant would pass as explained."""
+    code = f"def build(a, token, found, more):\n    return Step(a, {said})\n"
+    tree = ast.parse(code)
+    if good:
+        _check_step_constants(tree, "x.py")
+    else:
+        with pytest.raises(Rejected, match="written out"):
+            _check_step_constants(tree, "x.py")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'Step[dict](a, constants={"csrf": token})',
+        "from courier_adapter_sdk import Step as S",
+        "S = Step",
+        "S = sdk.Step",
+        'step.constants = {"csrf": token}',
+    ],
+)
+def test_a_step_under_another_name_is_refused(code: str) -> None:
+    with pytest.raises(Rejected):
+        _check_step_constants(ast.parse(code), "x.py")

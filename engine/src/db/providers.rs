@@ -206,7 +206,7 @@ pub async fn scoped(
         let own: Option<(Uuid, bool)> = sqlx::query_as(
             "SELECT id, refused_at IS NOT NULL FROM provider_credentials
               WHERE provider_id = $1 AND organization_id = $2 AND revoked_at IS NULL
-                AND held_at IS NULL",
+                AND held_at IS NULL AND unreadable_at IS NULL",
         )
         .bind(target.provider_id)
         .bind(organization)
@@ -303,7 +303,14 @@ macro_rules! dispatch_target_select {
          FROM providers p
          JOIN adapters a ON a.provider_id = p.id
          LEFT JOIN provider_credentials c ON c.provider_id = p.id AND c.revoked_at IS NULL
-                                           AND c.held_at IS NULL AND c.organization_id IS NULL"
+                                           AND c.held_at IS NULL AND c.organization_id IS NULL
+                                           -- One that cannot be decrypted is as good as
+                                           -- none (DAF Phase 18).
+                                           AND c.unreadable_at IS NULL
+                                           -- A task that did not declare a login asks its
+                                           -- person: only their own organization's login
+                                           -- answers for them, never the platform's.
+                                           AND (p.kind = 'courier' OR p.requires_credential)"
     };
 }
 

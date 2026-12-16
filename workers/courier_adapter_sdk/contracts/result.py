@@ -196,8 +196,9 @@ class TransportAttempt(Contract):
     budget_id: Annotated[str, Field(pattern=r"^[0-9a-f-]{36}$")] | None = None
     precheck_ok: bool = True
     sent: bool = False
-    dur_ms: Annotated[int, Field(ge=0)] = 0
-    equivalence: Literal["byte", "events", "text", "tap"] | None = None
+    dur_ms: Annotated[int, Field(ge=0, le=3_600_000)] = 0
+    browser_ms: Annotated[int, Field(ge=0, le=3_600_000)] | None = None
+    equivalence: Literal["byte", "events", "text", "tap", "json", "csv"] | None = None
     equal: bool | None = None
     session_after: Literal["alive", "expired", "unknown"] = "unknown"
     outcome: Literal["ok", "equal", "mismatch", "failed", "skipped"] = "skipped"
@@ -214,7 +215,7 @@ class Metrics(Contract):
     journal: list[JournalLine] | None = Field(default=None, max_length=100)
     run_params: (
         dict[Annotated[str, Field(pattern=_FIELD_NAME)], Annotated[str, Field(pattern=_FP)]] | None
-    ) = Field(default=None, max_length=10)
+    ) = Field(default=None, max_length=20)
     transport: list[TransportAttempt] | None = Field(default=None, max_length=5)
     #: How the lookup's cleanup ended (DAF Phase 3, M6).
     cleanup: Literal["logout_verified", "external_expiry", "resource_closed", "unknown"] | None = None

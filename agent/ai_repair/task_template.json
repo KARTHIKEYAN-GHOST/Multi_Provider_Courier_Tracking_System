@@ -390,7 +390,9 @@
       "cleared": "Cleared",
       "held": "Held for the operator's check; nothing is shown yet",
       "held_aborted": "Stopped by the operator; nothing was shown",
-      "held_timeout": "The operator's hold ran out; nothing was shown"
+      "held_timeout": "The operator's hold ran out; nothing was shown",
+      "delivering": "Being delivered",
+      "undelivered": "Done, not delivered everywhere"
     }
   },
   "budgets": {
@@ -506,5 +508,84 @@
       ],
       "budgetMs": 30000
     }
+  },
+  "file": {
+    "validators": [
+      "fileContainer",
+      "fileContent"
+    ]
+  },
+  "targets": [
+    {
+      "key": "folder",
+      "target": "file_drop",
+      "adapter": "sharedFolder",
+      "when": "deliver includes folder",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "path",
+          "sha256"
+        ],
+        "budgetMs": 600000,
+        "reconcile": "folderListing"
+      }
+    },
+    {
+      "key": "email",
+      "target": "email",
+      "adapter": "mailer",
+      "when": "deliver includes email",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "messageId",
+          "serverReply"
+        ],
+        "budgetMs": 600000
+      }
+    },
+    {
+      "key": "webhook",
+      "target": "api",
+      "adapter": "resultWebhook",
+      "when": "deliver includes webhook",
+      "requiresCleanupBefore": true,
+      "receipt": {
+        "required": true,
+        "proofFields": [
+          "deliveryId",
+          "httpStatus"
+        ],
+        "budgetMs": 600000
+      }
+    }
+  ],
+  "transport": {
+    "current": "browser",
+    "allowed": [
+      "browser",
+      "hybrid:tap",
+      "hybrid:inpage"
+    ],
+    "maxTransport": "hybrid:inpage",
+    "neverDirect": true,
+    "properties": {
+      "readOnly": true,
+      "sequenceNeutral": true,
+      "irreversible": false
+    },
+    "fallback": {
+      "to": "browser",
+      "allowedWhen": [
+        "no_request_sent",
+        "read_only_and_sequence_neutral"
+      ],
+      "otherwise": "agent_review_required"
+    },
+    "budgetMs": 10000,
+    "maxAttemptsPerRun": 1
   }
 }

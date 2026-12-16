@@ -23,7 +23,7 @@ use crate::{
         credentials::{self, ResolveRequest, Resolved},
         discovery::{self, DiscoveryError, Found},
         interventions::{self, ResponseRequest, ResponseResolved},
-        lifecycle, mapping_proposals,
+        lifecycle, mapping_proposals, preflight,
         repairs::{self, Finish},
         worker_tokens::{self, WorkerIdentity},
     },
@@ -37,7 +37,15 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/v1/repairs/{id}/result", post(finish_repair))
         .route("/internal/v1/repairs/{id}/found", post(site_found))
         .route("/internal/v1/repairs/{id}/draft", post(task_drafted))
-        .route("/internal/v1/repairs/{id}/trial-result", post(trial_result))
+        .route(
+            "/internal/v1/repairs/{id}/trial-result",
+            // The files of one run, as base64 (DAF Phase 15).
+            post(trial_result).layer(axum::extract::DefaultBodyLimit::max(30 * 1024 * 1024)),
+        )
+        .route(
+            "/internal/v1/repairs/{id}/files/{file}",
+            axum::routing::get(example_file),
+        )
         .route(
             "/internal/v1/repairs/{id}/withdrawn",
             axum::routing::get(task_withdrawn),
@@ -92,8 +100,17 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/internal/v1/credentials/resolve", post(resolve))
+        .route("/internal/v1/credentials/refused", post(login_refused))
         .route("/internal/v1/transport/plan", post(transport_plan))
+        .route("/internal/v1/preflight/open", post(preflight_open))
+        .route("/internal/v1/preflight/done", post(preflight_done))
+        .route("/internal/v1/preflight/look", post(preflight_look))
         .route("/internal/v1/runs/begin", post(begin_run))
+        .route("/internal/v1/runs/files/read", post(read_run_file))
+        .route(
+            "/internal/v1/runs/files",
+            post(take_run_file).layer(super::files::limit()),
+        )
         .route(
             "/internal/v1/interventions/resolve",
             post(resolve_intervention),
@@ -179,11 +196,33 @@ async fn resolve(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RefusedBody {
+    job_id: Uuid,
+    attempt: i32,
+}
+
+/// POST /internal/v1/credentials/refused (DAF Phase 18): the site of a general task asked for
+/// the sign-in again after the stored login was given. The login is not tried again.
+async fn login_refused(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<RefusedBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let marked =
+        credentials::refused_by_site(&state.pool, &worker, body.job_id, body.attempt).await?;
+    Ok(Json(json!({ "marked": marked })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlanBody {
     job_id: Uuid,
     attempt: i32,
     stage: String,
     step: String,
+    /// DAF Phase 16: a digest of the adapter's files (an older worker sends none).
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// DAF Phase 7 (M15): the transport for one step of the worker's own running job.
@@ -198,23 +237,69 @@ async fn transport_plan(
         &state.pool,
         manifest,
         worker.adapter_id,
-        body.job_id,
-        body.attempt,
-        &body.stage,
-        &body.step,
+        crate::services::transport::Ask {
+            job_id: body.job_id,
+            attempt: body.attempt,
+            stage: &body.stage,
+            step: &body.step,
+            code: body.code.as_deref(),
+        },
     )
     .await?
     {
         Ok(plan) => Ok(Json(plan).into_response()),
         Err(crate::services::transport::PlanError::BadName) => Err(ApiError::validation(
             "stage",
-            "stage and step are lowercase names",
+            "stage and step are lowercase names, code is a digest",
         )),
         Err(crate::services::transport::PlanError::NotYours) => Err(ApiError::Forbidden {
             code: "not_this_workers_job",
             message: "the job is not this worker's running attempt",
         }),
     }
+}
+
+fn not_taken(error: preflight::PreflightError) -> ApiError {
+    match error {
+        preflight::PreflightError::Invalid(why) => ApiError::validation("body", why),
+        preflight::PreflightError::Database(error) => error.into(),
+    }
+}
+
+/// DAF Phase 17: which checks a worker is to run before it takes work.
+async fn preflight_open(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::Opening>,
+) -> Result<Json<preflight::Opened>, ApiError> {
+    preflight::open(&state.pool, &worker, &body)
+        .await
+        .map(Json)
+        .map_err(not_taken)
+}
+
+/// What ran, and whether that is enough to take work.
+async fn preflight_done(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::Report>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let passed = preflight::done(&state.pool, &worker, &body)
+        .await
+        .map_err(not_taken)?;
+    Ok(Json(json!({ "passed": passed })))
+}
+
+/// What the site's public start page said after a change.
+async fn preflight_look(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<preflight::LookReport>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    preflight::look(&state.pool, &worker, &body)
+        .await
+        .map_err(not_taken)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +334,76 @@ async fn begin_run(
             message: "the job is not this worker's running attempt",
         }),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileBody {
+    job_id: Uuid,
+    attempt: i32,
+    file: Uuid,
+}
+
+const NOT_YOURS: ApiError = ApiError::Forbidden {
+    code: "not_this_workers_job",
+    message: "the job is not this worker's running attempt, or it was not given this file",
+};
+
+/// POST /internal/v1/runs/files/read: a file the worker's running job was given (DAF Phase 15).
+async fn read_run_file(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    ApiJson(body): ApiJson<ReadFileBody>,
+) -> Result<Response, ApiError> {
+    let file = crate::services::files::read_for_job(
+        &state.pool,
+        worker.adapter_id,
+        body.job_id,
+        body.attempt,
+        body.file,
+    )
+    .await?
+    .ok_or(NOT_YOURS)?;
+    Ok(super::files::download(file))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakeFileQuery {
+    job_id: Uuid,
+    attempt: i32,
+    execution_id: Uuid,
+    artifact: String,
+    name: String,
+    #[serde(default)]
+    generated: bool,
+}
+
+/// POST /internal/v1/runs/files?job_id=…&artifact=…, the file as the body: a file the worker's
+/// running job gives back. 422 says why it is not the one the task promises.
+async fn take_run_file(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    super::ApiQuery(query): super::ApiQuery<TakeFileQuery>,
+    file: super::files::FileBody,
+) -> Result<StatusCode, ApiError> {
+    let taken = crate::services::files::take_from_job(
+        &state.pool,
+        worker.adapter_id,
+        &crate::services::files::Handed {
+            job_id: query.job_id,
+            attempt: query.attempt,
+            execution_id: query.execution_id,
+            artifact: &query.artifact,
+            name: &query.name,
+            generated: query.generated,
+            data: &file.0,
+        },
+    )
+    .await?
+    .ok_or(NOT_YOURS)?;
+    taken.map_err(|problem| ApiError::validation("file", problem))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1079,6 +1234,34 @@ async fn task_drafted(
 struct TrialResultBody {
     request: String,
     result: serde_json::Value,
+    /// The files it gave (DAF Phase 15).
+    #[serde(default)]
+    files: Vec<TrialFileBody>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialFileBody {
+    artifact: String,
+    name: String,
+    #[serde(default)]
+    generated: bool,
+    /// base64
+    data: String,
+}
+
+/// GET /internal/v1/repairs/{id}/files/{file}: a file among the examples a task is tried with
+/// (DAF Phase 15).
+async fn example_file(
+    State(state): State<AppState>,
+    super::ApiPath((id, file)): super::ApiPath<(Uuid, Uuid)>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = claim_token(&headers)?;
+    let found = crate::services::task_requests::example_file(&state.pool, id, token, file).await?;
+    Ok(super::files::download(
+        found.ok_or(ApiError::NotFound("file"))?,
+    ))
 }
 
 /// POST /internal/v1/repairs/{id}/trial-result
@@ -1090,13 +1273,30 @@ async fn trial_result(
     headers: axum::http::HeaderMap,
     ApiJson(body): ApiJson<TrialResultBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use base64::Engine as _;
     let token = claim_token(&headers)?;
+    let files = body
+        .files
+        .into_iter()
+        .take(crate::task::files::MAX_FILES + 1)
+        .map(|f| {
+            Ok(crate::services::task_requests::TrialFile {
+                artifact: f.artifact,
+                name: f.name,
+                generated: f.generated,
+                data: base64::engine::general_purpose::STANDARD
+                    .decode(&f.data)
+                    .map_err(|_| ApiError::validation("files", "not base64"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let problems = crate::services::task_requests::trial_result(
         &state.pool,
         id,
         token,
         &body.request,
         &body.result,
+        &files,
     )
     .await?
     .ok_or(ApiError::NotFound("repair task"))?;

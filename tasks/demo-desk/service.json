@@ -52,6 +52,41 @@
           }
         }
       }
+    },
+    "report": {
+      "title": "Make a report from a file of orders",
+      "result": {
+        "type": "object",
+        "required": [
+          "lines",
+          "total"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "number"
+          }
+        }
+      },
+      "files": {
+        "report_csv": {
+          "title": "The report: one line for each item",
+          "columns": [
+            "week_ending",
+            "item",
+            "quantity",
+            "total"
+          ],
+          "minRows": 1,
+          "mentions": [
+            "week_ending"
+          ]
+        }
+      }
     }
   }
 }

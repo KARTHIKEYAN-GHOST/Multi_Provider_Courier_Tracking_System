@@ -545,7 +545,7 @@ macro_rules! request_select {
                 (p.credential_mode = 'required'
                  AND NOT EXISTS (SELECT 1 FROM provider_credentials lc
                                   WHERE lc.provider_id = p.id AND lc.revoked_at IS NULL
-                                    AND lc.held_at IS NULL
+                                    AND lc.held_at IS NULL AND lc.unreadable_at IS NULL
                                     AND lc.organization_id IS NOT DISTINCT FROM
                                         CASE WHEN s.access_scope LIKE 'org:%'
                                              THEN substr(s.access_scope, 5)::uuid END))
@@ -592,7 +592,8 @@ macro_rules! request_select {
                                   WHERE dj.shipment_id = s.id
                                     AND dj.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
                                     AND dj.completed_at >= r.created_at)
-                 AND (s.next_poll_at <= clock_timestamp() + interval '3 minutes'
+                 -- A courier that is never polled has no next time: no, not null.
+                 AND (COALESCE(s.next_poll_at <= clock_timestamp() + interval '3 minutes', false)
                       OR EXISTS (SELECT 1 FROM adapters na
                                   WHERE na.provider_id = p.id
                                     AND na.created_at > clock_timestamp() - interval '10 minutes')))

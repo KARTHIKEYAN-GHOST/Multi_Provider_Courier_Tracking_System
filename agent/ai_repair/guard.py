@@ -202,7 +202,21 @@ def _attribute_refused(name: str) -> bool:
 #: in it: the adapters name their own transport so, and through a client it leads only to the
 #: SDK's fenced transport, whose own private names are listed (bug fixes 4b).
 _PRIVATE_OF_OTHERS = frozenset(
+    # DAF Phase 17: the worker's checks of itself.
+    {"_about_this_worker", "_after_preflight", "_checked_once", "_environment", "_files_digest", "_finds",
+     "_packages_digest", "_preflight", "_run_suite", "_start_page_of", "_suite_browser", "_suite_fence",
+     "_suite_messages", "_suite_program", "_tell_engine", "_wanted", "_NEVER", "_browser_version",
+     "_kill_browser", "_parent_of", "_own_browser", "_plain", "_read_page", "_structure_of"} |
+    # DAF Phase 18: the stored login a worker gives when a task asks for a sign-in.
+    {"_adapter_has_login", "_again_while_away", "_as_saved", "_fetch_login", "_login_given",
+     "_person_signed_in", "_resolver_refused", "_stored_answer", "_with_stored_login",
+     "_SIGN_IN_ROOM", "_sign_in_so_far"} |
     # DAF Phase 13: general tasks and the claim that keeps one from being begun twice.
+    {"_finish", "_given", "_hand_over"} |  # DAF Phase 15: the files of a run
+    # DAF Phase 16: the page's answers (Playwright's own objects) and the journal's evidence.
+    {"_RUNG", "_adapter_code", "_budget_ms", "_by_hand_only", "_ends_at", "_leaves", "_not_from_the_page",
+     "_on_rung", "_carried_fields", "_constant_values", "_in_page_answer", "_page_answers",
+     "_past_return", "_reading_answers", "_run_candidate"} |
     {"_as_result", "_begin_once", "_once", "_scalar_inputs", "_too_deep", "_too_late"} |
     # DAF Phase 7: the journal v2 and the transport steps (an adapter that wrote them could
     # forge the miner's evidence or a probe's report).
@@ -1222,6 +1236,46 @@ def _check_raw_number_in_url(tree: ast.AST, path: str) -> None:
                     raise Rejected(f"{path}:{node.lineno}: {RAW_NUMBER_IN_URL}")
 
 
+def _check_step_constants(tree: ast.AST, path: str) -> None:
+    """``Step(constants=...)`` says which values of a request stand in the code (DAF Phase 16).
+    Anything computed there (a token of the page) would pass as explained when it is not."""
+    for node in ast.walk(tree):
+        renamed = isinstance(node, ast.alias) and node.name == "Step" and node.asname not in (None, "Step")
+        changed = (
+            isinstance(node, ast.Attribute)
+            and node.attr == "constants"
+            and not isinstance(node.ctx, ast.Load)
+        )
+        value = node.value if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr) else None
+        passed_on = "Step" in (getattr(value, "id", None), getattr(value, "attr", None))
+        if renamed or passed_on or changed:
+            raise Rejected(f"{path}:{getattr(node, 'lineno', 0)}: Step keeps its name and its constants")
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func.value if isinstance(node.func, ast.Subscript) else node.func  # Step[dict](...)
+        called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if called != "Step":
+            continue
+        # Its fourth place is constants too.
+        said = [k.value for k in node.keywords if k.arg == "constants"] + node.args[3:4]
+        unpacked = any(k.arg is None for k in node.keywords) or any(
+            isinstance(a, ast.Starred) for a in node.args
+        )
+        written = all(
+            isinstance(value, ast.Dict)
+            and all(
+                isinstance(part, ast.Constant) and isinstance(part.value, str)
+                for part in [*value.keys, *value.values]
+            )
+            for value in said
+        )
+        if unpacked or not written:
+            raise Rejected(
+                f"{path}:{node.lineno}: Step(constants=...) is written out as fixed texts, "
+                '{"lang": "en"}; a value read from the page does not belong there'
+            )
+
+
 def check_python(
     file: ProposedFile,
     key: str,
@@ -1272,6 +1326,7 @@ def check_python(
         # Tests start their own servers on ports chosen at run time; they never reach a courier.
         _check_computed_hosts(tree, file.path)
         _check_raw_number_in_url(tree, file.path)
+        _check_step_constants(tree, file.path)
         _check_no_replay(tree, file.path)
     if kind == "adapter":
         # An approved local host is not every port on it: 127.0.0.1:8090 is not 127.0.0.1:6379.

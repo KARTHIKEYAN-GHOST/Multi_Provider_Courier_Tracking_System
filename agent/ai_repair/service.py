@@ -1830,10 +1830,22 @@ class Repairer:
             raise TaskFailed("the request came without an example to try it with")
         engine = self._engine
 
-        def check(name: str, result: dict[str, Any]) -> list[str] | None:
-            return [] if engine is None else engine.trial_result(task, name, result)
+        files: dict[str, tuple[str, bytes]] = {}
+        for case in cases:
+            asked = spec.request(case.request)
+            for given in asked.file_inputs if asked is not None else ():
+                file = case.inputs.get(given)
+                if engine is None or not isinstance(file, str) or file in files:
+                    continue
+                found = engine.example_file(task, file)
+                if found is None:
+                    raise TaskFailed("the file given as an example was deleted; ask for the task again")
+                files[file] = found
 
-        return TaskWork(spec, cases, check, lambda: self._withdrawn(task))
+        def check(name: str, result: dict[str, Any], given: list[dict[str, Any]]) -> list[str] | None:
+            return [] if engine is None else engine.trial_result(task, name, result, given)
+
+        return TaskWork(spec, cases, check, lambda: self._withdrawn(task), files)
 
     def _withdrawn(self, task: Task) -> bool:
         return self._engine is not None and self._is_task(task) and self._engine.withdrawn(task)

@@ -65,12 +65,17 @@ impl From<TaskError> for ApiError {
                 conflict("task_needs_login", json!({ "credential_kinds": kinds }))
             }
             TaskError::LoginRefused { .. } => conflict("login_refused", Value::Null),
+            TaskError::LoginUnreadable { .. } => conflict("login_unreadable", Value::Null),
             TaskError::UnderRepair => conflict("under_repair", Value::Null),
+            TaskError::NotChecked => conflict("task_not_checked", Value::Null),
             TaskError::Unreachable { until } => {
                 conflict("site_unreachable", json!({ "retry_at": until }))
             }
             TaskError::TooMany => conflict("too_many_runs", Value::Null),
             TaskError::StillRunning => conflict("still_running", Value::Null),
+            TaskError::CannotDeliver(_) => conflict("cannot_deliver", Value::Null),
+            TaskError::TooManyFiles => conflict("too_many_files", Value::Null),
+            TaskError::NoDelivery => conflict("no_delivery", Value::Null),
             TaskError::RunNotFound => ApiError::NotFound("run"),
             TaskError::Database(error) => error.into(),
         }
@@ -99,6 +104,10 @@ pub struct RunBody {
     request: Option<String>,
     #[serde(default)]
     inputs: serde_json::Map<String, Value>,
+    /// Where the result goes besides this API (DAF Phase 15): `folder`, `webhook`, `email`
+    /// (the caller's own address) or `email:<address>`.
+    #[serde(default)]
+    deliver: Vec<String>,
 }
 
 /// POST /v1/tasks/{key}/runs: 201 for a new run, 200 when the same thing is already under way
@@ -110,6 +119,8 @@ pub async fn start(
     ApiPath(key): ApiPath<String>,
     ApiJson(body): ApiJson<RunBody>,
 ) -> Result<Response, ApiError> {
+    let deliver = crate::services::deliveries::parse(&body.deliver)
+        .map_err(|problem| ApiError::validation("deliver", problem))?;
     let started = tasks::start(
         &state.pool,
         &NewRun {
@@ -118,6 +129,8 @@ pub async fn start(
             task: &key,
             request: body.request.as_deref(),
             inputs: Value::Object(body.inputs),
+            deliver: &deliver,
+            settings: &state.deliveries,
             correlation_id,
         },
     )
@@ -154,6 +167,35 @@ pub async fn run(
 ) -> Result<Json<Value>, ApiError> {
     let row = tasks::run(&state.pool, caller.user_id, parse_id(&id)?).await?;
     Ok(Json(row.view()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryBody {
+    /// `send`: it did not arrive, send it (again). `arrived`: it is there.
+    action: crate::services::deliveries::Decision,
+}
+
+/// POST /v1/runs/{id}/deliveries/{delivery}: what became of a delivery that failed, or of
+/// which nobody knows whether it arrived (DAF Phase 15).
+pub async fn decide_delivery(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath((id, delivery)): ApiPath<(String, String)>,
+    ApiJson(body): ApiJson<DeliveryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    tasks::run(&state.pool, caller.user_id, id).await?;
+    let delivery = Uuid::parse_str(&delivery).map_err(|_| ApiError::NotFound("delivery"))?;
+    let done =
+        crate::services::deliveries::decide(&state.pool, caller.user_id, id, delivery, body.action)
+            .await?;
+    if !done {
+        return Err(TaskError::NoDelivery.into());
+    }
+    Ok(Json(
+        tasks::run(&state.pool, caller.user_id, id).await?.view(),
+    ))
 }
 
 /// DELETE /v1/runs/{id}: takes an ended run off the caller's list.

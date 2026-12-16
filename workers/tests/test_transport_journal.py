@@ -2,27 +2,43 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import get_args
 
 import httpx
 import pytest
 
-from courier_adapter_sdk.context import JobContext
+from courier_adapter_sdk.context import JobContext, _not_from_the_page
 from courier_adapter_sdk.contracts import new_id
-from courier_adapter_sdk.contracts.result import Metrics
+from courier_adapter_sdk.contracts.result import Metrics, TransportAttempt
+from courier_adapter_sdk.errors import SchemaDrift
+from courier_adapter_sdk.fence import AddressRefused
 from courier_adapter_sdk.journal_v2 import JournalV2, shape, template
 from courier_adapter_sdk.logging import get_logger
 from courier_adapter_sdk.transport import (
+    EQUIVALENCES,
     Ambiguous,
+    Attempt,
     Plan,
     Step,
     StopCondition,
+    _on_rung,
+    csv_equal,
     events_equal,
+    json_equal,
     run_step,
+    running_rung,
     tap_equal,
     text_equal,
 )
 from courier_adapter_sdk.value_fp import RunKey
+from courier_adapter_sdk.worker import code_digest
 
 NUMBER = "7700112233"
 TOKEN = "Zq81bX0aLm4"
@@ -169,7 +185,7 @@ async def test_a_read_only_sequence_neutral_failure_falls_back_in_the_same_run()
 
 
 async def test_any_other_failure_is_ambiguous_and_not_retried() -> None:
-    step, calls = _step(candidate=httpx.ConnectError("x"))
+    step, calls = _step(candidate=httpx.ConnectError("x"), rung="direct")
     plan = Plan(
         "lookup", "search", mode="primary", transport="direct", read_only=True, sequence_neutral=False
     )
@@ -246,7 +262,9 @@ class _Planner:
     def __init__(self, answer: dict[str, object]) -> None:
         self.answer = answer
 
-    async def transport_plan(self, job_id: str, attempt: int, stage: str, step: str) -> dict[str, object]:
+    async def transport_plan(
+        self, job_id: str, attempt: int, stage: str, step: str, code: str | None = None
+    ) -> dict[str, object]:
         return self.answer
 
 
@@ -265,7 +283,7 @@ async def test_an_unsafe_failure_in_primary_is_still_reported() -> None:
     ctx = _ctx(
         _Planner({"mode": "primary", "transport": "direct", "readOnly": True, "sequenceNeutral": False})
     )
-    step, _ = _step(candidate=httpx.ConnectError("x"))
+    step, _ = _step(candidate=httpx.ConnectError("x"), rung="direct")
     with pytest.raises(Ambiguous):
         await ctx.step("lookup", "search", step)
     (attempt,) = ctx._telemetry()["transport"]
@@ -313,7 +331,8 @@ def test_a_value_hidden_in_a_name_or_a_path_is_not_recorded() -> None:
     )
     line = journal.lines()[0]
     assert line["path_template"] == "/track/{x}/{x}/{x}/index.html"
-    assert [f["name"] for f in line["fields"]] == ["q"]
+    # The two names are not recorded, only that something was sent that has no line of its own.
+    assert [f["name"] for f in line["fields"]] == ["q", "body.unread"]
     text = json.dumps(journal.lines())
     for value in ("JOHNSMITH", "john.smith", "1234567", "AB12345678", "ab12345678"):
         assert value not in text
@@ -338,3 +357,273 @@ def test_timing_and_sizes_are_counts_and_fit_the_contract() -> None:
     assert "resp_bytes" not in bad
     for line in journal.lines():
         JournalLine.model_validate(line)
+
+
+# ------------------------------------------------------------------------- DAF Phase 16
+
+
+def _plan(mode: str, rung: str = "hybrid:inpage", **kw: object) -> Plan:
+    return Plan("read", "price", mode=mode, transport=rung, **kw)  # type: ignore[arg-type]
+
+
+async def test_a_candidate_runs_only_on_the_rung_it_was_written_for() -> None:
+    """An approval for the tap, which sends nothing, never sends an in-page request."""
+    for mode in ("shadow", "primary"):
+        step, calls = _step(candidate="R")
+        result, attempt = await run_step(_plan(mode, "hybrid:tap"), step)
+        assert (result, calls) == ("R", ["browser"])
+        assert attempt.sent is False
+        step, calls = _step(candidate="R", rung="hybrid:tap")
+        await run_step(_plan(mode, "hybrid:tap"), step)
+        assert "candidate" in calls
+
+
+async def test_a_candidate_that_takes_too_long_is_stopped() -> None:
+    stopped: list[str] = []
+
+    async def browser() -> str:
+        return "R"
+
+    async def slow() -> str:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            stopped.append("yes")
+            raise
+        return "R"
+
+    step = Step(browser=browser, candidate=slow)
+    _, attempt = await run_step(_plan("shadow", budget_ms=20), step)
+    assert attempt.outcome == "failed"
+    result, attempt = await run_step(
+        _plan("primary", budget_ms=20, read_only=True, sequence_neutral=True), step
+    )
+    assert (result, attempt.mode, attempt.fallback_reason) == ("R", "fallback", "timeout")
+    assert attempt.browser_ms is not None
+    assert stopped == ["yes", "yes"]
+    Metrics.model_validate({"transport": [attempt.wire()]})
+
+
+async def test_nothing_is_tried_after_the_point_of_no_return() -> None:
+    ctx = _ctx(_Planner({"mode": "shadow", "transport": "hybrid:inpage"}))
+    step, calls = _step(candidate="R")
+    await ctx.step("read", "price", step)
+    assert calls == ["browser", "candidate"]
+    ctx.point_of_no_return()
+    await ctx.step("read", "price", step)
+    assert calls == ["browser", "candidate", "browser"]
+
+
+async def test_a_declared_constant_is_explained_and_hides_no_path() -> None:
+    ctx = _ctx()
+    seen: list[None] = []
+
+    async def browser() -> str:
+        ctx._journal_v2.request("GET", "https://shop.test/search/list?lang=en&view=search&sid=77aa")
+        seen.append(None)
+        return "R"
+
+    await ctx.step("read", "price", Step(browser=browser, constants={"lang": "en", "view": "search"}))
+    telemetry = ctx._telemetry()
+    Metrics.model_validate(telemetry)
+    fixed = {fp for name, fp in telemetry["run_params"].items() if name.startswith("config.")}
+    (line,) = telemetry["journal"]
+    assert line["path_template"] == "/search/list"
+    by_name = {f["name"]: f["fp"] for f in line["fields"]}
+    assert {by_name["lang"], by_name["view"]} == fixed
+    assert by_name["sid"] not in fixed
+
+
+def test_the_parameters_of_a_result_stay_within_the_contract() -> None:
+    journal = JournalV2()
+    for n in range(10):
+        journal.param(f"input_{chr(97 + n)}", f"value{n}")
+    for n in range(30):
+        journal.constant(f"fixed_{chr(97 + n % 26)}{'x' * (n // 26)}", f"c{n}")
+    Metrics.model_validate({"run_params": journal.run_params()})
+    assert len(journal.run_params()) == 20
+
+
+def test_an_answer_read_late_explains_what_follows() -> None:
+    journal = JournalV2()
+    form = journal.request("GET", "https://shop.test/form")
+    journal.response(form, 200, content_type="text/html")
+    journal.request("GET", "https://shop.test/list?k=abc77")
+    assert form is not None
+    journal.response_body(form, "text/html; charset=utf-8", b'<input type="hidden" name="k" value="abc77">')
+    _, answer, later = journal.lines()
+    assert answer["fields"][0]["fp"] == later["fields"][0]["fp"]
+    assert answer["seq"] < later["seq"]
+    journal.response_body(form, "application/json", b"{broken")  # never fails a run
+
+
+def test_json_and_csv_are_compared_by_what_they_say() -> None:
+    a = {"rows": [{"price": 1, "at": "10:00"}], "at": "x"}
+    b = {"at": "y", "rows": [{"at": "10:05", "price": 1}]}
+    assert json_equal("at")(a, b)
+    assert not json_equal()(a, b)
+    assert not json_equal("at")(a, {"rows": [{"price": 2}]})
+    assert csv_equal(b'\xef\xbb\xbfa,b\r\n"1",2\r\n\r\n', "a,b\n1,2\n")
+    assert not csv_equal("a,b\n1,2\n", "a,b\n1,3\n")
+
+
+async def test_a_candidate_cannot_do_what_another_rung_would() -> None:
+    """An approval for reading in the page sends nothing of the worker's own."""
+    ctx = _ctx()
+
+    async def ask() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+            client.event_hooks = {"request": [_not_from_the_page]}
+            await client.get("https://shop.test/")
+
+    await ask()
+    for rung, allowed in (("hybrid:tap", False), ("hybrid:inpage", False), ("direct", True)):
+        with _on_rung(rung):
+            if allowed:
+                await ask()
+            else:
+                with pytest.raises(AddressRefused):
+                    await ask()
+            with pytest.raises(SchemaDrift):
+                ctx.point_of_no_return()
+    assert _not_from_the_page in ctx.http().event_hooks["request"]
+    await ctx._close(1)
+
+
+async def test_no_probe_after_what_cannot_be_taken_back_or_without_the_time() -> None:
+    tried: list[str] = []
+
+    async def candidate() -> str:
+        tried.append("x")
+        return "x"
+
+    async def browser() -> str:
+        return "x"
+
+    step = Step(browser=browser, candidate=candidate)
+    for said in ({"past_return": lambda: True}, {"time_left": lambda: 7.0}):
+        result, attempt = await run_step(_plan("shadow", budget_ms=3000), step, **said)
+        assert (result, attempt.outcome, attempt.sent, attempt.precheck_ok) == ("x", "skipped", False, True)
+    assert tried == []
+    await run_step(_plan("shadow", budget_ms=3000), step, time_left=lambda: 9.0)
+    assert tried == ["x"]
+
+
+async def test_a_candidate_that_failed_is_told_of_even_when_the_browser_fails_too() -> None:
+    async def fails() -> str:
+        raise ValueError("the site is down")
+
+    told: list[Attempt] = []
+    with pytest.raises(ValueError, match="site is down"):
+        await run_step(
+            _plan("primary", sequence_neutral=True), Step(browser=fails, candidate=fails), lost=told.append
+        )
+    assert [(a.mode, a.outcome) for a in told] == [("fallback", "failed")]
+
+
+def test_the_attempt_that_matters_is_not_pushed_out() -> None:
+    ctx = _ctx()
+    bad = Attempt("do_list", "read", "hybrid:inpage", "shadow", outcome="mismatch", sent=True)
+    ctx._note_attempt(bad)
+    for n in range(9):
+        ctx._note_attempt(Attempt("do_list", f"s{n}", "browser", "browser", outcome="ok"))
+    assert len(ctx._transport_attempts) == 5
+    assert ctx._transport_attempts[0]["outcome"] == "mismatch"
+
+
+def test_whatever_a_request_sends_is_seen_or_said_to_be_unread() -> None:
+    def names(kind: str, body: bytes) -> list[str]:
+        journal = JournalV2(own_hosts=("shop.test",))
+        journal.request("POST", "https://shop.test/a", content_type=kind, body=body)
+        return [f["name"] for f in journal.lines()[0]["fields"]]
+
+    json_kind = "application/json"
+    nested = b'{"a": {"token": "x1"}, "list": [1, {"b": true}], "none": null, "empty": {}}'
+    assert names(json_kind, nested) == ["a.token", "list[]", "list[].b", "none", "empty"]
+    assert names(json_kind, b'{"a": 1}') == ["a"]
+    for kind, body in (
+        (json_kind, b"not json"),
+        (json_kind, b'{"a b": 1}'),
+        (json_kind, b'{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}'),
+        (json_kind, b"[" * 100_000),
+        ("multipart/form-data; boundary=x", b"--x"),
+        ("text/plain", b"abc"),
+        ("application/x-www-form-urlencoded", "&".join(f"f{n}=1" for n in range(70)).encode()),
+    ):
+        assert names(kind, body)[-1] == "body.unread", (kind, body[:20])
+
+
+def test_a_hostile_page_cannot_hold_the_worker() -> None:
+    journal = JournalV2(own_hosts=("shop.test",))
+    rid = journal.request("GET", "https://shop.test/a")
+    started = time.monotonic()
+    journal.response(rid, 200, content_type="text/html", body=b"<input " * 140_000)
+    assert time.monotonic() - started < 2
+    rid = journal.request("GET", "https://shop.test/a")
+    journal.response(rid, 200, content_type="text/html", body=b"<input type=hidden name=k value=v>")
+    assert journal.lines()[-1]["fields"][0]["name"] == "k"
+
+
+def test_changed_files_are_another_adapter(tmp_path: Path) -> None:
+    def digest(text: str) -> str | None:
+        (tmp_path / "adapter.py").write_text(text)
+        spec = importlib.util.spec_from_file_location("changing_adapter", tmp_path / "adapter.py")
+        assert spec is not None
+        assert spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["changing_adapter"] = module
+        spec.loader.exec_module(module)
+        return code_digest(module.A)
+
+    first = digest("class A:\n    version = '1.0.0'\n")
+    assert first == digest("class A:\n    version = '1.0.0'\n")
+    assert first != digest("class A:\n    version = '1.0.0'\n    other = 1\n")
+    assert first is not None
+    assert re.fullmatch("[0-9a-f]{16}", first)
+
+
+async def test_the_question_about_the_session_stays_on_the_rung() -> None:
+    seen: list[str | None] = []
+
+    async def alive() -> bool:
+        seen.append(running_rung())
+        return True
+
+    step, _ = _step(candidate="R")
+    step.session_alive = alive
+    _, attempt = await run_step(_plan("shadow"), step)
+    assert (seen, attempt.session_after, attempt.stop) == (["hybrid:inpage"], "alive", None)
+
+
+async def test_a_run_whose_time_is_up_still_reports_what_its_candidate_did() -> None:
+    async def hangs() -> str:
+        await asyncio.sleep(30)
+        return "x"
+
+    async def fails() -> str:
+        raise ValueError("no")
+
+    for candidate in (hangs, fails):  # the time is up in the candidate, or in the browser after it
+        told: list[Attempt] = []
+        plan = _plan("primary", sequence_neutral=True, budget_ms=20_000)
+        running = run_step(plan, Step(browser=hangs, candidate=candidate), lost=told.append)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(running, 0.05)
+        assert [a.outcome for a in told] == ["failed"]
+
+
+async def test_an_unknown_word_for_equivalence_does_not_cost_the_report() -> None:
+    step, _ = _step(candidate="other", equivalence="html")
+    _, attempt = await run_step(_plan("shadow"), step)
+    assert (attempt.outcome, attempt.equivalence) == ("mismatch", None)
+    TransportAttempt.model_validate(attempt.wire())
+    assert set(EQUIVALENCES) == set(
+        get_args(get_args(TransportAttempt.model_fields["equivalence"].annotation)[0])
+    )
+
+
+def test_an_empty_json_body_sends_nothing_to_explain() -> None:
+    for body in (b"{}", b"[]"):
+        journal = JournalV2(own_hosts=("shop.test",))
+        journal.request("POST", "https://shop.test/a", content_type="application/json", body=body)
+        assert journal.lines()[0]["fields"] == []

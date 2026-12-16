@@ -69,6 +69,11 @@ pub struct Config {
     /// Master key for stored credentials: 64 hexadecimal characters. A secret.
     #[serde(default)]
     pub credential_master_key: Option<String>,
+    /// The master key before that one, while the key is being changed (DAF Phase 18): what it
+    /// encrypted is still read, and moved to the new key. Its version is the one before
+    /// `credential_key_version`. A secret. Unset: the key is not being changed.
+    #[serde(default)]
+    pub credential_master_key_previous: Option<String>,
     /// The platform's webhook: told when a challenge on the platform's own login waits
     /// (Review_1 part 2). An https address with a public host name. Unset: none.
     #[serde(default)]
@@ -115,6 +120,33 @@ pub struct Config {
     /// when the Engine starts. Unset: `tasks` here or one directory up, where there is one.
     #[serde(default)]
     pub engine_tasks_dir: Option<String>,
+    /// The folder results are delivered to (DAF Phase 15). Unset: none is offered.
+    #[serde(default)]
+    pub engine_delivery_dir: Option<String>,
+    /// The mail server results are e-mailed through. Unset: no e-mail is offered.
+    #[serde(default)]
+    pub engine_smtp_host: Option<String>,
+    /// 465 for `tls`, 587 for `starttls`, unless given. Text: Compose passes an unset one empty.
+    #[serde(default)]
+    pub engine_smtp_port: Option<String>,
+    /// `tls` (the default), `starttls`, or `none` for a server on this machine only.
+    #[serde(default)]
+    pub engine_smtp_security: Option<String>,
+    #[serde(default)]
+    pub engine_smtp_username: Option<String>,
+    /// A secret.
+    #[serde(default)]
+    pub engine_smtp_password: Option<String>,
+    /// The address results come from.
+    #[serde(default)]
+    pub engine_smtp_from: Option<String>,
+    /// Days the files of runs are kept (DAF Phase 15). 0 = as long as their run.
+    #[serde(default = "default_file_retention_days")]
+    pub file_retention_days: i32,
+}
+
+fn default_file_retention_days() -> i32 {
+    30
 }
 
 fn default_no_tracking_recheck_days() -> i32 {
@@ -264,6 +296,13 @@ impl std::fmt::Debug for Config {
                 "credential_master_key",
                 &self.credential_master_key.as_ref().map(|_| "[redacted]"),
             )
+            .field(
+                "credential_master_key_previous",
+                &self
+                    .credential_master_key_previous
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
             .field("engine_webhook_url", &self.engine_webhook_url)
             .field(
                 "engine_webhook_secret",
@@ -287,6 +326,13 @@ impl std::fmt::Debug for Config {
                 "engine_no_tracking_recheck_days",
                 &self.engine_no_tracking_recheck_days,
             )
+            .field("engine_delivery_dir", &self.engine_delivery_dir)
+            .field("engine_smtp_host", &self.engine_smtp_host)
+            .field(
+                "engine_smtp_password",
+                &self.engine_smtp_password.as_ref().map(|_| "[redacted]"),
+            )
+            .field("file_retention_days", &self.file_retention_days)
             .finish()
     }
 }
@@ -298,6 +344,7 @@ impl Config {
             outbox_retention_days: self.outbox_retention_days,
             inbox_retention_days: self.inbox_retention_days,
             telemetry_retention_days: self.telemetry_retention_days,
+            file_retention_days: self.file_retention_days,
             batch: 500,
         }
     }
@@ -365,6 +412,75 @@ impl Config {
         })
     }
 
+    /// Where results can be delivered (DAF Phase 15), checked when the Engine starts: a mail
+    /// server half set up, or one spoken to in the clear, is refused then.
+    pub fn delivery_settings(&self) -> Result<crate::services::deliveries::Settings, String> {
+        use crate::services::mail::{MailSettings, Security, check_address};
+        let set = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let folder = set(&self.engine_delivery_dir).map(std::path::PathBuf::from);
+        if folder.as_ref().is_some_and(|f| !f.is_absolute()) {
+            return Err("ENGINE_DELIVERY_DIR: give the whole path, from /".into());
+        }
+        let mail = match set(&self.engine_smtp_host) {
+            None => None,
+            Some(host) => {
+                let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+                let security = match set(&self.engine_smtp_security).as_deref() {
+                    None | Some("tls") => Security::Tls,
+                    Some("starttls") => Security::StartTls,
+                    Some("none") if local => Security::None,
+                    Some("none") => {
+                        return Err(
+                            "ENGINE_SMTP_SECURITY=none is for a mail server on this machine only"
+                                .into(),
+                        );
+                    }
+                    Some(_) => return Err("ENGINE_SMTP_SECURITY: tls, starttls or none".into()),
+                };
+                let port = match (set(&self.engine_smtp_port), security) {
+                    (Some(port), _) => port
+                        .parse()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or("ENGINE_SMTP_PORT: a port number")?,
+                    (None, Security::Tls) => 465,
+                    (None, Security::StartTls) => 587,
+                    (None, Security::None) => 25,
+                };
+                let login = match (
+                    set(&self.engine_smtp_username),
+                    set(&self.engine_smtp_password),
+                ) {
+                    (None, None) => None,
+                    (Some(user), Some(password)) => Some((user, password)),
+                    _ => {
+                        return Err(
+                            "ENGINE_SMTP_USERNAME and ENGINE_SMTP_PASSWORD are set together".into(),
+                        );
+                    }
+                };
+                let from = set(&self.engine_smtp_from)
+                    .ok_or("ENGINE_SMTP_FROM: the address results come from is not set")?;
+                Some(MailSettings {
+                    host,
+                    port,
+                    security,
+                    login,
+                    from: check_address(&from)
+                        .map_err(|problem| format!("ENGINE_SMTP_FROM: {problem}"))?,
+                    tls: crate::services::webhooks::tls_config(),
+                })
+            }
+        };
+        Ok(crate::services::deliveries::Settings { folder, mail })
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         // Looks in the current directory and its parents; a missing file is not an error.
         let _ = dotenvy::dotenv();
@@ -396,6 +512,7 @@ impl Config {
             engine_internal_addr: None,
             engine_repair_token: None,
             credential_master_key: None,
+            credential_master_key_previous: None,
             engine_webhook_url: None,
             engine_webhook_secret: None,
             engine_public_url: None,
@@ -411,6 +528,14 @@ impl Config {
             ai_tokens_per_organization_per_day: 0,
             engine_no_tracking_recheck_days: default_no_tracking_recheck_days(),
             engine_tasks_dir: None,
+            engine_delivery_dir: None,
+            engine_smtp_host: None,
+            engine_smtp_port: None,
+            engine_smtp_security: None,
+            engine_smtp_username: None,
+            engine_smtp_password: None,
+            engine_smtp_from: None,
+            file_retention_days: default_file_retention_days(),
         }
     }
 }
@@ -426,11 +551,13 @@ mod tests {
         config.engine_amqp_url =
             Some("amqp://engine:s3cret-pass@mq.internal:5672/courier".to_string());
         config.credential_master_key = Some("ab".repeat(32));
+        config.credential_master_key_previous = Some("cd".repeat(32));
         let printed = format!("{config:?} {config:#?}");
         assert!(!printed.contains("s3cret-pass"));
         assert!(!printed.contains("postgres://"));
         assert!(!printed.contains("amqp://"));
         assert!(!printed.contains("abab"));
+        assert!(!printed.contains("cdcd"));
         assert!(printed.contains("[redacted]"));
         assert!(printed.contains("engine_http_addr"));
     }

@@ -1,0 +1,35 @@
+{
+  "title": "Book Finder",
+  "method": "scrape",
+  "minIntervalMs": 1000,
+  "requests": {
+    "report": {
+      "title": "A report of a list of books",
+      "result": {
+        "type": "object",
+        "properties": {
+          "books": {
+            "type": "integer"
+          }
+        }
+      },
+      "files": {
+        "report_page": {
+          "optional": true,
+          "title": "The shop's page"
+        },
+        "report_table": {
+          "columns": [
+            "title",
+            "price"
+          ],
+          "mentions": [
+            "week"
+          ],
+          "minRows": 1,
+          "title": "The books"
+        }
+      }
+    }
+  }
+}

@@ -16,8 +16,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::files::{self, FileRules, GivenFile};
 use super::load::load_dir;
-use super::manifest::{Manifest, ResourceScope};
+use super::manifest::{Container, DeliveryTarget, Manifest, ResourceScope};
 use super::rules::PluginNames;
 use super::schema;
 use super::strict::check_no_duplicate_keys;
@@ -40,7 +41,12 @@ pub const VALIDATORS: &[&str] = &[
     "resultContract",
     // Engine: services/tasks.rs checks the result against the task's own schema.
     "resultSchema",
+    // Engine: task/files.rs, when the worker hands a file over (DAF Phase 15).
+    FILE_VALIDATORS[0],
+    FILE_VALIDATORS[1],
 ];
+/// What every file a task gives is checked by: the kind of its bytes, and its content.
+const FILE_VALIDATORS: [&str; 2] = ["fileContainer", "fileContent"];
 pub const ADAPTERS: &[&str] = &[
     // Engine: services/tasks.rs stores the accepted result with the job's completion.
     "resultStore",
@@ -52,6 +58,11 @@ pub const ADAPTERS: &[&str] = &[
     "engineClassifier",
     // Engine: the API's question endpoints carry the person's answer.
     "engineApi",
+    // Engine: services/deliveries.rs (DAF Phase 15).
+    "sharedFolder",
+    "folderListing",
+    "mailer",
+    "resultWebhook",
 ];
 pub const PARSERS: &[&str] = &["challengeAnswer"];
 
@@ -83,6 +94,51 @@ struct Service {
 struct ServiceRequest {
     title: String,
     result: Value,
+    /// What is expected of each file it gives, by its artifact.
+    #[serde(default)]
+    files: BTreeMap<String, FileRules>,
+}
+
+/// Where a run's result can go besides the API (DAF Phase 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Folder,
+    Email,
+    Webhook,
+}
+
+impl Target {
+    pub const ALL: [Target; 3] = [Target::Folder, Target::Email, Target::Webhook];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Folder => "folder",
+            Target::Email => "email",
+            Target::Webhook => "webhook",
+        }
+    }
+
+    /// The manifest's target, its adapter and the proof that it arrived (09 §6).
+    fn declared(self) -> (DeliveryTarget, &'static str, &'static [&'static str]) {
+        match self {
+            Target::Folder => (
+                DeliveryTarget::FileDrop,
+                "sharedFolder",
+                &["path", "sha256"],
+            ),
+            Target::Email => (
+                DeliveryTarget::Email,
+                "mailer",
+                &["messageId", "serverReply"],
+            ),
+            Target::Webhook => (
+                DeliveryTarget::Api,
+                "resultWebhook",
+                &["deliveryId", "httpStatus"],
+            ),
+        }
+    }
 }
 
 /// One thing a task does: what it needs and what it gives back.
@@ -96,6 +152,26 @@ pub struct Request {
     /// It does something that cannot be taken back (an irreversible stage or step): it is
     /// tried once and never repeated by the system.
     pub once: bool,
+    /// The files it gives, by artifact (DAF Phase 15).
+    #[serde(default)]
+    pub files: BTreeMap<String, GivenFile>,
+    /// Where its result can be delivered.
+    #[serde(default)]
+    pub deliver: Vec<Target>,
+}
+
+impl Request {
+    /// The inputs that are uploaded files, and the kinds each may be.
+    pub fn file_inputs(&self) -> Vec<(&str, Vec<Container>)> {
+        self.inputs
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, rule)| is_file(rule))
+            .map(|(name, rule)| (name.as_str(), file_types(rule).unwrap_or_default()))
+            .collect()
+    }
 }
 
 /// A general task as the Engine stores it (`providers.task_definition`).
@@ -106,6 +182,9 @@ pub struct Definition {
     pub title: String,
     pub description: String,
     pub requests: BTreeMap<String, Request>,
+    /// The steps that may leave the browser (DAF Phase 16).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transport: super::ladder::Stored,
 }
 
 /// A general task read from its directory, with what its rows need.
@@ -248,8 +327,15 @@ fn build(m: &Manifest, service: Service) -> Result<Task, String> {
                     .iter()
                     .filter_map(|stage| m.stages.get(stage))
                     .any(|stage| stage.has_irreversible_action()),
+                files: given_files(m, name, &said.files, declared)
+                    .map_err(|e| format!("request type {name}, {e}"))?,
+                deliver: Vec::new(),
             },
         );
+    }
+    for (name, request) in &mut requests {
+        request.deliver =
+            targets(m, name, request).map_err(|e| format!("request type {name}, {e}"))?;
     }
     let queue = m.stages.get(QUEUE_STAGE).ok_or("there is no queue stage")?;
     // One time budget for the task's worker: the longest of its work stages.
@@ -303,6 +389,7 @@ fn build(m: &Manifest, service: Service) -> Result<Task, String> {
             title: service.title,
             description,
             requests,
+            transport: super::ladder::stored(m),
         },
     })
 }
@@ -324,16 +411,136 @@ fn unsupported(m: &Manifest) -> Result<(), String> {
         .iter()
         .all(|t| matches!(t, super::manifest::Trigger::Api { .. }))
     {
-        return Err("only api triggers are offered for a general task".into());
-    }
-    if !m
-        .delivery
-        .iter()
-        .all(|d| d.target == super::manifest::DeliveryTarget::Api)
-    {
-        return Err("only delivery over the api is offered for a general task".into());
+        return Err(
+            "only api triggers are offered for a general task: whoever uses it sets its times \
+             (courier schedule)"
+                .into(),
+        );
     }
     Ok(())
+}
+
+fn applies(request_types: Option<&Vec<String>>, request: &str) -> bool {
+    request_types.is_none_or(|only| only.iter().any(|r| r == request))
+}
+
+/// The files request type `name` gives: each one an artifact of task.json that the file checks
+/// validate, described in service.json, and nothing described that is none.
+fn given_files(
+    m: &Manifest,
+    name: &str,
+    said: &BTreeMap<String, FileRules>,
+    declared: &super::manifest::RequestType,
+) -> Result<BTreeMap<String, GivenFile>, String> {
+    let mut given = BTreeMap::new();
+    for (artifact, a) in m.artifacts.iter() {
+        let checked = FILE_VALIDATORS
+            .iter()
+            .filter(|v| a.validators.iter().any(|w| w == *v))
+            .count();
+        if checked == 0 || !applies(a.request_types.as_ref(), name) {
+            continue;
+        }
+        let at = format!("file {artifact}");
+        if checked != FILE_VALIDATORS.len() {
+            return Err(format!(
+                "{at}: its validators must be {}",
+                FILE_VALIDATORS.join(" and ")
+            ));
+        }
+        if !declared.path.contains(&a.produced_by) {
+            return Err(format!("{at}: no stage of this request type makes it"));
+        }
+        let rules = said
+            .get(artifact)
+            .ok_or_else(|| format!("{at}: {SERVICE_FILE} does not describe it (files)"))?;
+        let container = a
+            .container
+            .ok_or_else(|| format!("{at}: needs a container"))?;
+        files::check_rules(container, rules).map_err(|e| format!("{at}: {e}"))?;
+        let inputs = declared.parameters.get("properties");
+        if let Some(unknown) = rules
+            .mentions
+            .iter()
+            .find(|i| inputs.and_then(|p| p.get(i.as_str())).is_none_or(is_file))
+        {
+            return Err(format!("{at}: mentions {unknown}, which is no plain input"));
+        }
+        given.insert(
+            artifact.clone(),
+            GivenFile {
+                container,
+                substitute: a.allow_generated_substitute == Some(true),
+                rules: rules.clone(),
+            },
+        );
+    }
+    if let Some(extra) = said.keys().find(|artifact| !given.contains_key(*artifact)) {
+        return Err(format!(
+            "file {extra}: no artifact of this request type in task.json has that name and the \
+             validators {}",
+            FILE_VALIDATORS.join(" and ")
+        ));
+    }
+    if given.len() > files::MAX_FILES {
+        return Err(format!("gives more than {} files", files::MAX_FILES));
+    }
+    Ok(given)
+}
+
+/// Where the result of request type `name` can go. A delivery hands over everything the
+/// request gives, and is proven by exactly the receipt the Engine writes.
+fn targets(m: &Manifest, name: &str, request: &Request) -> Result<Vec<Target>, String> {
+    let mut found = Vec::new();
+    for d in &m.delivery {
+        let at = format!("delivery {}", d.key);
+        if d.adapter.as_deref() == Some("resultStore") && d.target == DeliveryTarget::Api {
+            continue; // the result kept with the run: always
+        }
+        let Some(target) = Target::ALL.into_iter().find(|t| {
+            let (target, adapter, _) = t.declared();
+            d.target == target && d.adapter.as_deref() == Some(adapter)
+        }) else {
+            return Err(format!(
+                "{at}: this system delivers with resultStore (api), sharedFolder (file_drop), \
+                 mailer (email) and resultWebhook (api)"
+            ));
+        };
+        let proof = target.declared().2;
+        if d.receipt.as_ref().is_none_or(|r| r.proof_fields != proof) {
+            return Err(format!(
+                "{at}: its proofFields must be {}",
+                proof.join(", ")
+            ));
+        }
+        if !applies(d.request_types.as_ref(), name) {
+            continue;
+        }
+        if let Some(left) = request.files.keys().find(|f| !d.artifacts.contains(f)) {
+            return Err(format!(
+                "{at}: a delivery hands over everything the request gives; {left} is missing"
+            ));
+        }
+        if !found.contains(&target) {
+            found.push(target);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn is_file(rule: &Value) -> bool {
+    rule.get("format").and_then(Value::as_str) == Some(schema::FILE)
+}
+
+/// The kinds an input file may be (`fileTypes`).
+fn file_types(rule: &Value) -> Option<Vec<Container>> {
+    let names = rule.get("fileTypes")?.as_array()?;
+    let kinds: Vec<Container> = names
+        .iter()
+        .map(|n| n.as_str().and_then(Container::named))
+        .collect::<Option<_>>()?;
+    (!kinds.is_empty()).then_some(kinds)
 }
 
 /// The names of inputs that are secrets: those go in a stored login (encrypted), never in a
@@ -343,9 +550,37 @@ const SECRET_NAMES: &[&str] = &[
 ];
 
 fn inputs_schema(inputs: &Value) -> Result<(), String> {
+    // An input that is a file is read here; the rest is checked without it.
+    let mut plain = inputs.clone();
+    let mut count = 0;
+    for (name, rule) in plain
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flatten()
+        .filter(|(_, rule)| is_file(rule))
+    {
+        count += 1;
+        let known = ["type", "format", "fileTypes", "title", "description"];
+        if rule.get("type") != Some(&Value::from("string"))
+            || file_types(rule).is_none()
+            || rule
+                .as_object()
+                .is_some_and(|r| r.keys().any(|k| !known.contains(&k.as_str())))
+        {
+            return Err(format!(
+                "{name}: an input that is a file has the type string, the format file and \
+                 fileTypes, a list of pdf, xls, xlsx, csv, png, json or other"
+            ));
+        }
+        *rule = serde_json::json!({"type": "string"});
+    }
+    if count > files::MAX_FILES {
+        return Err(format!("at most {} inputs may be files", files::MAX_FILES));
+    }
     // `writeOnly` and `format: password` (how JSON Schema marks a secret) are not in the
     // subset, so `check` refuses them too.
-    schema::check(inputs)?;
+    schema::check(&plain)?;
     if inputs.get("type") != Some(&Value::from("object")) {
         return Err("must be of type object".into());
     }

@@ -416,6 +416,7 @@ class NoSandbox:
         env: dict[str, str] | None = None,
         address_space: int | None = None,
         paused: object = None,
+        max_line: int = 0,
     ) -> tuple[Run, object]:
         raise AssertionError("nothing may be run for this task")
 

@@ -21,7 +21,7 @@ cd Multi_Provider_Courier_Tracking_System
 1. creates `.env` if there is none, from the committed template, with fresh random passwords,
    keys and tokens (never printed, readable by you alone) and the test couriers switched off.
    **Back up `.env`**: without its `CREDENTIAL_MASTER_KEY` the stored courier logins cannot be
-   read;
+   read (change that key only with `make rotate-master-key`, see secrets.md);
 2. waits until CI has published the images of the commit you cloned, and pulls them
    (`infrastructure/images.sh`; which ones run is recorded in `infrastructure/images.env`);
 3. starts PostgreSQL, RabbitMQ and Redis, gives every worker its own accounts and token, runs

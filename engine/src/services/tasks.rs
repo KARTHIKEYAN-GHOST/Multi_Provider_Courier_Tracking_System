@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::dispatch;
+use super::deliveries::{self, Seen, Settings, Wanted};
+use super::{dispatch, files};
 use crate::db::{self, tracking};
 use crate::domain::{ErrorClass, ExecutionStatus, JobOutcome, JobTrigger};
 use crate::messaging::contracts::{JobResult, WorkerError};
@@ -182,13 +183,15 @@ struct TaskRow {
     definition: sqlx::types::Json<Definition>,
     needs_login: bool,
     credential_kinds: Vec<String>,
+    /// What its site asked a person for at a sign-in, by name (DAF Phase 18).
+    login_fields: Option<Value>,
     breaker_until: Option<Timestamp>,
 }
 
 macro_rules! task_select {
     () => {
         "SELECT p.id, p.code, p.task_definition AS definition, p.requires_credential AS needs_login,
-                p.credential_kinds,
+                p.credential_kinds, p.login_fields,
                 CASE WHEN p.breaker_until > clock_timestamp() THEN p.breaker_until END
                     AS breaker_until
            FROM providers p
@@ -206,12 +209,21 @@ fn describe(row: &TaskRow) -> Value {
         "version": definition.version,
         "needs_login": row.needs_login,
         "credential_kinds": row.credential_kinds,
+        // A login an organization's admin may store, so that no run has to ask for it.
+        "login_fields": row.login_fields.as_ref().filter(|_| !row.needs_login),
         "requests": definition.requests.iter().map(|(name, request)| json!({
             "request": name,
             "title": request.title,
             "inputs": request.inputs,
             "result": request.result,
             "cannot_be_undone": request.once,
+            "files": request.files.iter().map(|(artifact, file)| json!({
+                "file": artifact,
+                "title": file.rules.title,
+                "type": file.container,
+                "optional": file.rules.optional,
+            })).collect::<Vec<_>>(),
+            "deliver": request.deliver,
         })).collect::<Vec<_>>(),
     })
 }
@@ -321,14 +333,30 @@ pub enum TaskError {
         "the site refused the stored login (wrong or changed password): an organization's admin must store a new one (login {code}), then run the task again"
     )]
     LoginRefused { code: String },
+    #[error(
+        "the stored login cannot be read any more (the system's encryption key was changed): an organization's admin must store it again (login {code}), then run the task again"
+    )]
+    LoginUnreadable { code: String },
     #[error("this task is being repaired; try again later")]
     UnderRepair,
+    #[error(
+        "the program that does this task was changed or restarted and did not pass its own checks, so it takes no work now; it tries again by itself every few minutes, and the administrators see why: try again later"
+    )]
+    NotChecked,
     #[error("the site this task uses could not be reached; it is tried again from {} UTC", until.minute())]
     Unreachable { until: Timestamp },
     #[error("{MAX_ACTIVE_RUNS} of your runs of this task are under way; wait until one has ended")]
     TooMany,
     #[error("this run is still under way; it can be removed once it has ended")]
     StillRunning,
+    #[error("the result cannot be delivered: {0}")]
+    CannotDeliver(String),
+    #[error(
+        "the files your runs gave take 1 GB together; remove runs you no longer need (or wait until their files are deleted)"
+    )]
+    TooManyFiles,
+    #[error("there is no such delivery of this run that waits for your word")]
+    NoDelivery,
     #[error("run not found")]
     RunNotFound,
     #[error(transparent)]
@@ -360,7 +388,52 @@ pub struct NewRun<'a> {
     /// Which of the things the task does; may be left out when it does one only.
     pub request: Option<&'a str>,
     pub inputs: Value,
+    /// Where the result goes besides the API (DAF Phase 15).
+    pub deliver: &'a [Wanted],
+    /// What the operator set up for that.
+    pub settings: &'a Settings,
     pub correlation_id: Uuid,
+}
+
+/// What was asked, checked.
+pub(crate) struct Asked {
+    pub provider_id: Uuid,
+    pub request_type: String,
+    pub request: Request,
+    code: String,
+    breaker_until: Option<Timestamp>,
+    to: Vec<(general::Target, Option<String>)>,
+}
+
+/// Checks what is asked against what the task needs: the task and the request, the inputs, the
+/// files, where the result goes. The same for a run asked now and for a schedule.
+pub(crate) async fn asked(conn: &mut PgConnection, new: &NewRun<'_>) -> Result<Asked, TaskError> {
+    let task = task_row(conn, new.task).await?;
+    let (request_type, request) = pick(&task.definition.0, new.request)?;
+    if new.inputs.to_string().len() > MAX_INPUT_BYTES {
+        return Err(TaskError::TooLarge);
+    }
+    let mut problems = schema::validate(&request.inputs, &new.inputs);
+    if problems.is_empty() {
+        problems.extend(files::take_inputs(conn, new.user_id, request, &new.inputs).await?);
+    }
+    if !problems.is_empty() {
+        return Err(TaskError::Inputs {
+            problems,
+            needs: Box::new(request.inputs.clone()),
+        });
+    }
+    let to = deliveries::check(conn, new.settings, new.user_id, request, new.deliver)
+        .await?
+        .map_err(TaskError::CannotDeliver)?;
+    Ok(Asked {
+        provider_id: task.id,
+        request_type: request_type.clone(),
+        request: request.clone(),
+        code: task.code.clone(),
+        breaker_until: task.breaker_until,
+        to,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,22 +464,19 @@ fn pick<'d>(
 /// stored: a refused run leaves nothing behind.
 pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError> {
     let mut tx = pool.begin().await?;
-    let task = task_row(&mut tx, new.task).await?;
-    let (request_type, request) = pick(&task.definition.0, new.request)?;
-    if new.inputs.to_string().len() > MAX_INPUT_BYTES {
-        return Err(TaskError::TooLarge);
-    }
-    let problems = schema::validate(&request.inputs, &new.inputs);
-    if !problems.is_empty() {
-        return Err(TaskError::Inputs {
-            problems,
-            needs: Box::new(request.inputs.clone()),
-        });
-    }
-    if super::kill_switch::paused(&mut tx, &task.code)
-        .await?
-        .is_some()
-    {
+    let started = start_on(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(started)
+}
+
+/// [`start`] inside the caller's transaction, which is rolled back on an error.
+pub(crate) async fn start_on(
+    tx: &mut PgConnection,
+    new: &NewRun<'_>,
+) -> Result<Started, TaskError> {
+    let task = asked(tx, new).await?;
+    let (request_type, request) = (&task.request_type, &task.request);
+    if super::kill_switch::paused(tx, &task.code).await?.is_some() {
         return Err(TaskError::Paused);
     }
 
@@ -419,7 +489,7 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
         "SELECT pg_advisory_xact_lock(hashtextextended('runs:' || $1::text || ':' || $2::text, 0))",
     )
     .bind(new.user_id)
-    .bind(task.id)
+    .bind(task.provider_id)
     .execute(&mut *tx)
     .await?;
     let active: Vec<(Uuid, bool)> = sqlx::query_as(
@@ -434,27 +504,37 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
           ORDER BY r.id",
     )
     .bind(new.user_id)
-    .bind(task.id)
+    .bind(task.provider_id)
     .bind(&key)
     .fetch_all(&mut *tx)
     .await?;
     if let Some((run_id, _)) = active.iter().find(|(_, same)| *same) {
+        // Somewhere else as well: added to the run, never a reason to do the thing twice.
+        let shipment: Uuid =
+            sqlx::query_scalar("SELECT shipment_id FROM tracking_requests WHERE id = $1")
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        deliveries::plan(tx, shipment, new.user_id, &task.to).await?;
         return Ok(Started {
             run_id: *run_id,
             created: false,
         });
     }
+    if !request.files.is_empty() && !files::room_for_more(tx, new.user_id).await? {
+        return Err(TaskError::TooManyFiles);
+    }
     if active.len() as i64 >= MAX_ACTIVE_RUNS {
         return Err(TaskError::TooMany);
     }
 
-    let Some(mut target) = db::providers::dispatch_target_by_id(&mut tx, task.id).await? else {
+    let Some(mut target) = db::providers::dispatch_target_by_id(tx, task.provider_id).await? else {
         // Its adapter was switched off: nothing can do the work.
         return Err(TaskError::Paused);
     };
     // The organization's own login if it has one, else the platform's; the run itself is
     // always the user's alone.
-    let scope = match db::providers::scope_for(&mut tx, task.id, new.organization_id).await? {
+    let scope = match db::providers::scope_for(tx, task.provider_id, new.organization_id).await? {
         scope if scope == "public" => format!("priv:user:{}", new.user_id),
         own => own,
     };
@@ -466,7 +546,7 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
          VALUES ($1, $2, $3, $4, lower($3), $5, $6, $7)",
     )
     .bind(shipment_id)
-    .bind(task.id)
+    .bind(task.provider_id)
     .bind(&reference)
     .bind(&scope)
     .bind(request_type)
@@ -479,11 +559,25 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
         sqlx::Error::Database(e) if e.is_check_violation() => TaskError::TooLarge,
         other => other.into(),
     })?;
-    target = db::providers::scoped(&mut tx, target, shipment_id).await?;
+    target = db::providers::scoped(tx, target, shipment_id).await?;
     if target.login_refused() {
         return Err(TaskError::LoginRefused { code: task.code });
     }
     if target.blocked_reason().is_some() {
+        // A login is there, but the Engine cannot decrypt it (DAF Phase 18).
+        let unreadable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM provider_credentials
+                             WHERE provider_id = $1 AND organization_id IS NOT DISTINCT FROM $2
+                               AND revoked_at IS NULL AND held_at IS NULL
+                               AND unreadable_at IS NOT NULL)",
+        )
+        .bind(target.provider_id)
+        .bind(db::providers::scope_organization(&scope))
+        .fetch_one(&mut *tx)
+        .await?;
+        if unreadable {
+            return Err(TaskError::LoginUnreadable { code: task.code });
+        }
         return Err(TaskError::NeedsLogin {
             code: task.code,
             kinds: target.credential_kinds,
@@ -492,6 +586,9 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
     if target.under_repair {
         return Err(TaskError::UnderRepair);
     }
+    if super::preflight::failing(tx, task.provider_id).await? {
+        return Err(TaskError::NotChecked);
+    }
     if let Some(until) = task.breaker_until {
         return Err(TaskError::Unreachable { until });
     }
@@ -499,11 +596,12 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
         // What cannot be taken back is tried once (09 §3.5).
         target.max_attempts = 1;
     }
-    let run_id = tracking::insert_request(&mut tx, new.user_id, shipment_id, None)
+    let run_id = tracking::insert_request(tx, new.user_id, shipment_id, None)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
+    deliveries::plan(tx, shipment_id, new.user_id, &task.to).await?;
     dispatch::ensure_job(
-        &mut tx,
+        tx,
         &target,
         shipment_id,
         &reference,
@@ -513,7 +611,6 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
     )
     .await?
     .ok_or(sqlx::Error::RowNotFound)?;
-    tx.commit().await?;
     tracing::info!(task = %target.provider_code, %run_id, "run started");
     Ok(Started {
         run_id,
@@ -524,10 +621,12 @@ pub async fn start(pool: &PgPool, new: &NewRun<'_>) -> Result<Started, TaskError
 // --------------------------------------------------------------------------- the result
 
 /// What the task promises for the run job `job_id` belongs to; `None` for a courier's lookup.
+/// With it, the files this execution handed over (DAF Phase 15).
 pub(crate) async fn run_of_job(
     conn: &mut PgConnection,
     job_id: Uuid,
-) -> Result<Option<Option<Request>>, sqlx::Error> {
+    execution_id: Uuid,
+) -> Result<Option<(Option<Request>, Vec<String>)>, sqlx::Error> {
     let found: Option<Option<sqlx::types::Json<Request>>> = sqlx::query_scalar(
         "SELECT p.task_definition->'requests'->s.request_type
            FROM tracking_jobs j
@@ -536,15 +635,19 @@ pub(crate) async fn run_of_job(
           WHERE j.id = $1 AND s.inputs IS NOT NULL",
     )
     .bind(job_id)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(found.map(|request| request.map(|r| r.0)))
+    let Some(request) = found else {
+        return Ok(None);
+    };
+    let given = files::handed_over(conn, job_id, execution_id).await?;
+    Ok(Some((request.map(|r| r.0), given)))
 }
 
 /// A run's result as the system takes it: a SUCCESS whose result is missing or not of the
 /// shape the task promises is a failure of the adapter (SCHEMA_DRIFT), which says where but
 /// never quotes the value. `request`: None when this release no longer has the request type.
-pub(crate) fn checked(request: Option<&Request>, p: &JobResult) -> JobResult {
+pub(crate) fn checked(request: Option<&Request>, given: &[String], p: &JobResult) -> JobResult {
     let mut p = p.clone();
     if p.outcome != JobOutcome::Success {
         return p;
@@ -554,12 +657,18 @@ pub(crate) fn checked(request: Option<&Request>, p: &JobResult) -> JobResult {
         (Some(_), None) => Some("the task no longer offers what this run asked for".to_string()),
         (Some(result), Some(request)) => {
             let problems = schema::validate(&request.result, result);
-            (!problems.is_empty()).then(|| {
-                format!(
+            let missing = request
+                .files
+                .iter()
+                .find(|(name, file)| !file.rules.optional && !given.contains(name));
+            if !problems.is_empty() {
+                Some(format!(
                     "the result does not have the shape the task promises: {}",
                     schema::sentence(&problems)
-                )
-            })
+                ))
+            } else {
+                missing.map(|(name, _)| format!("the adapter handed over no file {name}"))
+            }
         }
     };
     if let Some(problem) = problem {
@@ -594,9 +703,9 @@ pub(crate) async fn store(
     .bind(shipment_id)
     .bind(result)
     .bind(Sha256::digest(result.to_string().as_bytes()).as_slice())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    files::settle(conn, p.job_id, Some(p.execution_id)).await
 }
 
 // ------------------------------------------------------------------------------ reading
@@ -618,6 +727,8 @@ pub struct RunRow {
     next_attempt_at: Option<Timestamp>,
     completed_at: Option<Timestamp>,
     result: Option<Value>,
+    files: Value,
+    deliveries: sqlx::types::Json<Vec<Seen>>,
 }
 
 macro_rules! run_select {
@@ -628,7 +739,19 @@ macro_rules! run_select {
                     AS once,
                 j.status, j.outcome, j.last_error_class AS error_class,
                 j.last_error_message AS error_message, j.next_attempt_at, j.completed_at,
-                t.result
+                t.result,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'id', f.id, 'file', f.artifact, 'name', f.name, 'type', f.container,
+                              'size', f.size, 'sha256', encode(f.sha256, 'hex'),
+                              'generated', f.generated, 'deleted', f.content IS NULL)
+                              ORDER BY f.artifact)
+                            FROM task_files f
+                           WHERE f.shipment_id = s.id AND f.accepted_at IS NOT NULL), '[]') AS files,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'id', d.id, 'target', d.target, 'recipient', d.recipient,
+                              'status', d.status, 'receipt', d.receipt, 'error', d.last_error)
+                              ORDER BY d.created_at, d.id)
+                            FROM run_deliveries d WHERE d.shipment_id = s.id), '[]') AS deliveries
            FROM tracking_requests r
            JOIN shipments s ON s.id = r.shipment_id
            JOIN providers p ON p.id = s.provider_id
@@ -728,16 +851,41 @@ pub async fn remove(pool: &PgPool, user_id: Uuid, run_id: Uuid) -> Result<(), Ta
     if !ended {
         return Err(TaskError::StillRunning);
     }
+    let mut tx = pool.begin().await?;
     let removed = sqlx::query(
         "UPDATE tracking_requests SET status = 'cancelled', cancelled_at = now(), updated_at = now()
           WHERE id = $1 AND user_id = $2 AND status = 'active'",
     )
     .bind(run_id)
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if removed == 1 {
+        // What was not sent yet is not sent any more.
+        sqlx::query(
+            "UPDATE run_deliveries SET status = 'dropped', last_error = 'the run was removed',
+                    settled_at = clock_timestamp()
+              WHERE status = 'waiting'
+                AND shipment_id = (SELECT shipment_id FROM tracking_requests WHERE id = $1)",
+        )
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        // Nobody can read its files any more, unless one is just being sent.
+        sqlx::query(
+            "DELETE FROM task_files f USING tracking_requests gone
+              WHERE gone.id = $1 AND f.shipment_id = gone.shipment_id AND f.user_id = $2
+                AND NOT EXISTS (SELECT 1 FROM tracking_requests r
+                                 WHERE r.shipment_id = f.shipment_id AND r.status = 'active')
+                AND NOT EXISTS (SELECT 1 FROM run_deliveries d
+                                 WHERE d.shipment_id = f.shipment_id AND d.status = 'sending')",
+        )
+        .bind(run_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     } else {
         Err(TaskError::RunNotFound)
@@ -774,7 +922,14 @@ impl RunRow {
                 "done",
                 "Done. The result was deleted when its time to be kept ended.".into(),
             ),
-            ExecutionStatus::Completed => ("done", "Done.".into()),
+            ExecutionStatus::Completed => match deliveries::standing(&self.deliveries.0) {
+                Some((state, _, text)) => (state, text),
+                None => (
+                    "done",
+                    deliveries::arrived(&self.deliveries.0)
+                        .map_or("Done.".into(), |text| format!("Done. {text}")),
+                ),
+            },
             _ if self.error_class == Some(ErrorClass::NotPossible) => (
                 "not_possible",
                 format!("This cannot be done: {}", self.why()),
@@ -852,10 +1007,12 @@ impl RunRow {
             "request": self.request_type,
             "inputs": self.inputs,
             "state": state,
-            "ended": self.status.is_none_or(ExecutionStatus::is_terminal),
+            "ended": state != "delivering" && self.status.is_none_or(ExecutionStatus::is_terminal),
             "message": message,
             "error_class": self.error_class,
             "result": self.result,
+            "files": self.files,
+            "deliveries": self.deliveries.0,
             "next_try_at": self.next_attempt_at,
             "created_at": self.created_at,
             "ended_at": self.completed_at,
@@ -884,6 +1041,8 @@ mod tests {
             next_attempt_at: None,
             completed_at: None,
             result: None,
+            files: json!([]),
+            deliveries: sqlx::types::Json(Vec::new()),
         }
     }
 

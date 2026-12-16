@@ -15,6 +15,9 @@ const TYPES: &[&str] = &[
     "object", "array", "string", "integer", "number", "boolean", "null",
 ];
 const FORMATS: &[&str] = &["date", "date-time", "uri"];
+/// An input that is an uploaded file (DAF Phase 15): the value is the file's id. Only an input
+/// of its own may be one (`general::inputs_schema` sees to it), so `check` refuses it elsewhere.
+pub const FILE: &str = "file";
 /// How deep a schema, or a value checked against one, may nest.
 const MAX_DEPTH: usize = 20;
 /// Problems reported at most: the first ones say enough.
@@ -336,6 +339,8 @@ fn format_problem(format: &str, text: &str) -> Option<&'static str> {
             time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
                 .is_ok()
         }
+        // Written as the Engine writes it: what still needs a file is found by this text.
+        FILE => uuid::Uuid::parse_str(text).is_ok_and(|id| id.to_string() == text),
         "uri" => reqwest::Url::parse(text)
             .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()),
         _ => false,
@@ -346,6 +351,7 @@ fn format_problem(format: &str, text: &str) -> Option<&'static str> {
     Some(match format {
         "date" => "must be a date like 2026-01-31",
         "date-time" => "must be a time like 2026-01-31T09:00:00Z",
+        FILE => "must be the id of a file you uploaded",
         _ => "must be a web address (http or https)",
     })
 }

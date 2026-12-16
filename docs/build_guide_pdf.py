@@ -46,8 +46,8 @@ def M(name, need, how):  # one method
 # ---------------------------------------------------------------- cover
 S += [Spacer(1, 60 * mm), Paragraph("Deterministic Automation", title), Spacer(1, 6),
       Paragraph("Project guide: what has been built, how it works, and why", sub), Spacer(1, 14),
-      Paragraph("Covers Phases 1 to 12: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
-      Spacer(1, 30 * mm), Paragraph("State of the repository on 30 November 2026", sub)]
+      Paragraph("Covers Phases 1 to 12 and DAF Phases 0 to 18: Rust Engine, PostgreSQL, RabbitMQ, Redis, Python Adapter SDK,<br/>the dummy and demo-site adapters, credentials, polling, retention, the OTP / CAPTCHA<br/>workflow, the AI repair service and its agent, tests and containers", sub),
+      Spacer(1, 30 * mm), Paragraph("State of the repository on 15 December 2026", sub)]
 
 # ---------------------------------------------------------------- 1
 H1("1. What this project is")
@@ -1211,7 +1211,7 @@ B("The system runs any task described in tasks/ that has an adapter. Courier tra
   "What cannot be taken back (an order) is begun once: one attempt, and the Engine lets one execution begin it, ever, even after a restart. If it fails half-way the user is told to check before running it again.",
   "A run is its user's alone: no colleague or admin reads it or answers its questions. The one exception is the platform's own account having to sign in again.",
   "A result is shown only if it has the shape the task promises. Inputs and results are deleted by the retention settings.",
-  "Not yet: files, schedules and other delivery (Phase 15). Details: docs/general-tasks.md.")
+  "Details: docs/general-tasks.md.")
 H2("DAF Phase 14: the AI builds and repairs any task")
 B("A user says what they want done (courier ask). The AI writes a draft: what the task needs, what it gives back, which sites it uses and what cannot be undone. Nothing is built before the user approves it with an example.",
   "The AI then looks at the site, writes the adapter and tries it with the example. The Engine compares the result with the approved shape, and the user sees it at once. A person reviews the pull request; after the merge everybody can run the task.",
@@ -1219,6 +1219,40 @@ B("A user says what they want done (courier ask). The AI writes a draft: what th
   "What the user wrote stays out of the repository: the draft may not repeat their numbers or e-mail addresses, and examples and answers of the site are held back by the leak check.",
   "The task's files are written by a template from the approved draft, never by the model, and the deploy gate takes nothing else. A later repair may change the adapter only.",
   "What cannot be done ends with the reason in plain words. Details: docs/general-tasks.md.")
+
+H2("DAF Phase 15: files, delivery and set times")
+B("A run can be given files and can give files back. The Engine checks each one before the result is accepted: that it is the kind it says, and that its content is what the task promises. A file belongs to one person.",
+  "A result can also go to a folder, to an e-mail address or to the organization's webhook. Each delivery is written down before it is sent and is done only with proof (a file's checksum, the mail server's answer, the receiver's status).",
+  "What may have arrived is never sent twice by itself: the run says undelivered and the person decides.",
+  "A person can have a task run at set times in their own time zone. A missed or refused time is said, never hidden.",
+  "The demo task makes a report from a file of orders, so the whole way is tested without any courier. Details: docs/general-tasks.md.")
+
+H2("DAF Phase 16: cheaper ways for any task")
+B("The transport ladder of Phase 7 now works for every task: each step is judged by its own task's definition, not the courier's.",
+  "What the owner approves is exactly what is tried, and only what was compared is ever used. Another version of the adapter is compared again before it is used.",
+  "Adapters have two new helpers: one reads an answer the page already got, one asks the same site from inside the page. Both stay within the adapter's fence.",
+  "The AI may write such a second way for a task that only reads and asks the person nothing. It is never used before ten equal comparisons and the owner's word.",
+  "courier transport shows the time measured both ways, the probes used and what can be done next. Details: docs/transport-ladder.md.")
+
+H2("DAF Phase 17: a worker proves itself first")
+B("Each worker checks itself before it takes work: its program, its messages, its fence and its browser. No site is asked and no login is used.",
+  "The Engine keeps the proof with digests of the program and its packages and the Python and browser versions. A change, another stored login or 7 days ask for all the checks again.",
+  "A worker that does not pass takes no work and tries again by itself. A person who starts a general task is told at once; courier lookups wait as before.",
+  "After a change the worker looks once at the public start page an adapter names. A difference is shown to administrators and blocks nothing, so a failing task can still be repaired.",
+  "courier preflight shows it all. Details: docs/preflight.md.")
+
+H2("DAF Phase 18: stored logins and their key")
+B("The master key can be changed: make rotate-master-key puts a new one beside the old, the Engine moves everything stored when it starts, and make rotate-master-key-finish removes the old one once nothing needs it.",
+  "A login that is replaced or taken back is erased in the same moment. The audit log keeps who stored and used it.",
+  "The Engine opens everything stored when it starts and every hour. A login it cannot read counts as not stored, and people are told before a run starts, not after it failed.",
+  "courier logins shows what is stored, by whom and when it was last used, never a value; courier login-remove takes a login back.",
+  "When the site of a task the AI built asks for a sign-in, an organization's admin can store that login once. The worker then answers the sign-in itself; a refused login is not tried again and the person is asked.",
+  "Tests put known secrets into a run and look for them in every table, message and log line. Details: docs/secrets.md.")
+H2("The system test after DAF Phase 18")
+B("The whole system ran in real containers, on its own database, queues and ports: tracking, codes and picture checks, general tasks, files, deliveries, schedules, stored logins, a master key change, the browser worker, 40 requests at once, and every part killed or restarted in the middle of work.",
+  "The AI built a general task from one sentence and tried it on the live site, as a dry run without a push.",
+  "Found and fixed: every request of a courier that is never polled answered an internal error once its program was more than ten minutes old; a failed lookup said only \"Status: unknown.\" and could not be asked for again; a dry run built a task twice.",
+  "A failed lookup now has its own stage, lookup_failed: why it failed, and whether it is tried again by itself. The same number sent again starts a new lookup.")
 
 H1("21. Current state, open points and what comes next")
 H2("Verified")
@@ -1234,7 +1268,7 @@ B("The Docker images and the full container stack (make up, make smoke) had not 
   "The Redis and human-interface containers have not been started by the author either; the tests used a Redis on the development machine and the human interface as a local process.",
   "The courier's login through placeholders has been used live only with the demo site's Demo Secure courier.",
   "make deploy and make worker-tokens have been run only with a stand-in for Docker (worker-tokens needs Docker Compose 2.24 or newer).",
-  "Master-key and session-key rotation tooling and an external secrets manager are not built.")
+  "Session-key rotation tooling and an external secrets manager are not built (the master key can be changed since DAF Phase 18).")
 H2("Open decisions and leftovers")
 B("The dummy courier is created by migration 0008 in every database. Since Phase 6 the ENABLE_DUMMY_PROVIDER setting switches it on or off (off unless set, since bug fixes 6d).",
   "Test leftovers in the development PostgreSQL: a few smoke-test users and shipments in database courier, the database courier_e2e (recreated by every end-to-end run) and one old _sqlx_test_... database. None affect the system.",

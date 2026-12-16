@@ -194,8 +194,8 @@ async fn the_tasks_directory_is_what_the_system_offers(pool: PgPool) {
     let task = get(&app(&pool), "/v1/tasks/demo-desk", &key).await;
     assert_eq!(task.body["requests"][0]["request"], "order");
     assert_eq!(task.body["requests"][0]["cannot_be_undone"], true);
-    assert_eq!(task.body["requests"][1]["cannot_be_undone"], false);
-    assert_eq!(task.body["requests"][1]["inputs"]["required"][0], "text");
+    assert_eq!(task.body["requests"][2]["cannot_be_undone"], false);
+    assert_eq!(task.body["requests"][2]["inputs"]["required"][0], "text");
 
     // It is gone from the next release: not offered, its runs stay readable.
     let run = summary(&pool, &key, "one three").await;
@@ -382,12 +382,16 @@ async fn what_cannot_be_started_says_why_and_leaves_nothing(pool: PgPool) {
     assert!(error(&courier).2.contains("track"), "{:?}", courier.body);
 
     let none = at("/v1/tasks/demo-desk/runs", json!({ "inputs": {} })).await;
-    assert!(error(&none).2.contains("this task does order, summary"));
+    assert!(
+        error(&none)
+            .2
+            .contains("this task does order, report, summary")
+    );
     let other = run(&app, &key, "refund", json!({})).await;
     assert!(
         error(&other)
             .2
-            .contains("does not do refund; it does: order, summary")
+            .contains("does not do refund; it does: order, report, summary")
     );
 
     let wrong = run(

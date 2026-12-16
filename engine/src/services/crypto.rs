@@ -28,12 +28,23 @@ pub enum CryptoError {
         "the secret was stored with master key version {stored}, but version {current} is configured"
     )]
     KeyVersion { stored: i32, current: i32 },
+    #[error(
+        "the previous master key needs a key version of 2 or more: the previous key has the number before it"
+    )]
+    NoPreviousVersion,
+    #[error("the previous master key is the same as the current one")]
+    SamePreviousKey,
 }
 
 /// The master key. Its `Debug` output never shows the key.
+///
+/// While the key is being changed (DAF Phase 18) it also holds the previous one, whose version
+/// is the number before: what that key sealed can still be opened, and is sealed with the new
+/// key by `services::secrets`. Nothing new is ever sealed with the previous key.
 #[derive(Clone)]
 pub struct MasterKey {
     key: [u8; KEY_LEN],
+    previous: Option<[u8; KEY_LEN]>,
     pub version: i32,
 }
 
@@ -63,9 +74,35 @@ pub(crate) fn os_random<const N: usize>() -> [u8; N] {
 
 impl MasterKey {
     pub fn from_hex(hex_key: &str, version: i32) -> Result<Self, CryptoError> {
-        let bytes = hex::decode(hex_key.trim()).map_err(|_| CryptoError::BadMasterKey)?;
-        let key: [u8; KEY_LEN] = bytes.try_into().map_err(|_| CryptoError::BadMasterKey)?;
-        Ok(MasterKey { key, version })
+        Ok(MasterKey {
+            key: key_from_hex(hex_key)?,
+            previous: None,
+            version,
+        })
+    }
+
+    /// This key, able to open what the key before it sealed.
+    pub fn with_previous(mut self, hex_key: &str) -> Result<Self, CryptoError> {
+        let previous = key_from_hex(hex_key)?;
+        if self.version < 2 {
+            return Err(CryptoError::NoPreviousVersion);
+        }
+        if previous == self.key {
+            return Err(CryptoError::SamePreviousKey);
+        }
+        self.previous = Some(previous);
+        Ok(self)
+    }
+
+    /// The key that sealed a value of this version, if this Engine has it.
+    fn key_of(&self, version: i32) -> Option<&[u8; KEY_LEN]> {
+        if version == self.version {
+            Some(&self.key)
+        } else if version == self.version - 1 {
+            self.previous.as_ref()
+        } else {
+            None
+        }
     }
 
     /// A new random master key, as the text to put into `CREDENTIAL_MASTER_KEY`.
@@ -91,16 +128,41 @@ impl MasterKey {
     }
 
     pub fn open(&self, sealed: &Sealed, context: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if sealed.key_version != self.version {
-            return Err(CryptoError::KeyVersion {
-                stored: sealed.key_version,
-                current: self.version,
-            });
-        }
-        let data_key = decrypt(&self.key, &sealed.key_nonce, &sealed.wrapped_key, context)?;
-        let data_key: [u8; KEY_LEN] = data_key.try_into().map_err(|_| CryptoError::Decrypt)?;
+        let data_key = self.data_key(sealed, context)?;
         decrypt(&data_key, &sealed.nonce, &sealed.ciphertext, context)
     }
+
+    fn data_key(&self, sealed: &Sealed, context: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
+        let key = self
+            .key_of(sealed.key_version)
+            .ok_or(CryptoError::KeyVersion {
+                stored: sealed.key_version,
+                current: self.version,
+            })?;
+        decrypt(key, &sealed.key_nonce, &sealed.wrapped_key, context)?
+            .try_into()
+            .map_err(|_| CryptoError::Decrypt)
+    }
+
+    /// The same value with its data key wrapped by the current master key; the encrypted value
+    /// itself stays as it is. Refused unless the value can really be opened.
+    pub fn rewrap(&self, sealed: &Sealed, context: &[u8]) -> Result<Sealed, CryptoError> {
+        let data_key = self.data_key(sealed, context)?;
+        decrypt(&data_key, &sealed.nonce, &sealed.ciphertext, context)?;
+        let key_nonce = os_random::<NONCE_LEN>();
+        Ok(Sealed {
+            key_version: self.version,
+            wrapped_key: encrypt(&self.key, &key_nonce, &data_key, context),
+            key_nonce,
+            ciphertext: sealed.ciphertext.clone(),
+            nonce: sealed.nonce,
+        })
+    }
+}
+
+fn key_from_hex(hex_key: &str) -> Result<[u8; KEY_LEN], CryptoError> {
+    let bytes = hex::decode(hex_key.trim()).map_err(|_| CryptoError::BadMasterKey)?;
+    bytes.try_into().map_err(|_| CryptoError::BadMasterKey)
 }
 
 fn encrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], msg: &[u8], aad: &[u8]) -> Vec<u8> {
@@ -193,6 +255,48 @@ mod tests {
                 current: 2
             })
         ));
+    }
+
+    #[test]
+    fn the_previous_key_still_opens_and_is_replaced_by_rewrapping() {
+        let (old_hex, new_hex) = (MasterKey::generate_hex(), MasterKey::generate_hex());
+        let old = MasterKey::from_hex(&old_hex, 1).unwrap();
+        let new = MasterKey::from_hex(&new_hex, 2).unwrap();
+        let both = new.clone().with_previous(&old_hex).unwrap();
+        let sealed = old.seal(b"secret", b"r");
+        assert_eq!(both.open(&sealed, b"r").unwrap(), b"secret");
+        let moved = both.rewrap(&sealed, b"r").unwrap();
+        assert_eq!(moved.key_version, 2);
+        // The new key alone opens it, the old one no longer does.
+        assert_eq!(new.open(&moved, b"r").unwrap(), b"secret");
+        assert!(old.open(&moved, b"r").is_err());
+        // Bound to its record as before, and nothing new is sealed with the old key.
+        assert!(both.rewrap(&sealed, b"other").is_err());
+        assert!(new.open(&both.seal(b"x", b"r"), b"r").is_ok());
+        // Two versions back is not the previous key.
+        let third = MasterKey::from_hex(&MasterKey::generate_hex(), 3)
+            .unwrap()
+            .with_previous(&new_hex)
+            .unwrap();
+        assert!(matches!(
+            third.open(&sealed, b"r"),
+            Err(CryptoError::KeyVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn a_previous_key_that_cannot_be_one_is_refused() {
+        let hex_key = MasterKey::generate_hex();
+        let key = |version| MasterKey::from_hex(&hex_key, version).unwrap();
+        assert!(matches!(
+            key(1).with_previous(&MasterKey::generate_hex()),
+            Err(CryptoError::NoPreviousVersion)
+        ));
+        assert!(matches!(
+            key(2).with_previous(&hex_key),
+            Err(CryptoError::SamePreviousKey)
+        ));
+        assert!(key(2).with_previous("abc").is_err());
     }
 
     #[test]

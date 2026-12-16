@@ -6,7 +6,8 @@
 //! endpoint catalogue: one endpoint per (step, method, host, path template, field names), each
 //! parameter classed by where its value came from:
 //!
-//! - `param`: equal to a run parameter's fingerprint (the tracking number);
+//! - `param`: equal to a run parameter's fingerprint (the tracking number, a task's input);
+//! - `config`: equal to a fixed value the adapter declares for the step (DAF Phase 16);
 //! - `token:response`: equal to a value an earlier answer of the same run carried;
 //! - `const`: empty;
 //! - `secret`: deny-listed by the worker (`h:REDACTED`): never eligible;
@@ -48,16 +49,11 @@ use uuid::Uuid;
 
 use super::credentials::{Audit, audit};
 use crate::observe::writer::{self, Writer};
+use crate::task::ladder::{self, Ladder, StepRules};
 use crate::task::manifest::{Manifest, TransportKind};
 
 /// Runs in a row an endpoint's template must stay the same and explained (14 §4.4).
 pub const STABLE_RUNS: i32 = 5;
-/// Equal shadow runs before a step is promotable (14 §6.1).
-pub const SHADOW_EQUAL: i32 = 10;
-/// Primary runs without a fallback before a step is promoted.
-pub const PRIMARY_RUNS: i32 = 10;
-/// Every n-th run of a promoted step uses the browser.
-pub const KEEPALIVE_EVERY: i32 = 10;
 /// Words of a field name that mark device or behaviour telemetry.
 const FINGERPRINT_WORDS: [&str; 8] = [
     "fingerprint",
@@ -176,7 +172,14 @@ impl Seen {
         let mut parts: Vec<String> = self
             .params
             .iter()
-            .map(|p| format!("{}|{}|{}", p.name, p.place, p.provenance))
+            .map(|p| {
+                // An input left empty, or one that says the same as a fixed value, is no change.
+                let from = match p.provenance.as_str() {
+                    "param" | "const" | "config" => "given",
+                    other => other,
+                };
+                format!("{}|{}|{from}", p.name, p.place)
+            })
             .collect();
         parts.sort();
         format!("t:{}", digest8(&parts.join("\n")))
@@ -216,15 +219,17 @@ fn str_of<'a>(line: &'a Value, key: &str) -> Option<&'a str> {
 /// Classes each request's parameters (14 §4.2) and groups the requests into endpoints. Third-
 /// party requests are not endpoints; they mark their step. Pure: no I/O.
 fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(String, String)>) {
-    let params: BTreeSet<&str> = run_params
-        .as_object()
-        .map(|m| {
-            m.values()
-                .filter_map(Value::as_str)
-                .filter(|fp| *fp != "h:REDACTED")
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut params: BTreeSet<&str> = BTreeSet::new();
+    let mut fixed: BTreeSet<&str> = BTreeSet::new();
+    for (name, fp) in run_params.as_object().into_iter().flatten() {
+        if let Some(fp) = fp.as_str().filter(|fp| *fp != "h:REDACTED") {
+            if name.starts_with("config.") {
+                fixed.insert(fp);
+            } else {
+                params.insert(fp);
+            }
+        }
+    }
     let mut answered: BTreeSet<String> = BTreeSet::new();
     let mut by_endpoint: BTreeMap<String, Seen> = BTreeMap::new();
     let mut requests: BTreeMap<i64, String> = BTreeMap::new();
@@ -288,6 +293,11 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
             third_party.insert((stage, step));
             continue;
         }
+        // Scripts, styles and beacons of the site's own say nothing of what the step asks for
+        // (14 §4.2: documents, XHR and fetch; DAF Phase 16).
+        if matches!(str_of(line, "initiator"), Some("script" | "other")) {
+            continue;
+        }
         let mut list: Vec<Param> = fields
             .iter()
             .filter_map(|field| {
@@ -301,6 +311,8 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
                     "fingerprint"
                 } else if params.contains(fp) {
                     "param"
+                } else if fixed.contains(fp) {
+                    "config"
                 } else if answered.contains(fp) {
                     "token:response"
                 } else if str_of(field, "shape") == Some("s:empty:0") {
@@ -315,7 +327,10 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
                 })
             })
             .collect();
-        list.sort_by(|a, b| (&a.name, &a.place).cmp(&(&b.name, &b.place)));
+        // A name sent twice counts as the worse of the two.
+        list.sort_by(|a, b| {
+            (&a.name, &a.place, rank(&b.provenance)).cmp(&(&b.name, &b.place, rank(&a.provenance)))
+        });
         list.dedup_by(|a, b| a.name == b.name && a.place == b.place);
         let mut names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
         names.dedup();
@@ -363,15 +378,19 @@ fn read_journal(lines: &[Value], run_params: &Value) -> (Vec<Seen>, BTreeSet<(St
     (by_endpoint.into_values().collect(), third_party)
 }
 
-fn worst<'a>(a: &'a str, b: &'a str) -> &'a str {
-    let rank = |p: &str| match p {
+/// How far a parameter is from being explained.
+fn rank(provenance: &str) -> u8 {
+    match provenance {
         "secret" => 5,
         "fingerprint" => 4,
         "unknown" => 3,
         "token:response" => 2,
         "const" => 1,
         _ => 0,
-    };
+    }
+}
+
+fn worst<'a>(a: &'a str, b: &'a str) -> &'a str {
     if rank(a) >= rank(b) { a } else { b }
 }
 
@@ -382,46 +401,58 @@ pub fn allowed(
     stage: &str,
     step: &str,
 ) -> (TransportKind, Option<&'static str>) {
-    let Some(s) = manifest.stages.get(stage) else {
-        return (TransportKind::Browser, Some("unknown_stage"));
-    };
-    if s.human_input.is_some() {
-        return (TransportKind::Browser, Some("human_input"));
+    match ladder::rules(manifest, stage, step) {
+        Ok(rules) => (top(&rules), None),
+        Err(why) => (TransportKind::Browser, Some(why)),
     }
-    let never_probe = manifest
-        .transport_policy
-        .iter()
-        .any(|p| p.never_probe.iter().any(|n| n == stage));
-    if never_probe {
-        return (TransportKind::Browser, Some("never_probe"));
-    }
-    let st = s.steps.get(step);
-    if st.is_some_and(|st| st.irreversible) || s.irreversible {
-        return (TransportKind::Browser, Some("irreversible"));
-    }
-    let Some(t) = st
-        .and_then(|st| st.transport.as_ref())
-        .or(s.transport.as_ref())
-    else {
-        return (TransportKind::Browser, Some("not_declared"));
-    };
-    let mut top = t
-        .allowed
-        .iter()
+}
+
+fn top(rules: &StepRules) -> TransportKind {
+    rules
+        .rungs
+        .last()
         .copied()
-        .max()
-        .unwrap_or(TransportKind::Browser);
-    if let Some(max) = t.max_transport {
-        top = top.min(max);
-    }
-    if t.never_direct == Some(true) && top == TransportKind::Direct {
-        top = TransportKind::HybridInpage;
-    }
-    if top == TransportKind::Browser {
-        (top, Some("not_allowed"))
-    } else {
-        (top, None)
-    }
+        .unwrap_or(TransportKind::Browser)
+}
+
+/// The rules of `task_key`'s steps: a general task's own (DAF Phase 16), else the courier's.
+async fn ladder_of<'a>(
+    conn: &mut PgConnection,
+    courier: &'a Manifest,
+    task_key: &str,
+) -> Result<Ladder<'a>, sqlx::Error> {
+    let own: Option<Option<Value>> = sqlx::query_scalar(
+        "SELECT p.task_definition->'transport' FROM adapters a JOIN providers p ON p.id = a.provider_id
+          WHERE a.key = $1 AND p.kind = 'task'",
+    )
+    .bind(task_key)
+    .fetch_optional(conn)
+    .await?;
+    Ok(match own {
+        None => Ladder::Courier(courier),
+        // Nothing said, or nothing that can be read: the browser.
+        Some(rules) => Ladder::Task(
+            rules
+                .and_then(|rules| serde_json::from_value(rules).ok())
+                .unwrap_or_default(),
+        ),
+    })
+}
+
+/// The adapter version that runs this attempt, as its worker said when it started.
+async fn running_version(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    attempt: i32,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT adapter_version FROM adapter_execution_logs
+          WHERE job_id = $1 AND attempt = $2 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(job_id)
+    .bind(attempt)
+    .fetch_optional(conn)
+    .await
 }
 
 /// Mines up to `limit` journals not mined yet; returns how many. Each in its own transaction.
@@ -496,19 +527,21 @@ async fn mine_one(
     run_params: &Value,
 ) -> Result<(), sqlx::Error> {
     let (seen, third_party) = read_journal(lines, run_params);
+    let ladder = ladder_of(conn, manifest, task_key).await?;
     let mut per_step: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
     let mut drifted: BTreeMap<String, &'static str> = BTreeMap::new();
     for s in &seen {
         let id = s.endpoint_id(task_key);
         let digest = s.template_digest();
         let explained = s.explained();
-        let (top, not_allowed) = allowed(manifest, &s.stage, &s.step);
+        let rules = ladder.rules(&s.stage, &s.step);
         let blocked = s
             .never()
             .or(third_party
                 .contains(&(s.stage.clone(), s.step.clone()))
                 .then_some("third_party"))
-            .or(not_allowed);
+            .or(rules.as_ref().err().copied());
+        let top = rules.as_ref().map_or(TransportKind::Browser, top);
         let unexplained = s
             .params
             .iter()
@@ -611,15 +644,18 @@ async fn mine_one(
     // Drift demotes a step in use before its next use: its endpoint's template changed, the
     // endpoint became ineligible, or the step's requests are no longer that one endpoint (a
     // field added or removed is another endpoint). Steps are locked in (stage, step) order.
-    let in_use: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT stage, step, endpoint_id FROM daf_transport_steps
-          WHERE task_key = $1 AND state = ANY($2) ORDER BY stage, step FOR UPDATE",
+    // All the task's steps: the updates below touch those not in use too.
+    let steps: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT stage, step, endpoint_id, state FROM daf_transport_steps
+          WHERE task_key = $1 ORDER BY stage, step FOR UPDATE",
     )
     .bind(task_key)
-    .bind(&IN_USE[..])
     .fetch_all(&mut *conn)
     .await?;
-    for (stage, step, endpoint) in in_use {
+    for (stage, step, endpoint, state) in steps {
+        if !IN_USE.contains(&state.as_str()) {
+            continue;
+        }
         let seen = per_step.get(&(stage.clone(), step.clone()));
         let reason = match (&endpoint, seen) {
             (Some(id), _) if drifted.contains_key(id) => Some(drifted[id]),
@@ -632,23 +668,43 @@ async fn mine_one(
     }
     // A step is a candidate when it has one endpoint, and that endpoint is.
     for ((stage, step), endpoints) in per_step {
+        let rungs = match ladder.rules(&stage, &step) {
+            Ok(rules) => rules.rungs,
+            Err(_) => Vec::new(),
+        };
+        // What an approval is measured against is always what the task says now.
+        sqlx::query(
+            "UPDATE daf_transport_steps SET rungs = $4
+              WHERE task_key = $1 AND stage = $2 AND step = $3 AND rungs <> $4",
+        )
+        .bind(task_key)
+        .bind(&stage)
+        .bind(&step)
+        .bind(json!(rungs))
+        .execute(&mut *conn)
+        .await?;
         if let [(id, status)] = endpoints.as_slice()
             && status == "candidate"
+            && let Some(lowest) = rungs.first()
         {
-            let (top, _) = allowed(manifest, &stage, &step);
             sqlx::query(
-                    "INSERT INTO daf_transport_steps (task_key, stage, step, endpoint_id, state, transport)
-                     VALUES ($1, $2, $3, $4, 'candidate', $5)
+                    "INSERT INTO daf_transport_steps (task_key, stage, step, endpoint_id, state, transport, rungs)
+                     VALUES ($1, $2, $3, $4, 'candidate', $5, $6)
                      ON CONFLICT (task_key, stage, step) DO UPDATE SET
                          endpoint_id = EXCLUDED.endpoint_id, transport = EXCLUDED.transport,
                          state = 'candidate', updated_at = now()
-                      WHERE daf_transport_steps.state = 'browser_only'",
+                      WHERE daf_transport_steps.state = 'browser_only'
+                         -- The site asks in another way now: that is what an approval is for.
+                         OR (daf_transport_steps.state IN ('candidate', 'demoted')
+                             AND (daf_transport_steps.endpoint_id IS DISTINCT FROM EXCLUDED.endpoint_id
+                                  OR NOT EXCLUDED.rungs ? daf_transport_steps.transport))",
                 )
                 .bind(task_key)
                 .bind(&stage)
                 .bind(&step)
                 .bind(id)
-                .bind(top.as_str())
+                .bind(lowest.as_str())
+                .bind(json!(rungs))
                 .execute(&mut *conn)
                 .await?;
         }
@@ -682,7 +738,7 @@ async fn demote(
                       WHERE d::timestamptz > now() - interval '30 days')
                  THEN 'candidate' ELSE 'demoted' END,
              demotions = demotions || to_jsonb(now()::text),
-             shadow_equal = 0, variants = '[]', primary_runs = 0, runs_since = 0,
+             shadow_equal = 0, variants = '[]', param_sets = '[]', primary_runs = 0, runs_since = 0,
              reason = $4, updated_at = now()
           WHERE task_key = $1 AND stage = $2 AND step = $3
           RETURNING state",
@@ -727,6 +783,8 @@ pub struct Plan {
     pub budget_id: Option<Uuid>,
     pub read_only: bool,
     pub sequence_neutral: bool,
+    /// How long the cheaper way may take.
+    pub budget_ms: u64,
     /// Why it is the browser (for logs and tests).
     pub why: &'static str,
 }
@@ -740,6 +798,7 @@ impl Plan {
             budget_id: None,
             read_only: true,
             sequence_neutral: false,
+            budget_ms: 0,
             why,
         }
     }
@@ -769,17 +828,33 @@ async fn probing(conn: &mut PgConnection, task_key: &str) -> Result<bool, sqlx::
     Ok(all_on && !task_off)
 }
 
+/// What a worker asks: the transport of one step of the attempt it runs.
+#[derive(Clone, Copy)]
+pub struct Ask<'a> {
+    pub job_id: Uuid,
+    pub attempt: i32,
+    pub stage: &'a str,
+    pub step: &'a str,
+    /// Tells one state of the adapter's files from another, whatever version it says.
+    pub code: Option<&'a str>,
+}
+
 /// Decides the transport for `stage.step` of the job's current attempt; records the plan.
 pub async fn plan(
     pool: &PgPool,
     manifest: &Manifest,
     adapter_id: Uuid,
-    job_id: Uuid,
-    attempt: i32,
-    stage: &str,
-    step: &str,
+    ask: Ask<'_>,
 ) -> Result<Result<Plan, PlanError>, sqlx::Error> {
-    if !name_ok(stage) || !name_ok(step) {
+    let Ask {
+        job_id,
+        attempt,
+        stage,
+        step,
+        code,
+    } = ask;
+    let code_ok = |c: &str| (1..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit());
+    if !name_ok(stage) || !name_ok(step) || !code.is_none_or(code_ok) {
         return Ok(Err(PlanError::BadName));
     }
     let mut tx = pool.begin().await?;
@@ -797,11 +872,18 @@ pub async fn plan(
     if owner != adapter_id || current != attempt || status != "PROCESSING" {
         return Ok(Err(PlanError::NotYours));
     }
-    let decided = decide(&mut tx, manifest, &task_key, job_id, attempt, stage, step).await?;
+    let running = running_version(&mut tx, job_id, attempt)
+        .await?
+        .map(|version| match code {
+            Some(code) => format!("{version}+{code}"),
+            None => version,
+        });
+    let decided = decide(&mut tx, manifest, &task_key, ask, running.as_deref()).await?;
     let mode = decided.mode;
     sqlx::query(
-        "INSERT INTO daf_transport_plans (job_id, attempt, stage, step, task_key, mode, transport, endpoint_id, budget_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO daf_transport_plans (job_id, attempt, stage, step, task_key, mode, transport, endpoint_id, budget_id,
+                                           adapter_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (job_id, attempt, stage, step) DO NOTHING",
     )
     .bind(job_id)
@@ -813,6 +895,7 @@ pub async fn plan(
     .bind(&decided.transport)
     .bind(&decided.endpoint_id)
     .bind(decided.budget_id)
+    .bind(&running)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -823,11 +906,16 @@ async fn decide(
     conn: &mut PgConnection,
     manifest: &Manifest,
     task_key: &str,
-    job_id: Uuid,
-    attempt: i32,
-    stage: &str,
-    step: &str,
+    ask: Ask<'_>,
+    running: Option<&str>,
 ) -> Result<Plan, sqlx::Error> {
+    let Ask {
+        job_id,
+        attempt,
+        stage,
+        step,
+        ..
+    } = ask;
     // A step asked twice in one attempt gets the browser (one plan per step and attempt).
     let asked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM daf_transport_plans
@@ -842,15 +930,18 @@ async fn decide(
     if asked {
         return Ok(Plan::browser("asked_before"));
     }
-    let (top, not_allowed) = allowed(manifest, stage, step);
-    if not_allowed.is_some() {
+    let Ok(rules) = ladder_of(conn, manifest, task_key)
+        .await?
+        .rules(stage, step)
+    else {
         return Ok(Plan::browser("not_allowed"));
-    }
+    };
     if !probing(conn, task_key).await? {
         return Ok(Plan::browser("switch_off"));
     }
     let row = sqlx::query(
-        "SELECT s.state, s.transport, s.endpoint_id, s.runs_since, e.status AS endpoint_status
+        "SELECT s.state, s.transport, s.endpoint_id, s.runs_since, s.adapter_version,
+                e.status AS endpoint_status
            FROM daf_transport_steps s LEFT JOIN daf_endpoints e ON e.endpoint_id = s.endpoint_id
           WHERE s.task_key = $1 AND s.stage = $2 AND s.step = $3 FOR UPDATE OF s",
     )
@@ -862,7 +953,7 @@ async fn decide(
     let Some(row) = row else {
         return Ok(Plan::browser("browser_only"));
     };
-    let state: String = row.get("state");
+    let mut state: String = row.get("state");
     if !IN_USE.contains(&state.as_str()) || state == "promotable" {
         return Ok(Plan::browser("state"));
     }
@@ -876,35 +967,28 @@ async fn decide(
         "hybrid:tap" => TransportKind::HybridTap,
         "direct" => TransportKind::Direct,
         _ => TransportKind::HybridInpage,
+    };
+    // The rung that was approved, and no other: what is compared is what is promoted.
+    if !rules.rungs.contains(&rung) {
+        return Ok(Plan::browser("not_allowed"));
     }
-    .min(top);
-    let props = manifest
-        .stages
-        .get(stage)
-        .and_then(|s| {
-            s.steps
-                .get(step)
-                .and_then(|st| st.transport.as_ref())
-                .or(s.transport.as_ref())
-        })
-        .and_then(|t| t.properties.as_ref());
-    let read_only = props.and_then(|p| p.read_only).unwrap_or(false);
-    let sequence_neutral = props.and_then(|p| p.sequence_neutral).unwrap_or(false);
     let base = Plan {
         mode: "browser",
         transport: rung.as_str().into(),
         endpoint_id: row.get("endpoint_id"),
         budget_id: None,
-        read_only,
-        sequence_neutral,
+        read_only: rules.read_only,
+        sequence_neutral: rules.sequence_neutral,
+        budget_ms: rules.budget_ms,
         why: "",
     };
     // Exclusions (14 §5): a retry, a hold, a repair, a task not in production (recording,
-    // supervised ...).
+    // supervised ...), a run that had to ask a person.
     let held: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM daf_holds WHERE job_id = $1 AND state IN ('armed', 'held'))
              OR EXISTS (SELECT 1 FROM repair_tasks WHERE adapter_key = $2 AND status IN ('pending', 'running'))
-             OR EXISTS (SELECT 1 FROM daf_task_lifecycle WHERE task_key = $2 AND state <> 'production')",
+             OR EXISTS (SELECT 1 FROM daf_task_lifecycle WHERE task_key = $2 AND state <> 'production')
+             OR EXISTS (SELECT 1 FROM human_interventions WHERE job_id = $1)",
     )
     .bind(job_id)
     .bind(task_key)
@@ -912,6 +996,44 @@ async fn decide(
     .await?;
     if attempt > 1 || held {
         return Ok(Plan::browser("excluded"));
+    }
+    // What was compared was another version of the adapter: it is compared again (DAF Phase 16).
+    let compared: Option<String> = row.get("adapter_version");
+    if compared.as_deref() != running {
+        let again = compared.is_some();
+        sqlx::query(
+            "UPDATE daf_transport_steps SET adapter_version = $4, updated_at = now(),
+                 state = CASE WHEN $5 THEN 'approved_shadow' ELSE state END,
+                 reason = CASE WHEN $5 THEN 'adapter_changed' ELSE reason END,
+                 shadow_equal = CASE WHEN $5 THEN 0 ELSE shadow_equal END,
+                 variants = CASE WHEN $5 THEN '[]' ELSE variants END,
+                 param_sets = CASE WHEN $5 THEN '[]' ELSE param_sets END,
+                 primary_runs = CASE WHEN $5 THEN 0 ELSE primary_runs END,
+                 runs_since = CASE WHEN $5 THEN 0 ELSE runs_since END
+              WHERE task_key = $1 AND stage = $2 AND step = $3",
+        )
+        .bind(task_key)
+        .bind(stage)
+        .bind(step)
+        .bind(running)
+        .bind(again)
+        .execute(&mut *conn)
+        .await?;
+        if again {
+            audit(
+                conn,
+                Audit {
+                    actor_type: "engine",
+                    action: "transport.compared_again",
+                    reason: Some("adapter_changed"),
+                    details: Some(json!({"task": task_key, "stage": stage, "step": step,
+                                         "from": state, "version": running})),
+                    ..Audit::default()
+                },
+            )
+            .await?;
+            state = "approved_shadow".into();
+        }
     }
     if matches!(state.as_str(), "primary_with_fallback" | "promoted") {
         let runs: i32 = row.get::<i32, _>("runs_since") + 1;
@@ -925,7 +1047,7 @@ async fn decide(
         .bind(runs)
         .execute(&mut *conn)
         .await?;
-        if runs % KEEPALIVE_EVERY == 0 {
+        if runs % rules.keepalive_every == 0 {
             return Ok(Plan {
                 mode: "keepalive_browser",
                 transport: "browser".into(),
@@ -949,41 +1071,45 @@ async fn decide(
     if probed {
         return Ok(Plan::browser("one_probe_per_run"));
     }
-    let budget: Option<(Uuid, String)> = sqlx::query_as(
+    // An approval is for one rung (14 §5): L1 the zero-traffic tap comparison, L2 the in-page
+    // shadow, L4 direct (L2 and L4 only with the terms confirmed).
+    let level = level_of(rung);
+    let budget: Option<Uuid> = sqlx::query_scalar(
         "UPDATE daf_probe_budgets b SET used = used + 1
           WHERE b.id = (
                 SELECT id FROM daf_probe_budgets
-                 WHERE task_key = $1 AND stage = $2 AND step = $3 AND NOT revoked
+                 WHERE task_key = $1 AND stage = $2 AND step = $3 AND level = $4 AND NOT revoked
                    AND expires_at > now() AND used < total
                    AND consecutive_failures < max_consecutive_failures
                    AND (SELECT count(*) FROM daf_transport_plans p
                          WHERE p.budget_id = daf_probe_budgets.id AND p.at > now() - interval '1 day') < per_day
                  ORDER BY approved_at DESC LIMIT 1 FOR UPDATE)
-          RETURNING b.id, b.level",
+          RETURNING b.id",
     )
     .bind(task_key)
     .bind(stage)
     .bind(step)
+    .bind(level)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((budget_id, level)) = budget else {
+    let Some(budget_id) = budget else {
         return Ok(Plan::browser("no_budget"));
     };
-    // The budget's level caps the probe (14 §5): L1 the zero-traffic tap comparison, L2 the
-    // in-page shadow, L4 direct (L2 and L4 only with the terms confirmed).
-    let cap = match level.as_str() {
-        "L4" => TransportKind::Direct,
-        "L2" => TransportKind::HybridInpage,
-        _ => TransportKind::HybridTap,
-    };
-    let transport = rung.min(cap).as_str().to_string();
     Ok(Plan {
         mode: "shadow",
-        transport,
         budget_id: Some(budget_id),
         why: "probe",
         ..base
     })
+}
+
+/// The approval a rung needs.
+fn level_of(rung: TransportKind) -> &'static str {
+    match rung {
+        TransportKind::Direct => "L4",
+        TransportKind::HybridInpage => "L2",
+        _ => "L1",
+    }
 }
 
 // ------------------------------------------------------------------------------------- apply
@@ -999,6 +1125,11 @@ async fn apply(
 ) -> Result<(), sqlx::Error> {
     // Step rows are locked in (stage, step) order, as everywhere else (no deadlock).
     let mut sorted: Vec<&Value> = attempts.iter().take(5).collect();
+    // Only for how many runs are enough: without a manifest, the defaults.
+    let ladder = match crate::task::courier::load() {
+        Ok(courier) => ladder_of(conn, courier, task_key).await?,
+        Err(_) => Ladder::Task(ladder::Stored::new()),
+    };
     sorted.sort_by_key(|a| {
         (
             str_of(a, "stage").unwrap_or(""),
@@ -1009,10 +1140,10 @@ async fn apply(
         let (Some(stage), Some(step)) = (str_of(a, "stage"), str_of(a, "step")) else {
             continue;
         };
-        let plan: Option<(String, String, Option<Uuid>)> = sqlx::query_as(
+        let plan: Option<(String, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
             "UPDATE daf_transport_plans SET applied = true
               WHERE job_id = $1 AND attempt = $2 AND stage = $3 AND step = $4 AND NOT applied
-              RETURNING mode, transport, budget_id",
+              RETURNING mode, transport, budget_id, adapter_version",
         )
         .bind(job_id)
         .bind(attempt_no)
@@ -1023,7 +1154,7 @@ async fn apply(
         let mode = str_of(a, "mode").unwrap_or("browser");
         let outcome = str_of(a, "outcome").unwrap_or("skipped");
         let transport = str_of(a, "transport").unwrap_or("browser");
-        let Some((planned, planned_transport, budget_id)) = plan else {
+        let Some((planned, planned_transport, budget_id, version)) = plan else {
             continue;
         };
         let matches = match planned.as_str() {
@@ -1034,7 +1165,17 @@ async fn apply(
             _ => false,
         };
         let decision = if matches {
-            decide_attempt(conn, task_key, stage, step, &planned, a, budget_id).await?
+            {
+                let rules = ladder.rules(stage, step).ok();
+                let run = Reported {
+                    job_id,
+                    version: version.as_deref(),
+                    planned: &planned,
+                    rung: &planned_transport,
+                    budget_id,
+                };
+                decide_attempt(conn, task_key, stage, step, run, a, rules.as_ref()).await?
+            }
         } else {
             "none"
         };
@@ -1070,17 +1211,31 @@ async fn apply(
     Ok(())
 }
 
+/// The plan an attempt answers to.
+struct Reported<'a> {
+    job_id: Uuid,
+    /// The adapter the plan was made for.
+    version: Option<&'a str>,
+    planned: &'a str,
+    rung: &'a str,
+    budget_id: Option<Uuid>,
+}
+
 async fn decide_attempt(
     conn: &mut PgConnection,
     task_key: &str,
     stage: &str,
     step: &str,
-    planned: &str,
+    run: Reported<'_>,
     a: &Value,
-    budget_id: Option<Uuid>,
+    rules: Option<&StepRules>,
 ) -> Result<&'static str, sqlx::Error> {
-    let row: Option<(String, i32, Value, i32)> = sqlx::query_as(
-        "SELECT state, shadow_equal, variants, primary_runs FROM daf_transport_steps
+    let Reported {
+        planned, budget_id, ..
+    } = run;
+    let row = sqlx::query(
+        "SELECT state, transport, adapter_version, shadow_equal, variants, param_sets, primary_runs
+           FROM daf_transport_steps
           WHERE task_key = $1 AND stage = $2 AND step = $3 FOR UPDATE",
     )
     .bind(task_key)
@@ -1088,15 +1243,30 @@ async fn decide_attempt(
     .bind(step)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((state, equal_runs, variants, primary_runs)) = row else {
+    let Some(row) = row else {
         return Ok("none");
     };
+    let state: String = row.get("state");
     if !IN_USE.contains(&state.as_str()) {
         return Ok("none");
     }
     if let Some(stop) = str_of(a, "stop") {
         trip(conn, task_key, stage, step, stop).await?;
         return Ok("tripped");
+    }
+    // A run that began before the step was approved for another rung, or with another version of
+    // the adapter, says nothing of what is compared now (DAF Phase 16).
+    let in_its_state = match planned {
+        "primary" => matches!(state.as_str(), "primary_with_fallback" | "promoted"),
+        // A comparison that began earlier may still show that the two differ, when the step is
+        // already promotable or in use.
+        _ => true,
+    };
+    if !in_its_state
+        || row.get::<String, _>("transport") != run.rung
+        || row.get::<Option<String>, _>("adapter_version").as_deref() != run.version
+    {
+        return Ok("none");
     }
     let outcome = str_of(a, "outcome").unwrap_or("skipped");
     let sent = a.get("sent").and_then(Value::as_bool).unwrap_or(false);
@@ -1108,6 +1278,18 @@ async fn decide_attempt(
             if a.get("precheck_ok").and_then(Value::as_bool) == Some(false) {
                 demote(conn, task_key, stage, step, "precheck").await?;
                 return Ok("demoted");
+            }
+            if str_of(a, "transport") == Some("browser") {
+                // The adapter has no such way: the owner sees why the probes lead nowhere.
+                sqlx::query(
+                    "UPDATE daf_transport_steps SET reason = 'rung_not_written', updated_at = now()
+                      WHERE task_key = $1 AND stage = $2 AND step = $3",
+                )
+                .bind(task_key)
+                .bind(stage)
+                .bind(step)
+                .execute(&mut *conn)
+                .await?;
             }
             return Ok("none");
         }
@@ -1140,25 +1322,51 @@ async fn decide_attempt(
                 .execute(&mut *conn)
                 .await?;
         }
-        let mut kinds: BTreeSet<String> = variants
-            .as_array()
-            .map(|v| {
-                v.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if !matches!(state.as_str(), "approved_shadow" | "shadowing") {
+            return Ok("none"); // it had enough of them
+        }
+        let mut kinds = words(&row.get("variants"));
         if let Some(variant) = str_of(a, "variant").filter(|v| v.len() <= 20) {
             kinds.insert(variant.to_string());
         }
-        let equal_runs = equal_runs + 1;
-        let to = if equal_runs >= SHADOW_EQUAL && kinds.len() >= 2 {
+        // Which inputs it was: a digest that tells two apart, nothing more.
+        let mut sets = words(&row.get("param_sets"));
+        if sets.len() < 20 {
+            let inputs: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE(s.inputs_key, s.id::text) FROM tracking_jobs j
+                   JOIN shipments s ON s.id = j.shipment_id WHERE j.id = $1",
+            )
+            .bind(run.job_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            sets.extend(inputs.map(|inputs| digest8(&inputs)));
+        }
+        // Every kind of result the step ever gave must have been compared (14 §6.1).
+        let known: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT attempt->>'variant' FROM daf_transport_attempts
+              WHERE task_key = $1 AND stage = $2 AND step = $3 AND attempt->>'variant' IS NOT NULL
+                AND at > now() - interval '90 days' LIMIT 50",
+        )
+        .bind(task_key)
+        .bind(stage)
+        .bind(step)
+        .fetch_all(&mut *conn)
+        .await?;
+        let equal_runs = row.get::<i32, _>("shadow_equal") + 1;
+        let enough = rules.map_or((ladder::SHADOW_EQUAL, ladder::PARAM_SETS), |r| {
+            (r.shadow_required, r.param_sets)
+        });
+        let to = if equal_runs >= enough.0
+            && sets.len() as i32 >= enough.1
+            && known.iter().all(|kind| kinds.contains(kind))
+        {
             "promotable"
         } else {
             "shadowing"
         };
         sqlx::query(
-            "UPDATE daf_transport_steps SET shadow_equal = $4, variants = $5, state = $6, updated_at = now()
+            "UPDATE daf_transport_steps SET shadow_equal = $4, variants = $5, state = $6,
+                    param_sets = $7, updated_at = now()
               WHERE task_key = $1 AND stage = $2 AND step = $3",
         )
         .bind(task_key)
@@ -1167,6 +1375,7 @@ async fn decide_attempt(
         .bind(equal_runs)
         .bind(json!(kinds))
         .bind(to)
+        .bind(json!(sets))
         .execute(&mut *conn)
         .await?;
         return Ok(if to == "promotable" {
@@ -1180,8 +1389,9 @@ async fn decide_attempt(
         demote(conn, task_key, stage, step, "fallback").await?;
         return Ok("demoted");
     }
-    let runs = primary_runs + 1;
-    let to = if state == "primary_with_fallback" && runs >= PRIMARY_RUNS {
+    let runs = row.get::<i32, _>("primary_runs") + 1;
+    let enough = rules.map_or(ladder::PRIMARY_RUNS, |r| r.primary_runs);
+    let to = if state == "primary_with_fallback" && runs >= enough {
         "promoted"
     } else {
         state.as_str()
@@ -1202,6 +1412,14 @@ async fn decide_attempt(
     } else {
         "counted"
     })
+}
+
+fn words(list: &Value) -> BTreeSet<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
 }
 
 /// A stop condition: probing is turned off for the task (only a person turns it on again), the
@@ -1340,15 +1558,37 @@ pub async fn approve_budget(
         return Ok(Err(OwnerError::TermsNotConfirmed));
     }
     let mut tx = pool.begin().await?;
-    let Some(state) = locked_state(&mut tx, task_key, stage, step).await? else {
+    let row = sqlx::query(
+        "SELECT state, transport, rungs FROM daf_transport_steps
+          WHERE task_key = $1 AND stage = $2 AND step = $3 FOR UPDATE",
+    )
+    .bind(task_key)
+    .bind(stage)
+    .bind(step)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
         return Ok(Err(OwnerError::NotFound));
     };
-    if !matches!(
-        state.as_str(),
-        "candidate" | "demoted" | "approved_shadow" | "shadowing"
-    ) {
-        return Ok(Err(OwnerError::WrongState(state)));
+    let state: String = row.get("state");
+    let before: String = row.get("transport");
+    let rungs: Vec<TransportKind> = serde_json::from_value(row.get("rungs")).unwrap_or_default();
+    let Some(rung) = rungs.iter().find(|r| level_of(**r) == budget.level) else {
+        return Ok(Err(OwnerError::Invalid(
+            "the task does not allow this step that way (courier transport shows what it allows)",
+        )));
+    };
+    // A step that proved itself on one rung may be tried on a higher one.
+    let climbs = rungs
+        .iter()
+        .find(|r| r.as_str() == before)
+        .is_some_and(|now| rung > now);
+    match state.as_str() {
+        "candidate" | "demoted" | "approved_shadow" | "shadowing" => {}
+        "promotable" | "primary_with_fallback" | "promoted" if climbs => {}
+        _ => return Ok(Err(OwnerError::WrongState(state))),
     }
+    let another = rung.as_str() != before;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO daf_probe_budgets (task_key, stage, step, level, total, per_day, expires_at, approved_by)
          VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7), $8) RETURNING id",
@@ -1364,13 +1604,19 @@ pub async fn approve_budget(
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE daf_transport_steps SET state = CASE WHEN state = 'shadowing' THEN state ELSE 'approved_shadow' END,
-             updated_at = now()
+        "UPDATE daf_transport_steps SET transport = $4, reason = NULL, updated_at = now(),
+             state = CASE WHEN state = 'shadowing' AND NOT $5 THEN state ELSE 'approved_shadow' END,
+             shadow_equal = CASE WHEN $5 THEN 0 ELSE shadow_equal END,
+             variants = CASE WHEN $5 THEN '[]' ELSE variants END,
+             param_sets = CASE WHEN $5 THEN '[]' ELSE param_sets END,
+             primary_runs = 0, runs_since = 0
           WHERE task_key = $1 AND stage = $2 AND step = $3",
     )
     .bind(task_key)
     .bind(stage)
     .bind(step)
+    .bind(rung.as_str())
+    .bind(another)
     .execute(&mut *tx)
     .await?;
     owner_audit(
@@ -1414,6 +1660,7 @@ pub async fn decide_step(
         "UPDATE daf_transport_steps SET state = $4, primary_runs = 0, runs_since = 0,
              shadow_equal = CASE WHEN $4 = 'candidate' THEN 0 ELSE shadow_equal END,
              variants = CASE WHEN $4 = 'candidate' THEN '[]'::jsonb ELSE variants END,
+             param_sets = CASE WHEN $4 = 'candidate' THEN '[]'::jsonb ELSE param_sets END,
              reason = $5, updated_at = now()
           WHERE task_key = $1 AND stage = $2 AND step = $3",
     )
@@ -1479,17 +1726,57 @@ pub async fn view(pool: &PgPool, task_key: Option<&str>) -> Result<Value, sqlx::
     )
     .fetch_all(pool)
     .await?;
-    let steps: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('task', task_key, 'stage', stage, 'step', step,
-                'endpointId', endpoint_id, 'state', state, 'transport', transport,
-                'shadowEqual', shadow_equal, 'variants', variants, 'primaryRuns', primary_runs,
-                'demotions', jsonb_array_length(demotions), 'reason', reason, 'updatedAt', updated_at)
-           FROM daf_transport_steps WHERE $1::text IS NULL OR task_key = $1
-          ORDER BY task_key, stage, step",
+    // The last 30 days are measured, not estimated (14 §7).
+    let mut steps: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('task', s.task_key, 'stage', s.stage, 'step', s.step,
+                'endpointId', s.endpoint_id, 'state', s.state, 'transport', s.transport,
+                'rungs', s.rungs, 'shadowEqual', s.shadow_equal, 'variants', s.variants,
+                'inputsSeen', jsonb_array_length(s.param_sets), 'primaryRuns', s.primary_runs,
+                'demotions', jsonb_array_length(s.demotions), 'reason', s.reason,
+                'updatedAt', s.updated_at, 'last30Days', m.numbers, 'budget', b.budget)
+           FROM daf_transport_steps s
+           CROSS JOIN LATERAL (
+                SELECT jsonb_build_object(
+                    'runs', count(*),
+                    'cheaper', count(*) FILTER (WHERE a.mode = 'primary' AND a.outcome = 'ok'),
+                    'fallbacks', count(*) FILTER (WHERE a.mode = 'fallback' OR
+                                                        (a.mode = 'primary' AND a.outcome <> 'ok')),
+                    'browserMs', round(percentile_cont(0.5) WITHIN GROUP
+                        (ORDER BY (a.attempt->>'browser_ms')::numeric)
+                        FILTER (WHERE (a.attempt->>'browser_ms')::numeric > 0)),
+                    'cheaperMs', round(percentile_cont(0.5) WITHIN GROUP
+                        (ORDER BY (a.attempt->>'dur_ms')::numeric)
+                        FILTER (WHERE a.outcome = 'equal' OR (a.mode = 'primary' AND a.outcome = 'ok')))
+                ) AS numbers
+                  FROM daf_transport_attempts a
+                 WHERE a.task_key = s.task_key AND a.stage = s.stage AND a.step = s.step
+                   AND a.at > now() - interval '30 days') m
+           LEFT JOIN LATERAL (
+                SELECT jsonb_build_object('level', level, 'used', used, 'total', total,
+                                          'expiresAt', expires_at) AS budget
+                  FROM daf_probe_budgets p
+                 WHERE p.task_key = s.task_key AND p.stage = s.stage AND p.step = s.step
+                   AND NOT p.revoked AND p.expires_at > now()
+                 ORDER BY p.approved_at DESC LIMIT 1) b ON true
+          WHERE $1::text IS NULL OR s.task_key = $1
+          ORDER BY s.task_key, s.stage, s.step",
     )
     .bind(task_key)
     .fetch_all(pool)
     .await?;
+    if let Ok(courier) = crate::task::courier::load() {
+        let mut conn = pool.acquire().await?;
+        for step in &mut steps {
+            let name = |key: &str| str_of(step, key).unwrap_or_default().to_string();
+            let rules = ladder_of(&mut conn, courier, &name("task"))
+                .await?
+                .rules(&name("stage"), &name("step"));
+            if let Ok(rules) = rules {
+                step["shadowRequired"] = json!(rules.shadow_required);
+                step["primaryRequired"] = json!(rules.primary_runs);
+            }
+        }
+    }
     let endpoints: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('endpointId', endpoint_id, 'task', task_key, 'stage', stage,
                 'step', step, 'method', method, 'origin', origin, 'pathTemplate', path_template,

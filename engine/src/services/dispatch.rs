@@ -306,7 +306,9 @@ async fn try_create(
     // A request kept while the courier had no login (Phase 6) is looked up when its user asks
     // again, now that it can be: its shipment never had a lookup. So is a number sent again
     // with a kind not tried before (2026-12-10): its user waits for that lookup.
-    let start = created || shipment.rekinded || never_looked_up(&mut tx, shipment.id).await?;
+    // And so is a number whose lookup failed for good before the courier ever showed it: its
+    // user asks again because nothing came.
+    let start = created || shipment.rekinded || nothing_came(&mut tx, shipment.id).await?;
 
     // 3. Job: only for a new subscription, only if the shipment can still change,
     //    and only if no job is already active for the shipment.
@@ -478,12 +480,20 @@ async fn subscribe(
     )
 }
 
-/// Whether no lookup was ever made for the shipment.
-async fn never_looked_up(conn: &mut PgConnection, shipment_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM tracking_jobs WHERE shipment_id = $1)")
-        .bind(shipment_id)
-        .fetch_one(conn)
-        .await
+/// Whether no lookup was ever made for the shipment, or the newest one ended without an answer
+/// and the courier never showed the parcel (what a person recorded by hand does not count: it
+/// may be another organization's).
+async fn nothing_came(conn: &mut PgConnection, shipment_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT j.status IN ('FAILED', 'EXPIRED', 'CANCELLED')
+                                 AND NOT EXISTS (SELECT 1 FROM tracking_events e
+                                                  WHERE e.shipment_id = $1 AND e.source = 'courier')
+                            FROM tracking_jobs j WHERE j.shipment_id = $1
+                           ORDER BY j.created_at DESC, j.id DESC LIMIT 1), true)",
+    )
+    .bind(shipment_id)
+    .fetch_one(conn)
+    .await
 }
 
 /// Whether `organization` has a requester's secret held (not yet released) for the courier.

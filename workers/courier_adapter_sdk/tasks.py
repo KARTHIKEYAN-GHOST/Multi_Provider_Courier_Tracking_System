@@ -16,12 +16,16 @@ the same queue, time budget, browser, login store, questions to a person and cle
 What cannot be done is said, not hidden: raise ``NotPossible("The shop is closed on Sundays.")``
 and the person who asked reads that sentence. ``NothingFound`` says the site has nothing for
 these inputs. Every other error class is the courier adapters' (``errors``).
+
+Files (DAF Phase 15): ``await ctx.read_file(request.inputs["orders"])`` reads one the person gave,
+``ctx.give_file("report_csv", "report.csv", data)`` gives one back with the result.
 """
 
 from __future__ import annotations
 
 import json
 from abc import abstractmethod
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +33,7 @@ from .base import Adapter, Answer, TrackingResult, TrackRequest
 from .context import JobContext
 from .contracts import RawResponse
 from .errors import SchemaDrift
+from .interventions import NeedsHuman
 
 #: The deepest a result may nest: deeper ones cannot be read by the Engine.
 MAX_RESULT_DEPTH = 40
@@ -100,12 +105,25 @@ class TaskAdapter(Adapter):
         )
 
     async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
-        return _as_result(await self.run(TaskRequest.of(request), ctx))
+        return await _finish(self.run(TaskRequest.of(request), ctx), ctx)
 
     async def resume(
         self, request: TrackRequest, ctx: JobContext, session: dict[str, Any], response: Answer
     ) -> TrackingResult:
-        return _as_result(await self.run_resumed(TaskRequest.of(request), ctx, session, response))
+        return await _finish(self.run_resumed(TaskRequest.of(request), ctx, session, response), ctx)
+
+
+async def _finish(work: Awaitable[Any], ctx: JobContext) -> TrackingResult:
+    """The run's result, once the files that go with it are with the Engine (DAF Phase 15)."""
+    try:
+        result = _as_result(await work)
+    except NeedsHuman:
+        if ctx._given:
+            # They would be lost: the run goes on in another execution.
+            raise SchemaDrift("a file was given before the last question to the person") from None
+        raise
+    await ctx._hand_over()
+    return result
 
 
 def _as_result(result: Any) -> TrackingResult:

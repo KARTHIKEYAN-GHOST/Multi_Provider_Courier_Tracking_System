@@ -708,7 +708,7 @@ pub fn user_stage(
                  Try again later."
             ),
         ),
-        // tracked, looking_up, needs_login, login_refused, needs_person, number_not_found,
+        // tracked, lookup_failed, looking_up, needs_login, login_refused, needs_person, number_not_found,
         // no_online_tracking: already the user's side, said as it is.
         _ => detail_stage(r, latest_job),
     }
@@ -1000,7 +1000,88 @@ pub fn detail_stage(r: &RequestRow, latest_job: Option<&JobView>) -> (&'static s
             }
             ("number_not_found", message)
         }
+        // The lookup failed for good and the courier never showed the parcel: why, and what
+        // happens next ("Status: unknown." said neither).
+        _ if r.last_event_at.is_none()
+            && r.latest_raw_status.is_none()
+            && r.shipment_status == ShipmentStatus::Unknown
+            && latest_job.is_some_and(|j| {
+                // Nobody answered what the courier asked: EXPIRED; an operator ended it: CANCELLED.
+                matches!(
+                    j.status,
+                    ExecutionStatus::Failed | ExecutionStatus::Expired | ExecutionStatus::Cancelled
+                )
+            }) =>
+        {
+            let class = latest_job.and_then(|j| j.last_error_class);
+            let why = if latest_job.is_some_and(|j| j.status == ExecutionStatus::Cancelled) {
+                "it was stopped".to_owned()
+            } else {
+                why_it_failed(name, class)
+            };
+            let later = r.next_poll_at.filter(|at| *at > Timestamp::now());
+            let next = match (class, later) {
+                // Asking again is refused until then, and so is the next poll.
+                (Some(ErrorClass::AuthInvalid), _) => {
+                    "Your organization's admin must store a new login; then track the same number \
+                     again."
+                        .to_owned()
+                }
+                (Some(ErrorClass::Disabled), _) => {
+                    "Track the same number again once the courier is back.".to_owned()
+                }
+                (_, Some(at)) => format!(
+                    "It is tried again by itself at {} UTC, or now if you track the same number again.",
+                    at.minute()
+                ),
+                // The courier's program is being repaired: its failed lookups run again after
+                // (`repairs::look_up_again`), if the repair works.
+                _ if r.task_open => {
+                    "The system is working on it. You can also track the same number again."
+                        .to_owned()
+                }
+                _ => "Track the same number again to try once more.".to_owned(),
+            };
+            (
+                "lookup_failed",
+                format!("The lookup did not work: {why}. {next}"),
+            )
+        }
         _ => status_sentence(r),
+    }
+}
+
+/// Why a lookup failed, for its user: what the courier's website did or what was missing,
+/// never a step of the system.
+fn why_it_failed(name: &str, class: Option<ErrorClass>) -> String {
+    use ErrorClass as E;
+    match class {
+        Some(E::NetworkTimeout | E::NetworkConnect | E::Http5xx) => {
+            format!("{name}'s website did not answer properly")
+        }
+        Some(E::AdapterTimeout) => format!("{name}'s website took too long"),
+        Some(E::RateLimited) => format!("{name}'s website was asked too often"),
+        Some(E::Blocked) => format!("{name}'s website refused it"),
+        Some(E::AuthInvalid | E::AuthExpired) => format!("{name} did not accept the login"),
+        Some(E::ParseError | E::SchemaDrift) => {
+            format!("{name}'s website showed something unexpected")
+        }
+        Some(E::InterventionExpired) => format!("nobody answered what {name} asked in time"),
+        Some(E::ChallengeLimitExceeded) => format!("{name} did not accept the answers given"),
+        Some(E::AmbiguousLookup) => {
+            format!("the answer was sent to {name}, but nothing came back")
+        }
+        Some(E::Disabled) => "it was stopped while the courier was paused".to_owned(),
+        Some(E::NotPossible) => format!("{name} cannot do this"),
+        Some(
+            E::Internal
+            | E::Unknown
+            | E::SessionLost
+            | E::DeliveryLimitExceeded
+            | E::QueueWaitExceeded
+            | E::WorkerLost,
+        )
+        | None => "something went wrong on our side".to_owned(),
     }
 }
 
@@ -1781,6 +1862,16 @@ mod stage_tests {
                 None,
             ),
             ("tracked", live(row()), None),
+            (
+                "lookup_failed",
+                live(row()),
+                Some(JobView {
+                    status: ExecutionStatus::Failed,
+                    outcome: Some(JobOutcome::Failure),
+                    last_error_class: Some(ErrorClass::Blocked),
+                    ..running_job()
+                }),
+            ),
             // Phase 9: a site that does not answer (A17), a bot wall (A19), a retired courier.
             (
                 "courier_unreachable",
@@ -1890,6 +1981,86 @@ mod stage_tests {
             assert!(!message.contains("SENTINEL"), "{detail}: {message}");
             assert!(!message.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn a_failed_lookup_says_why_and_what_happens_next() {
+        let live = || RequestRow {
+            provider_status: "live".into(),
+            ..row()
+        };
+        let failed = |class| JobView {
+            status: ExecutionStatus::Failed,
+            last_error_class: class,
+            ..running_job()
+        };
+        let said = |r: &RequestRow, class| stage(r, Some(&failed(class)));
+        assert_eq!(
+            said(&live(), Some(ErrorClass::Blocked)),
+            (
+                "lookup_failed",
+                "The lookup did not work: Sky King's website refused it. Track the same number \
+                 again to try once more."
+                    .to_owned()
+            )
+        );
+        for class in ErrorClass::ALL.iter().copied().map(Some).chain([None]) {
+            let (word, message) = said(&live(), class);
+            assert_eq!(word, "lookup_failed");
+            assert!(!message.contains("unknown"), "{message}");
+        }
+        let polled = RequestRow {
+            next_poll_at: Some(Timestamp::now() + time::Duration::hours(2)),
+            ..live()
+        };
+        assert!(
+            said(&polled, None)
+                .1
+                .contains("It is tried again by itself at ")
+        );
+        // A time that has passed (the courier is paused, say) is not promised.
+        let past = RequestRow {
+            next_poll_at: Some(Timestamp::now() - time::Duration::hours(2)),
+            ..live()
+        };
+        assert!(!said(&past, None).1.contains("by itself"));
+        // A refused login is not tried again, whatever is planned.
+        let message = said(&polled, Some(ErrorClass::AuthInvalid)).1;
+        assert!(message.contains("must store a new login") && !message.contains("by itself"));
+        // A question nobody answered ends EXPIRED, a lookup an operator ended CANCELLED.
+        for (status, why) in [
+            (
+                ExecutionStatus::Expired,
+                "nobody answered what Sky King asked in time",
+            ),
+            (ExecutionStatus::Cancelled, "it was stopped"),
+        ] {
+            let class =
+                (status == ExecutionStatus::Expired).then_some(ErrorClass::InterventionExpired);
+            let job = JobView {
+                status,
+                ..failed(class)
+            };
+            let (word, message) = stage(&live(), Some(&job));
+            assert_eq!(word, "lookup_failed");
+            assert!(message.contains(why), "{message}");
+        }
+        let worked_on = RequestRow {
+            task_open: true,
+            ..live()
+        };
+        assert!(
+            said(&worked_on, Some(ErrorClass::SchemaDrift)).1.ends_with(
+                "The system is working on it. You can also track the same number again."
+            )
+        );
+        // What the courier showed before stays what is said.
+        let shown = RequestRow {
+            last_event_at: Some(Timestamp::now()),
+            shipment_status: ShipmentStatus::InTransit,
+            ..live()
+        };
+        assert_eq!(said(&shown, Some(ErrorClass::Blocked)).0, "tracked");
     }
 
     #[test]

@@ -616,6 +616,7 @@ pub mod validate {
             "precheck_ok",
             "sent",
             "dur_ms",
+            "browser_ms",
             "equivalence",
             "equal",
             "session_after",
@@ -644,7 +645,11 @@ pub mod validate {
                 ],
                 true,
             )
-            && one_of("equivalence", &["byte", "events", "text", "tap"], false)
+            && one_of(
+                "equivalence",
+                &["byte", "events", "text", "tap", "json", "csv"],
+                false,
+            )
             && one_of("session_after", &["alive", "expired", "unknown"], false)
             && one_of(
                 "outcome",
@@ -671,8 +676,10 @@ pub mod validate {
             && ["precheck_ok", "sent", "equal"]
                 .iter()
                 .all(|k| a.get(*k).is_none_or(|v| v.is_boolean() || v.is_null()))
-            && a.get("dur_ms")
-                .is_none_or(|v| v.as_i64().is_some_and(|n| (0..=3_600_000).contains(&n)))
+            && ["dur_ms", "browser_ms"].iter().all(|k| {
+                a.get(*k)
+                    .is_none_or(|v| v.as_i64().is_some_and(|n| (0..=3_600_000).contains(&n)))
+            })
             && a.get("endpoint_id").is_none_or(|v| {
                 v.is_null()
                     || v.as_str().is_some_and(|t| {
@@ -1234,9 +1241,9 @@ pub mod validate {
             match metrics.get("run_params") {
                 None | Some(Value::Null) => {}
                 Some(Value::Object(params))
-                    if params.len() <= 10
+                    if params.len() <= 20
                         && params.iter().all(|(k, v)| field_name_ok(k) && fp_ok(v)) => {}
-                Some(_) => return fail(path, "run_params maps up to 10 names to fingerprints"),
+                Some(_) => return fail(path, "run_params maps up to 20 names to fingerprints"),
             }
             match metrics.get("transport") {
                 None | Some(Value::Null) => {}

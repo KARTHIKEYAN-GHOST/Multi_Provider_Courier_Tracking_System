@@ -33,7 +33,7 @@ ENGINE_DB := . infrastructure/lib/dotenv.sh && dotenv_load .env && DATABASE_URL=
 TEST_COMPOSE := ENABLE_DUMMY_PROVIDER=true $(COMPOSE) --profile test
 TEST_SERVICES := demo-site adapter-dummy adapter-demosite adapter-demosecure adapter-democargo adapter-demo_desk
 
-.PHONY: install install-cli deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords cleanup-test-leftovers audit
+.PHONY: install install-cli deploy-services apparmor check-ai check-ai-push help env setup setup-browser compose-config up-deps verify-deps down destroy ps logs migrate run-engine check-migrations update-contract-fixtures test-contracts test-engine test-adapters run-worker test up up-test down-test smoke test-e2e master-key run-demo-site maintenance unmapped test-ai-repair run-ai-repair repair-token repairs auto-update up-ai seed-test-data worker-accounts worker-tokens deploy check-update rotate-passwords rotate-master-key rotate-master-key-finish cleanup-test-leftovers audit
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -50,6 +50,12 @@ env: ## Create .env from the committed .env.example if it does not exist, with r
 
 rotate-passwords: ## Change the PostgreSQL and RabbitMQ passwords of the running setup and create the Engine's own database account; then run make up
 	infrastructure/rotate-passwords.sh
+
+rotate-master-key: ## Change the key that encrypts the stored logins: puts a new one in .env beside the old; then run make up (docs/secrets.md)
+	infrastructure/rotate-master-key.sh
+
+rotate-master-key-finish: ## Remove the old master key from .env once nothing stored needs it
+	infrastructure/rotate-master-key.sh --finish
 
 cleanup-test-leftovers: ## Remove leftover test queues and exchanges, and those of removed couriers (asks first; ARGS="--yes --purge-events-dlq")
 	DOCKER="$(DOCKER)" infrastructure/cleanup-test-leftovers.sh $(ARGS)

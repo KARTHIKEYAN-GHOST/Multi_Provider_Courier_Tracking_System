@@ -10,13 +10,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shutil
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+from courier_adapter_sdk.base import Adapter, TrackingResult, TrackRequest
 from courier_adapter_sdk.browser import BrowserUnavailable, ContainedBrowser, headless_shell
-from courier_adapter_sdk.fence import Fence
+from courier_adapter_sdk.context import JobContext
+from courier_adapter_sdk.contracts import new_id
+from courier_adapter_sdk.fence import AddressRefused, Fence
+from courier_adapter_sdk.logging import get_logger
+from courier_adapter_sdk.transport import Step, _on_rung
 
 
 class Site:
@@ -49,7 +56,7 @@ class Site:
             self.heads.append(head.decode("latin-1"))
             path = head.split(b" ", 2)[1]
             extra = ""
-            if path == b"/api":
+            if path.split(b"?")[0] == b"/api":
                 status, body = "200 OK", b"Shipped by script"
             elif path in (b"/hop", b"/home"):
                 port = self.other if path == b"/hop" else self.port
@@ -212,3 +219,139 @@ async def test_the_contained_browser_reaches_only_the_adapters_address(tmp_path:
             await context.close()
         finally:
             await browser.close()
+
+
+ASKING = (
+    b"<html><body><form><input type='hidden' name='k' value='Zq81bX0aLm4'></form>"
+    b"<button onclick=\"fetch('/api?lang=en&q=' + encodeURIComponent('blue pen') + '&k='"
+    b" + document.querySelector('input').value).then((r) => r.text())"
+    b".then((t) => { document.getElementById('t').textContent = t; })\">Ask</button>"
+    b"<p id='t'></p></body></html>"
+)
+
+
+class _Shadow:
+    """The Engine's answer: compare the in-page way."""
+
+    async def transport_plan(self, *_: object) -> dict[str, object]:
+        return {"mode": "shadow", "transport": "hybrid:inpage", "budgetMs": 10_000}
+
+
+@needs_browser
+async def test_a_step_is_compared_in_the_page_and_its_request_is_explained() -> None:
+    """DAF Phase 16: the page's own button, then the same request from inside the page; both
+    through the fence, and every value of it known without one being written down."""
+    async with Site(ASKING) as running:
+        browser = ContainedBrowser(Fence({("127.0.0.1", running.port)}))
+        ctx = JobContext(
+            new_id(),
+            1,
+            new_id(),
+            0,
+            new_id(),
+            get_logger(),
+            None,
+            cast(Any, _Shadow()),
+            _browser=browser,
+        )
+        ctx._journal_v2.param("q", "blue pen")
+        try:
+            try:
+                page = await ctx.browser()
+            except BrowserUnavailable as error:
+                pytest.skip(f"the browser cannot start here: {error}")
+            await page.goto(f"http://127.0.0.1:{running.port}/form")
+
+            async def by_hand() -> str:
+                await page.click("button")
+                for _ in range(100):
+                    if said := await page.text("#t"):
+                        return said
+                    await asyncio.sleep(0.05)
+                raise AssertionError("no answer")
+
+            async def in_page() -> str:
+                key = re.findall(r"value=\"(\w+)\"", await page.content())[0]
+                answer = await page.fetch("/api", params={"lang": "en", "q": "blue pen", "k": key})
+                return answer.text()
+
+            step = Step(browser=by_hand, candidate=in_page, constants={"lang": "en"})
+            assert await ctx.step("read", "read", step) == "Shipped by script"
+            assert (await page.tapped("/api")).text() == "Shipped by script"
+            await asyncio.sleep(0.1)
+            telemetry = ctx._telemetry()
+            (attempt,) = telemetry["transport"]
+            assert (attempt["outcome"], attempt["sent"]) == ("equal", True), attempt
+            asked = [x for x in telemetry["journal"] if x["phase"] == "request" and x["step"] == "read"]
+            assert [x["path_template"] for x in asked] == ["/api", "/api"], "the page's and the probe's"
+            known = set(telemetry["run_params"].values()) | {
+                f["fp"] for x in telemetry["journal"] if x["phase"] == "response" for f in x["fields"]
+            }
+            for line in asked:
+                assert {f["name"] for f in line["fields"]} == {"lang", "q", "k"}
+                assert {f["fp"] for f in line["fields"]} <= known, "every value is explained"
+            assert sum("GET /api?" in head for head in running.heads) == 2
+            with pytest.raises(AddressRefused, match="own site"), _on_rung("hybrid:inpage"):
+                await page.fetch(f"http://127.0.0.1:{running.other}/x")
+        finally:
+            await ctx._close(5)
+            await browser.close()
+
+
+@needs_browser
+async def test_the_full_checks_pass_with_the_real_browser_and_ask_no_site() -> None:
+    """DAF Phase 17."""
+    from courier_adapter_sdk import preflight
+
+    class Looker(Adapter):
+        key = "looker"
+        version = "1.0.0"
+        uses_browser = True
+        start_page_has = ("#made", "#absent")
+
+        async def track(self, request: TrackRequest, ctx: JobContext) -> TrackingResult:
+            raise AssertionError("no work here")
+
+    page = b"<p id=x></p><script>document.getElementById('x').innerHTML = '<b id=made>1</b>'</script>"
+    async with Site(page) as running:
+        Looker.start_page = f"http://127.0.0.1:{running.port}/start"
+        browser = ContainedBrowser(Fence({("127.0.0.1", running.port)}))
+        try:
+            done = await preflight.check(Looker(), "full", browser)
+            assert [(s.name, s.result, s.detail) for s in done.suites if s.result != "passed"] == []
+            assert "browser" in {s.name for s in done.suites}
+            assert running.heads == []
+            # What a script draws is seen, what is not there is named, and one page was asked for.
+            seen = await preflight.look(Looker(), browser)
+            assert seen is not None
+            assert (seen.result, seen.missing) == ("changed", ("#absent",))
+            assert len([h for h in running.heads if h.startswith("GET /start ")]) == 1
+        finally:
+            await browser.close()
+
+
+@needs_browser
+async def test_a_browser_that_does_not_close_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DAF Phase 17: each step of the stop has its own time, then the driver is killed."""
+    from courier_adapter_sdk import browser as module
+
+    monkeypatch.setattr(module, "STOP_STEP_S", 0.2)
+
+    async def never() -> None:
+        await asyncio.sleep(60)
+
+    browser = ContainedBrowser(Fence(set()))
+    await browser.new_page(20)
+    work, driver = browser._work, cast(Any, browser)._playwright
+    assert work is not None
+    assert browser_namespaces()
+    monkeypatch.setattr(browser._browser, "close", never)
+    monkeypatch.setattr(driver, "stop", never)
+    async with asyncio.timeout(5):
+        await browser.close()
+    assert not work.exists()
+    for _ in range(100):
+        if not browser_namespaces():
+            break
+        await asyncio.sleep(0.05)
+    assert browser_namespaces() == set()

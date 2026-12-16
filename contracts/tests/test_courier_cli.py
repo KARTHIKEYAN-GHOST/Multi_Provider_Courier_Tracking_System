@@ -54,7 +54,8 @@ class Fake:
             def _serve(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                body = json.loads(raw) if raw else None
+                binary = self.headers.get("Content-Type") == "application/octet-stream"
+                body = raw if binary else json.loads(raw) if raw else None
                 fake.requests.append(
                     {
                         "method": self.command,
@@ -65,7 +66,10 @@ class Fake:
                     }
                 )
                 status, answer, headers = fake.route(self.command, self.path, body)
-                data = b"" if answer is None else json.dumps(answer).encode()
+                if isinstance(answer, bytes):
+                    data = answer
+                else:
+                    data = b"" if answer is None else json.dumps(answer).encode()
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
@@ -2617,6 +2621,29 @@ def test_a_wrong_lifecycle_command_sends_nothing(argv: list[str], engine: Any) -
     assert fake.requests == []
 
 
+def test_the_transport_view_says_what_was_measured_and_what_to_do_next(engine: Any, capsys: Any) -> None:
+    def seen(**said: Any) -> str:
+        step = {"task": "bookfinder", "stage": "do_search", "step": "read", "transport": "hybrid:tap",
+                "rungs": ["hybrid:tap", "hybrid:inpage"], "state": "candidate", **said}  # fmt: skip
+        fake = engine(lambda *_: (200, {"switch": [], "steps": [step], "endpoints": []}, {}))
+        assert cli.main(["transport", "bookfinder"], env(fake)) == 0
+        return str(capsys.readouterr().out)
+
+    out = seen(reason="adapter_changed\x1b[2J")
+    assert "courier transport budget bookfinder do_search read --level L1 --total 20" in out
+    assert "L2: ask from inside the page" in out
+    assert "\x1b" not in out
+    numbers = {"runs": 12, "cheaper": 3, "fallbacks": 1, "browserMs": 900, "cheaperMs": 110}
+    out = seen(state="shadowing", shadowEqual=4, shadowRequired=5, last30Days=numbers,
+               budget={"level": "L2", "used": 4, "total": 20})  # fmt: skip
+    assert "shadow 4/5" in out
+    assert "12 runs, 3 without the browser's way, 1 fallbacks; browser 900 ms, the other way 110 ms" in out
+    assert "approved: level L2, 4 of 20 probes used" in out
+    assert "transport budget" not in out
+    assert "to use it: courier transport promote bookfinder do_search read" in seen(state="promotable")
+    assert "to use it" not in seen(state="promoted", last30Days=None, budget=None, rungs=None)
+
+
 def test_the_transport_commands_send_what_the_engine_expects(engine: Any, capsys: Any) -> None:
     def route(method: str, path: str, body: Any) -> Reply:
         if method == "GET":
@@ -2668,4 +2695,34 @@ def test_the_transport_commands_send_what_the_engine_expects(engine: Any, capsys
 def test_a_wrong_transport_command_sends_nothing(argv: list[str], engine: Any) -> None:
     fake = engine(lambda m, p, b: (200, {}, {}))
     assert cli.main(argv, env(fake)) == 2
+    assert fake.requests == []
+
+
+def test_the_preflight_view_shows_what_is_wrong_and_all_of_one(engine: Any, capsys: Any) -> None:
+    bad = {"task": "book_shop", "state": "failed", "mode": "full", "checkedAt": "2026-12-15T10:00:00Z",
+           "environment": {"adapter_version": "1.0.0", "runtime_version": "3.13.1"},
+           "suites": [{"name": "program", "result": "passed", "dur_ms": 1},
+                      {"name": "browser", "result": "failed", "dur_ms": 9, "detail": "no\x1b[2J bubblewrap"}],
+           "look": {"result": "changed", "missing": ["form#search"]}, "pageDiffers": True}  # fmt: skip
+    quiet = {"task": "acme", "state": "not_reported", "suites": None, "look": None, "environment": None}
+    fake = engine(lambda *_: (200, {"items": [bad, quiet], "maxAgeDays": 7}, {}))
+    assert cli.main(["preflight"], env(fake)) == 0
+    out = capsys.readouterr().out
+    assert "book_shop: FAILED" in out
+    assert "browser: failed (no" in out
+    assert "\x1b" not in out
+    assert "program: passed" not in out
+    assert "not found: form#search" in out
+    assert "acme: nothing reported" in out
+    assert cli.main(["preflight", "book-shop"], env(fake)) == 0
+    out = capsys.readouterr().out
+    assert "program: passed" in out
+    assert "Python 3.13.1" in out
+    assert [r["path"] for r in fake.requests] == ["/v1/preflight", "/v1/preflight?task=book_shop"]
+
+
+def test_a_wrong_preflight_command_sends_nothing(engine: Any) -> None:
+    fake = engine(lambda *_: (200, {}, {}))
+    assert cli.main(["preflight", "a", "b"], env(fake)) == 2
+    assert cli.main(["preflight", "../x"], env(fake)) == 2
     assert fake.requests == []

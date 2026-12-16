@@ -47,6 +47,11 @@ A send that failed visibly (a non-2xx status, a refused connection, a timeout) i
 again, with the same delivery id, so a receiver can drop a repeat. A timeout can hide a delivery
 that arrived, and a webhook has no provider log to reconcile from; that case stays as before.
 
+A run's result goes to a folder, an e-mail address or the organization's webhook by the same steps (DAF
+Phase 15, `services/deliveries.rs`): the intent is committed as `sending`, then it is sent, then the receipt is
+written. An Engine that stops in between leaves a `sending` row. After 15 minutes the folder is looked into; an
+e-mail or webhook becomes `uncertain` and waits for its person. See docs/general-tasks.md.
+
 ## 3. Cleanup: the sign-out (M6; 09 §7)
 
 `Adapter.logout(ctx)` is optional. A worker calls it at most once per lookup:

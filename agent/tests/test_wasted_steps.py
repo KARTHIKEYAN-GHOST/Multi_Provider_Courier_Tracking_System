@@ -146,7 +146,7 @@ def test_the_same_find_again_is_answered_from_the_earlier_result_without_a_step(
     again = act("find", **{"in": "PAGE", "text": "  Unified-Tracking "})
     model = Scripted([same, again, again, act("finish", summary="s")])
     tools = Tools()
-    Agent(model, "system", max_steps=3).run("task", tools)  # type: ignore[arg-type]
+    Agent(model, "system", max_steps=3).run("task", tools)
     assert [a.name for a in tools.ran] == ["find", "finish"], "the repeats ran no search"
     told = model.asked[2][-1]["content"]
     assert told.startswith("(The same find as at step 1, and nothing changed since")
@@ -159,7 +159,7 @@ def test_a_find_after_the_page_changed_searches_again() -> None:
     find = act("find", **{"in": "page", "text": "awb"})
     model = Scripted([find, act("click", selector="#go"), find, act("finish", summary="s")])
     tools = Tools()
-    Agent(model, "system", max_steps=10).run("task", tools)  # type: ignore[arg-type]
+    Agent(model, "system", max_steps=10).run("task", tools)
     assert [a.name for a in tools.ran] == ["find", "click", "find", "finish"]
 
 
@@ -168,7 +168,7 @@ def test_many_finds_in_a_row_are_nudged_and_then_refused_until_the_agent_acts() 
     model = Scripted([*finds, act("http", url="https://a.example/x"), finds[0].replace("word0", "other"),
                       act("finish", summary="s")])  # fmt: skip
     tools = Tools()
-    Agent(model, "system", max_steps=30).run("task", tools)  # type: ignore[arg-type]
+    Agent(model, "system", max_steps=30).run("task", tools)
     results = [conversation[-1]["content"] for conversation in model.asked[1:]]
     assert "finds in a row. Stop searching" not in results[3], "four finds are fine"
     assert "5 finds in a row. Stop searching and act" in results[4]
@@ -190,7 +190,7 @@ def test_ten_more_steps_once_when_only_ruff_or_mypy_failed_at_the_limit() -> Non
     agent = Agent(model, "system", max_steps=5, only_lint_left=lambda: lint_left["now"])
     tools.checks = mypy
     with pytest.raises(AgentGaveUp, match="not finished after 15 steps"):
-        agent.run("task", tools)  # type: ignore[arg-type]
+        agent.run("task", tools)
     told = [c[-1]["content"] for c in model.asked[1:]]
     assert any("Only ruff or mypy failed last time: you get 10 more steps" in t for t in told)
     assert sum("you get 10 more steps" in t for t in told) == 1, "once only"
@@ -200,7 +200,7 @@ def test_no_extra_steps_when_tests_or_the_trial_failed() -> None:
     model = Scripted([act("run_checks")] * 30)
     agent = Agent(model, "system", max_steps=5, only_lint_left=lambda: False)
     with pytest.raises(AgentGaveUp, match="not finished after 5 steps"):
-        agent.run("task", Tools("pytest failed:\n1 failed"))  # type: ignore[arg-type]
+        agent.run("task", Tools("pytest failed:\n1 failed"))
 
 
 def test_the_toolbox_knows_when_only_lint_is_left() -> None:

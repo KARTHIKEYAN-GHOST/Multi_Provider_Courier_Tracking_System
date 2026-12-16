@@ -47,7 +47,7 @@ const CLAIM_S: i64 = 60;
 /// Settled deliveries are kept this long, then deleted.
 const KEEP_DAYS: i64 = 7;
 
-fn binding(organization: Uuid) -> Vec<u8> {
+pub(crate) fn binding(organization: Uuid) -> Vec<u8> {
     format!("webhook:{organization}").into_bytes()
 }
 
@@ -262,6 +262,36 @@ pub async fn get(pool: &PgPool, organization: Uuid) -> Result<Option<Webhook>, s
     Ok(row.map(|(url, created_at)| Webhook { url, created_at }))
 }
 
+/// Where the organization's calls go and what they are signed with; none when it has no webhook
+/// or its secret cannot be read.
+pub(crate) async fn address_and_secret(
+    conn: &mut sqlx::PgConnection,
+    master: &MasterKey,
+    organization: Uuid,
+) -> Result<Option<(reqwest::Url, Vec<u8>)>, sqlx::Error> {
+    type Row = (String, i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT url, key_version, wrapped_key, key_nonce, ciphertext, nonce
+           FROM organization_webhooks WHERE organization_id = $1",
+    )
+    .bind(organization)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(
+        |(url, key_version, wrapped_key, key_nonce, ciphertext, nonce)| {
+            let sealed = Sealed {
+                key_version,
+                wrapped_key,
+                key_nonce: key_nonce.try_into().ok()?,
+                ciphertext,
+                nonce: nonce.try_into().ok()?,
+            };
+            let secret = master.open(&sealed, &binding(organization)).ok()?;
+            Some((check_url(&url).ok()?, secret))
+        },
+    ))
+}
+
 /// Removes the organization's webhook. Its address, when there was one (for the audit: the
 /// host is recorded like at `webhook.set`).
 pub async fn delete(pool: &PgPool, organization: Uuid) -> Result<Option<String>, sqlx::Error> {
@@ -307,40 +337,65 @@ pub struct HttpSender {
     tls: Arc<rustls::ClientConfig>,
 }
 
+/// TLS 1.2 and 1.3 against the public certificate authorities; also for the mail server (DAF
+/// Phase 15).
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // ring, not aws-lc: no C toolchain or heavy build for the Engine. rustls marks it
+    // deprecated only for lacking post-quantum key exchange, which a signed notice with
+    // identifiers only does not need.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(tls)
+}
+
 impl Default for HttpSender {
     fn default() -> Self {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // ring, not aws-lc: no C toolchain or heavy build for the Engine. rustls marks it
-        // deprecated only for lacking post-quantum key exchange, which a signed notice with
-        // identifiers only does not need.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("the ring provider supports the default TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        HttpSender { tls: Arc::new(tls) }
+        HttpSender { tls: tls_config() }
     }
+}
+
+/// Why a call has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// It never left: the receiver cannot have it.
+    NotSent(String),
+    /// It left, or may have: the receiver may have it.
+    Unknown(String),
 }
 
 impl Sender for HttpSender {
     async fn send(&self, call: &Outgoing) -> Result<u16, String> {
-        let address = resolve_public(&call.url).await.map_err(str::to_owned)?;
+        self.post(call, SEND_TIMEOUT)
+            .await
+            .map_err(|(SendError::NotSent(why) | SendError::Unknown(why))| why)
+    }
+}
+
+impl HttpSender {
+    /// Sends a call within `timeout`, and says of one without an answer whether it left.
+    pub async fn post(&self, call: &Outgoing, timeout: Duration) -> Result<u16, SendError> {
+        let address = resolve_public(&call.url)
+            .await
+            .map_err(|why| SendError::NotSent(why.to_owned()))?;
         let host = call.url.host_str().unwrap_or_default().to_owned();
         let client = reqwest::Client::builder()
             .use_preconfigured_tls((*self.tls).clone())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(SEND_TIMEOUT)
+            .timeout(timeout)
             .no_proxy()
             // The checked address, and no other lookup.
             .resolve(&host, address)
             .user_agent("courier-tracking-engine-webhook/1")
             .build()
-            .map_err(|_| "the client could not be built".to_owned())?;
+            .map_err(|_| SendError::NotSent("the client could not be built".to_owned()))?;
         let response = client
             .post(call.url.clone())
             .header("content-type", "application/json")
@@ -351,12 +406,20 @@ impl Sender for HttpSender {
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() {
-                    "the receiver did not answer in time".to_owned()
-                } else if error.is_connect() {
-                    "the receiver could not be reached".to_owned()
+                // A connection that took too long is both: it never left.
+                if error.is_connect() {
+                    SendError::NotSent(
+                        if error.is_timeout() {
+                            "the receiver did not answer in time"
+                        } else {
+                            "the receiver could not be reached"
+                        }
+                        .to_owned(),
+                    )
+                } else if error.is_timeout() {
+                    SendError::Unknown("the receiver did not answer in time".to_owned())
                 } else {
-                    "the call failed".to_owned()
+                    SendError::Unknown("the call failed".to_owned())
                 }
             })?;
         Ok(response.status().as_u16())
@@ -469,7 +532,7 @@ pub fn message(
 }
 
 /// Wait before try `n` (1-based) after a failed one.
-fn backoff(tries: i32) -> i64 {
+pub(crate) fn backoff(tries: i32) -> i64 {
     [10, 30, 60, 120, 300]
         .get((tries - 1).max(0) as usize)
         .copied()

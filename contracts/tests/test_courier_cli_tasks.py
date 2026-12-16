@@ -204,3 +204,78 @@ def test_a_question_of_a_run_is_answered_by_the_runs_id(
     monkeypatch.setattr("builtins.input", answers({"Answer": "123456"}))
     assert cli.main(["answer", RUN_ID], env(fake)) == 0
     assert "a: 1" in capsys.readouterr().out
+
+
+def test_logins_are_listed_stored_and_taken_back(engine: Any, capsys: Any, monkeypatch: Any) -> None:  # noqa: F811
+    """DAF Phase 18: a task the AI built, once its site asked for a sign-in."""
+    built = {**DESK, "login_fields": [{"name": "email", "secret": False}, {"name": "pass_code", "secret": True}]}
+    login = {"code": "demo_desk", "name": "Demo Desk", "organization": "Acme", "yours": True, "state": "refused",
+             "stored_at": "2026-12-15T10:00:00Z", "stored_by": "boss@example.com", "last_used_at": None,
+             "expires_at": None}  # fmt: skip
+
+    def route(method: str, path: str, body: Any) -> Any:
+        if path == "/v1/logins":
+            return 200, {"items": [login]}, {}
+        if path.endswith("/login"):
+            return 204, None, {}
+        return 200, built, {}
+
+    fake = engine(route)
+    questions: list[str] = []
+
+    def typed(question: str = "") -> str:
+        questions.append(question)
+        return "a@b.c" if "Email" in question else "HIDDEN"
+
+    monkeypatch.setattr("builtins.input", typed)
+    monkeypatch.setattr(cli.getpass, "getpass", typed)
+    assert cli.main(["login", "demo-desk"], env(fake)) == 0
+    assert questions == ["Email: ", "Pass code (hidden): "]
+    assert fake.requests[-1]["body"] == {"login": {"email": "a@b.c", "pass_code": "HIDDEN"}}
+    assert cli.main(["logins"], env(fake)) == 0
+    assert cli.main(["login-remove", "demo-desk", "--yes"], env(fake)) == 0
+    assert (fake.requests[-1]["method"], fake.requests[-1]["path"]) == ("DELETE", "/v1/providers/demo_desk/login")
+    sent = len([r for r in fake.requests if r["method"] == "DELETE"])
+    monkeypatch.setattr("builtins.input", lambda _="": "n")
+    assert cli.main(["login-remove", "demo-desk"], env(fake)) == 1
+    assert len([r for r in fake.requests if r["method"] == "DELETE"]) == sent
+    # Another organization's, one kept back, and one never stored are not taken back.
+    for changed, name in (({"yours": False}, "demo-desk"), ({"state": "held"}, "demo-desk"), ({}, "other")):
+        before = dict(login)
+        login.update(changed)
+        assert cli.main(["login-remove", name, "--yes"], env(fake)) == 1
+        login.update(before)
+    assert len([r for r in fake.requests if r["method"] == "DELETE"]) == sent
+    printed = capsys.readouterr().out
+    assert "Demo Desk (demo_desk), Acme: REFUSED by the site; store a new one" in printed
+    assert "by boss@example.com, not used yet" in printed
+    assert "HIDDEN" not in printed
+
+
+def test_the_login_taken_back_is_the_one_meant(engine: Any, capsys: Any) -> None:  # noqa: F811
+    def login(code: str, name: str, state: str = "in_use") -> dict[str, Any]:
+        return {"code": code, "name": name, "yours": True, "state": state}
+
+    stored: list[dict[str, Any]] = []
+    fake = engine(lambda m, p, b: (204, None, {}) if m == "DELETE" else (200, {"items": stored}, {}))
+
+    def removed(given: str) -> list[str]:
+        fake.requests.clear()
+        cli.main(["login-remove", given, "--yes"], env(fake))
+        return [r["path"] for r in fake.requests if r["method"] == "DELETE"]
+
+    # One kept back beside the one in use does not stand in its way.
+    stored[:] = [login("sky", "Sky", "held"), login("sky", "Sky")]
+    assert removed("sky") == ["/v1/providers/sky/login"]
+    # Two of the same name: nothing is erased on a guess. A code says which.
+    stored[:] = [login("acme_a", "Acme"), login("acme_b", "Acme")]
+    assert removed("Acme") == []
+    assert "give its code: acme_a, acme_b" in capsys.readouterr().err
+    assert removed("acme-b") == ["/v1/providers/acme_b/login"]
+    stored[:] = [login("other", "Acme"), login("acme", "Another")]
+    assert removed("acme") == ["/v1/providers/acme/login"]
+
+
+def test_a_task_that_never_asked_for_a_login_takes_none(engine: Any, capsys: Any) -> None:  # noqa: F811
+    assert cli.main(["login", "demo-desk"], env(engine(server(run_view())))) == 1
+    assert "has not asked for a login so far" in capsys.readouterr().err

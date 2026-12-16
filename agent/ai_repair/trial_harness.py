@@ -21,7 +21,9 @@ answered with ``{"answer": ...}`` (or nothing, when nobody answered), and the ad
 
 With "task" (DAF Phase 14: {"request": ..., "inputs": {...}, "once": bool}) and "timeout_s", a general
 task's adapter does that one request instead: its outcome is "done" with the result it returned, or
-"last_step" when it reached ``ctx.point_of_no_return()``, where every trial stops.
+"last_step" when it reached ``ctx.point_of_no_return()``, where every trial stops. A file of the
+example is asked for with ``{"request": {"file": <id>}}``; one the adapter gives back is sent with
+``{"request": {"given": {...}}}`` (DAF Phase 15).
 
 With "replay", the service answers every request from a page kept on this machine, not from
 the courier (``Trial.replay``), and the stored login is given as placeholders of any field the
@@ -52,6 +54,8 @@ from typing import Any
 LOOKUP_TIMEOUT_S = 60.0
 #: The most a requester's first result may be (JSON bytes); a larger one is not sent back.
 MAX_RESULT_BYTES = 256 * 1024
+#: The most one file of a task may be (the Engine's limit).
+MAX_FILE_BYTES = 10 * 1024 * 1024
 #: The codes adapters.india.status_code reduces wording to.
 STATUS_CODES = frozenset(
     {"in-transit", "undelivered", "out-for-delivery", "delivered", "picked-up", "booked", "returned"}
@@ -116,9 +120,9 @@ def main() -> int:
     import httpx
     import structlog
     from courier_adapter_sdk.base import Adapter, TrackRequest
-    from courier_adapter_sdk.context import JobContext
+    from courier_adapter_sdk.context import JobContext, TaskFile
     from courier_adapter_sdk.credentials import CredentialDenied, Secret
-    from courier_adapter_sdk.errors import AdapterError, ShipmentNotFound
+    from courier_adapter_sdk.errors import AdapterError, SchemaDrift, ShipmentNotFound
     from courier_adapter_sdk.interventions import NeedsHuman
     from courier_adapter_sdk.saved_logins import SavedLogin
 
@@ -270,6 +274,21 @@ def main() -> int:
     class TrialContext(JobContext):
         def point_of_no_return(self) -> None:
             raise LastStep
+
+        async def read_file(self, file: str) -> Any:
+            # The person's example file; the service has it from the Engine (DAF Phase 15).
+            answer = await asyncio.to_thread(ask, {"file": str(file)})
+            if "data" not in answer:
+                raise CredentialDenied("the Engine did not hand over the file: it is not this run's")
+            return TaskFile(str(answer["name"]), base64.b64decode(answer["data"]))
+
+        async def _hand_over(self) -> None:
+            for file, (name, data, generated) in self._given.items():
+                if len(data) > MAX_FILE_BYTES:
+                    raise SchemaDrift(f"file {file}: the file is larger than 10 MB")
+                content = base64.b64encode(data).decode()
+                given = {"artifact": file, "name": str(name), "generated": generated, "data": content}
+                await asyncio.to_thread(ask, {"given": given})
 
         def http(self, **options: Any) -> httpx.AsyncClient:
             # Whatever transport the adapter names, its requests go through the service.

@@ -185,6 +185,8 @@ services:
       # Empty = no credential store: providers that need a credential stay unavailable.
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-}
       CREDENTIAL_KEY_VERSION: ${CREDENTIAL_KEY_VERSION:-1}
+      # Set only while the master key is being changed (make rotate-master-key).
+      CREDENTIAL_MASTER_KEY_PREVIOUS: ${CREDENTIAL_MASTER_KEY_PREVIOUS:-}
       ENABLE_DUMMY_PROVIDER: ${ENABLE_DUMMY_PROVIDER:-false}
       # Requests a minute per API key, and per address for keys refused; 0 = no limit.
       API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-120}
@@ -202,6 +204,16 @@ services:
       # The Engine's public https address, for the link in webhook calls
       # ({ENGINE_PUBLIC_URL}/v1/interventions/{id}, answered through the API). Empty = no link.
       ENGINE_PUBLIC_URL: ${ENGINE_PUBLIC_URL:-}
+      # Where results are delivered besides the API (DAF Phase 15): the folder is the volume
+      # below; no mail server = no e-mail is offered.
+      ENGINE_DELIVERY_DIR: /deliveries
+      ENGINE_SMTP_HOST: ${ENGINE_SMTP_HOST:-}
+      ENGINE_SMTP_PORT: ${ENGINE_SMTP_PORT:-}
+      ENGINE_SMTP_SECURITY: ${ENGINE_SMTP_SECURITY:-}
+      ENGINE_SMTP_USERNAME: ${ENGINE_SMTP_USERNAME:-}
+      ENGINE_SMTP_PASSWORD: ${ENGINE_SMTP_PASSWORD:-}
+      ENGINE_SMTP_FROM: ${ENGINE_SMTP_FROM:-}
+      FILE_RETENTION_DAYS: ${FILE_RETENTION_DAYS:-30}
       LOG_FORMAT: json
     depends_on:
       postgres:
@@ -214,6 +226,11 @@ services:
     environment: *engine-environment
     <<: *hardening
     mem_limit: ${ENGINE_MEM_LIMIT:-512m}
+    stop_grace_period: 40s    # a result just being sent gets its receipt (DAF Phase 15)
+    volumes:
+      # The folder results are delivered to (DAF Phase 15). A folder of this machine in its
+      # place: ENGINE_DELIVERY_VOLUME=/srv/results, which user 10001 may write to.
+      - ${ENGINE_DELIVERY_VOLUME:-delivered-files}:/deliveries
     pids_limit: 256
     networks: [data, default, ai]
     ports:
@@ -392,6 +409,8 @@ services:
       AI_REPAIR_GIT_EMAIL: ${AI_REPAIR_GIT_EMAIL:-courier-ai-repair@users.noreply.github.com}
       # Where a trial run reaches a courier: the address its worker uses (below), else this.
       AI_REPAIR_TRIAL_BASE_URL: ${AI_REPAIR_TRIAL_BASE_URL:-}
+      # (A trial refuses a name on a private network, so a demo courier's repair cannot be tried
+      # here by the name demo-site: for such a test give the demo site's IP address.)
       DEMOSITE_BASE_URL: http://demo-site:8090
       DEMOSECURE_BASE_URL: ${DEMOSECURE_BASE_URL:-http://demo-site:8090}
       DEMOCARGO_BASE_URL: ${DEMOCARGO_BASE_URL:-http://demo-site:8090}
@@ -482,6 +501,7 @@ services:
 volumes:
   postgres-data:
   rabbitmq-data:
+  delivered-files:
 
 networks:
   data:

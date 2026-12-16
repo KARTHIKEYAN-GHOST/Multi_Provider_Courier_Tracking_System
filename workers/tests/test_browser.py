@@ -6,6 +6,9 @@ sandbox, so the gate runs it on the host (deploy_gate.HOST_TESTS)."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import dataclasses
+from collections.abc import Iterator
 from typing import Any, ClassVar
 
 import pytest
@@ -14,6 +17,8 @@ from courier_adapter_sdk import (
     Adapter,
     JobContext,
     RawResponse,
+    SchemaDrift,
+    StopCondition,
     TrackingEvent,
     TrackingResult,
     TrackRequest,
@@ -22,6 +27,7 @@ from courier_adapter_sdk import (
 from courier_adapter_sdk.browser import (
     _MAX_REQUESTS,
     ContainedBrowser,
+    InPageAnswer,
     Page,
     Relay,
     kept_browser_state,
@@ -29,6 +35,7 @@ from courier_adapter_sdk.browser import (
 from courier_adapter_sdk.contracts import new_id, utc_now
 from courier_adapter_sdk.fence import AddressRefused, Fence
 from courier_adapter_sdk.sessions import BROWSER_STATE_KEY, MAX_BROWSER_STATE_BYTES, MemorySessionStore
+from courier_adapter_sdk.transport import _on_rung
 from courier_adapter_sdk.worker import Worker
 
 from .conftest import FakeDelivery, FakePublisher, job_message, make_settings
@@ -38,9 +45,13 @@ def test_an_adapters_page_hands_out_text_never_playwrights_objects() -> None:
     public = {name for name in vars(Page) if not name.startswith("_")}
     assert public == {
         "url", "goto", "fill", "click", "press", "select_option", "wait_for_selector",
-        "wait_for_load_state", "text", "content",
+        "wait_for_load_state", "text", "content", "tapped", "fetch",
     }  # fmt: skip
-    for name in public - {"url"}:
+    # These two give bytes and a content type (``InPageAnswer``).
+    for name in ("tapped", "fetch"):
+        assert getattr(Page, name).__annotations__["return"] == "InPageAnswer"
+    assert {f.name for f in dataclasses.fields(InPageAnswer)} == {"status", "content_type", "data"}
+    for name in public - {"url", "tapped", "fetch"}:
         hints = getattr(Page, name).__annotations__
         assert set(hints) <= {"selector", "value", "key", "url", "state", "return"}, name
         assert hints["return"] in ("None", "str", "str | None", "bool", "int | None"), name
@@ -61,6 +72,97 @@ async def test_the_page_opens_only_web_addresses() -> None:
     assert opened.url == ""
     await page.goto("https://track.example.com/x")
     assert opened.url == "https://track.example.com/x"
+
+
+class AskingPage:
+    """Answers ``evaluate`` as the browser would, and hands its answers to ``on``."""
+
+    url = "https://shop.test/list?page=1"
+
+    def __init__(self, status: int = 200, data: bytes = b'{"price": 4}') -> None:
+        self.status, self.data = status, data
+        self.asked: list[Any] = []
+
+    def on(self, event: str, hear: Any) -> None:
+        assert event == "response"
+        self.hear = hear
+
+    async def evaluate(self, script: str, args: list[Any]) -> list[Any]:
+        self.asked = args
+        return [self.status, "application/json", base64.b64encode(self.data).decode()]
+
+
+@pytest.fixture
+def in_page() -> Iterator[None]:
+    with _on_rung("hybrid:inpage"):
+        yield
+
+
+async def test_a_page_acts_and_asks_only_where_it_was_approved() -> None:
+    page = Page(AskingPage())
+    with pytest.raises(AddressRefused, match="candidate"):
+        await page.fetch("/a")
+    for rung in ("hybrid:tap", "direct"):
+        with _on_rung(rung), pytest.raises(AddressRefused, match="candidate"):
+            await page.fetch("/a")
+    for rung in ("hybrid:tap", "hybrid:inpage", "direct"):
+        with _on_rung(rung):
+            for act in (page.goto("https://shop.test/"), page.click("a"), page.fill("a", "b"),
+                        page.press("a", "Enter"), page.select_option("a", "b")):  # fmt: skip
+                with pytest.raises(AddressRefused, match="does not act"):
+                    await act
+
+
+async def test_an_answer_the_page_made_too_large_is_refused(in_page: None, monkeypatch: Any) -> None:
+    monkeypatch.setattr("courier_adapter_sdk.browser.MAX_IN_PAGE_BYTES", 3)
+    with pytest.raises(SchemaDrift, match="too large"):
+        await Page(AskingPage()).fetch("/a")
+
+
+async def test_a_page_asks_only_its_own_site_from_inside(in_page: None) -> None:
+    asked = AskingPage()
+    page = Page(asked)
+    answer = await page.fetch("/api/price?x=1", params={"q": "a b&c"})
+    assert answer.json() == {"price": 4}
+    assert asked.asked[:4] == ["https://shop.test/api/price?x=1&q=a+b%26c", "GET", {}, None]
+    await page.fetch("/api/price", data={"q": "a&b"})
+    assert asked.asked[1:4] == ["POST", {"content-type": "application/x-www-form-urlencoded"}, "q=a%26b"]
+    for url in ("https://other.test/a", "//other.test/a", "http://shop.test/a", "https://shop.test:8443/a",
+                "javascript:alert(1)", "data:text/html,x"):  # fmt: skip
+        with pytest.raises(AddressRefused):
+            await page.fetch(url)
+    blank = AskingPage()
+    blank.url = "about:blank"
+    with pytest.raises(AddressRefused):
+        await Page(blank).fetch("https://shop.test/a")
+
+
+async def test_an_answer_that_is_none_is_a_stop_condition(in_page: None) -> None:
+    for status in (401, 403, 404, 429, 500):
+        with pytest.raises(StopCondition) as stop:
+            await Page(AskingPage(status)).fetch("/a")
+        assert stop.value.kind in ("unexpected_status", "security_notice")
+
+
+async def test_a_tap_reads_the_newest_answer_the_page_got_and_sends_nothing() -> None:
+    class Answer:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {"content-type": "application/json"}
+
+        def __init__(self, url: str, data: bytes) -> None:
+            self.url, self.data = url, data
+
+        async def body(self) -> bytes:
+            return self.data
+
+    asked = AskingPage()
+    page = Page(asked)
+    for url, data in (("/api/price?a=1", b"1"), ("/api/price?a=2", b"2"), ("/api/other", b"3")):
+        asked.hear(Answer("https://shop.test" + url, data))
+    assert (await page.tapped("/api/price")).json() == 2
+    assert asked.asked == []
+    with pytest.raises(SchemaDrift):
+        await page.tapped("/api/none")
 
 
 class FakeRoute:

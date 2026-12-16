@@ -18,11 +18,15 @@ the code inside says about itself.
 from __future__ import annotations
 
 import ast
+import base64
+import contextlib
+import csv
+import io
 import json
 import re
 import time
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +35,7 @@ import httpx
 from .agent.net import ONLY_READING, checked_transport
 from .agent.tools import NOBODY_ASKED
 from .sandbox import BROWSER_ADDRESS_SPACE_BYTES
-from .taskspec import TaskSpec
+from .taskspec import MAX_FILES, TaskSpec
 from .trial import (
     _BROWSER_STARTUP_S,
     _MAX_RUN_S,
@@ -51,13 +55,20 @@ from .trial import (
 
 #: What a result's check answers: the problems with its shape, or None when the Engine no
 #: longer takes a result for this task (it was cancelled, or given to another worker).
-Check = Callable[[str, dict[str, Any]], list[str] | None]
+#: ``files``: the ones it gave (DAF Phase 15), each ``{"artifact", "name", "generated", "data"}``.
+Check = Callable[[str, dict[str, Any], list[dict[str, Any]]], list[str] | None]
 #: A text this short says nothing about a person and stands in any code; one plain word needs
 #: more letters ("python", "monday").
 _MIN_PRIVATE, _MIN_WORD = 6, 10
 #: An example this short may stand in code by chance; a test or fixture must invent another.
 _MIN_SHORT, _MIN_SHORT_NUMBER = 3, 4
 NOTHING_PROVEN = "nothing_proven"
+#: What the model is shown of an example file.
+SHOWN_BYTES = 3000
+#: Texts of one file the leak check looks for.
+MAX_FILE_TEXTS = 5000
+#: A file of 10 MB as base64, and what goes around it.
+FILE_LINE_BYTES = 15_000_000
 
 
 class TaskGone(Exception):
@@ -83,6 +94,8 @@ class TaskWork:
     check: Check
     #: Whether the person withdrew the request: then nothing more is done for it.
     withdrawn: Callable[[], bool] = lambda: False
+    #: The files among the examples, by id: name and content (DAF Phase 15).
+    files: Mapping[str, tuple[str, bytes]] = field(default_factory=dict)
 
     def go_on(self) -> None:
         if self.withdrawn():
@@ -107,7 +120,41 @@ class TaskWork:
     def private(self) -> list[str]:
         """The texts of the examples: the person's own, so never in what is committed, except
         those everybody reads in the task's description anyway."""
-        return private_texts([case.inputs for case in self.cases], self.spec)
+        found = private_texts([case.inputs for case in self.cases], self.spec)
+        for name, data in self.files.values():
+            found += private_texts([name, name.rpartition(".")[0], *file_texts(name, data)], self.spec)
+        return sorted(set(found))
+
+
+def readable(data: bytes) -> bool:
+    """Whether the model is shown the beginning of a file (``task_prompts``)."""
+    return b"\0" not in data[:SHOWN_BYTES] and not data.startswith(b"%PDF")
+
+
+def file_texts(name: str, data: bytes) -> list[str]:
+    """What stands in a file that can be read: the cells of a CSV file (of its first line those
+    with a digit only: the others are the names of its columns, which the code needs), the texts
+    of a JSON file, else the lines. Nothing of a PDF or a workbook."""
+    if not readable(data):
+        return []
+    # Whatever the model is shown of it counts, also when it is not quite what its name says.
+    text = data.decode("utf-8-sig", errors="replace")
+    ending = name.rpartition(".")[2].lower()
+    found = None
+    with contextlib.suppress(ValueError, csv.Error, RecursionError):
+        if ending == "json":
+            found = list(_texts(json.loads(text)))
+        elif ending == "csv":
+            sample = text.partition("\n")[0]
+            separator = max(",;\t", key=sample.count)
+            rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=separator))
+            found = [c.strip() for c in (rows[0] if rows else []) if any(map(str.isdigit, c))]
+            found += [cell.strip() for row in rows[1:] for cell in row]
+    if found is None:
+        found = []
+        for line in text.splitlines():
+            found += [line.strip(), *(part.strip() for part in re.split(r"[\t,;|:=]", line))]
+    return list(dict.fromkeys(found))[:MAX_FILE_TEXTS]
 
 
 def _texts(value: Any) -> Iterator[str]:
@@ -178,7 +225,8 @@ class TaskTrial(Trial):
         proven = 0
         for case in work.cases:
             work.go_on()
-            outcome, held, troubled, asked_site = self._do(repo, key, case, report, work.read_only)
+            self._given: list[dict[str, Any]] = []
+            outcome, held, troubled, asked_site = self._do(repo, key, case, report, work)
             if outcome is None:
                 continue
             proven += self._judge(case, outcome, held, troubled, asked_site, work, report)
@@ -192,13 +240,13 @@ class TaskTrial(Trial):
         return report
 
     def _do(
-        self, repo: Path, key: str, case: TaskCase, report: Report, read_only: bool
+        self, repo: Path, key: str, case: TaskCase, report: Report, work: TaskWork
     ) -> tuple[dict[str, Any] | None, bool, bool, bool]:
         """One request in a sandbox of its own: its outcome (None when it did not end; the
         report says why), whether a request that changes something was held back, whether the
         site had trouble, and whether it answered anything at all."""
         net = self._new_net()
-        net.read_only = net.read_only or read_only
+        net.read_only = net.read_only or work.read_only
         self._login_sent, self._filling = False, False
         self._unasked = []
         refused: list[str] = []
@@ -215,6 +263,12 @@ class TaskTrial(Trial):
             def answer(request: dict[str, Any]) -> dict[str, Any]:
                 if "progress" in request:
                     ended.append(request.get("progress"))
+                    return {}
+                if "file" in request:
+                    return self._example_file(case, work, request["file"])
+                if "given" in request:
+                    if isinstance(request["given"], dict) and len(self._given) < MAX_FILES:
+                        self._given.append(request["given"])
                     return {}
                 began = time.monotonic()
                 if "ask" in request:
@@ -254,7 +308,7 @@ class TaskTrial(Trial):
                 [self._python, "-c", HARNESS.read_text(), key, config],
                 repo=repo, cwd=repo / "workers", answer=answer, env=self._env, timeout_s=timeout_s,
                 address_space=BROWSER_ADDRESS_SPACE_BYTES if self._browser else None,
-                paused=lambda: waited[0],
+                paused=lambda: waited[0], max_line=FILE_LINE_BYTES,
             )  # fmt: skip
         if refused:
             report.problems.append(
@@ -274,6 +328,16 @@ class TaskTrial(Trial):
             report.lines.append(f"{case.request}: the adapter could not be run")
             return None, held[0], troubled[0], asked_site[0]
         return outcomes[0], held[0], troubled[0], asked_site[0]
+
+    @staticmethod
+    def _example_file(case: TaskCase, work: TaskWork, file: Any) -> dict[str, Any]:
+        """A file of this request's example, and of no other."""
+        spec = work.spec.request(case.request)
+        mine = {case.inputs.get(name) for name in (spec.file_inputs if spec is not None else ())}
+        if not isinstance(file, str) or file not in mine or file not in work.files:
+            return {}
+        name, data = work.files[file]
+        return {"name": name, "data": base64.b64encode(data).decode()}
 
     def _judge(
         self, case: TaskCase, outcome: dict[str, Any], held: bool, troubled: bool, asked_site: bool,
@@ -315,7 +379,11 @@ class TaskTrial(Trial):
             if not isinstance(result, dict):
                 return wrong("gave no result", "the adapter returned no JSON object")
             report.strings |= set(private_texts(result, work.spec))
-            problems = work.check(name, result)
+            for file in self._given:
+                with contextlib.suppress(ValueError):
+                    data = base64.b64decode(str(file.get("data")))
+                    report.strings |= set(private_texts(file_texts(str(file.get("name")), data), work.spec))
+            problems = work.check(name, result, self._given)
             if problems is None:
                 raise TaskGone
             if problems:
